@@ -1,0 +1,11 @@
+node_modules/
+.next/
+.next-*/
+.env*
+!.env.example
+!.env.agent.example
+.data/
+engineering-chat-prototype.zip
+next-env.d.ts
+*.tsbuildinfo
+__pycache__/

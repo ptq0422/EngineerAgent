@@ -1,0 +1,269 @@
+import argparse
+from ipaddress import IPv4Address
+from math import isfinite
+import os
+import time
+
+from . import activex as cad
+from . import component_geometry, components, events, geometry, workflows  # 导入各模块以注册 MCP 工具。
+from .protocol import CadError, Point, mcp
+
+
+@mcp.tool()
+@cad.on_sta
+def acad_start() -> dict:
+    """连接 AutoCAD 2026，必要时启动已配置的程序。"""
+    return cad.start()
+
+
+@mcp.tool()
+@cad.on_sta(retry_busy=True)
+def drawing_list() -> dict:
+    """列出已打开的图档及当前活动图档。"""
+    app = cad.application()
+    drawings = [cad.document_info(doc) for doc in cad.open_documents(app)]
+    active = app.ActiveDocument if drawings else None
+    return {"active": cad.document_info(active) if active is not None else None,
+            "drawings": drawings}
+
+
+@mcp.tool()
+@cad.on_sta
+def drawing_new(template_path: str | None = None) -> dict:
+    """使用默认模板或指定的 DWT 绝对路径新建图档。"""
+    template = str(cad.file_path(template_path, ".dwt", True)) if template_path else ""
+    app = cad.application()
+    documents = app.Documents
+    previous = int(documents.Count)
+    drawing = documents.Add(template)
+    if drawing is not None:
+        try:
+            return cad.document_info(drawing)
+        except (AttributeError, cad.pywintypes.com_error):
+            pass
+    # AutoCAD can return from Add before its document proxy exposes Name and Path.
+    deadline = time.monotonic() + 4
+    while time.monotonic() < deadline:
+        try:
+            if int(app.Documents.Count) == previous + 1:
+                return cad.document_info(app.Documents.Item(previous))
+        except (AttributeError, cad.pywintypes.com_error):
+            pass
+        cad.pythoncom.PumpWaitingMessages()
+        time.sleep(0.2)
+    raise CadError("AutoCAD 已请求新建图档，但尚无法确认图档状态，请检查模板与当前命令状态。")
+
+
+@mcp.tool()
+@cad.on_sta
+def drawing_open(path: str, read_only: bool = True) -> dict:
+    """打开指定绝对路径的 DWG 文件，默认以只读方式打开。"""
+    source = cad.file_path(path, ".dwg", True)
+    app = cad.application()
+    for doc in cad.open_documents(app):
+        if doc.Path and cad.Path(doc.FullName) == source:
+            if bool(doc.ReadOnly) != read_only:
+                raise CadError("该图档已使用不同的访问模式打开。")
+            doc.Activate()
+            return cad.document_info(doc)
+    return cad.document_info(app.Documents.Open(str(source), read_only))
+
+
+@mcp.tool()
+@cad.on_sta
+def drawing_activate(drawing: str) -> dict:
+    """按图名或绝对路径激活已打开的图档。"""
+    doc = cad.document(cad.application(), drawing)
+    doc.Activate()
+    return cad.document_info(doc)
+
+
+@mcp.tool()
+@cad.on_sta
+def drawing_save(drawing: str | None = None, new_path: str | None = None) -> dict:
+    """保存图档，或提供新的 DWG 绝对路径另存。"""
+    app = cad.application()
+    doc = cad.document(app, drawing)
+    if new_path is not None:
+        destination = cad.file_path(new_path, ".dwg")
+        if not destination.parent.is_dir():
+            raise CadError("目标目录必须存在。")
+        if destination.exists():
+            raise CadError("另存需要一个尚未使用的目标路径。")
+        save_error = None
+        try:
+            doc.SaveAs(str(destination))
+        except (cad.pywintypes.com_error, AttributeError) as error:
+            # SaveAs may write the file before COM finishes updating the document collection.
+            save_error = error
+        deadline = time.monotonic() + 4
+        while time.monotonic() < deadline:
+            if destination.is_file():
+                try:
+                    with destination.open("rb") as stream:
+                        header = stream.read(6)
+                    if len(header) == 6 and header.startswith(b"AC10") and header[4:].isdigit():
+                        info = cad.document_info(cad.document(app, str(destination)))
+                        if info["saved"] and info["path"] and cad.Path(info["path"]).resolve() == destination:
+                            return info
+                except (cad.pywintypes.com_error, CadError, AttributeError, PermissionError):
+                    pass
+            cad.pythoncom.PumpWaitingMessages()
+            time.sleep(0.2)
+        if save_error is not None:
+            raise save_error
+        raise CadError("无法确认另存后的 DWG 和 AutoCAD 图档状态，请检查桌面程序是否正在处理命令。")
+    if not cad.document_info(doc)["path"] or doc.ReadOnly:
+        raise CadError("未命名或只读图档需要提供另存路径 new_path。")
+    doc.Save()
+    return cad.document_info(doc)
+
+
+@mcp.tool()
+@cad.on_sta
+def drawing_close(drawing: str | None = None, discard_changes: bool = False) -> dict:
+    """关闭图档。请先保存未保存更改，或明确允许丢弃这些更改。"""
+    _, doc = cad.ready_document(drawing)
+    info = cad.retry_busy(cad.document_info, doc)
+    if not info["saved"] and not discard_changes:
+        raise CadError("图档有未保存更改。请先保存或明确传入 discard_changes=true。")
+    doc.Close(False)
+    return {"closed": info["name"]}
+
+
+@mcp.tool()
+@cad.on_sta
+def layer_list(drawing: str | None = None) -> dict:
+    """列出图层及其可见、锁定、冻结和颜色状态。"""
+    doc = cad.document(cad.application(), drawing)
+    return {
+        "active": str(doc.ActiveLayer.Name),
+        "layers": [{"name": str(layer.Name), "color_index": int(layer.TrueColor.ColorIndex),
+                    "visible": bool(layer.LayerOn), "locked": bool(layer.Lock),
+                    "frozen": bool(layer.Freeze)} for layer in doc.Layers],
+    }
+
+
+@mcp.tool()
+@cad.on_sta
+def layer_create(name: str, color_index: int = 7, drawing: str | None = None) -> dict:
+    """创建命名图层，颜色索引范围为 1 至 255。"""
+    if not name.strip() or not 1 <= color_index <= 255:
+        raise CadError("需要输入图层名称及 1 至 255 的颜色索引。")
+    doc = cad.document(cad.application(), drawing)
+    if any(str(layer.Name).casefold() == name.casefold() for layer in doc.Layers):
+        raise CadError(f"图层已存在：{name}")
+    layer = doc.Layers.Add(name)
+    try:
+        color = layer.TrueColor
+        color.ColorIndex = color_index
+        layer.TrueColor = color
+    except (AttributeError, cad.pywintypes.com_error):
+        layer.Delete()
+        raise
+    return {"name": str(layer.Name), "color_index": int(layer.TrueColor.ColorIndex)}
+
+
+@mcp.tool()
+@cad.on_sta
+def layer_activate(name: str, drawing: str | None = None) -> dict:
+    """设定图档的当前图层。"""
+    doc = cad.document(cad.application(), drawing)
+    doc.ActiveLayer = doc.Layers.Item(name)
+    return {"active": str(doc.ActiveLayer.Name)}
+
+
+@mcp.tool()
+@cad.on_sta
+def draw_line(start: Point, end: Point, layer: str | None = None,
+              drawing: str | None = None) -> dict:
+    """根据两个二维或三维世界坐标点绘制直线。"""
+    start_point, end_point = cad.point(start), cad.point(end)
+    doc = cad.document(cad.application(), drawing)
+    return cad.add_entity(doc, layer, "AddLine", start_point, end_point)
+
+
+@mcp.tool()
+@cad.on_sta
+def draw_circle(center: Point, radius: float, layer: str | None = None,
+                drawing: str | None = None) -> dict:
+    """根据圆心的世界坐标和正半径绘制圆。"""
+    if not isfinite(radius) or radius <= 0:
+        raise CadError("半径必须为有限正数。")
+    center_point = cad.point(center)
+    doc = cad.document(cad.application(), drawing)
+    return cad.add_entity(doc, layer, "AddCircle", center_point, radius)
+
+
+@mcp.tool()
+@cad.on_sta
+def view_zoom_extents(drawing: str | None = None) -> dict:
+    """激活指定图档并缩放到全图。"""
+    app = cad.application()
+    doc = cad.document(app, drawing)
+    doc.Activate()
+    app.ZoomExtents()
+    return {"drawing": str(doc.Name)}
+
+
+class _ArgumentParser(argparse.ArgumentParser):
+    def error(self, message):
+        self.exit(2, "启动参数无效。请使用 --help 查看传输方式和端口选项。\n")
+
+
+def _serve_http(port: int) -> None:
+    """按 Streamable HTTP 启动，并放大 HTTP keep-alive 超时。
+
+    SDK 自己启动 uvicorn 时没有设 timeout_keep_alive，用的是 uvicorn 默认的 5 秒。
+    大模型客户端两次工具调用之间经常停顿 5 秒以上，连接会被服务端先关掉，
+    客户端还拿着旧连接发请求，就会一直等到自己超时（表现为 CancelledError）。
+    这里放宽到 75 秒，可用 AUTOCAD_MCP_KEEPALIVE 调整。
+    """
+    import uvicorn
+
+    keep_alive = int(os.environ.get("AUTOCAD_MCP_KEEPALIVE", "75"))
+    config = uvicorn.Config(
+        mcp.streamable_http_app(),
+        host=mcp.settings.host,
+        port=port,
+        log_level=mcp.settings.log_level.lower(),
+        timeout_keep_alive=keep_alive,
+    )
+    uvicorn.Server(config).run()
+
+
+def main():
+    parser = _ArgumentParser(description="启动 AutoCADMCP 服务。")
+    parser.add_argument("--transport", choices=("stdio", "streamable-http"), default="stdio",
+                        help="传输方式，默认为 stdio。")
+    parser.add_argument("--port", type=int, help="HTTP 监听端口，默认为 8765。")
+    parser.add_argument("--host", default=None, help="HTTP 监听的具体 IPv4 地址，默认为 127.0.0.1。")
+    args = parser.parse_args()
+    if args.host is not None and args.transport != "streamable-http":
+        parser.exit(2, "仅 Streamable HTTP 模式可以指定监听地址。\n")
+    if args.port is not None and (args.transport != "streamable-http" or not 1 <= args.port <= 65535):
+        parser.exit(2, "仅 Streamable HTTP 模式可以指定端口，范围为 1 至 65535。\n")
+    if args.transport == "streamable-http":
+        try:
+            address = IPv4Address(args.host or "127.0.0.1")
+        except ValueError:
+            parser.exit(2, "请输入有效的 IPv4 监听地址。\n")
+        if address.is_unspecified or address.is_multicast:
+            parser.exit(2, "请输入具体的本机 IPv4 地址。\n")
+        mcp.settings.host = str(address)
+        mcp.settings.port = args.port if args.port is not None else 8765
+        mcp.settings.streamable_http_path = "/mcp"
+        security = mcp.settings.transport_security
+        if security is not None:
+            security.allowed_hosts = [*security.allowed_hosts, f"{address}:{mcp.settings.port}"]
+    try:
+        if args.transport == "streamable-http":
+            _serve_http(int(mcp.settings.port))
+        else:
+            mcp.run(transport=args.transport)
+    finally:
+        cad.shutdown()
+
+
+if __name__ == "__main__":
+    main()

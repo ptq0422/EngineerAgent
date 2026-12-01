@@ -1,0 +1,384 @@
+<h1 align="center">WPS MCP</h1>
+
+<p align="center">
+  🪄 让 AI 接管 WPS Office，自主编辑文档、处理表格和制作演示文稿
+</p>
+
+<p align="center">
+  <a href="https://pypi.org/project/wps-mcp/"><img src="https://img.shields.io/pypi/v/wps-mcp?style=flat-square&amp;color=2563eb" alt="PyPI 版本"></a>
+  <a href="#快速开始"><img src="https://img.shields.io/badge/Python-3.11%2B-3776ab?style=flat-square" alt="Python 3.11 及以上，Linux 需 CPython 3.11"></a>
+  <a href="#快速开始"><img src="https://img.shields.io/badge/Windows%20%7C%20Linux%20%7C%20macOS-475569?style=flat-square" alt="Windows、Linux、macOS"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0--only-7c3aed?style=flat-square" alt="AGPL-3.0-only"></a>
+</p>
+
+<p align="center">
+  <strong>45 个工具组 · 252 项操作 · WPS 文字 / 表格 / 演示</strong>
+</p>
+
+> WPS MCP 为 AI 助手提供 Word 文档编辑、Excel 表格处理、PowerPoint（PPT）制作及 PDF 导出与预览能力，基于 WPS Office 运行，支持 Windows、Linux 和 macOS。
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <video src="https://github.com/user-attachments/assets/e8442138-25c2-4f4f-b1a2-e12e2a6628ad" width="100%" controls></video>
+    </td>
+    <td width="50%" valign="top">
+      <video src="https://github.com/user-attachments/assets/b1d0b250-61f4-4a40-aded-55869e5aa8c5" width="100%" controls></video>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <video src="https://github.com/user-attachments/assets/01be49f9-28d5-4c4c-a78e-df98c388c9cd" width="100%" controls></video>
+    </td>
+    <td width="50%" valign="top"></td>
+  </tr>
+</table>
+
+<p align="right"><sub>* 上方视频可能因网络原因无法加载或播放。</sub></p>
+
+## 功能与平台对比
+
+| 组件 | 功能 | Windows | Linux | macOS |
+| --- | --- | :---: | :---: | :---: |
+| **通用** | 环境检测、组件连接与启动 | ✅ | ✅ | ✅ |
+| | 文档新建、模板与打开 | ✅ | ✅ | ✅ |
+| | 文档保存、另存为与关闭 | ✅ | ✅ | ✅ |
+| | 文档信息读取 | ✅ | ✅ | ✅ |
+| | PDF 导出与页面预览 | ✅ | ✅ | ✅ |
+| | 接管用户已打开的 WPS 窗口 | ✅ | ❌ | ✅ |
+| **WPS 文字** | 正文读写与查找替换 | ✅ | ✅ | ✅ |
+| | 字体、段落与样式管理 | ✅ | ✅ | ✅ |
+| | 表格与图片 | ✅ | ✅ | ✅ |
+| | 页面、分节与页眉页脚 | ✅ | ✅ | ✅ |
+| | 修订跟踪、批注与文档统计 | ✅ | ✅ | ✅ |
+| | 书签与目录 | ✅ | ✅ | ✅ |
+| | 脚注、尾注与交叉引用 | ✅ | ✅ | ✅ |
+| | 本地 CSV 邮件合并 | ✅ | ✅ | ✅ |
+| **WPS 表格** | 工作表管理 | ✅ | ✅ | ✅ |
+| | 单元格读写、公式与重算 | ✅ | ✅ | ✅ |
+| | 单元格格式、行列调整、合并与冻结 | ✅ | ✅ | ✅ |
+| | 命名区域 | ✅ | ✅ | ✅ |
+| | 查找、排序与筛选 | ✅ | ✅ | ✅ |
+| | 结构化表格 | ✅ | ✅ | ✅ |
+| | 图表与图表数据源更新 | ✅ | ✅ | ✅ |
+| | 数据透视表 | ✅ | ✅ | ✅ |
+| | 条件格式新增、读取与删除 | ✅ | ✅ | ✅ |
+| | 条件格式修改 | ✅ | ✅ | 部分¹ |
+| | 数据验证与下拉列表 | ✅ | ✅ | ✅ |
+| **WPS 演示** | 文稿、模板与属性标签 | ✅ | ✅ | ✅ |
+| | 幻灯片、分节与备注 | ✅ | ✅ | ✅ |
+| | 主题应用 | ✅ | ✅ | ✅ |
+| | 母版、版式与占位符 | ✅ | ✅ | ✅ |
+| | 读取标题母版状态 | ✅ | ✅ | ❌ |
+| | 主题配色修改 | ✅ | ✅ | 部分² |
+| | 幻灯片背景 | ✅ | ✅ | ✅ |
+| | 文字与字体排版 | ✅ | ✅ | ✅ |
+| | Markdown 提取、排版检查与修复 | ✅ | ✅ | ✅ |
+| | 形状、图层与样式 | ✅ | ✅ | ✅ |
+| | 连接线：按数字连接点索引连接 | ✅ | ✅ | ✅ |
+| | 连接线：按方向选择连接点 | ✅ | ✅ | ❌ |
+| | 自由形状：直线段与闭合路径 | ✅ | ✅ | ✅ |
+| | 自由形状：贝塞尔曲线 | ✅ | ✅ | ❌ |
+| | 自由形状：节点读取与编辑 | ✅ | ✅ | ❌ |
+| | SmartArt 创建、布局、颜色与样式 | ✅ | ✅ | ✅ |
+| | SmartArt 节点文字、增删与格式 | ✅ | ✅ | ❌ |
+| | 本地图片插入与裁剪 | ✅ | ✅ | ✅ |
+| | 读取图片透明色 | ✅ | ✅ | ❌ |
+| | 网络图片与图标 | ✅³ | ✅³ | ✅³ |
+| | 音视频插入与播放设置 | ✅ | ✅ | ✅ |
+| | 音视频裁剪 | ✅⁴ | ✅⁴ | ✅⁴ |
+| | 表格编辑 | ✅ | ✅ | ✅ |
+| | 图表创建、类型与格式 | ✅⁵ | ✅⁵ | ✅⁵ |
+| | 图表数据读取 | ✅ | ✅⁶ | 部分⁶ |
+| | **图表数据修改** | 部分⁷ | ❌ | ❌ |
+| | 对象动画添加、修改与删除 | ✅ | ✅ | ✅ |
+| | 动画信息读取 | ✅ | ✅ | 部分⁸ |
+| | 幻灯片切换效果 | ✅ | ✅ | ✅ |
+| | 批注、超链接与窗口视图 | ✅ | ✅ | ✅ |
+| | 放映控制 | ✅ | ✅ | ❌ |
+| | 撤销、重做与批量操作撤销分组 | ✅ | ✅ | ✅ |
+| | 幻灯片图片与形状导出 | ✅ | ✅ | ✅ |
+| | 复制图片到剪贴板 | ✅ | ✅⁹ | ✅ |
+
+- **实际可用性以当前 WPS 版本为准。**
+- **¹** macOS：替换规则时保留可读颜色，无法保留不可读取的主题绑定
+- **²** macOS：颜色方案名称会变为 `WPS MCP`，未指定的颜色保留
+- **³** 需要联网。
+- **⁴** 需要当前 WPS 提供裁剪接口
+- **⁵** 含可编辑图表请保存为 `.pptx`
+- **⁶** Linux：可能打开图表数据编辑器；macOS：读取缓存数值，系列名称返回 `null`，新图表分类标签可能为空
+- **⁷** Windows：需保持现有分类数和系列数，数据源位于首张工作表，第一行为标题、A 列为分类、B 列起为系列数值
+- **⁸** macOS：方向信息返回 `null`，其他已支持的信息不受影响
+- **⁹** Linux：X11 需 `xclip`，Wayland 需 `wl-copy`
+
+## 快速开始
+
+### 1. 准备环境
+
+先安装 [WPS Office](https://www.wps.cn/) 和 [uv](https://docs.astral.sh/uv/)，再配置 MCP 客户端。
+
+| 平台 | Python | WPS 与桌面环境 | 会话方式 |
+| --- | --- | --- | --- |
+| Windows | 3.11+ | WPS 已注册 COM 接口 | 可连接已有实例，或按需启动 |
+| Linux x86_64 | **CPython 3.11** | WPS Linux、Qt5、已登录的 X11 或带 XWayland 的桌面 | 使用 MCP 管理的实例，不接管已有桌面窗口 |
+| macOS | 3.11+ | WPS 桌面版，安装包包含内置自动化驱动 | 连接本机 WPS，首次连接可启动编辑器 |
+
+### 2. 配置 MCP 客户端
+
+#### 从本地源码启动 stdio（默认）
+
+在项目目录运行 `uv sync --locked`，然后将 MCP 客户端的命令设为
+`uv`，参数设为 `["--directory", "项目绝对路径", "run", "--locked",
+"wps-mcp"]`。客户端负责启动和停止服务。也可在参数末尾显式加上
+`"--transport", "stdio"`。Linux 需要在 `sync` 和 `run` 中使用
+`--python 3.11`。
+
+#### 从本地源码启动 Streamable HTTP
+
+在项目目录运行 `uv sync --locked`，再运行
+`uv run --locked wps-mcp --transport streamable-http`。Linux x86_64 应在已登录的 WPS 桌面中使用
+`uv sync --locked --python 3.11` 和
+`uv run --locked --python 3.11 wps-mcp --transport streamable-http`。
+
+保持服务进程运行，在支持 Streamable HTTP 的客户端中填写以下 URL。
+部分客户端还要求填入 `"type": "streamable-http"`。
+
+```json
+{
+  "mcpServers": {
+    "wps": {
+      "url": "http://127.0.0.1:8000/mcp"
+    }
+  }
+}
+```
+
+- `--transport` 支持 `stdio`（默认）和 `streamable-http`。
+- `--port` 仅用于 HTTP，默认 `8000`，允许 `1` 至 `65535`。
+  例如运行 `uv run --locked wps-mcp --transport streamable-http --port 8765` 后，将客户端 URL
+  改为 `http://127.0.0.1:8765/mcp`。
+- `--host` 指定服务端监听的 IPv4 地址，默认 `127.0.0.1`。
+  路由为 `/mcp`，运行 `--help` 可查看参数。
+- HTTP POST 使用 `Content-Type: application/json`，并同时接受
+  `application/json` 和 `text/event-stream`。初始化后沿用服务端发出的
+  `Mcp-Session-Id` 和协商得到的 `MCP-Protocol-Version`。
+  支持 Streamable HTTP 的 MCP 客户端会管理这些协议头。
+- 客户端如果使用系统或环境代理，请将 `127.0.0.1` 加入代理例外。
+- 锁定的 MCP SDK 2.3.0 默认使用 SSE 响应、4 MiB 请求体限制、
+  30 分钟会话空闲超时和 10,000 个会话上限。
+- 下文的 WPS 环境变量需要设置在 HTTP 服务进程的环境中。
+  文档路径、保存文件、剪贴板和 WPS 窗口属于服务端机器及桌面用户。
+
+HTTP 入口启用 Host/Origin 校验，无内置身份认证或 TLS。
+能访问该端口的客户端可调用工具。多个客户端共享进程内的 WPS 运行时，
+结束一个 MCP 会话不会关闭 WPS 运行时。编辑同一文档时请协调写入。
+服务重启后需要重新初始化。超时、断线或取消后应先检查文档状态，
+因为已交给 WPS 的写操作可能继续执行。
+
+#### 局域网访问
+
+用 `ipconfig` 查看 WPS 机器连接局域网的网卡 IPv4 地址，再用该地址
+启动服务。例如 `uv run --locked wps-mcp --transport streamable-http --host 192.168.1.50 --port 8000`。
+局域网中的客户端（包括服务端机器上的客户端）均连接
+`http://192.168.1.50:8000/mcp`，将示例 IP 替换为实际地址。
+服务只绑定所选网卡地址，Host/Origin 校验也使用该地址和端口。
+如果防火墙阻拦入站连接，请为所选端口设置仅允许受信任局域网网段
+访问的 TCP 规则。所有能连接的设备均可调用工具编辑当前用户可访问
+的文件，请勿对公网转发该端口。
+
+在安装了 WPS 的测试机上，可以保持 HTTP 服务运行，并在另一个终端
+从同一项目目录运行原生测试。以下是 PowerShell 命令：
+
+```powershell
+$env:WPS_NATIVE_TESTS = "1"
+$env:WPS_NATIVE_TEST_MCP_URL = "http://127.0.0.1:8000/mcp"
+uv run --locked pytest tests/native
+```
+
+HTTP 测试会跳过需要在服务进程内替换图标 CDN 或 macOS 剪贴板的用例。
+清除 `WPS_NATIVE_TEST_MCP_URL` 后可在进程内运行这些测试。
+
+#### MCP 配置
+
+下列 `uvx` 示例适用于上游已发布的 stdio 版本。
+
+Windows / macOS：
+
+```json
+{
+  "mcpServers": {
+    "wps": {
+      "command": "uvx",
+      "args": ["wps-mcp@latest"]
+    }
+  }
+}
+```
+
+Linux 必须指定 CPython 3.11：
+
+```json
+{
+  "mcpServers": {
+    "wps": {
+      "command": "uvx",
+      "args": ["--no-config", "--python", "3.11", "wps-mcp@latest"]
+    }
+  }
+}
+```
+
+使用预发布版本时，将对应配置中的 `args` 替换为：
+
+```sh
+# Windows / macOS
+"args": ["--prerelease", "allow", "wps-mcp@latest"]
+
+# Linux
+"args": ["--no-config", "--python", "3.11", "--prerelease", "allow", "wps-mcp@latest"]
+```
+
+#### 环境配置与故障排查
+
+<details>
+<summary>可选环境变量</summary>
+
+通常无需配置。需要指定安装位置、模板或 WPS 实例时，只填写需要的变量，路径使用绝对路径。
+
+| 变量 | 何时设置 |
+| --- | --- |
+| `WPS_OFFICE_DIR` | Linux 找不到 WPS 时，填写包含 `wps`、`et`、`wpp` 的 `office6` 目录。 |
+| `WPS_TEMPLATES_DIR` | 使用自己的模板时，填写模板目录。 |
+| `WPS_DRIVER_DIR` | macOS 驱动目录不同于默认的 `~/Library/Containers/com.kingsoft.wpsoffice.mac/Data` 时，填写实际目录。 |
+| `WPS_DRIVER_SOCKET` | macOS 需要指定 WPS 实例时，填写检测结果中的 socket 路径，见上方示例。 |
+
+例如，Linux 指定 WPS 安装目录和模板目录（请替换为本机实际路径）：
+
+```json
+{
+  "mcpServers": {
+    "wps": {
+      "command": "uvx",
+      "args": ["--no-config", "--python", "3.11", "wps-mcp@latest"],
+      "env": {
+        "WPS_OFFICE_DIR": "/opt/kingsoft/wps-office/office6",
+        "WPS_TEMPLATES_DIR": "/home/user/wps-templates"
+      }
+    }
+  }
+}
+```
+
+已有 `env` 时，将需要的变量合并到同一个 `env` 中。
+
+</details>
+
+<details>
+<summary>Linux 桌面环境配置与常见报错</summary>
+
+从已登录的图形桌面启动 MCP 客户端。若出现 `Run in a desktop session with DISPLAY and X authority`，在该桌面的终端查询环境变量：
+
+```sh
+env | grep -E '^(DISPLAY|XAUTHORITY|WAYLAND_DISPLAY|XDG_RUNTIME_DIR|DBUS_SESSION_BUS_ADDRESS)='
+```
+
+把查询结果填入下面的 `env`。值仅作示例，请替换为实际输出，未输出的项删掉：
+
+```json
+{
+  "mcpServers": {
+    "wps": {
+      "command": "uvx",
+      "args": ["--no-config", "--python", "3.11", "wps-mcp@latest"],
+      "env": {
+        "DISPLAY": ":0",
+        "XAUTHORITY": "/home/user/.Xauthority",
+        "WAYLAND_DISPLAY": "wayland-0",
+        "XDG_RUNTIME_DIR": "/run/user/1000",
+        "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus"
+      }
+    }
+  }
+}
+```
+
+</details>
+
+<details>
+<summary>macOS 启动、权限与多实例</summary>
+
+| 遇到的问题 | 处理方法 |
+| --- | --- |
+| 找不到编辑器 | 先用 WPS 打开一个文档，再重试连接。 |
+| 无法访问文件 | 在 WPS 的“打开”对话框中选择目标文件或目录，授予访问权限。 |
+| 检测到多个 WPS 进程 | 让 AI 调用 `wps_components/detect`，从返回的 `editor_sockets` 中选择目标路径，填入 `WPS_DRIVER_SOCKET`。 |
+
+指定 WPS 实例的配置示例，将 socket 路径替换为检测结果中的实际路径：
+
+```json
+{
+  "mcpServers": {
+    "wps": {
+      "command": "uvx",
+      "args": ["wps-mcp@latest"],
+      "env": {
+        "WPS_DRIVER_SOCKET": "/Users/user/Library/Containers/com.kingsoft.wpsoffice.mac/Data/wpsdriverlocal_wps_12345"
+      }
+    }
+  }
+}
+```
+
+同一 WPS 实例请避免同时连接多个 MCP 服务。
+
+</details>
+
+### 本地开发
+
+<details>
+<summary>使用本地源码</summary>
+下载或克隆项目，在根目录安装依赖：
+
+```sh
+# Windows / macOS
+uv sync --locked
+
+# Linux
+uv sync --locked --python 3.11
+```
+
+将下面的 `项目目录` 替换为项目根目录（包含 `pyproject.toml` 的目录），例如 `d:/projects/wps-mcp` 或 `/home/user/projects/wps-mcp`。
+
+Windows / macOS：
+
+```json
+{
+  "mcpServers": {
+    "wps": {
+      "command": "uv",
+      "args": ["--directory", "项目目录", "run", "wps-mcp"]
+    }
+  }
+}
+```
+
+Linux：
+
+```json
+{
+  "mcpServers": {
+    "wps": {
+      "command": "uv",
+      "args": ["--directory", "项目目录", "run", "--python", "3.11", "wps-mcp"]
+    }
+  }
+}
+```
+
+</details>
+
+---
+
+<p align="right">
+  <sub>论坛 · <a href="https://linux.do/t/topic/3064793" title="LINUX DO 社区" target="_blank" rel="noopener noreferrer">LINUX DO</a></sub>
+</p>

@@ -1,0 +1,113 @@
+"use client";
+
+import { useRef, useState } from "react";
+
+function ConnectionForm({ mode, current, onSaved, pending, setPending }) {
+  const model = mode === "model";
+  const [error, setError] = useState("");
+  const [passed, setPassed] = useState(false);
+
+  async function submit(event) {
+    event.preventDefault();
+    if (pending) return;
+    const action = event.nativeEvent.submitter?.value || "save";
+    const reset = action === "reset";
+    const form = new FormData(event.currentTarget);
+    const payload = reset ? { mode, reset, profileId: current.id } : { mode, profileId: current.id, url: form.get("url"),
+      name: form.get("name"), key: form.get("key"), clearKey: form.has("clearKey"), test: action === "test" };
+    setError("");
+    setPassed(false);
+    setPending(action);
+    try {
+      const response = await fetch("/api/connections", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
+      });
+      const settings = await response.json();
+      if (!response.ok) {
+        setError(settings.error || "保存失败，请重试。");
+        return;
+      }
+      if (action === "test") setPassed(true);
+      else onSaved(settings.settings, mode, reset, settings.profileId);
+    } catch {
+      setError("无法连接本地服务，请重试。");
+    } finally {
+      setPending("");
+    }
+  }
+
+  return <form className="connection-form" onSubmit={submit} onChange={() => { setPassed(false); setError(""); }}>
+    <p>{model ? "使用 OpenAI 官方接口或兼容 Chat Completions 的服务。" :
+      "填写智能体的完整 POST 地址。接口接收 messages，返回 text 和可选的 fileId。"}</p>
+    <fieldset className="connection-fields" disabled={Boolean(pending)}>
+    <label>{model ? "API 基础地址" : "智能体接口地址"}
+      <input type="url" name="url" maxLength={2048} required defaultValue={current.url}
+        placeholder={model ? "https://api.openai.com/v1" : "http://127.0.0.1:8080/chat"} />
+    </label>
+    {model && <label>模型名称
+      <input name="name" maxLength={250} required defaultValue={current.name} placeholder="填写服务提供的模型 ID" />
+    </label>}
+    <label>{model ? "API 密钥" : "Bearer Token（可选）"}
+      <input type="password" name="key" autoComplete="new-password" maxLength={4096}
+        required={model && !current.keySet} placeholder={current.keySet ? "已保存，留空沿用同一地址的密钥" : ""} />
+    </label>
+    {!model && current.keySet && <label className="clear-key">
+      <input type="checkbox" name="clearKey" />移除已保存的令牌
+    </label>}
+    </fieldset>
+    {error && <p role="alert" className="settings-error">{error}</p>}
+    {passed && <p role="status" className="settings-notice">连接成功，接口返回了有效回复。</p>}
+    <div className="settings-actions">
+      <button className="primary" type="submit" value="save" disabled={pending}>{pending === "save" ? "正在保存…" : "保存配置"}</button>
+      <button type="submit" value="test" disabled={pending}>{pending === "test" ? "正在测试…" : "测试连接"}</button>
+      {current.override && <button type="submit" formNoValidate value="reset" disabled={pending}>清除本次配置</button>}
+    </div>
+  </form>;
+}
+
+export default function ConnectionSettings({ settings, onSaved }) {
+  const dialog = useRef(null);
+  const [mode, setMode] = useState("model");
+  const [pending, setPending] = useState("");
+  const [editing, setEditing] = useState("");
+  const [version, setVersion] = useState(0);
+  const [notice, setNotice] = useState("");
+  const current = mode === "agent" ? settings.agent :
+    settings.models.find(profile => profile.id === editing) ?? settings.modelDefaults;
+
+  return <>
+    <button type="button" className="settings-toggle" onClick={() => {
+      setNotice("");
+      setVersion(value => value + 1);
+      dialog.current.showModal();
+    }}>接入设置</button>
+    <dialog ref={dialog} className="settings-dialog" aria-labelledby="settings-heading"
+      onCancel={event => { if (pending) event.preventDefault(); }}>
+      <div className="settings-heading">
+        <h2 id="settings-heading">接入设置</h2>
+        <button type="button" aria-label="关闭接入设置" disabled={pending}
+          onClick={() => dialog.current.close()}>×</button>
+      </div>
+      <div className="settings-tabs" aria-label="接入类型">
+        {[["model", "官方 / 兼容模型"], ["agent", "自建智能体"]].map(([id, label]) =>
+          <button type="button" key={id} aria-pressed={mode === id} disabled={pending}
+            onClick={() => { setMode(id); setNotice(""); }}>{label}</button>)}
+      </div>
+      <p className="settings-note">配置加密保存在本地服务中。使用同一浏览器打开此工作台，重启后也可继续使用。</p>
+      {mode === "model" && <label className="model-profile-picker">模型配置
+        <select value={editing} disabled={pending} onChange={event => { setEditing(event.target.value); setNotice(""); }}>
+          <option value="">新增模型</option>
+          {settings.models.map(profile => <option key={profile.id} value={profile.id}>{profile.name} · {new URL(profile.url).host}</option>)}
+        </select>
+      </label>}
+      <ConnectionForm key={`${mode}-${editing}-${version}`} mode={mode} current={current}
+        pending={pending} setPending={setPending} onSaved={(next, savedMode, reset, profileId) => {
+          if (savedMode === "model") setEditing(reset ? "" : profileId);
+          onSaved(next, savedMode, reset, profileId);
+          setNotice(reset ? "已清除本次配置。" : "已保存，可在对话中使用。");
+          setVersion(value => value + 1);
+        }} />
+      <p className="settings-notice" role="status">{notice}</p>
+    </dialog>
+  </>;
+}

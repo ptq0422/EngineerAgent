@@ -1,0 +1,89 @@
+"use client";
+
+import { useEffect, useState } from "react";
+import { contextCount, isTextFile } from "./workspace-files";
+import DwgPreview from "./dwg-preview";
+
+const imageTypes = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg",
+  gif: "image/gif", webp: "image/webp", bmp: "image/bmp", avif: "image/avif" };
+
+export function WorkspaceBrowser({ folder, defaultFolder, files, limited, picked, setPicked, open, choose, reset, resetLabel, refresh, busy, folderBusy, note }) {
+  const [filter, setFilter] = useState("");
+  const visible = files.filter(file => file.path.toLocaleLowerCase().includes(filter.trim().toLocaleLowerCase()));
+  return <section className="file-browser" id="workspace-files" aria-label="工作区文件">
+    <div className="file-tools">
+      <strong title={folder ?? defaultFolder ?? undefined}>{folder?.split(/[/\\]/).filter(Boolean).at(-1) ?? "本地工作区"}</strong>
+      <div>
+        <button onClick={choose} disabled={busy || folderBusy}>{folder ? "更换工作区" : "选择工作区"}</button>
+        {resetLabel && <button onClick={reset} disabled={busy || folderBusy}>{resetLabel}</button>}
+        {folder && <button onClick={refresh} disabled={busy || folderBusy}>刷新文件</button>}
+      </div>
+    </div>
+    <p className="workspace-output-path">成果保存到 <span>{folder ?? defaultFolder ?? "文档 / EngineerAgent 成果"}</span></p>
+    {note && <p role="status">{note}</p>}
+    {folder && <>
+      <div className="file-toolbar">
+        <input type="search" aria-label="筛选工作区文件" placeholder="筛选文件" value={filter} onChange={event => setFilter(event.target.value)} />
+        <span>发送给模型 {picked.length}/{contextCount}</span>
+      </div>
+      <p>助手会检索相关文件。勾选可指定随消息发送的文本。</p>
+      {limited && <p>文件夹较大，仅列出扫描范围内的文件。可选择更小的子文件夹。</p>}
+      <ul className="workspace-file-list">
+        {visible.map(file => <li key={file.path}>
+          <button title={file.path} aria-label={file.path} onClick={() => open(file)}>
+            <span>{file.name}</span>
+            {file.path !== file.name && <small>{file.path.slice(0, -(file.name.length + 1))}</small>}
+          </button>
+          {isTextFile(file.path) && <input type="checkbox" aria-label={`发送给模型：${file.path}`}
+            disabled={busy || (!picked.includes(file.path) && picked.length >= contextCount)}
+            checked={picked.includes(file.path)} onChange={event => setPicked(event.target.checked
+              ? [...picked, file.path] : picked.filter(path => path !== file.path))} />}
+        </li>)}
+      </ul>
+      {!visible.length && <p>{filter ? "没有匹配的文件。" : "文件夹中没有可列出的文件。"}</p>}
+    </>}
+  </section>;
+}
+
+export function LocalFileContent({ entry, ModelPreview }) {
+  const [preview, setPreview] = useState({ type: "loading" });
+  useEffect(() => {
+    let current = true;
+    let objectUrl;
+    (async () => {
+      const file = await entry.getFile();
+      if (!current) return;
+      const ext = entry.name.split(".").at(-1).toLowerCase();
+      if (ext === "dwg") { setPreview({ type: "dwg", file }); return; }
+      const mime = Object.hasOwn(imageTypes, ext) ? imageTypes[ext] :
+        ext === "pdf" ? "application/pdf" : ext === "glb" ? "model/gltf-binary" : "";
+      if (ext === "glb" && file.size > 100_000_000) {
+        setPreview({ type: "large" });
+        return;
+      }
+      if (mime) {
+        objectUrl = URL.createObjectURL(file.slice(0, file.size, mime));
+        setPreview({ type: ext === "pdf" || ext === "glb" ? ext : "image", url: objectUrl });
+      } else if (isTextFile(entry.name)) {
+        const content = await file.slice(0, 160_000).text();
+        if (current) setPreview({ type: "text", content, shortened: file.size > 160_000 });
+      } else {
+        setPreview({ type: "unsupported" });
+      }
+    })().catch(() => { if (current) setPreview({ type: "error" }); });
+    return () => {
+      current = false;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [entry]);
+
+  if (preview.type === "pdf") return <iframe src={preview.url} title={entry.name} />;
+  if (preview.type === "dwg") return <DwgPreview file={preview.file} />;
+  if (preview.type === "glb") return <ModelPreview url={preview.url} format="glb" />;
+  if (preview.type === "image") return <img className="local-image" src={preview.url} alt={entry.name} />;
+  if (preview.type === "text") return <pre className="local-text">{preview.content}{preview.shortened && "\n\n[仅显示前 160 KB]"}</pre>;
+  const message = { loading: "正在读取文件…", error: "无法读取此文件，请刷新列表或重新授权。",
+    large: "GLB 超出 100 MB 预览上限，请导出简化模型。",
+    unsupported: "此格式暂无网页预览。可用原应用打开，或导出为 PDF、图片或 GLB 后预览。" };
+  return <p className="preview-message" role="status">{message[preview.type]}</p>;
+}

@@ -1,0 +1,54 @@
+import { NextResponse } from "next/server";
+import { cookieName, getConnections, modelProfiles, saveConnection } from "../../connections";
+import { requestUpstream } from "../../upstream";
+
+export async function POST(request) {
+  const origin = request.headers.get("origin");
+  const host = request.headers.get("host");
+  if (!/^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/.test(host ?? "") ||
+      ![`http://${host}`, `https://${host}`].includes(origin)) {
+    return Response.json({ error: "请在本机工作台中保存设置。" }, { status: 403 });
+  }
+  const body = await request.json().catch(() => null);
+  if (!["model", "agent"].includes(body?.mode)) {
+    return Response.json({ error: "无效的接入类型。" }, { status: 400 });
+  }
+  const id = request.cookies.get(cookieName)?.value;
+  const { mode } = body;
+  const connections = getConnections(id);
+  const profileId = mode === "model" ? body.profileId : undefined;
+  const current = mode === "model" ? modelProfiles(connections).find(entry => entry.id === profileId) : connections.agent;
+  if (profileId && !current) return Response.json({ error: "这条模型配置已失效，请刷新页面。" }, { status: 409 });
+  let value;
+  if (body.reset !== true) {
+    const text = field => typeof body[field] === "string" ? body[field].trim() : "";
+    const raw = text("url");
+    const url = raw.length <= 2048 ? URL.parse(raw) : null;
+    if (!url || !["https:", "http:"].includes(url.protocol) || url.username || url.password || url.hash ||
+        (mode === "model" && url.search)) {
+      return Response.json({ error: "请输入有效的 HTTP 或 HTTPS 接口地址。" }, { status: 400 });
+    }
+    const key = text("key") || (current?.url === url.href && !body.clearKey ? current.key : "");
+    const name = text("name");
+    if (key.length > 4096 || /[\r\n]/.test(key) || name.length > 250 || (mode === "model" && (!name || !key))) {
+      return Response.json({ error: "请检查模型名称和密钥。更换模型地址时需要重新输入密钥。" }, { status: 400 });
+    }
+    value = { url: url.href, key, ...(mode === "model" ? { name } : {}) };
+  }
+  if (body.test === true) {
+    if (!value) return Response.json({ error: "请先填写连接配置。" }, { status: 400 });
+    const result = await requestUpstream(value, mode,
+      [{ role: "user", content: "这是一条连接测试。请只回复 OK。" }], request.signal, 15_000);
+    if (result.error) return Response.json({ error: result.error }, { status: 502 });
+    return Response.json({ ok: true });
+  }
+  let saved;
+  try { saved = saveConnection(id, mode, value, profileId); }
+  catch { return Response.json({ error: "无法保存本地配置，请检查服务端数据目录的写入权限。" }, { status: 500 }); }
+  if (!saved) return Response.json({ error: "最多可以保存 20 条模型配置。" }, { status: 409 });
+  const { token, maxAge, settings, profileId: savedId } = saved;
+  const response = NextResponse.json({ settings, profileId: savedId }, { headers: { "Cache-Control": "no-store" } });
+  response.cookies.set(cookieName, token, { httpOnly: true, sameSite: "strict", path: "/", maxAge,
+    secure: origin.startsWith("https:") });
+  return response;
+}

@@ -1,0 +1,57 @@
+const statusDetails = {
+  400: "接口拒绝了请求参数，请检查模型 ID 或智能体请求格式。",
+  401: "身份验证失败，请检查 API 密钥或令牌。",
+  403: "访问被拒绝，请检查凭据权限或模型访问权限。",
+  404: "接口或模型未找到，请检查接口地址和模型 ID。",
+  405: "该地址不接受 POST 请求。",
+  422: "接口无法处理当前请求格式，请检查模型参数或智能体协议。",
+  429: "请求受限，请检查调用频率或剩余配额。",
+};
+
+export async function requestUpstream(connection, mode, messages, signal, timeout, workspace, localUserId, context = {}) {
+  const model = mode === "model";
+  const { url, name, key } = connection;
+  let response;
+  const deadline = AbortSignal.timeout(timeout);
+  try {
+    response = await fetch(model ? `${url.replace(/\/+$/, "")}/chat/completions` : url, {
+      method: "POST", redirect: "manual", signal: AbortSignal.any([signal, deadline]),
+      headers: { "Content-Type": "application/json", ...(key ? { Authorization: `Bearer ${key}` } : {}) },
+      body: JSON.stringify(model ? { model: name, messages } : {
+        messages, ...(workspace && { workspace }), ...(context.projectDescription && { project_description: context.projectDescription }),
+        ...(localUserId && { user_id: localUserId, workspace_path: context.workspacePath }),
+      }),
+    });
+    if (!response.ok) {
+      const status = response.status;
+      if (localUserId) {
+        const data = await response.json().catch(() => null);
+        if (typeof data?.error === "string") return { error: data.error };
+      }
+      const hint = statusDetails[status] || (status >= 500 ? "上游服务发生错误。" :
+        status >= 300 && status < 400 ? "接口返回重定向，请填写最终地址。" : "接口拒绝了请求。");
+      return { error: `HTTP ${status}：${hint}` };
+    }
+    const raw = await response.text();
+    let data;
+    try { data = JSON.parse(raw); }
+    catch { return { error: "接口已响应，但返回内容不是 JSON。" }; }
+    const text = model ? data?.choices?.[0]?.message?.content : data?.text;
+    if (typeof text !== "string" || !text.trim()) {
+      return { error: `接口已响应，但 ${model ? "choices[0].message.content" : "text"} 缺失或为空。` };
+    }
+    return { text, fileId: data.fileId,
+      ...(localUserId && { cadId: data.cadId, cadVerification: data.cadVerification,
+        sources: data.sources, drawingUnit: data.drawingUnit, savedPath: data.savedPath, saveError: data.saveError,
+        outputReceipt: data.outputReceipt }) };
+  } catch (error) {
+    if (deadline.aborted) return { error: `连接超时（${timeout / 1000} 秒）。` };
+    const code = error.cause?.code;
+    if (["ENOTFOUND", "EAI_AGAIN"].includes(code)) return { error: `无法解析主机名（${code}）。` };
+    if (code === "ECONNREFUSED") return { error: "目标拒绝连接（ECONNREFUSED），请检查端口和服务状态。" };
+    if (["CERT_HAS_EXPIRED", "DEPTH_ZERO_SELF_SIGNED_CERT", "UNABLE_TO_VERIFY_LEAF_SIGNATURE", "ERR_TLS_CERT_ALTNAME_INVALID"].includes(code)) {
+      return { error: `TLS 证书验证失败（${code}）。` };
+    }
+    return { error: "网络连接中断，请检查接口地址及服务状态。" };
+  }
+}

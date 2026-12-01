@@ -1,0 +1,10 @@
+{
+  "radius": 1.75,
+  "bore": 0.52,
+  "boltCircle": 1.33,
+  "boltRadius": 0.15,
+  "boltCount": 6,
+  "thickness": 0.28,
+  "hubRadius": 0.83,
+  "hubHeight": 0.57
+}
