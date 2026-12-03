@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { copyFile, mkdir, readFile, readdir, rename, stat, writeFile } from "node:fs/promises";
 import { join, posix, resolve, win32 } from "node:path";
 
@@ -13,7 +13,7 @@ const folder = (kind: string, id: string) => {
   return kind === "templates" ? join(templatesRoot(), id) : join(root(), kind, id);
 };
 type Template = { id: string; title: string; uploadedAt: string; size: number };
-type Task = { id: string; templateId: string; title: string; instruction: string; createdAt: string };
+type Task = { id: string; templateId: string; title: string; instruction: string; createdAt: string; threadId?: string; templateDigest?: string };
 async function readJson<T>(path: string): Promise<T> { return JSON.parse(await readFile(path, "utf8")); }
 
 function validateDocx(bytes: Buffer) {
@@ -78,14 +78,16 @@ export async function listTemplates() {
   return records.filter((item): item is Template => item !== null).sort((a, b) => b.uploadedAt.localeCompare(a.uploadedAt));
 }
 
-export async function createTask(templateId: string, instruction: string) {
+export async function createTask(templateId: string, instruction: string, threadId?: string) {
   const source = folder("templates", templateId);
   const template = await readJson<Template>(join(source, "metadata.json"));
-  const task = { id: randomUUID(), templateId, title: template.title, instruction, createdAt: new Date().toISOString() };
+  const templateBytes = await readFile(join(source, "source.docx"));
+  const templateDigest = createHash("sha256").update(templateBytes).digest("hex");
+  const task = { id: randomUUID(), templateId, threadId, templateDigest, title: template.title, instruction, createdAt: new Date().toISOString() };
   const mapped = paths(task.id);
   const directory = folder("tasks", task.id);
   await mkdir(directory, { recursive: true });
-  await copyFile(join(source, "source.docx"), join(directory, "document.docx"));
+  await writeFile(join(directory, "document.docx"), templateBytes, { flag: "wx" });
   await writeFile(join(directory, "metadata.pending"), JSON.stringify(task), { flag: "wx" });
   await rename(join(directory, "metadata.pending"), join(directory, "metadata.json"));
   return { ...task, ...mapped, status: "ready" };

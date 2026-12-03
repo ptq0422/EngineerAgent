@@ -1,4 +1,4 @@
-import { lstat, mkdir, readFile, readdir, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, readdir, unlink, writeFile } from "node:fs/promises";
 import { extname, resolve } from "node:path";
 import { createHash } from "node:crypto";
 import { NextRequest } from "next/server";
@@ -24,10 +24,10 @@ function directory(kind: string | null) {
 
 function accepted(kind: string | null, name: string) {
   const extension = extname(name).toLowerCase();
-  return name.length <= 120 && !/^[ .]|[ .]$|[<>:"/\\|?*\x00-\x1f]/u.test(name) &&
-    !/^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/iu.test(name) &&
+  return name.length > 0 && name.length <= 120 && !/^[ .]|[ .]$|[<>:"/\\|?*\x00-\x1f]/u.test(name) &&
+    !/^(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|$)/iu.test(name) &&
     (kind === "components" ? extension === ".dwg" :
-      kind === "cad-templates" ? [".dwt", ".dwg"].includes(extension) : formats.has(extension));
+      kind === "cad-templates" ? [".dwt", ".dwg"].includes(extension) : kind === "cad" || formats.has(extension));
 }
 
 export async function GET(request: NextRequest) {
@@ -35,15 +35,19 @@ export async function GET(request: NextRequest) {
   if (request.nextUrl.searchParams.get("action") === "workspace") {
     const user = localUser(request);
     const binding = request.nextUrl.searchParams.get("binding");
-    const preferences = binding ? null : await callLocalAgent("/preferences", { user_id: user.id }, request.signal);
+    const thread = request.nextUrl.searchParams.get("thread");
+    const preferences = binding ? null : await callLocalAgent("/preferences", { user_id: user.id, thread_id: thread }, request.signal);
     const defaultOutputFolder = preferences?.data.defaultOutputFolder;
-    const outputFolder = binding ? await resolveWorkspace(user.id, binding) : preferences?.data.outputFolder;
+    const outputFolder = binding ? await resolveWorkspace(user.id, binding) : preferences?.data.conversationFolder;
     if (binding && !outputFolder) return user.reply({ error: "工作区绑定不可用，请重新选择文件夹。" }, 404);
     const file = request.nextUrl.searchParams.get("file");
     if (!outputFolder) return file === null ? user.reply({ defaultOutputFolder, files: [] }) : respond({ error: "请先选择工作区。" }, 404);
     const workspaceId = createHash("sha256").update(outputFolder).digest("hex");
     try {
-      if (file === null) return user.reply({ outputFolder, defaultOutputFolder, workspaceId, ...await listWorkspace(outputFolder) });
+      if (file === null) return user.reply({ outputFolder, defaultOutputFolder, workspaceId, ...await listWorkspace(outputFolder).catch(error => {
+        if (!binding && error.code === "ENOENT") return { files: [], limited: false };
+        throw error;
+      }) });
       if (request.nextUrl.searchParams.get("workspaceId") !== workspaceId) return respond({ error: "工作区已更换，请刷新列表。" }, 409);
       const bytes = await readWorkspaceFile(outputFolder, file);
       if (bytes) return new Response(new Uint8Array(bytes), { headers: { "Content-Type": "application/octet-stream",
@@ -110,6 +114,22 @@ export async function POST(request: NextRequest) {
       return respond({ name: file.name }, 201);
     }
     const body = await request.json();
+    if (body.action === "web-reference" && typeof body.referenceId === "string" &&
+        /^[0-9a-f]{32}$/.test(body.referenceId) && typeof body.add === "boolean") {
+      const user = localUser(request);
+      const result = await callLocalAgent("/web-reference", { user_id: user.id, reference_id: body.referenceId, add: body.add }, request.signal);
+      return user.reply(result.data, result.status);
+    }
+    if (body.action === "delete-standard" && typeof body.name === "string" && accepted("cad", body.name)) {
+      const path = resolve(directory("cad")!, body.name);
+      const entry = await lstat(path).catch(error => {
+        if (error.code === "ENOENT") return null;
+        throw error;
+      });
+      if (!entry?.isFile()) return respond({ error: "找不到该规范文件。" }, 404);
+      await unlink(path);
+      return respond({ deleted: body.name });
+    }
     if (body.action === "preferences" && units.has(body.unit)) {
       const user = localUser(request);
       const result = await callLocalAgent("/preferences", { user_id: user.id, unit: body.unit }, request.signal);

@@ -28,6 +28,7 @@ UNAVAILABLE = -2147221021
 
 
 _BUSY_CODES = (0x80010001, 0x8001010A)
+_STARTING_CODES = (*_BUSY_CODES, 0x80020003, 0x800706BA, 0x800706BE)
 
 
 def _rejected(error):
@@ -38,12 +39,12 @@ def _rejected(error):
     return isinstance(error, AttributeError) and "<unknown>" in str(error)
 
 
-def _perform(operation, args, kwargs, attempts=8):
+def _perform(operation, args, kwargs, attempts=8, *, retry_attribute=True):
     for attempt in range(attempts):
         try:
             return operation(*args, **kwargs)
         except Exception as error:
-            if attempt == attempts - 1 or not _rejected(error):
+            if attempt == attempts - 1 or not _rejected(error) or (not retry_attribute and isinstance(error, AttributeError)):
                 raise
             pythoncom.PumpWaitingMessages()
             time.sleep(0.4)
@@ -152,43 +153,70 @@ def application(required=True):
         return None
 
 
-def start():
-    app = application(required=False)
-    if app is None:
-        exe = Path(os.environ.get("AUTOCAD_EXE", DEFAULT_EXE))
-        if not exe.is_file():
-            raise CadError(f"找不到 AutoCAD 可执行文件：{exe}")
-        # 部分 stdio 客户端只传递少量环境变量，AutoCAD 许可服务需要公用数据目录。
-        env = os.environ.copy()
-        common = shell.SHGetFolderPath(0, shellcon.CSIDL_COMMON_APPDATA, None, 0)
-        env.setdefault("PROGRAMDATA", common)
-        env.setdefault("ALLUSERSPROFILE", common)
-        if "SYSTEMROOT" in env:
-            env.setdefault("WINDIR", env["SYSTEMROOT"])
-        # AutoCAD 不能作为本服务的子进程启动：服务进程处在"退出即杀光成员"的作业对象里，
-        # 子进程会继承成员身份，停服务时连用户正在编辑的图纸一起被关掉。
-        # 交给 shell 启动，进程归属于 explorer，与服务生命周期彻底分离。
-        try:
-            Dispatch("Shell.Application").ShellExecute(str(exe), "", str(exe.parent), "open", 1)
-        except Exception:
-            subprocess.Popen([str(exe)], cwd=exe.parent, env=env, stdin=subprocess.DEVNULL,
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+def launch_autocad():
+    exe = Path(os.environ.get("AUTOCAD_EXE", DEFAULT_EXE))
+    if not exe.is_file():
+        raise CadError(f"找不到 AutoCAD 可执行文件：{exe}")
+    env = os.environ.copy()
+    common = shell.SHGetFolderPath(0, shellcon.CSIDL_COMMON_APPDATA, None, 0)
+    env.setdefault("PROGRAMDATA", common)
+    env.setdefault("ALLUSERSPROFILE", common)
+    if "SYSTEMROOT" in env:
+        env.setdefault("WINDIR", env["SYSTEMROOT"])
+
+    # Keep the desktop program separate from MCP's stdio and request lifetime.
+    command = [str(exe)]
+    options = dict(cwd=exe.parent, env=env, stdin=subprocess.DEVNULL,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        return subprocess.Popen(command, creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_BREAKAWAY_FROM_JOB,
+                                **options)
+    except PermissionError as error:
+        if error.winerror != 5:
+            raise
+        raise CadError("MCP 宿主禁止启动独立的 AutoCAD 进程。请在桌面启动 AutoCAD 后重试。") from error
+
+
+def is_quiescent(app):
+    try:
+        return bool(app.GetAcadState().IsQuiescent)
+    except AttributeError as error:
+        # AutoCAD can register its application before the state object's COM
+        # interface is ready. Dynamic Dispatch reports this as a missing member.
+        if str(error) == "GetAcadState.IsQuiescent" or _rejected(error):
+            return False
+        raise
+
+
+def start(*, launch=True, probe=False):
+    process = None
     deadline = time.monotonic() + 90
     while time.monotonic() < deadline:
         try:
-            if app is not None and app.GetAcadState().IsQuiescent:
+            app = application(required=False)
+            if app is None:
+                if probe:
+                    return {"state": "not_running", "executable": os.environ.get("AUTOCAD_EXE", DEFAULT_EXE)}
+                if launch and process is None:
+                    process = launch_autocad()
+                elif process is not None and (exit_code := process.poll()) not in (None, 0):
+                    raise CadError(f"AutoCAD 启动后提前退出（退出码 0x{exit_code & 0xffffffff:08X}）。"
+                                   "请直接打开 AutoCAD 检查启动提示。")
+            elif is_quiescent(app):
                 app.Visible = True
                 return {"version": str(app.Version), "hwnd": int(app.HWND)}
-        except AttributeError:
-            # AutoCAD 可能已经注册 COM，但尚未加载应用类型信息。
-            pass
-        except pywintypes.com_error as error:
-            if error.hresult & 0xffffffff not in (0x80010001, 0x8001010A, 0x80020003, 0x800706BA, 0x800706BE):
+        except AttributeError as error:
+            if not _rejected(error):
                 raise
+        except pywintypes.com_error as error:
+            if error.hresult & 0xffffffff not in _STARTING_CODES:
+                raise
+        if probe:
+            return {"state": "starting"}
         pythoncom.PumpWaitingMessages()
         time.sleep(0.5)
-        app = application(required=False)
-    raise CadError("90 秒内未连接到可用的 AutoCAD COM。请检查启动、许可或恢复对话框。")
+    hint = f"（启动进程 PID {process.pid}）" if process is not None else ""
+    raise CadError(f"AutoCAD 90 秒内未就绪{hint}。请检查 AutoCAD 窗口中的许可、恢复或启动提示。")
 
 
 def file_path(value, extension, must_exist=False):
@@ -226,26 +254,35 @@ def document(app, name_or_path=None):
         return active
     wanted = os.path.normcase(os.path.normpath(name_or_path))
     matches = [doc for doc in open_documents(app)
-               if wanted in (os.path.normcase(doc.Name), os.path.normcase(os.path.normpath(doc.FullName)))]
+               if wanted == os.path.normcase(doc.Name)
+               or wanted == os.path.normcase(os.path.normpath(doc.FullName))]
     if len(matches) != 1:
         raise CadError(f"图档 {name_or_path!r} 需要唯一匹配，实际找到 {len(matches)} 个。")
     return matches[0]
 
 
-def ready_document(name_or_path=None):
+def _wait_ready(resolve):
     deadline = time.monotonic() + 8
     while True:
         try:
             app = application()
-            if app.GetAcadState().IsQuiescent:
-                return app, document(app, name_or_path)
+            if is_quiescent(app):
+                return resolve(app)
         except (pywintypes.com_error, AttributeError) as error:
-            if not _rejected(error):
+            if not (_rejected(error) or str(error) in ("Item.Name", "Item.FullName")):
                 raise
         if time.monotonic() >= deadline:
             raise CadError("AutoCAD 正忙，请在图档完成加载或命令结束后重试。")
         pythoncom.PumpWaitingMessages()
         time.sleep(0.25)
+
+
+def ready_application():
+    return _wait_ready(lambda app: app)
+
+
+def ready_document(name_or_path=None):
+    return _wait_ready(lambda app: (app, document(app, name_or_path)))
 
 
 def coordinates(values):
@@ -258,15 +295,22 @@ def point(values):
     return VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_R8, coordinates(values))
 
 
-def add_entity(doc, layer, method, *args):
-    target = doc.Layers.Item(layer) if layer is not None else None
-    entity = getattr(doc.ModelSpace, method)(*args)
+def add_entity(doc, layer, method, *args, properties=None):
+    target = retry_busy(lambda: str(doc.Layers.Item(layer).Name)) if layer is not None else None
+    create = retry_busy(lambda: getattr(doc.ModelSpace, method))
+    # A COM call rejected before execution can be retried without adding a second entity.
+    entity = _perform(create, args, {}, retry_attribute=False)
     try:
+        for name, value in (properties or {}).items():
+            retry_busy(set_property, entity, name, value)
         if target is not None:
-            entity.Layer = target.Name
-        return {"handle": str(entity.Handle), "type": str(entity.ObjectName), "layer": str(entity.Layer)}
-    except pywintypes.com_error:
-        entity.Delete()
+            retry_busy(set_property, entity, "Layer", target)
+        return retry_busy(lambda: {"handle": str(entity.Handle), "type": str(entity.ObjectName), "layer": str(entity.Layer)})
+    except Exception:
+        try:
+            entity.Delete()
+        except (AttributeError, pywintypes.com_error):
+            logger.warning("Could not remove an unconfirmed AutoCAD entity", exc_info=True)
         raise
 
 

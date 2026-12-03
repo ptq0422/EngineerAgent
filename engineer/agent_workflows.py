@@ -2,7 +2,9 @@
 
 import asyncio
 import logging
+import math
 import shutil
+from contextlib import asynccontextmanager
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -11,6 +13,7 @@ from zipfile import BadZipFile, ZipFile
 
 from starlette.exceptions import HTTPException
 
+from openjiuwen.core.session import WORKFLOW_EXECUTE_TIMEOUT
 from openjiuwen.core.workflow import End, Start, Workflow, WorkflowCard, create_workflow_session
 from openjiuwen.core.workflow.components.component import WorkflowComponent
 
@@ -45,7 +48,7 @@ async def execute(workflow_id, inputs, *actions):
     flow.set_end_comp("end", End(), inputs_schema={"data": f"${{{previous}.data}}"})
     flow.add_connection(previous, "end")
     try:
-        result = await flow.invoke({"data": inputs}, create_workflow_session(session_id=uuid4().hex))
+        result = await flow.invoke({"data": inputs}, create_workflow_session(session_id=uuid4().hex, envs={WORKFLOW_EXECUTE_TIMEOUT: 180}))
     except Exception as exc:
         for step in steps:
             if step.failure is not None:
@@ -74,76 +77,77 @@ async def prepare_components(client, tool, calls):
     raise HTTPException(422, "所选组件当前无法读取，请在组件库重新查找。")
 
 
-async def cad_workflow(service, tool, data_root, calls, unit, unit_code, template):
-    drawing_id = uuid4()
-    target = data_root / "cad" / f"{drawing_id}.dwg"
-    target.parent.mkdir(parents=True, exist_ok=True)
-    drawing = None
+
+
+
+def copy_cad_source(source, destination):
+    try:
+        shutil.copyfile(source, destination)
+        with destination.open("rb") as stream:
+            header = stream.read(6)
+            if len(header) != 6 or not header.startswith(b"AC10") or not header[4:].isdigit():
+                raise HTTPException(422, "来源文件缺少有效的 DWG 文件标记。")
+            stream.seek(0)
+            return sha256_file(stream)
+    except OSError as exc:
+        raise HTTPException(422, "无法读取来源 DWG，请检查文件是否已移动。") from exc
+
+
+def sha256_file(stream):
+    digest = sha256()
+    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+        digest.update(chunk)
+    return digest.hexdigest()
+
+
+@asynccontextmanager
+async def cad_source_copy(service, tool, data_root, source, read_only, expected_digest=None):
+    data_root.mkdir(parents=True, exist_ok=True)
     async with service("autocad") as client:
-        with TemporaryDirectory(prefix="cad-", dir=data_root, ignore_cleanup_errors=True) as folder:
+        with TemporaryDirectory(prefix="cad-edit-", dir=data_root, ignore_cleanup_errors=True) as folder:
             staging = Path(folder)
-            staged_dwg = staging / f"{drawing_id}.dwg"
-
-            async def prepare(data):
-                nonlocal drawing
-                await tool(client, "acad_start", wait_seconds=100)
-                await prepare_components(client, tool, data["calls"])
-                if template and template.suffix.lower() == ".dwg":
-                    copy = staging / f"base-{drawing_id}.dwg"
-                    await asyncio.to_thread(shutil.copyfile, template, copy)
-                    opened = await tool(client, "drawing_open", path=str(copy), read_only=False)
-                else:
-                    opened = await tool(client, "drawing_new", **({"template_path": str(template)} if template else {}))
-                drawing = opened["name"]
-                layers = await tool(client, "layer_list", drawing=drawing) if template else {"layers": []}
-                await tool(client, "system_variable", name="INSUNITS", value=unit_code, drawing=drawing)
-                return {**data, "layers": [layer["name"] for layer in layers["layers"]]}
-
-            async def draw(data):
-                handles = []
-                for name, arguments in data["calls"]:
-                    entity = await tool(client, name, drawing=drawing, **arguments)
-                    handles.append(entity["handle"])
-                return {"handles": handles, "layers": data["layers"]}
-
-            async def save(data):
-                nonlocal drawing
-                saved = await tool(client, "drawing_save", drawing=drawing, new_path=str(staged_dwg))
-                drawing = saved["name"]
-                return data
-
-            async def validate(data):
-                nonlocal drawing
-                unit_result = await tool(client, "system_variable", name="INSUNITS", drawing=drawing)
-                if unit_result["value"] != unit_code:
-                    raise HTTPException(502, "保存后的 CAD 图纸单位校验失败。")
-                for handle in data["handles"]:
-                    await tool(client, "entity_inspect", drawing=drawing, handle=handle)
-                if data["layers"]:
-                    layers = await tool(client, "layer_list", drawing=drawing)
-                    if not set(data["layers"]).issubset(layer["name"] for layer in layers["layers"]):
-                        raise HTTPException(502, "保存后的 CAD 图纸缺少模板图层。")
-                await tool(client, "drawing_close", drawing=drawing)
-                drawing = None
-                if not staged_dwg.is_file() or staged_dwg.stat().st_size < 6:
-                    raise HTTPException(502, "AutoCAD 未写出有效的 DWG。")
-                with staged_dwg.open("rb") as stream:
-                    if not stream.read(6).startswith(b"AC10"):
-                        raise HTTPException(502, "AutoCAD 输出未通过 DWG 文件校验。")
-                return {"cadId": str(drawing_id), "entities": len(data["handles"]), "unit": unit,
-                        "verified": True, "template": template.name if template else None}
-
+            copy = staging / f"source-{uuid4()}.dwg"
+            digest = await asyncio.to_thread(copy_cad_source, source, copy)
+            if expected_digest is not None and digest != expected_digest:
+                raise HTTPException(409, "来源 DWG 已更新，请重新核对图纸与修改目标。")
+            await tool(client, "acad_start", wait_seconds=100)
+            opened = await tool(client, "drawing_open", path=str(copy), read_only=read_only)
+            drawing = {"path": opened["path"]}
             try:
-                artifact = await execute("engineering_cad", {"calls": calls},
-                                         ("prepare", prepare), ("draw", draw), ("save", save), ("validate", validate))
-                staged_dwg.replace(target)
-                return artifact
+                yield client, drawing, staging, digest
             finally:
-                if drawing is not None:
+                if drawing["path"]:
                     try:
-                        await tool(client, "drawing_close", drawing=drawing, discard_changes=True)
+                        await tool(client, "drawing_close", drawing=drawing["path"], discard_changes=True)
                     except HTTPException:
-                        logger.warning("Could not close the CAD workflow staging drawing")
+                        logger.warning("Could not close the CAD source copy")
+
+
+async def inspect_cad(service, tool, data_root, source, query):
+    async with cad_source_copy(service, tool, data_root, source, True) as (client, drawing, _, digest):
+        path = drawing["path"]
+        units = await tool(client, "system_variable", drawing=path, name="INSUNITS")
+        if query.handle:
+            entities = [{"handle": query.handle}]
+            next_offset = None
+        else:
+            result = await tool(client, "entity_find", drawing=path, layer=query.layer,
+                                object_type=query.object_type, offset=query.offset, limit=12)
+            entities, next_offset = result["entities"], result["next_offset"]
+        details = [await tool(client, "entity_inspect", drawing=path, handle=row["handle"]) for row in entities]
+        return {"entities": details, "next_offset": next_offset, "unit_code": units["value"]}, digest
+
+
+
+
+
+def cad_value_matches(actual, expected):
+    if isinstance(expected, list):
+        return (isinstance(actual, list) and len(actual) == len(expected)
+                and all(cad_value_matches(a, b) for a, b in zip(actual, expected)))
+    if isinstance(expected, float):
+        return isinstance(actual, (float, int)) and math.isclose(actual, expected, rel_tol=0, abs_tol=1e-7)
+    return actual == expected
 
 
 def validate_docx(path, original_hash):
@@ -157,7 +161,7 @@ def validate_docx(path, original_hash):
         raise HTTPException(502, "保存后的 WPS 文档未通过 DOCX 校验。") from exc
 
 
-async def wps_workflow(writer, tool, path, edits):
+async def wps_workflow(writer, tool, path, edits, phase=None):
     original_hash = await asyncio.to_thread(lambda: sha256(path.read_bytes()).digest())
     saved = False
     async with writer(read_only=False, discard=lambda: not saved) as (client, document, name):
@@ -186,6 +190,8 @@ async def wps_workflow(writer, tool, path, edits):
             return data
 
         async def validate(data):
+            if phase:
+                await phase("verifying")
             await asyncio.to_thread(validate_docx, path, original_hash)
             preview_path = path.with_name("preview.pdf")
             try:
@@ -196,3 +202,8 @@ async def wps_workflow(writer, tool, path, edits):
 
         return await execute("engineering_wps", {"edits": [entry.model_dump() for entry in edits]},
                              ("replace", replace), ("save", save), ("validate", validate))
+
+
+# Public entry points retained for backend callers.
+from cad_create_workflow import cad_workflow
+from cad_modify_workflow import modify_cad_workflow

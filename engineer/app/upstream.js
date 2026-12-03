@@ -17,9 +17,10 @@ export async function requestUpstream(connection, mode, messages, signal, timeou
     response = await fetch(model ? `${url.replace(/\/+$/, "")}/chat/completions` : url, {
       method: "POST", redirect: "manual", signal: AbortSignal.any([signal, deadline]),
       headers: { "Content-Type": "application/json", ...(key ? { Authorization: `Bearer ${key}` } : {}) },
-      body: JSON.stringify(model ? { model: name, messages } : {
-        messages, ...(workspace && { workspace }), ...(context.projectDescription && { project_description: context.projectDescription }),
-        ...(localUserId && { user_id: localUserId, workspace_path: context.workspacePath }),
+      body: JSON.stringify(model ? { model: name, messages, ...(context.onDelta && { stream: true }) } : {
+        messages, thread_id: context.threadId || "initial", request_id: context.requestId || "", cad_template: context.cadTemplate || null, model_config_override: context.modelConfig, ...(workspace && { workspace }), ...(context.projectDescription && { project_description: context.projectDescription }),
+        ...(localUserId && { user_id: localUserId, model_profile: context.modelProfile, stream: Boolean(context.onDelta), activity_id: context.activityId, workspace_path: context.workspacePath, active_dwg: context.activeDwg,
+          web_search: context.webSearch, recommend_documents: context.recommendDocuments }),
       }),
     });
     if (!response.ok) {
@@ -32,6 +33,34 @@ export async function requestUpstream(connection, mode, messages, signal, timeou
         status >= 300 && status < 400 ? "接口返回重定向，请填写最终地址。" : "接口拒绝了请求。");
       return { error: `HTTP ${status}：${hint}` };
     }
+    const type = response.headers.get("content-type") || "";
+    if (context.onDelta && type.includes("application/x-ndjson")) {
+      for await (const line of streamLines(response.body)) {
+        const frame = JSON.parse(line);
+        if (frame.delta) await context.onDelta(frame.delta);
+        if (frame.final) return frame.final;
+      }
+      return { error: "模型输出流提前结束。" };
+    }
+    if (model && context.onDelta && type.includes("text/event-stream")) {
+      let text = "";
+      let finished = false;
+      for await (const line of streamLines(response.body)) {
+        if (!line.startsWith("data:")) continue;
+        const raw = line.slice(5).trim();
+        if (raw === "[DONE]") { finished = true; break; }
+        const frame = JSON.parse(raw);
+        if (frame.error) return { error: "模型接口返回错误。" };
+        const choice = frame.choices?.[0];
+        if (choice?.finish_reason) finished = true;
+        const delta = choice?.delta?.content;
+        if (typeof delta === "string" && delta) {
+          text += delta;
+          await context.onDelta(delta);
+        }
+      }
+      return finished && text.trim() ? { text } : { error: "模型输出流提前结束或未返回正文。" };
+    }
     const raw = await response.text();
     let data;
     try { data = JSON.parse(raw); }
@@ -41,9 +70,10 @@ export async function requestUpstream(connection, mode, messages, signal, timeou
       return { error: `接口已响应，但 ${model ? "choices[0].message.content" : "text"} 缺失或为空。` };
     }
     return { text, fileId: data.fileId,
-      ...(localUserId && { cadId: data.cadId, cadVerification: data.cadVerification,
+      ...(localUserId && { cadId: data.cadId, cadVerification: data.cadVerification, cadClarification: data.cadClarification, engineeringTask: data.engineeringTask,
         sources: data.sources, drawingUnit: data.drawingUnit, savedPath: data.savedPath, saveError: data.saveError,
-        outputReceipt: data.outputReceipt }) };
+        outputReceipt: data.outputReceipt, webSources: data.webSources,
+        webRecommendation: data.webRecommendation, webWarning: data.webWarning }) };
   } catch (error) {
     if (deadline.aborted) return { error: `连接超时（${timeout / 1000} 秒）。` };
     const code = error.cause?.code;
@@ -55,3 +85,4 @@ export async function requestUpstream(connection, mode, messages, signal, timeou
     return { error: "网络连接中断，请检查接口地址及服务状态。" };
   }
 }
+import { streamLines } from "./stream-lines";

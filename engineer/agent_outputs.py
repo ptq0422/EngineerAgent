@@ -3,7 +3,9 @@
 import asyncio
 import base64
 import ctypes
+from hashlib import sha256
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -27,6 +29,20 @@ def output_directory(setting: str | None) -> Path:
     return Path(documents.value) / "EngineerAgent 成果"
 
 
+def conversation_directory(setting, user_id, thread_id):
+    key = sha256(f"{user_id}:{thread_id}".encode()).hexdigest()[:16]
+    return str(output_directory(setting) / f"对话-{key}")
+
+
+def artifact_filename(title, fallback, extension):
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "-", title or "").strip(" .-")
+    name = re.sub(r"\.(?:dwg|dwt|docx|pdf)$", "", name, flags=re.I).rstrip(" .")
+    name = name[:80].rstrip(" .")
+    if not name or re.match(r"^(CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|$)", name, re.I):
+        name = fallback
+    return name + extension
+
+
 def _copy(source: Path, directory: Path, name: str) -> Path:
     directory.mkdir(parents=True, exist_ok=True)
     target = directory / name
@@ -36,8 +52,14 @@ def _copy(source: Path, directory: Path, name: str) -> Path:
             temporary = Path(stream.name)
             shutil.copyfileobj(original, stream)
         # Windows rename publishes atomically and fails if the destination already exists.
-        os.rename(temporary, target)
-        return target
+        for attempt in range(1, 1000):
+            candidate = target if attempt == 1 else target.with_name(f"{target.stem} ({attempt}){target.suffix}")
+            try:
+                os.rename(temporary, candidate)
+                return candidate
+            except FileExistsError:
+                continue
+        raise FileExistsError("成果文件重名过多")
     finally:
         if temporary is not None and temporary.exists():
             temporary.unlink(missing_ok=True)
@@ -60,13 +82,6 @@ async def publish_output(source: Path, setting: str | None, name: str) -> dict:
     try:
         target = await asyncio.to_thread(_copy, source, output_directory(setting), name)
     except (OSError, ValueError):
-        if setting:
-            try:
-                target = await asyncio.to_thread(_copy, source, output_directory(None), name)
-                return {**await asyncio.to_thread(_receipt, target),
-                        "saveError": "指定文件夹无法写入，成果已保存到 Windows 文档下的默认目录。"}
-            except (OSError, ValueError):
-                pass
         return {"saveError": "自动保存失败，请检查目录写入权限。可使用文件下载或复制。"}
     return await asyncio.to_thread(_receipt, target)
 

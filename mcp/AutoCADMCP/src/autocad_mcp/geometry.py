@@ -6,7 +6,7 @@ from .protocol import CadError, DimensionPoints, Point, PolylineVertices, mcp
 
 
 def _doc(drawing):
-    return cad.document(cad.application(), drawing)
+    return cad.ready_document(drawing)[1]
 
 
 def _positive(*values):
@@ -78,19 +78,8 @@ def draw_polyline(vertices: PolylineVertices, closed: bool = False,
         len(v) != 2 or not all(map(isfinite, v)) for v in vertices
     ):
         raise CadError("请提供足够的二维有限坐标顶点。")
-    doc = _doc(drawing)
-    target = doc.Layers.Item(layer) if layer is not None else None
-    entity = doc.ModelSpace.AddLightWeightPolyline(
-        _array(cad.pythoncom.VT_R8, (value for vertex in vertices for value in vertex))
-    )
-    try:
-        entity.Closed = closed
-        if target is not None:
-            entity.Layer = target.Name
-        return _info(entity)
-    except Exception:
-        entity.Delete()
-        raise
+    points = _array(cad.pythoncom.VT_R8, (value for vertex in vertices for value in vertex))
+    return cad.add_entity(_doc(drawing), layer, "AddLightWeightPolyline", points, properties={"Closed": closed})
 
 
 @mcp.tool()
@@ -133,8 +122,19 @@ def entity_find(drawing: str | None = None, layer: str | None = None,
 @cad.on_sta
 def entity_inspect(handle: str, drawing: str | None = None) -> dict:
     """查询实体属性及该类型支持的坐标、长度、面积、半径和体积。"""
-    entity = _entity(_doc(drawing), handle)
+    doc = _doc(drawing)
+    entity = _entity(doc, handle)
     result = _info(entity)
+    result["editable_model_space"] = int(entity.OwnerID) == int(doc.ModelSpace.ObjectID)
+    try:
+        lower, upper = entity.GetBoundingBox()
+        result["bounds"] = [list(lower), list(upper)]
+    except (AttributeError, cad.pywintypes.com_error):
+        pass
+    if result["type"] == "AcDbBlockReference":
+        result["block_name"] = str(entity.Name)
+        result["reference_count"] = sum(1 for item in doc.ModelSpace
+                                        if str(item.ObjectName) == "AcDbBlockReference" and str(item.Name) == str(entity.Name))
     properties = {"color_index": "ColorIndex", "linetype": "Linetype", "lineweight": "Lineweight",
                   "transparency": "EntityTransparency", "coordinates": "Coordinates",
                   "start": "StartPoint", "end": "EndPoint", "center": "Center",
@@ -147,6 +147,18 @@ def entity_inspect(handle: str, drawing: str | None = None) -> dict:
             continue
         result[key] = list(value) if isinstance(value, tuple) else value
     return result
+
+
+@mcp.tool()
+@cad.on_sta
+def circle_set_radius(handle: str, radius: float, drawing: str | None = None) -> dict:
+    """按句柄修改圆的半径，保留原圆心及实体句柄。"""
+    _positive(radius)
+    entity = _entity(_doc(drawing), handle)
+    if str(entity.ObjectName) != "AcDbCircle":
+        raise CadError("此句柄未指向圆实体。")
+    cad.set_property(entity, "Radius", radius)
+    return _info(entity)
 
 
 @mcp.tool()

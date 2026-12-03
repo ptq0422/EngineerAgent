@@ -8,8 +8,8 @@ export function conversationScope(state) {
   return { thread, project, binding: thread?.binding ?? project?.binding };
 }
 
-export async function workspaceRequest(action, binding) {
-  const query = new URLSearchParams({ action: "workspace", ...(binding && { binding }) });
+export async function workspaceRequest(action, binding, thread) {
+  const query = new URLSearchParams({ action: "workspace", ...(binding && { binding }), ...(thread && { thread }) });
   const response = await fetch(action ? "/api/engineering" : `/api/engineering?${query}`, action ? {
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ action, binding, ...(action === "output-folder" && { folder: "" }) }),
@@ -22,11 +22,11 @@ export async function workspaceRequest(action, binding) {
   return data;
 }
 
-export function workspaceEntries({ files, workspaceId }, binding) {
+export function workspaceEntries({ files, workspaceId }, binding, thread) {
   return files.map(entry => ({
     ...entry,
     async getFile() {
-      const query = new URLSearchParams({ action: "workspace", file: entry.path, workspaceId, ...(binding && { binding }) });
+      const query = new URLSearchParams({ action: "workspace", file: entry.path, workspaceId, ...(binding && { binding }), ...(thread && { thread }) });
       const response = await fetch(`/api/engineering?${query}`);
       if (!response.ok) throw new Error("无法读取工作区文件，请刷新列表后重试。");
       return new File([await response.blob()], entry.name);

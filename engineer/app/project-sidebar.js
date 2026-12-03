@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useAuiState } from "@assistant-ui/react";
 import { workspaceRequest } from "./local-workspace";
+import Icon from "./ui-icon";
 
 export function ProjectSidebar({ state, switchThread, newThread, edit, remove, restored }) {
   const disabled = useAuiState(value => value.thread.isRunning) || !restored;
@@ -10,20 +11,20 @@ export function ProjectSidebar({ state, switchThread, newThread, edit, remove, r
     <button className="thread-name" aria-current={item.id === state.current ? "page" : undefined}
       disabled={disabled} onClick={() => switchThread(item.id)} title={item.title || item.name}>{item.title || item.name}</button>
     <button className="thread-icon" aria-label={`设置对话：${item.title || item.name}`} title="对话设置" disabled={disabled}
-      onClick={() => edit({ thread: item })}>···</button>
+      onClick={() => edit({ thread: item })}><Icon name="more" /></button>
     <button className="thread-icon delete-thread" aria-label={`删除对话：${item.title || item.name}`} title="删除本地对话"
-      disabled={disabled} onClick={() => remove(item)}>×</button>
+      disabled={disabled} onClick={() => remove(item)}><Icon name="close" /></button>
   </div>);
   return <aside className="conversation-sidebar" aria-label="项目和对话">
     <div className="conversation-heading"><h2>项目和对话</h2>
-      <button onClick={() => newThread(null)} disabled={disabled}>＋ 新对话</button>
-      <button onClick={() => edit({ project: {} })} disabled={disabled}>新建项目</button>
+      <button className="icon-label" onClick={() => newThread(null)} disabled={disabled}><Icon name="plus" />新对话</button>
+      <button className="icon-label" onClick={() => edit({ project: {} })} disabled={disabled}><Icon name="folder" />新建项目</button>
     </div>
     <nav aria-label="切换对话">
       {state.projects.map(project => <section className="project-group" key={project.id}>
         <div className="project-label"><button title={project.name} disabled={disabled} onClick={() => edit({ project })}>{project.name}</button>
           <button className="thread-icon" title="项目中新建对话" aria-label={`在项目 ${project.name} 中新建对话`}
-            disabled={disabled} onClick={() => newThread(project.id)}>＋</button></div>
+            disabled={disabled} onClick={() => newThread(project.id)}><Icon name="plus" /></button></div>
         {rows(project.id)}
       </section>)}
       <section className="project-group"><h3>独立对话</h3>{rows(null)}</section>
@@ -39,6 +40,12 @@ export function ScopeEditor({ editor, projects, save, close }) {
   const [description, setDescription] = useState(project?.description ?? "");
   const [projectId, setProjectId] = useState(item.projectId ?? "");
   const [binding, setBinding] = useState(item.binding);
+  const [wpsTemplate, setWpsTemplate] = useState(item.wpsTemplate ?? "");
+  const [wpsTemplates, setWpsTemplates] = useState([]);
+  useEffect(() => { if (!project) fetch("/api/wps-library").then(r => r.json()).then(data => setWpsTemplates(data.templates ?? [])).catch(() => {}); }, []);
+  const [cadTemplate, setCadTemplate] = useState(item.cadTemplate ?? "");
+  const [cadTemplates, setCadTemplates] = useState([]);
+  useEffect(() => { if (!project) fetch("/api/engineering?kind=cad-templates").then(r => r.json()).then(data => setCadTemplates(data.files ?? [])).catch(() => {}); }, []);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   useEffect(() => { dialog.current.showModal(); }, []);
@@ -58,7 +65,7 @@ export function ScopeEditor({ editor, projects, save, close }) {
       event.preventDefault();
       if (project && (!name.trim() || !binding)) return;
       save(project ? { id: item.id ?? crypto.randomUUID(), name: name.trim(), description: description.trim(), binding }
-        : { ...item, projectId: projectId || null, binding });
+        : { ...item, projectId: projectId || null, binding, cadTemplate, wpsTemplate });
     }}>
       <h2 id="scope-dialog-title">{project ? (item.id ? "项目设置" : "新建项目") : "对话设置"}</h2>
       {project ? <>
@@ -68,8 +75,9 @@ export function ScopeEditor({ editor, projects, save, close }) {
       </> : <label>所属项目<select value={projectId} onChange={event => setProjectId(event.target.value)}>
         <option value="">独立对话</option>{projects.map(value => <option key={value.id} value={value.id}>{value.name}</option>)}
       </select></label>}
+      {!project && <><label>本对话 CAD 模板<select value={cadTemplate} onChange={e => setCadTemplate(e.target.value)}><option value="">AutoCAD 默认空白图纸</option>{cadTemplates.map(file => { const name = typeof file === "string" ? file : file.name; return <option key={name} value={name}>{name}</option>; })}</select></label><label>本对话 WPS 模板<select value={wpsTemplate} onChange={e => setWpsTemplate(e.target.value)}><option value="">尚未绑定</option>{wpsTemplates.map(template => <option key={template.id} value={template.id}>{template.title}</option>)}</select></label><p>每个对话最多绑定一个 CAD 和一个 WPS 模板。WPS 可从同一模板生成多份文档。</p><a href="/templates">管理 AutoCAD 和 WPS 模板 →</a></>}
       <div className="scope-folder"><strong>{project ? "项目文件夹" : "对话工作区"}</strong>
-        <p>{binding?.path ?? inherited?.path ?? (project ? "请选择项目文件夹" : "使用默认成果目录")}</p>
+        <p>{binding?.path ?? inherited?.path ?? (project ? "请选择项目文件夹" : "在保存位置下创建对话文件夹")}</p>
         <button type="button" disabled={busy} onClick={choose}>{busy ? "等待 Windows 选择…" : "选择文件夹"}</button>
         {!project && binding && <button type="button" disabled={busy} onClick={() => setBinding(undefined)}>恢复继承</button>}
       </div>

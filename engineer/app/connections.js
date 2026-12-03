@@ -5,6 +5,9 @@ export const cookieName = "engineering-connections";
 const lifetime = 365 * 24 * 60 * 60;
 const sessions = globalThis.engineeringConnections ??= new Map();
 const openai = "https://api.openai.com/v1";
+export function presetModel(profileId) {
+  return typeof profileId === "string" && profileId.startsWith("preset/") ? profileId.slice(7) : undefined;
+}
 
 export function getConnections(id) {
   const stored = readStoredConnections(id);

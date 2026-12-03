@@ -3,41 +3,43 @@
 import { useEffect, useState } from "react";
 import { contextCount, isTextFile } from "./workspace-files";
 import DwgPreview from "./dwg-preview";
+import Icon from "./ui-icon";
 
 const imageTypes = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg",
   gif: "image/gif", webp: "image/webp", bmp: "image/bmp", avif: "image/avif" };
 
-export function WorkspaceBrowser({ folder, defaultFolder, files, limited, picked, setPicked, open, choose, reset, resetLabel, refresh, busy, folderBusy, note }) {
+export function WorkspaceBrowser({ folder, defaultFolder, hasWorkspace, files, limited, picked, setPicked, onReference, open, choose, reset, resetLabel, refresh, busy, folderBusy, note }) {
   const [filter, setFilter] = useState("");
   const visible = files.filter(file => file.path.toLocaleLowerCase().includes(filter.trim().toLocaleLowerCase()));
   return <section className="file-browser" id="workspace-files" aria-label="工作区文件">
     <div className="file-tools">
       <strong title={folder ?? defaultFolder ?? undefined}>{folder?.split(/[/\\]/).filter(Boolean).at(-1) ?? "本地工作区"}</strong>
       <div>
-        <button onClick={choose} disabled={busy || folderBusy}>{folder ? "更换工作区" : "选择工作区"}</button>
+        <button className="icon-label" onClick={choose} disabled={busy || folderBusy} title={hasWorkspace ? "更换工作区" : "选择工作区"}><Icon name="folder" />{hasWorkspace ? "更换" : "选择"}</button>
         {resetLabel && <button onClick={reset} disabled={busy || folderBusy}>{resetLabel}</button>}
-        {folder && <button onClick={refresh} disabled={busy || folderBusy}>刷新文件</button>}
+        {folder && <button className="icon-label" onClick={refresh} disabled={busy || folderBusy} aria-label="刷新文件" title="刷新文件"><Icon name="refresh" /></button>}
       </div>
     </div>
-    <p className="workspace-output-path">成果保存到 <span>{folder ?? defaultFolder ?? "文档 / EngineerAgent 成果"}</span></p>
+    <p className="workspace-output-path" title={folder ?? defaultFolder ?? "文档 / EngineerAgent 成果"}>保存位置 <span>{folder ?? defaultFolder ?? "文档 / EngineerAgent 成果"}</span></p>
     {note && <p role="status">{note}</p>}
     {folder && <>
       <div className="file-toolbar">
         <input type="search" aria-label="筛选工作区文件" placeholder="筛选文件" value={filter} onChange={event => setFilter(event.target.value)} />
-        <span>发送给模型 {picked.length}/{contextCount}</span>
+        <span title="已引用文本 / 上限">{picked.length}/{contextCount}</span>
       </div>
-      <p>助手会检索相关文件。勾选可指定随消息发送的文本。</p>
       {limited && <p>文件夹较大，仅列出扫描范围内的文件。可选择更小的子文件夹。</p>}
       <ul className="workspace-file-list">
         {visible.map(file => <li key={file.path}>
           <button title={file.path} aria-label={file.path} onClick={() => open(file)}>
-            <span>{file.name}</span>
+            <span className="workspace-file-name"><Icon name={/\.dwg$/i.test(file.name) ? "drawing" : "file"} /><span>{file.name}</span></span>
             {file.path !== file.name && <small>{file.path.slice(0, -(file.name.length + 1))}</small>}
           </button>
-          {isTextFile(file.path) && <input type="checkbox" aria-label={`发送给模型：${file.path}`}
+          {isTextFile(file.path) ? <input type="checkbox" aria-label={`发送给模型：${file.path}`}
             disabled={busy || (!picked.includes(file.path) && picked.length >= contextCount)}
             checked={picked.includes(file.path)} onChange={event => setPicked(event.target.checked
-              ? [...picked, file.path] : picked.filter(path => path !== file.path))} />}
+              ? [...picked, file.path] : picked.filter(path => path !== file.path))} />
+            : <button className="workspace-reference-button" disabled={busy} title="引用文件"
+                aria-label={`引用 ${file.path}`} onClick={() => onReference(file.path)}><Icon name="clip" /></button>}
         </li>)}
       </ul>
       {!visible.length && <p>{filter ? "没有匹配的文件。" : "文件夹中没有可列出的文件。"}</p>}
@@ -45,7 +47,7 @@ export function WorkspaceBrowser({ folder, defaultFolder, files, limited, picked
   </section>;
 }
 
-export function LocalFileContent({ entry, ModelPreview }) {
+export function LocalFileContent({ entry, ModelPreview, inspector }) {
   const [preview, setPreview] = useState({ type: "loading" });
   useEffect(() => {
     let current = true;
@@ -78,7 +80,7 @@ export function LocalFileContent({ entry, ModelPreview }) {
   }, [entry]);
 
   if (preview.type === "pdf") return <iframe src={preview.url} title={entry.name} />;
-  if (preview.type === "dwg") return <DwgPreview file={preview.file} />;
+  if (preview.type === "dwg") return <DwgPreview file={preview.file} inspector={inspector} />;
   if (preview.type === "glb") return <ModelPreview url={preview.url} format="glb" />;
   if (preview.type === "image") return <img className="local-image" src={preview.url} alt={entry.name} />;
   if (preview.type === "text") return <pre className="local-text">{preview.content}{preview.shortened && "\n\n[仅显示前 160 KB]"}</pre>;

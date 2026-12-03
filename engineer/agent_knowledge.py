@@ -26,7 +26,7 @@ INDEX = BASE / ".data" / "standards-index.json"
 MODEL = "text-embedding-v2"
 URL = "https://dashscope.aliyuncs.com/compatible-mode/v1/embeddings"
 DIMENSIONS = 1536
-FORMATS = {".md", ".txt", ".docx", ".pdf", ".xlsx"}
+FORMATS = {".md", ".txt", ".docx", ".pdf", ".xlsx", ".csv", ".tsv", ".json", ".xml", ".log", ".rst"}
 _lock = asyncio.Lock()
 logger = logging.getLogger(__name__)
 

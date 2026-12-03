@@ -2,6 +2,7 @@ import { timingSafeEqual } from "node:crypto";
 import { NextRequest } from "next/server";
 import { completeTask, createTask, docxType, downloadTask, getTask, isId, listTemplates, maxDocxBytes, previewTask, uploadTemplate } from "../../wps-library";
 import { localRequest, localUser, scopedAgentError } from "../../local-agent";
+import { cookieName, getConnections, presetModel, resolveConnection } from "../../connections";
 import { resolveWorkspace } from "../../workspace-binding";
 
 export const runtime = "nodejs";
@@ -66,6 +67,11 @@ export async function POST(request: NextRequest) {
     if ((body.action === "create" || body.action === "generate") && typeof body.templateId === "string" && isId(body.templateId) &&
         typeof body.instruction === "string" && body.instruction.trim() && body.instruction.length <= 6000) {
       const instruction = body.instruction.trim();
+      const profile = typeof body.modelProfile === "string" ? body.modelProfile.split(":") : [];
+      const preset = profile[0] === "model" ? presetModel(profile[1]) : undefined;
+      const model = profile[0] === "model" && !preset ? resolveConnection(getConnections(request.cookies.get(cookieName)?.value), "model", profile[1]) : null;
+      if (profile[0] === "model" && !preset && (!model?.url || !model?.name || !model?.key))
+        return respond({ error: "模型 API 配置不完整。" }, 400);
       if (body.action === "create") return respond(await createTask(body.templateId, instruction), 201);
       const agent = process.env.ENGINEER_AGENT_URL;
       const token = process.env.AGENT_API_KEY;
@@ -78,19 +84,21 @@ export async function POST(request: NextRequest) {
         if (error) return respond({ error }, 503);
       }
       const projectDescription = typeof body.projectDescription === "string" ? body.projectDescription.slice(0, 4000) : "";
-      const task = await createTask(body.templateId, instruction);
+      const task = await createTask(body.templateId, instruction, body.threadId);
       let savedPath: string | undefined;
       let saveError: string | undefined;
       let outputReceipt: string | undefined;
       let preview = false;
       try {
         const result = await fetch(new URL("/wps", agent), {
-          method: "POST", redirect: "error", signal: AbortSignal.timeout(240_000),
+          method: "POST", redirect: "error", signal: AbortSignal.timeout(510_000),
           headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-          body: JSON.stringify({ task_id: task.id, instruction, user_id: user?.id,
+          body: JSON.stringify({ activity_id: user && typeof body.activityId === "string" && isId(body.activityId) ? body.activityId : undefined,
+            template_title: task.title, template_id: body.templateId, thread_id: body.threadId || "initial", model_profile: preset, model_config_override: model, task_id: task.id, instruction, user_id: user?.id,
             workspace_path: workspacePath, project_description: projectDescription }),
         });
         const data = await result.json().catch(() => null);
+        if (result.ok && data?.engineeringTask) return (user?.reply ?? respond)({ ...task, engineeringTask: data.engineeringTask, status: "awaiting_confirmation" }, 201);
         if (!result.ok || data?.verified !== true || !Number.isInteger(data.replacedCount) || data.replacedCount < 1) {
           return respond({ error: typeof data?.error === "string" ? data.error : "WPS 生成失败。" },
             result.status === 422 ? 422 : 502);

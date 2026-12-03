@@ -67,7 +67,7 @@ function ConnectionForm({ mode, current, onSaved, pending, setPending }) {
 
 export default function ConnectionSettings({ settings, onSaved }) {
   const dialog = useRef(null);
-  const [mode, setMode] = useState("model");
+  const mode = "model";
   const [pending, setPending] = useState("");
   const [editing, setEditing] = useState("");
   const [version, setVersion] = useState(0);
@@ -87,11 +87,6 @@ export default function ConnectionSettings({ settings, onSaved }) {
         <h2 id="settings-heading">接入设置</h2>
         <button type="button" aria-label="关闭接入设置" disabled={pending}
           onClick={() => dialog.current.close()}>×</button>
-      </div>
-      <div className="settings-tabs" aria-label="接入类型">
-        {[["model", "官方 / 兼容模型"], ["agent", "自建智能体"]].map(([id, label]) =>
-          <button type="button" key={id} aria-pressed={mode === id} disabled={pending}
-            onClick={() => { setMode(id); setNotice(""); }}>{label}</button>)}
       </div>
       <p className="settings-note">配置加密保存在本地服务中。使用同一浏览器打开此工作台，重启后也可继续使用。</p>
       {mode === "model" && <label className="model-profile-picker">模型配置

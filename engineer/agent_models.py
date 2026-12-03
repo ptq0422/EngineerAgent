@@ -1,6 +1,7 @@
 """Model profiles for the local ReAct service."""
 
 import os
+from contextvars import ContextVar
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -9,7 +10,11 @@ from openjiuwen.core.foundation.llm import ModelClientConfig, ModelRequestConfig
 
 load_dotenv(Path(__file__).with_name(".env.agent.local"))
 
+REQUEST_MODEL = ContextVar("request_model", default=None)
+
 DEFAULT_MODEL = os.getenv("ENGINEER_AGENT_MODEL", "gpt-6.1-sol")
+MODEL_TIMEOUT = 120
+AGENT_TIMEOUT = 480
 PROFILES = {
     "gpt-6.1-sol": ("OpenAI", "https://synai996.space/v1", "ENGINEER_GATEWAY_API_KEY"),
     "gpt-6.2-sol": ("OpenAI", "https://synai996.space/v1", "ENGINEER_GATEWAY_API_KEY"),
@@ -22,7 +27,14 @@ PROFILES = {
 }
 
 
+def available_models():
+    return [name for name, (_, _, key) in PROFILES.items() if os.getenv(key)]
+
+
 def model_configs(name: str):
+    custom = REQUEST_MODEL.get()
+    if isinstance(custom, dict):
+        return (ModelClientConfig(client_provider="OpenAI", api_base=custom["url"], api_key=custom["key"], timeout=MODEL_TIMEOUT, verify_ssl=True), ModelRequestConfig(model=custom["name"]))
     provider, url, key_name = PROFILES[name]
     key = os.getenv(key_name)
     if not key:
@@ -31,5 +43,5 @@ def model_configs(name: str):
         model=name,
         reasoning={"mode": "disabled"} if provider in {"DeepSeek", "DashScope"} else None,
     )
-    client = ModelClientConfig(client_provider=provider, api_base=url, api_key=key, timeout=40, verify_ssl=True)
+    client = ModelClientConfig(client_provider=provider, api_base=url, api_key=key, timeout=MODEL_TIMEOUT, verify_ssl=True)
     return client, request

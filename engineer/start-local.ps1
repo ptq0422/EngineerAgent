@@ -5,7 +5,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$nodeExe = (Get-Command -Name $Node -CommandType Application).Source
+$nodeExe = (Get-Command -Name $Node -CommandType Application | Select-Object -First 1).Source
 $python = Join-Path $PSScriptRoot '../agent-core/.venv/Scripts/python.exe'
 $next = Join-Path $PSScriptRoot 'node_modules/next/dist/bin/next'
 if (-not (Test-Path -LiteralPath $python) -or -not (Test-Path -LiteralPath $next)) {
@@ -35,18 +35,22 @@ if (-not $env:ENGINEER_STANDARDS_ROOT) {
     $env:ENGINEER_STANDARDS_ROOT = Join-Path $data 'standards'
 }
 $cadStandards = Join-Path $env:ENGINEER_STANDARDS_ROOT 'cad'
+$seedCadStandards = -not (Test-Path -LiteralPath $cadStandards)
 $wpsStandards = Join-Path $env:ENGINEER_STANDARDS_ROOT 'wps'
 New-Item -ItemType Directory -Force -Path $env:CAD_COMPONENT_ROOT, $env:CAD_TEMPLATE_ROOT, $env:WPS_TEMPLATE_ROOT, $cadStandards, $wpsStandards | Out-Null
+if ($seedCadStandards) {
 Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'standards-seed/cad') -File | ForEach-Object {
     $destination = Join-Path $cadStandards $_.Name
     if (-not (Test-Path -LiteralPath $destination)) {
         Copy-Item -LiteralPath $_.FullName -Destination $destination
     }
 }
+}
 $env:ENGINEER_AGENT_URL = "http://127.0.0.1:$AgentPort/chat"
 $env:AGENT_API_KEY = [guid]::NewGuid().ToString('N') + [guid]::NewGuid().ToString('N')
 $env:PYTHONUTF8 = '1'
 $env:NEXT_TELEMETRY_DISABLED = '1'
+if (-not $env:PROTOTYPE_NEXT_DIR) { $env:PROTOTYPE_NEXT_DIR = '.next-local-dev' }
 
 $agent = Start-Process -FilePath $python -ArgumentList '-m','uvicorn','agent_backend:app','--host','127.0.0.1','--port',"$AgentPort" `
     -WorkingDirectory $PSScriptRoot -WindowStyle Hidden -PassThru `

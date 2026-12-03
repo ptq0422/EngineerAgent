@@ -5,8 +5,15 @@ import { AssistantRuntimeProvider, ComposerPrimitive, MessagePrimitive, ThreadPr
   useAui, useAuiState, useLocalRuntime } from "@assistant-ui/react";
 import dynamic from "next/dynamic";
 import { hasSample, samples } from "./samples";
+import EngineeringPanel from "./engineering-panel";
+import { streamLines } from "./stream-lines";
+import ChatActivity, { fetchChatActivity } from "./chat-activity";
 import ConnectionSettings from "./connection-settings";
 import DwgPreview from "./dwg-preview";
+import EntityInspector from "./entity-inspector";
+import { fileReference, ReferenceChip, referenceKey } from "./reference-chip";
+import Icon from "./ui-icon";
+import { DocumentRecommendation, WebReferences, recommendationPreference } from "./web-reference";
 import OpenOutput from "./open-output";
 import { WorkspaceBrowser, LocalFileContent } from "./workspace-browser";
 import { conversationScope, conversationsKey, readContext, workspaceEntries, workspaceRequest } from "./local-workspace";
@@ -14,25 +21,97 @@ import { ProjectSidebar, ScopeEditor } from "./project-sidebar";
 
 const ModelPreview = dynamic(() => import("./model-preview"), { ssr: false });
 const OpenPreview = createContext(null);
+const LiveActivity = createContext(null);
 const selectionKey = "engineering-chat:last-connection";
+
+function modelChoices(settings) {
+  return [
+    ...(settings.presets ?? []).map(name => ({ value: `model:preset/${name}`, name })),
+    ...(settings.defaultModel ? [{ value: "model:default", name: settings.defaultModel.name }] : []),
+    ...settings.models.filter(model => model.keySet).map(model => ({ value: `model:${model.id}`, name: model.name })),
+  ];
+}
+
+function defaultSelection(settings) {
+  const choices = modelChoices(settings);
+  return (choices.find(item => item.value === `model:preset/${settings.preferredPreset}`) ?? choices[0])?.value || "";
+}
+
 const defaultThreads = { current: "initial", list: [{ id: "initial", name: "对话 1" }], projects: [] };
+
+function CadClarification({ id, clarification }) {
+  const aui = useAui();
+  const enabled = useAuiState(state => !state.thread.isRunning && state.thread.messages.at(-1)?.id === id);
+  const { workflow, questions } = clarification;
+  const title = { create: "新建图纸", modify: "修改图纸", undetermined: "CAD 任务" }[workflow];
+  return <form className="cad-clarification" onSubmit={event => {
+    event.preventDefault();
+    if (!enabled) return;
+    const data = new FormData(event.currentTarget);
+    const values = questions.map((_, index) => String(data.get(`answer-${index}`) ?? "").trim());
+    if (values.some(value => !value)) return;
+    const text = `${title}确认\n` + questions.map((row, index) =>
+      `${row.label}（${row.prompt}）：${values[index]}`).join("\n");
+    aui.thread().append({ role: "user", content: [{ type: "text", text }] });
+  }}>
+    <p className="clarification-note">请补充下列信息。提交后助手会重新核对，信息完整后继续执行。</p>
+    <div className="confirmation-scroll"><table>
+      <caption>{title}待确认</caption>
+      <thead><tr><th scope="col">事项</th><th scope="col">答复</th></tr></thead>
+      <tbody>{questions.map(({ label, prompt, options }, index) => {
+        const field = `${id}-cad-answer-${index}`;
+        return <tr key={field}>
+          <th scope="row"><label htmlFor={field}>{label}</label><small id={`${field}-prompt`}>{prompt}</small></th>
+          <td><input id={field} name={`answer-${index}`} list={options.length ? `${field}-options` : undefined}
+            aria-describedby={`${field}-prompt`} required pattern={".*\\S.*"} maxLength={500} disabled={!enabled} />
+            {options.length > 0 && <datalist id={`${field}-options`}>
+              {options.map((option, index) => <option key={index} value={option} />)}
+            </datalist>}
+          </td>
+        </tr>;
+      })}</tbody>
+    </table></div>
+    <button type="submit" className="primary" disabled={!enabled}>{enabled ? "确认并继续" : "此确认表已结束，请在对话中补充"}</button>
+  </form>;
+}
 
 function Message() {
   const open = useContext(OpenPreview);
-  const { role, metadata } = useAuiState(state => state.message);
+  const live = useContext(LiveActivity);
+  const { id, role, metadata } = useAuiState(state => state.message);
+  const activeReply = useAuiState(state => Boolean(live?.run) && state.thread.isRunning && state.thread.messages.at(-1)?.id === id &&
+    state.thread.messages.at(-2)?.id === live?.run?.userMessageId);
   const { fileId, workspacePaths, cadId, cadVerification, sources, drawingUnit, savedPath, saveError,
-    outputReceipt, savedOutputs, workspaceReferences } = metadata?.custom ?? {};
+    outputReceipt, savedOutputs, workspaceReferences, cadClarification, activity, webRecommendation,
+    webSources, webWarning, threadId } = metadata?.custom ?? {};
+  const savedReferences = useAuiState(state => role === "user"
+    ? state.thread.messages[state.thread.messages.findIndex(message => message.id === id) + 1]?.metadata?.custom?.inputReferences
+    : undefined);
+  const inputReferences = savedReferences ?? (live?.run?.userMessageId === id ? live.run.inputReferences : undefined);
+  function showReference(ref) {
+    return <ReferenceChip key={referenceKey(ref)} reference={ref}
+      onOpen={ref.cadId ? () => open("cad", null, ref.cadId) : ref.path ? () => open(null, ref.path) : undefined} />;
+  }
+  const replyActivity = activity ?? (activeReply ? live.run : null);
   return <MessagePrimitive.Root className={`message ${role}`}>
     <strong>{role === "user" ? "你" : "工程助手"}</strong>
-    <div><MessagePrimitive.Parts /></div>
+    {role === "assistant" && replyActivity && <ChatActivity run={replyActivity} model={replyActivity.model}
+      setRun={live.setRun} />}
+    {inputReferences?.length > 0 && <div className="reference-list">{inputReferences.map(showReference)}</div>}
+    {cadClarification ? <CadClarification id={id} clarification={cadClarification} /> :
+      <div><MessagePrimitive.Parts /></div>}
+    <WebReferences sources={webSources} />
+    {webRecommendation && <DocumentRecommendation reference={webRecommendation} threadId={threadId} />}
+    {webWarning && <p role="status">{webWarning}</p>}
     {drawingUnit && <small>默认图纸单位：{{ mm: "毫米", cm: "厘米", m: "米", in: "英寸", ft: "英尺" }[drawingUnit]}</small>}
-    {sources?.length > 0 && <ul className="knowledge-sources" aria-label="规范来源">
-      {sources.map(({ kind, name, section }) => <li key={`${kind}/${name}/${section}`}>
-        <a href={`/api/engineering?${new URLSearchParams({ kind, name })}`}>{name} · {section}</a>
-      </li>)}
-    </ul>}
-    {cadId && <a href={`/api/cad/${encodeURIComponent(cadId)}`} download>下载 DWG 图纸</a>}
-    {cadId && <button type="button" onClick={() => open("cad", null, cadId)}>预览 DWG 图纸</button>}
+    {sources?.length > 0 && <div className="reference-list" aria-label="规范来源">
+      {sources.map(({ kind, name, section }) => <ReferenceChip key={`${kind}/${name}/${section}`}
+        reference={{ ...fileReference(name), label: `${name} · ${section}`, path: `${name} · ${section}` }}
+        href={`/api/engineering?${new URLSearchParams({ kind, name })}`} />)}
+    </div>}
+    {cadId && <ReferenceChip reference={{ kind: "drawing", cadId, label: savedPath ? fileReference(savedPath).label : "DWG 图纸" }}
+      onOpen={() => open("cad", null, cadId)} />}
+    {cadId && <a href={`/api/cad/${encodeURIComponent(cadId)}`} download>下载</a>}
     {savedPath && <p>已保存到 <code>{savedPath}</code></p>}
     <OpenOutput receipt={outputReceipt} />
     {saveError && <p role="status">{saveError}</p>}
@@ -41,53 +120,59 @@ function Message() {
       <OpenOutput receipt={output.outputReceipt} />
       {output.saveError && <p role="status">{output.name} · {output.saveError}</p>}
     </div>)}
-    {cadVerification && <p>CAD 工作流校验通过 · {cadVerification.unit} · {cadVerification.entities} 个新增实体
+    {cadVerification && <p>CAD {cadVerification.workflow === "modify" ? "修改" : "生成"}校验通过 · {cadVerification.unit}
+      {cadVerification.workflow === "modify"
+        ? ` · 修改 ${cadVerification.entities} 个实体 · 新增 ${cadVerification.added} 个实体 · 来源 ${cadVerification.source}`
+        : ` · 新增 ${cadVerification.entities} 个实体`}
       {cadVerification.template && ` · 模板 ${cadVerification.template}`}</p>}
-    {hasSample(fileId) && <button className="file-card" onClick={() => open(fileId)}>
+    {false && hasSample(fileId) && <button className="file-card" onClick={() => open(fileId)}>
       <span>{samples[fileId].kind}</span>{samples[fileId].title}<span aria-hidden="true">↗</span>
     </button>}
-    {workspacePaths?.map(path => <button key={path} className="file-card" onClick={() => open(null, path)}>
-      <span>工作区</span>{path.split("/").at(-1)}<span aria-hidden="true">↗</span>
-    </button>)}
+    {workspacePaths?.length > 0 && <div className="reference-list">{workspacePaths.map(fileReference).map(showReference)}</div>}
     {!!workspaceReferences?.length && <details className="workspace-references"><summary>本次使用的工作区资料</summary>
-      {workspaceReferences.map(path => <button key={path} onClick={() => open(null, path)}>{path}</button>)}
+      <div className="reference-list">{[...new Set(workspaceReferences)].map(fileReference).map(showReference)}</div>
     </details>}
   </MessagePrimitive.Root>;
 }
 
-function Chat({ selection, setSelection, settings, folderBusy, project, openSettings }) {
+function Chat({ threadId, selection, setSelection, settings, folderBusy, project, openSettings, references, removeReference, onDelivered, webSearch, setWebSearch }) {
   const aui = useAui();
   const running = useAuiState(state => state.thread.isRunning);
-  const prompts = Object.values(samples).map(sample => sample.prompt);
+  const prompts = ["帮我生成一张二维图纸，先和我核对所需参数", "修改已有 DWG，请先核对来源和修改目标", "查找项目制图规范"];
   return <ThreadPrimitive.Root className="chat">
     <div className="panel-header"><div><h2>对话</h2>{project && <p className="chat-project">{project.name}</p>}</div>
-      <button disabled={running || folderBusy} onClick={openSettings}>对话设置</button></div>
+      <button className="icon-label" disabled={running || folderBusy} onClick={openSettings} aria-label="对话设置" title="对话设置"><Icon name="sliders" /></button></div>
     <ThreadPrimitive.Viewport className="messages">
       <ThreadPrimitive.Empty>
         <div className="welcome">
-          <h3>你想查看哪项成果？</h3>
+          <h3>从工程需求开始</h3>
           <div className="suggestions">{prompts.map(prompt =>
-            <button key={prompt} disabled={folderBusy} onClick={() => {
+            <button key={prompt} disabled={folderBusy || !selection} onClick={() => {
               aui.thread().append({ role: "user", content: [{ type: "text", text: prompt }] });
             }}>{prompt}</button>)}</div>
         </div>
       </ThreadPrimitive.Empty>
       <ThreadPrimitive.Messages components={{ UserMessage: Message, AssistantMessage: Message }} />
-      {running && <p className="pending" role="status">正在等待回复…</p>}
+      {running && <p className="pending chat-progress" role="status"><span className="progress-spinner" aria-hidden="true" />处理中</p>}
     </ThreadPrimitive.Viewport>
+    <EngineeringPanel threadId={threadId} onDelivered={onDelivered} />
     <ComposerPrimitive.Root className="composer">
-      <ComposerPrimitive.Input aria-label="消息" disabled={folderBusy} placeholder="例如：打开 CAD 图纸" />
+      {references.length > 0 && <div className="reference-list" aria-label="待发送引用">
+        {references.map(ref => <ReferenceChip key={referenceKey(ref)} reference={ref}
+          onRemove={running ? undefined : () => removeReference(ref)} />)}
+      </div>}
+      <ComposerPrimitive.Input aria-label="消息" disabled={folderBusy || !selection} placeholder="描述你的工程需求…" />
       <div className="composer-actions">
-        <select aria-label="对话模型或智能体" value={selection} disabled={running}
+        <label className="composer-model"><span>模型</span><select aria-label="对话模型" value={selection} disabled={running || !selection}
           onChange={event => setSelection(event.target.value)}>
-          <option value="demo">本地演示</option>
-          {settings.defaultModel && <option value="model:default">{settings.defaultModel.name}（服务端默认）</option>}
-          {settings.models.map(({ id, name, url }) =>
-            <option key={id} value={`model:${id}`}>{name} · {new URL(url).host}</option>)}
-          <option value="agent" disabled={!settings.agent.ready}>自建智能体{!settings.agent.ready && "（待配置）"}</option>
-        </select>
+          {!selection && <option value="">暂无可用模型</option>}
+          {modelChoices(settings).map(({ value, name }) => <option key={value} value={value}>{name}</option>)}
+        </select></label>
+        <button type="button" className="composer-search" aria-pressed={webSearch} disabled={running}
+          title={webSearch ? "联网搜索已开启，按需搜索" : "开启后按需联网搜索"}
+          onClick={() => setWebSearch(enabled => !enabled)}><Icon name="web" />联网搜索</button>
         {running ? <ComposerPrimitive.Cancel className="primary">停止</ComposerPrimitive.Cancel> :
-          <ComposerPrimitive.Send className="primary" disabled={folderBusy || undefined}>发送</ComposerPrimitive.Send>}
+          <ComposerPrimitive.Send className="primary" disabled={folderBusy || !selection || undefined}>发送</ComposerPrimitive.Send>}
       </div>
     </ComposerPrimitive.Root>
   </ThreadPrimitive.Root>;
@@ -118,7 +203,10 @@ function RememberHistory({ id, enabled, onTitle }) {
   return null;
 }
 
-function Preview({ active, setActive, local, generatedCad, browserProps }) {
+function Preview({ active, setActive, local, generatedCad, generatedName, browserProps, onReference }) {
+  const [entityResult, setEntityResult] = useState(null);
+  const [selectedEntity, setSelectedEntity] = useState(null);
+  const inspector = { selected: selectedEntity, onSelect: setSelectedEntity, onResult: setEntityResult };
   const busy = useAuiState(state => state.thread.isRunning);
   const [cadFile, setCadFile] = useState(null);
   const [generated, setGenerated] = useState(null);
@@ -135,44 +223,47 @@ function Preview({ active, setActive, local, generatedCad, browserProps }) {
       .catch(() => { if (!controller.signal.aborted) setPreviewError("无法加载生成的图纸。"); });
     return () => controller.abort();
   }, [generatedCad]);
-  const sample = samples[active];
-  const asset = sample.filename && `/samples/${sample.filename}`;
-  const cad = !local && active === "cad";
+  const cad = !local && Boolean(generatedCad || cadFile);
+  const sourceKey = local?.path || generatedCad || cadFile?.name;
+  useEffect(() => { setSelectedEntity(null); }, [local?.path, generatedCad, cadFile]);
   return <section className="preview" aria-label="成果预览">
     <div className="panel-header">
-      <h2>成果预览</h2>
-      {!local && asset && <a href={asset} download>下载示例 ↓</a>}
+      <h2 className="icon-label"><Icon name="eye" />预览</h2>
     </div>
     <div className="preview-layout">
       <WorkspaceBrowser {...browserProps} busy={busy} />
       <div className="preview-document">
-        <nav aria-label="示例文件">{Object.entries(samples).map(([id, entry]) =>
-          <button key={id} aria-pressed={!local && id === active} onClick={() => setActive(id)}>{entry.kind}</button>)}</nav>
         <div className="asset-title">
-          <h3 title={local?.path}>{local?.name ?? (cad ? (generatedCad ? generated?.name : cadFile?.name) : undefined) ?? sample.title}</h3>
-          {local ? local.path !== local.name && <span title={local.path}>{local.path.slice(0, -(local.name.length + 1))}</span> :
-            cad ? <label className="dwg-picker">选择 DWG 文件
+          <h3 title={local?.path || generatedName}>{local?.name ?? (cad ? (generatedCad ? generatedName || generated?.name : cadFile?.name) : undefined) ?? "未打开文件"}</h3>
+          {!local && <label className="dwg-picker icon-label"><Icon name="folder" />打开 DWG
               <input type="file" accept=".dwg" aria-label="选择 DWG 文件" onChange={event => {
                 const file = event.currentTarget.files?.[0];
                 if (file) { setActive("cad"); setCadFile(file); }
                 event.currentTarget.value = "";
               }} />
-            </label> : <span>{active === "solidworks" ? "示意模型 · 可旋转" : "PDF · 导出示例"}</span>}
+            </label>}
         </div>
         <div className="viewer">
-          {local ? <LocalFileContent key={local.path} entry={local} ModelPreview={ModelPreview} /> :
+          {local ? <LocalFileContent key={local.path} entry={local} ModelPreview={ModelPreview} inspector={inspector} /> :
             cad ? (generatedCad && !generated ? <p role="status">{previewError || "正在加载生成的 DWG…"}</p> :
-              <DwgPreview file={generatedCad ? generated : cadFile} />) : active === "solidworks" ? <ModelPreview url={asset} /> :
-              <iframe key={asset} src={asset} title={sample.title} />}
+              <DwgPreview file={generatedCad ? generated : cadFile} inspector={inspector} />) : <div className="preview-empty"><Icon name="drawing" /><p>打开文件查看预览</p></div>}
         </div>
       </div>
+      <EntityInspector key={sourceKey || "empty"} result={entityResult} selected={selectedEntity} onSelect={setSelectedEntity}
+        openInChat={!busy && (local || generatedCad) ? entity => {
+          onReference({
+            kind: "entity", path: local?.path, cadId: local ? undefined : generatedCad,
+            layer: entity.layer, handle: entity.handle, entityType: entity.type,
+            label: `${entity.type} #${entity.handle}`,
+          });
+        } : undefined} />
     </div>
   </section>;
 }
 
 export default function Workspace({ initialSettings }) {
   const [settings, setSettings] = useState(initialSettings);
-  const [selection, setSelection] = useState("demo");
+  const [selection, setSelection] = useState(() => defaultSelection(initialSettings));
   const [threads, setThreads] = useState(defaultThreads);
   const [restored, setRestored] = useState(false);
   const [editor, setEditor] = useState(null);
@@ -180,9 +271,8 @@ export default function Workspace({ initialSettings }) {
   useEffect(() => {
     try {
       const last = localStorage.getItem(selectionKey);
-      if (last === "agent" && initialSettings.agent.ready ||
-          last === "model:default" && initialSettings.defaultModel ||
-          initialSettings.models.some(({ id }) => last === `model:${id}`)) setSelection(last);
+      if (modelChoices(initialSettings).some(item => item.value === last)) setSelection(last);
+      else if (defaultSelection(initialSettings)) localStorage.setItem(selectionKey, defaultSelection(initialSettings));
       const stored = JSON.parse(localStorage.getItem(conversationsKey) ?? "null");
       if (Array.isArray(stored?.list) && stored.list.some(thread => thread.id === stored.current)) {
         setThreads({ ...stored, projects: Array.isArray(stored.projects) ? stored.projects : [] });
@@ -202,13 +292,14 @@ export default function Workspace({ initialSettings }) {
 
   return <>
     <header className="top">
-      <div className="mark" aria-hidden="true">▤</div><h1>工程成果工作台</h1>
-      <a href="/library">工程资料库</a><a href="/templates">WPS 模板库</a>
+      <div className="mark"><Icon name="drawing" /></div><h1>工程成果工作台</h1>
+      <a className="icon-label" href="/library"><Icon name="books" />知识库</a><a className="icon-label" href="/templates"><Icon name="file" />模板库</a><a className="icon-label" href="/settings"><Icon name="sliders" />设置</a>
       <ConnectionSettings settings={settings} onSaved={(next, savedMode, reset, profileId) => {
-        setSettings(next);
-        const target = savedMode === "model" ? `model:${profileId}` : "agent";
+        const updated = { ...next, presets: settings.presets, preferredPreset: settings.preferredPreset };
+        setSettings(updated);
+        const target = `model:${profileId}`;
         if (!reset) selectConnection(target);
-        else if (selection === target && (savedMode === "model" || !next.agent.ready)) selectConnection("demo");
+        else if (selection === target) selectConnection(defaultSelection(updated));
       }} />
     </header>
     <Conversation key={`${threads.current}:${binding?.id ?? ""}:${restored}`} threadId={threads.current} state={threads}
@@ -250,14 +341,30 @@ export default function Workspace({ initialSettings }) {
 function Conversation({ threadId, restored, selection, state, switchThread, newThread, remove, edit, onTitle,
   project, binding, changeBinding, ...chatProps }) {
   const currentThread = state.list.find(item => item.id === threadId);
+  const [run, setRun] = useState(null);
+  const [webSearch, setWebSearch] = useState(false);
   const [history] = useState(() => restored ? threadHistory(threadId) : []);
   const [active, setActive] = useState("cad");
   const [generatedCad, setGeneratedCad] = useState(null);
+  const [generatedName, setGeneratedName] = useState(null);
+  useEffect(() => {
+    const opened = event => { if (event.detail.threadId === threadId) { setGeneratedCad(event.detail.cadId); setGeneratedName(event.detail.name); setLocal(null); setActive("cad"); } };
+    window.addEventListener("engineering-artifact-open", opened);
+    return () => window.removeEventListener("engineering-artifact-open", opened);
+  }, [threadId]);
   const [local, setLocal] = useState(null);
   const [folder, setFolder] = useState(null);
   const [defaultFolder, setDefaultFolder] = useState(null);
   const [files, setFiles] = useState([]);
   const [picked, setPicked] = useState([]);
+  const [draftReferences, setDraftReferences] = useState([]);
+  const references = useMemo(() => [...picked.map(fileReference), ...draftReferences], [picked, draftReferences]);
+  const addReference = ref => setDraftReferences(items =>
+    items.some(item => referenceKey(item) === referenceKey(ref)) ? items : [...items, ref]);
+  const removeReference = ref => {
+    setDraftReferences(items => items.filter(item => referenceKey(item) !== referenceKey(ref)));
+    if (ref.kind !== "entity") setPicked(paths => paths.filter(path => path !== ref.path));
+  };
   const [limited, setLimited] = useState(false);
   const [folderBusy, setFolderBusy] = useState(true);
   const [note, setNote] = useState("");
@@ -265,11 +372,11 @@ function Conversation({ threadId, restored, selection, state, switchThread, newT
   useEffect(() => {
     if (!restored) return;
     let current = true;
-    workspaceRequest(undefined, binding?.id).then(result => {
+    workspaceRequest(undefined, binding?.id, threadId).then(result => {
       if (current) {
         setFolder(result.outputFolder ?? null);
         setDefaultFolder(result.defaultOutputFolder ?? null);
-        setFiles(workspaceEntries(result, binding?.id));
+        setFiles(workspaceEntries(result, binding?.id, threadId));
         setLimited(result.limited);
         setNote(result.error ?? "");
       }
@@ -289,10 +396,10 @@ function Conversation({ threadId, restored, selection, state, switchThread, newT
       }
       if (action === "reset") {
         if (currentThread.binding) { changeBinding(undefined); return; }
-        await workspaceRequest("output-folder");
+        return;
       }
-      const result = await workspaceRequest(undefined, binding?.id);
-      const nextFiles = workspaceEntries(result, binding?.id);
+      const result = await workspaceRequest(undefined, binding?.id, threadId);
+      const nextFiles = workspaceEntries(result, binding?.id, threadId);
       setFolder(result.outputFolder ?? null);
       setDefaultFolder(result.defaultOutputFolder ?? null);
       setFiles(nextFiles);
@@ -300,6 +407,7 @@ function Conversation({ threadId, restored, selection, state, switchThread, newT
       setNote(result.error ?? "");
       if ((result.outputFolder ?? null) !== folder) {
         setPicked([]);
+        setDraftReferences([]);
         setLocal(null);
       } else {
         setPicked(paths => paths.filter(path => nextFiles.some(file => file.path === path)));
@@ -311,49 +419,101 @@ function Conversation({ threadId, restored, selection, state, switchThread, newT
   }
 
   const adapter = useMemo(() => ({
-    async run({ messages, abortSignal }) {
+    async *run({ messages, abortSignal }) {
+      const id = crypto.randomUUID();
+      const [mode, profileId] = selection.split(":");
+      const model = modelChoices(chatProps.settings).find(item => item.value === selection)?.name;
+      const userMessageId = messages.findLast(message => message.role === "user")?.id;
+      let traceStarted = false;
+      const inputReferences = references;
+      setDraftReferences([]);
+      const initial = { id, model, userMessageId, inputReferences, status: "running", events: [] };
+      setRun(initial);
+
+      async function finish(status) {
+        const events = traceStarted && !abortSignal.aborted
+          ? await fetchChatActivity(id, AbortSignal.any([abortSignal, AbortSignal.timeout(2000)])).catch(() => undefined)
+          : undefined;
+        return { ...initial, status, events: events ?? [] };
+      }
+
       try {
-        const [mode, profileId] = selection.split(":");
         let context = [];
         if (mode !== "demo" && folder && picked.length) {
           try { context = await readContext(files.filter(file => picked.includes(file.path))); }
           catch (error) {
             const text = error.name === "Error" ? error.message : "无法读取所选文件，请刷新工作区列表。";
-            return { content: [{ type: "text", text }] };
+            yield { content: [{ type: "text", text }], metadata: { custom: { inputReferences, activity: await finish("failed") } } };
+            return;
           }
         }
+        if (mode !== "demo") {
+          // Establish the local user cookie before the chat and its activity reads race.
+          const session = await fetch("/api/chat", { cache: "no-store", signal: abortSignal });
+          traceStarted = session.ok;
+          setRun(current => current?.id === id ? { ...current, poll: traceStarted } : current);
+        }
         const response = await fetch("/api/chat", {
-          method: "POST", headers: { "Content-Type": "application/json" }, signal: abortSignal,
-          body: JSON.stringify({ mode, profileId, messages: messages.map(message => ({
+          method: "POST", headers: { "Content-Type": "application/json", Accept: "application/x-ndjson" }, signal: abortSignal,
+          body: JSON.stringify({ mode, profileId, activityId: id, messages: messages.map((message, index) => ({
             role: message.role,
-            content: message.content.filter(part => part.type === "text").map(part => part.text).join("\n"),
+            content: (() => {
+              const text = message.content.filter(part => part.type === "text").map(part => part.text).join("\n");
+              if (message.role !== "user") return text;
+              const refs = message.id === userMessageId ? inputReferences : messages[index + 1]?.metadata?.custom?.inputReferences;
+              return refs?.length ? `${text}\n\n引用（文件路径与图元句柄）：${JSON.stringify(refs)}` : text;
+            })(),
+            cadId: message.metadata?.custom?.cadId,
           })), ...(folder && { workspace: { enabled: true, files: context } }),
-          workspaceId: binding?.id, projectDescription: project?.description }),
+          activeDwg: local ? (/\.dwg$/i.test(local.path) ? local.path : undefined) : generatedCad ?? undefined,
+          threadId, requestId: userMessageId, cadTemplate: currentThread.cadTemplate || null, workspaceId: binding?.id, projectDescription: project?.description,
+          webSearch, recommendDocuments: localStorage.getItem(recommendationPreference) !== "off" }),
         });
-        const data = await response.json();
-        if (response.ok && data.cadId) {
+        let data;
+        if (response.headers.get("content-type")?.includes("application/x-ndjson")) {
+          let partial = "";
+          for await (const line of streamLines(response.body)) {
+            const frame = JSON.parse(line);
+            if (frame.delta) {
+              partial += frame.delta;
+              yield { content: [{ type: "text", text: partial }] };
+            }
+            if (frame.final) data = frame.final;
+          }
+          data ??= { error: "模型输出流提前结束。" };
+        } else {
+          data = await response.json();
+        }
+        const ok = response.ok && !data.error;
+        if (ok && data.cadId) {
           setActive("cad");
           setLocal(null);
           setGeneratedCad(data.cadId);
+          setGeneratedName(data.savedPath ? fileReference(data.savedPath).label : null);
         }
-        const text = response.ok ? data.text : data.error;
-        if (response.ok && folder && data.savedPath) {
+        if (ok && data.engineeringTask) window.dispatchEvent(new CustomEvent("engineering-task-updated", { detail: threadId }));
+        const text = ok ? data.text : data.error;
+        if (ok && folder && data.savedPath) {
           await loadFolder();
         }
-        return { content: [{ type: "text", text }],
-          metadata: { custom: { fileId: response.ok ? data.fileId ?? null : null,
-            cadId: response.ok ? data.cadId : undefined,
-            cadVerification: response.ok ? data.cadVerification : undefined,
-            savedPath: response.ok ? data.savedPath : undefined, saveError: response.ok ? data.saveError : undefined,
-            outputReceipt: response.ok ? data.outputReceipt : undefined,
-            workspaceReferences: response.ok ? data.workspaceReferences : undefined,
-            sources: response.ok ? data.sources : undefined, drawingUnit: response.ok ? data.drawingUnit : undefined } } };
+        yield { content: [{ type: "text", text }],
+          metadata: { custom: { inputReferences, activity: await finish(ok ? "done" : "failed"), fileId: ok ? data.fileId ?? null : null,
+            cadId: ok ? data.cadId : undefined,
+            cadVerification: ok ? data.cadVerification : undefined,
+            cadClarification: ok ? data.cadClarification : undefined,
+            savedPath: ok ? data.savedPath : undefined, saveError: ok ? data.saveError : undefined,
+            outputReceipt: ok ? data.outputReceipt : undefined,
+            workspaceReferences: ok ? data.workspaceReferences : undefined,
+            sources: ok ? data.sources : undefined, drawingUnit: ok ? data.drawingUnit : undefined,
+            webSources: ok ? data.webSources : undefined, webRecommendation: ok ? data.webRecommendation : undefined,
+            webWarning: ok ? data.webWarning : undefined, threadId } } };
       } catch {
-        if (abortSignal.aborted) return { content: [] };
-        return { content: [{ type: "text", text: "请求失败，请检查本地服务后再试。" }] };
+        if (abortSignal.aborted) return;
+        yield { content: [{ type: "text", text: "请求失败，请检查本地服务后再试。" }],
+          metadata: { custom: { inputReferences, activity: await finish("failed") } } };
       }
     },
-  }), [selection, folder, picked, files, binding?.id, project?.description]);
+  }), [selection, folder, picked, files, binding?.id, project?.description, local, generatedCad, currentThread.cadTemplate, chatProps.settings, references, webSearch, threadId]);
   const runtime = useLocalRuntime(adapter, { initialMessages: history });
 
   function openPreview(sample, localPath, drawingId = null) {
@@ -361,6 +521,7 @@ function Conversation({ threadId, restored, selection, state, switchThread, newT
       setActive(sample);
       setLocal(null);
       setGeneratedCad(drawingId);
+      setGeneratedName(null);
       return;
     }
     const entry = files.find(file => file.path === localPath);
@@ -369,19 +530,24 @@ function Conversation({ threadId, restored, selection, state, switchThread, newT
   }
 
   return <AssistantRuntimeProvider runtime={runtime}>
+    <LiveActivity.Provider value={{ run, setRun }}>
     <OpenPreview.Provider value={openPreview}>
       <RememberHistory id={threadId} enabled={restored} onTitle={onTitle} />
       <main>
         <ProjectSidebar {...{ state, switchThread, newThread, edit, remove, restored }} />
-        <Chat {...chatProps} selection={selection}
+        <Chat {...chatProps} threadId={threadId} selection={selection} references={references} removeReference={removeReference}
+          onDelivered={loadFolder} webSearch={webSearch} setWebSearch={setWebSearch}
           folderBusy={folderBusy} project={project}
           openSettings={() => edit({ thread: currentThread })} />
-        <Preview active={active} setActive={openPreview} local={local} generatedCad={generatedCad} browserProps={{
-          folder, defaultFolder, files, limited, picked, setPicked, note, folderBusy, open: setLocal,
-          resetLabel: currentThread.binding ? "清除对话目录" : !binding && folder ? "使用默认目录" : undefined,
+        <Preview active={active} setActive={openPreview} local={local} generatedCad={generatedCad} generatedName={generatedName} onReference={addReference}
+          browserProps={{
+          folder, defaultFolder, hasWorkspace: Boolean(binding), files, limited, picked, setPicked, note, folderBusy, open: setLocal,
+          onReference: path => addReference(fileReference(path)),
+          resetLabel: currentThread.binding ? "清除对话目录" : undefined,
           choose: () => loadFolder("choose"), reset: () => loadFolder("reset"), refresh: () => loadFolder(),
         }} />
       </main>
     </OpenPreview.Provider>
+    </LiveActivity.Provider>
   </AssistantRuntimeProvider>;
 }

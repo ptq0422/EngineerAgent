@@ -11,9 +11,9 @@ from .protocol import CadError, Point, mcp
 
 @mcp.tool()
 @cad.on_sta
-def acad_start() -> dict:
-    """连接 AutoCAD 2026，必要时启动已配置的程序。"""
-    return cad.start()
+def acad_start(launch: bool = True, probe: bool = False) -> dict:
+    """连接 AutoCAD 2026。probe 只检查当前状态，launch 控制是否自动启动。"""
+    return cad.start(launch=launch, probe=probe)
 
 
 @mcp.tool()
@@ -32,9 +32,9 @@ def drawing_list() -> dict:
 def drawing_new(template_path: str | None = None) -> dict:
     """使用默认模板或指定的 DWT 绝对路径新建图档。"""
     template = str(cad.file_path(template_path, ".dwt", True)) if template_path else ""
-    app = cad.application()
-    documents = app.Documents
-    previous = int(documents.Count)
+    app = cad.ready_application()
+    documents = cad.retry_busy(lambda: app.Documents)
+    previous = cad.retry_busy(lambda: int(documents.Count))
     drawing = documents.Add(template)
     if drawing is not None:
         try:
@@ -59,8 +59,8 @@ def drawing_new(template_path: str | None = None) -> dict:
 def drawing_open(path: str, read_only: bool = True) -> dict:
     """打开指定绝对路径的 DWG 文件，默认以只读方式打开。"""
     source = cad.file_path(path, ".dwg", True)
-    app = cad.application()
-    for doc in cad.open_documents(app):
+    app = cad.ready_application()
+    for doc in cad.retry_busy(cad.open_documents, app):
         if doc.Path and cad.Path(doc.FullName) == source:
             if bool(doc.ReadOnly) != read_only:
                 raise CadError("该图档已使用不同的访问模式打开。")
@@ -82,8 +82,7 @@ def drawing_activate(drawing: str) -> dict:
 @cad.on_sta
 def drawing_save(drawing: str | None = None, new_path: str | None = None) -> dict:
     """保存图档，或提供新的 DWG 绝对路径另存。"""
-    app = cad.application()
-    doc = cad.document(app, drawing)
+    app, doc = cad.ready_document(drawing)
     if new_path is not None:
         destination = cad.file_path(new_path, ".dwg")
         if not destination.parent.is_dir():
@@ -135,7 +134,7 @@ def drawing_close(drawing: str | None = None, discard_changes: bool = False) -> 
 @cad.on_sta
 def layer_list(drawing: str | None = None) -> dict:
     """列出图层及其可见、锁定、冻结和颜色状态。"""
-    doc = cad.document(cad.application(), drawing)
+    _, doc = cad.ready_document(drawing)
     return {
         "active": str(doc.ActiveLayer.Name),
         "layers": [{"name": str(layer.Name), "color_index": int(layer.TrueColor.ColorIndex),
@@ -179,7 +178,7 @@ def draw_line(start: Point, end: Point, layer: str | None = None,
               drawing: str | None = None) -> dict:
     """根据两个二维或三维世界坐标点绘制直线。"""
     start_point, end_point = cad.point(start), cad.point(end)
-    doc = cad.document(cad.application(), drawing)
+    _, doc = cad.ready_document(drawing)
     return cad.add_entity(doc, layer, "AddLine", start_point, end_point)
 
 
@@ -191,7 +190,7 @@ def draw_circle(center: Point, radius: float, layer: str | None = None,
     if not isfinite(radius) or radius <= 0:
         raise CadError("半径必须为有限正数。")
     center_point = cad.point(center)
-    doc = cad.document(cad.application(), drawing)
+    _, doc = cad.ready_document(drawing)
     return cad.add_entity(doc, layer, "AddCircle", center_point, radius)
 
 
