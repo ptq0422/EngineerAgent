@@ -1,6 +1,9 @@
 """Local ReAct engineering assistant with Windows stdio MCP tools."""
 
 import asyncio
+import base64
+import binascii
+import getpass
 import json
 import math
 import os
@@ -9,13 +12,14 @@ import secrets
 import subprocess
 from contextlib import asynccontextmanager
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, Field, ValidationError
 from starlette.applications import Starlette
 from starlette.exceptions import HTTPException
-from starlette.responses import JSONResponse, StreamingResponse
+from starlette.responses import FileResponse, JSONResponse, StreamingResponse
 from starlette.routing import Route
 
 from openjiuwen.core.foundation.tool import McpServerConfig
@@ -28,10 +32,12 @@ from agent_react import TEXT_STREAM, ability, run_react
 from agent_memory import (
     UNITS, Unit, cad_template, drawing_unit, output_folder, remember_output_folder, remember_template, remember_unit,
 )
-from agent_knowledge import search as search_knowledge
+from agent_knowledge import file_chunks, search as search_knowledge
 from deepseek_search import decide_reference, recommend_document, search_web
 from agent_cad import CadClarification, CadInspection, Edit, cad_source_path
-from agent_workflows import cad_workflow, inspect_cad, modify_cad_workflow, wps_workflow
+from agent_workflows import (cad_workflow, component_resource_digest, inspect_cad,
+                             inspect_cad_workflow, modify_cad_workflow, wps_workflow)
+from cad_analysis import export_excel, file_digest, find_report, load_report, save_report, source_history
 from engineering_parameters import bind_geometry, bind_text
 from engineering_runtime import STORE, TaskRequest, request as task_request, file_request, recover, edit_rows
 from agent_outputs import conversation_directory, open_location, output_directory, pick_folder, publish_output
@@ -53,7 +59,8 @@ CAD_PROMPT = (
     "处理最新用户请求，参考历史中的尺寸和澄清。按用户意图自动选择工作流："
     "新建二维图纸使用 create_drawing；对已有 DWG 改尺寸、改属性、移动或增加实体使用 modify_drawing。"
     "修改必须先调用 inspect_drawing 读取来源、原图单位及目标实体，并以返回的真实句柄提交修改。"
-    "上下文中的当前预览及历史成果仅供定位，用户明确指定的来源优先。"
+    "请求中的 active_dwg 是用户界面当前显示的图纸。用户说继续绘制、在此基础上增加内容或修改时，默认把 active_dwg 作为唯一来源，先 inspect_drawing，再通过 modify_drawing 在副本上生成新成果；任务单必须显示该来源。"
+    "只有用户明确要求新建图纸时才使用 create_drawing，并使用当前对话绑定的 CAD 模板；用户明确指定另一来源时按其指定处理。没有当前图纸而请求依赖已有图纸时，先 clarify_cad，不得从历史成果中自行挑选。"
     "修改缺少关键尺寸、范围、来源、目标实体或新值时，或新建与修改意图不明时，调用 clarify_cad 一次列出所有待确认项，"
     "已有候选时附上可区分的图纸路径或实体句柄及特征。多个目标或来源都符合时不要代选。"
     "确认项应写明需要的单位或格式，并区分原值、目标值、作用范围。不得自行补出修改目标或新值。"
@@ -215,6 +222,12 @@ class ComponentQuery(BaseModel):
     query: str = Field(default="", max_length=100)
 
 
+class ChatAttachment(BaseModel):
+    user_id: UUID
+    name: str = Field(min_length=1, max_length=120)
+    content_base64: str = Field(min_length=1, max_length=27_000_000)
+
+
 class NoInputs(BaseModel):
     pass
 
@@ -282,6 +295,15 @@ async def ensure_autocad(client, wait_seconds):
     status = await invoke_mcp(client, "acad_start", 10, {"probe": True})
     if "version" in status:
         return status
+    if status.get("state") == "running_unavailable":
+        pids = ", ".join(str(pid) for pid in status.get("process_ids", []))
+        service_user = getpass.getuser()
+        raise HTTPException(
+            503,
+            "检测到 AutoCAD 进程，但工程服务无法取得 COM 自动化对象。"
+            f"AutoCAD PID：{pids}；工程服务账户：{service_user}。"
+            "请从运行 AutoCAD 的同一 Windows 桌面账户启动工程工作台，并保持相同权限级别；无需特意使用管理员权限。",
+        )
     if status["state"] == "not_running" and (_autocad_process is None or _autocad_process.poll() is not None):
         exe = Path(status["executable"])
         try:
@@ -396,7 +418,34 @@ async def standards(body: StandardsQuery):
     return await search_knowledge(body.query, body.kind)
 
 
-async def components(body: ComponentQuery):
+async def extract_chat_attachment(body: ChatAttachment):
+    name = Path(body.name).name
+    suffix = Path(name).suffix.lower()
+    if name != body.name or suffix not in {".pdf", ".docx", ".xlsx"}:
+        raise HTTPException(422, "附件仅支持可提取正文的 PDF、DOCX 和 XLSX。")
+    try:
+        content = base64.b64decode(body.content_base64, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise HTTPException(400, "附件编码无效。") from exc
+    if not content or len(content) > 20_000_000:
+        raise HTTPException(413, "文档附件上限为 20 MB。")
+    DATA.mkdir(parents=True, exist_ok=True)
+    try:
+        with TemporaryDirectory(prefix="chat-attachment-", dir=DATA) as folder:
+            source = Path(folder) / f"attachment{suffix}"
+            source.write_bytes(content)
+            chunks = file_chunks(source)
+    except Exception as exc:
+        raise HTTPException(422, "无法提取该文件正文，请检查文件是否损坏或包含可搜索文本。") from exc
+    text = "\n\n".join(f"[{chunk['section']}]\n{chunk['text']}" for chunk in chunks)
+    if not text.strip():
+        raise HTTPException(422, "文件中没有可提取的文字。扫描版 PDF 和图片暂不支持识别。")
+    if len(text.encode("utf-8")) > 48_000:
+        raise HTTPException(413, "提取正文超过 48 KB 单次上下文上限，请拆分文件后再添加。")
+    return {"name": name, "content": text}
+
+
+async def components(body: ComponentQuery, snapshot_sink=None):
     COMPONENT_ROOT.mkdir(parents=True, exist_ok=True)
     async with service("autocad") as client:
         await tool(client, "acad_start", wait_seconds=100)
@@ -406,6 +455,12 @@ async def components(body: ComponentQuery):
             if result["total"] or not warnings or attempt == 2:
                 break
             await asyncio.sleep(1)
+    if snapshot_sink is not None:
+        for row in result["components"]:
+            snapshot_sink[row["component_id"]] = {
+                key: row[key] for key in ("component_id", "name", "category", "block_name", "library", "source")
+            }
+            snapshot_sink[row["component_id"]]["sha256"] = component_resource_digest(row["source"])
     return {"components": [
         {key: row[key] for key in ("component_id", "name", "category", "block_name", "unit_code", "unit",
                                    "spec", "library", "base_point", "size", "ports")}
@@ -413,9 +468,37 @@ async def components(body: ComponentQuery):
     ], "total": result["total"], "warnings": warnings}
 
 
+async def validate_components(_: NoInputs):
+    COMPONENT_ROOT.mkdir(parents=True, exist_ok=True)
+    builtin_root = ENGINEER.parent / "mcp" / "AutoCADMCP" / "components"
+    async with service("autocad") as client:
+        built_in = await tool(client, "component_validate", library=str(builtin_root))
+        custom = await tool(client, "component_validate", library=str(COMPONENT_ROOT))
+    libraries = {"built_in": built_in, "custom": custom}
+    errors = [{**issue, "library": name} for name, report in libraries.items() for issue in report["errors"]]
+    warnings = [{**issue, "library": name} for name, report in libraries.items() for issue in report["warnings"]]
+    return {
+        "valid": not errors,
+        "dwg_count": sum(report["dwg_count"] for report in libraries.values()),
+        "sidecar_count": sum(report["sidecar_count"] for report in libraries.values()),
+        "component_count": sum(report["component_count"] for report in libraries.values()),
+        "errors": errors,
+        "warnings": warnings,
+        "libraries": libraries,
+    }
+
+
 async def chat(body: ChatRequest):
     history = [m.model_dump(mode="json", exclude_none=True) for m in body.messages if m.role in {"user", "assistant"}]
     artifact_ids = {m.cad_id for m in body.messages if m.role == "assistant" and m.cad_id}
+    if body.active_dwg:
+        try:
+            active_id = UUID(body.active_dwg)
+            active_path = DATA / "cad" / f"{active_id}.dwg"
+            if active_path.is_file() and not active_path.is_symlink():
+                artifact_ids.add(active_id)
+        except ValueError:
+            pass
     previous_tasks = STORE.list(body.user_id, body.thread_id)
     completed_artifacts = [task["result"] for task in previous_tasks if task["status"] == "completed" and task.get("result", {}).get("cadId")]
     artifact_ids.update(UUID(result["cadId"]) for result in completed_artifacts)
@@ -438,10 +521,15 @@ async def chat(body: ChatRequest):
     clarification = None
     inspections = {}
     inspection_units = {}
+    searched_components = {}
     planned_task = None
     parameter_snapshot = STORE.parameters(body.user_id, body.thread_id)
     context["engineering_parameters"] = parameter_snapshot
     context["engineering_parameter_rule"] = "已确认工程参数为本对话共同数据源，禁止自行改写。新要求与参数冲突时先要求用户在参数表更新。"
+
+    def pin_components(calls):
+        component_ids = {arguments["component_id"] for name, arguments in calls if name == "component_insert"}
+        return [searched_components[component_id] for component_id in sorted(component_ids) if component_id in searched_components]
 
     async def clarify_cad(workflow, questions):
         nonlocal clarification
@@ -491,6 +579,7 @@ async def chat(body: ChatRequest):
             bound = bind_geometry(plan.model_dump(), parameter_bindings, parameter_snapshot, resolved_unit)
             plan = CadModification.model_validate(bound)
             calls = cad_calls(Geometry(entities=plan.additions)) if plan.additions else []
+            component_resources = pin_components(calls)
         except (HTTPException, ValueError) as exc:
             return {"error": exc.detail if isinstance(exc, HTTPException) else str(exc)}
         attempted = True
@@ -499,7 +588,8 @@ async def chat(body: ChatRequest):
         payload = {"source": source, "sourcePath": str(path), "sourceDigest": digest,
                    "unit": next((label for label, code in UNITS.values() if code == inspection_units[path]), str(inspection_units[path])),
                    "edits": [edit.model_dump() for edit in plan.edits], "seedEdits": [edit.model_dump() for edit in plan.edits],
-                   "rows": rows, "seedRows": rows, "scope": "selected", "calls": calls, "parameterBindings": parameter_bindings or {},
+                   "rows": rows, "seedRows": rows, "scope": "selected", "calls": calls, "componentResources": component_resources,
+                   "parameterBindings": parameter_bindings or {},
                    "outputFolder": body.workspace_path or conversation_directory(await output_folder(body.user_id), body.user_id, body.thread_id)}
         payload["outputTitle"] = output_title if isinstance(output_title, str) else None
         planned_task = STORE.create(body.user_id, body.thread_id, body.request_id or __import__("uuid").uuid4().hex, "modify", payload, parameters=parameter_snapshot)
@@ -522,14 +612,23 @@ async def chat(body: ChatRequest):
                 geometry.stages = [DrawingStage(title=f"绘制第 {offset + 1}–{min(offset + 8, len(calls))} 项",
                                                 entity_count=min(8, len(calls) - offset))
                                    for offset in range(0, len(calls), 8)]
+            component_resources = pin_components(calls)
         except (ValueError, HTTPException) as exc:
             return {"error": exc.detail if isinstance(exc, HTTPException) else f"几何参数无效：{exc}"}
         attempted = True
         selected = body.cad_template
         unit, unit_code = UNITS[geometry.unit or preferred or "mm"]
         template = STORE.bind_template(body.user_id, body.thread_id, "cad", selected, template_file(selected)) if selected else None
+        if template:
+            template_path = template_file(selected)
+            profile_path = template_path.with_name(f"{template_path.stem}.cad-template.json")
+            if profile_path.is_file() and not profile_path.is_symlink():
+                profile_bytes = profile_path.read_bytes()
+                template["profile"] = json.loads(profile_bytes.decode("utf-8-sig"))
+                template["profileDigest"] = __import__("hashlib").sha256(profile_bytes).hexdigest()
         payload = {"calls": calls, "geometry": geometry.model_dump(), "unit": unit, "unitCode": unit_code,
-                   "template": template, "outputFolder": body.workspace_path or conversation_directory(await output_folder(body.user_id), body.user_id, body.thread_id)}
+                   "template": template, "componentResources": component_resources,
+                   "outputFolder": body.workspace_path or conversation_directory(await output_folder(body.user_id), body.user_id, body.thread_id)}
         payload["outputTitle"] = output_title if isinstance(output_title, str) else None
         payload["webSources"] = [{key: hit[key] for key in ("title", "url", "host", "date", "official")} for hit in web_hits.values()]
         if web_references:
@@ -556,7 +655,7 @@ async def chat(body: ChatRequest):
         return result
 
     async def search_components(query=""):
-        return await components(ComponentQuery(query=query))
+        return await components(ComponentQuery(query=query), searched_components)
 
     async def search_online(query):
         nonlocal search_count
@@ -805,8 +904,77 @@ class ActivityRequest(BaseModel):
     activity_id: UUID
 
 
+class CadAnalysisRequest(BaseModel):
+    user_id: UUID
+    thread_id: str = Field(min_length=1, max_length=100)
+    source: str = Field(min_length=1, max_length=1500)
+    workspace_path: str | None = Field(default=None, max_length=32_000)
+    max_entities: int = Field(default=5000, ge=1, le=10000)
+
+
+class CadAnalysisFileRequest(BaseModel):
+    user_id: UUID
+    thread_id: str = Field(min_length=1, max_length=100)
+    report_id: UUID
+    format: Literal["json", "xlsx"] = "json"
+
+
 async def chat_activity(body: ActivityRequest):
     return {"events": read_activity(body.user_id, body.activity_id)}
+
+
+async def cad_analysis(body: CadAnalysisRequest):
+    tasks = STORE.list(body.user_id, body.thread_id)
+    artifact_ids = {
+        UUID(result["cadId"])
+        for task in tasks
+        if task.get("status") == "completed"
+        for result in [task.get("result") or {}]
+        if result.get("cadId")
+    }
+    try:
+        active_id = UUID(body.source)
+        active_path = DATA / "cad" / f"{active_id}.dwg"
+        if active_path.is_file() and not active_path.is_symlink():
+            artifact_ids.add(active_id)
+    except ValueError:
+        pass
+    path = cad_source_path(body.source, artifact_ids, DATA / "cad", body.workspace_path)
+    history = source_history(tasks, body.source)
+    history_digest = __import__("hashlib").sha256(
+        json.dumps(history, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()
+    options = {"source": body.source, "maxEntities": body.max_entities, "layer": None,
+               "objectType": None, "historyDigest": history_digest}
+    current_digest = await asyncio.to_thread(file_digest, path)
+    cached = find_report(DATA, body.user_id, body.thread_id, current_digest, options)
+    if cached:
+        return {"analysis": cached}
+    result = await inspect_cad_workflow(
+        service, tool, DATA, path, max_entities=body.max_entities, expected_digest=current_digest
+    )
+    result["source"] = body.source
+    result["sourceName"] = path.name
+    result["unit"] = next((label for label, (_, code) in UNITS.items() if code == result["unitCode"]), str(result["unitCode"]))
+    result["sourceHistory"] = history
+    result["analysisOptions"] = options
+    summary = save_report(DATA, body.user_id, body.thread_id, result)
+    return {"analysis": {**summary, "reused": False}}
+
+
+async def cad_analysis_download(request):
+    authorize(request.headers.get("authorization"))
+    try:
+        body = CadAnalysisFileRequest.model_validate(await request.json())
+    except (ValidationError, ValueError) as exc:
+        raise HTTPException(422, "分析报告请求格式无效。") from exc
+    report = load_report(DATA, body.user_id, body.thread_id, str(body.report_id))
+    if body.format == "json":
+        return JSONResponse(report)
+    destination = DATA / "cad-analyses" / f"{body.report_id}.xlsx"
+    await asyncio.to_thread(export_excel, report, destination)
+    return FileResponse(destination, filename=f"CAD分析-{body.report_id}.xlsx",
+                        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
 
 async def web_reference_decision(body: ReferenceDecision):
@@ -841,6 +1009,9 @@ app = Starlette(
         Route("/tasks", endpoint(TaskRequest, task_request), methods=["POST"]),
         Route("/task-file", file_request, methods=["POST"]),
         Route("/chat", endpoint(ChatRequest, chat), methods=["POST"]),
+        Route("/chat-attachment", endpoint(ChatAttachment, extract_chat_attachment), methods=["POST"]),
+        Route("/cad-analysis", endpoint(CadAnalysisRequest, cad_analysis), methods=["POST"]),
+        Route("/cad-analysis-file", cad_analysis_download, methods=["POST"]),
         Route("/chat-activity", endpoint(ActivityRequest, chat_activity), methods=["POST"]),
         Route("/web-reference", endpoint(ReferenceDecision, web_reference_decision), methods=["POST"]),
         Route("/wps", endpoint(WordRequest, word), methods=["POST"]),
@@ -849,6 +1020,7 @@ app = Starlette(
         Route("/open-output", endpoint(OutputLocation, reveal_output), methods=["POST"]),
         Route("/standards", endpoint(StandardsQuery, standards), methods=["POST"]),
         Route("/components", endpoint(ComponentQuery, components), methods=["POST"]),
+        Route("/component-validation", endpoint(NoInputs, validate_components), methods=["POST"]),
     ],
     exception_handlers={HTTPException: http_error},
 )

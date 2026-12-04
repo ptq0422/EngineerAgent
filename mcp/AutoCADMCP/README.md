@@ -26,7 +26,7 @@ python -m venv .venv
 }
 ```
 
-默认程序为 `D:\game\CAD2026\Autodesk\AutoCAD 2026\acad.exe`。在客户端的服务器环境中设置 `AUTOCAD_EXE` 即可覆盖。原生命令默认关闭，需要时可在同一个环境中设 `AUTOCAD_MCP_ENABLE_COMMAND=1`。原生命令继承当前 AutoCAD 的操作权限，请只对可信客户端启用。
+默认程序为 `E:\AutoCad\CAD2026\AutoCAD 2026\acad.exe`。在客户端的服务器环境中设置 `AUTOCAD_EXE` 即可覆盖。原生命令默认关闭，需要时可在同一个环境中设 `AUTOCAD_MCP_ENABLE_COMMAND=1`。原生命令继承当前 AutoCAD 的操作权限，请只对可信客户端启用。
 
 ## 作为独立的 Streamable HTTP 服务运行
 
@@ -191,4 +191,8 @@ python .\tools\audit_components.py --output .workbuddy\component-geometry-audit.
 - WPS 需要单独的自动化适配层，可复用本项目的 MCP 入口组织方式。
 
 参考 [AutoCAD ActiveX 模型空间接口](https://help.autodesk.com/cloudhelp/2026/PTB/AutoCAD-LT-ActiveX-Reference/files/GUID-C541B6F2-1279-4D1C-8DC0-788F27F644EF.htm) 与 [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk)。
+
+## 与 openJiuwen agent-core 的关系
+
+当前 EngineerAgent 使用 openJiuwen agent-core 负责智能体、记忆、知识检索和业务工作流，AutoCADMCP 继续作为独立的 MCP 工具服务提供 AutoCAD 能力。对于本项目，从 Studio 原型转向代码化 agent-core 更适合控制请求参数、工作流校验和 Windows 本地 CAD/WPS 接入；Studio 仍可用于早期流程验证。
 

@@ -91,7 +91,8 @@ async def run(task):
 
 async def execute_task(task):
     import agent_backend as app
-    from agent_workflows import cad_workflow, modify_cad_workflow, wps_workflow
+    from agent_workflows import (cad_workflow, modify_cad_workflow, verify_component_resources,
+                                 wps_workflow)
     category = 'wps' if task['kind'] == 'wps' else 'cad'
     async with QUEUES[category]:
         task = STORE.get(task['owner'], task['id'])
@@ -110,6 +111,8 @@ async def execute_task(task):
             template = plan.get('template')
             if template and (not Path(template['snapshot']).is_file() or digest(template['snapshot']) != template['digest']):
                 raise HTTPException(409, '模板快照内容已变化，任务终止。')
+            if category == 'cad':
+                verify_component_resources(plan.get('componentResources'))
             if category == 'cad' and artifact_path.exists():
                 raise HTTPException(409, '已有未经完整校验的图纸，请先核对成果。')
             if category == 'wps' and (not artifact_path.is_file() or digest(artifact_path) != plan['documentDigest']):

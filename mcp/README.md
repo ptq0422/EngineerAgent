@@ -13,14 +13,14 @@ uv --directory mcp/WpsMCP sync --locked --python 3.12
 {
   "mcpServers": {
     "autocad": {
-      "command": "C:/Users/ptq_0/Documents/ChatGPT/EngineerAgent/mcp/AutoCADMCP/.venv/Scripts/python.exe",
+      "command": "E:/engineerAgent/mcp/AutoCADMCP/.venv/Scripts/python.exe",
       "args": ["-m", "autocad_mcp.server", "--transport", "stdio"],
       "env": {
-        "AUTOCAD_EXE": "D:/game/CAD2026/Autodesk/AutoCAD 2026/acad.exe"
+        "AUTOCAD_EXE": "E:/AutoCad/CAD2026/AutoCAD 2026/acad.exe"
       }
     },
     "wps": {
-      "command": "C:/Users/ptq_0/Documents/ChatGPT/EngineerAgent/mcp/WpsMCP/.venv/Scripts/python.exe",
+      "command": "E:/engineerAgent/mcp/WpsMCP/.venv/Scripts/python.exe",
       "args": ["-m", "wps_mcp", "--transport", "stdio"]
     }
   }

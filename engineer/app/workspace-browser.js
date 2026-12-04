@@ -14,10 +14,10 @@ export function WorkspaceBrowser({ folder, defaultFolder, hasWorkspace, files, l
   return <section className="file-browser" id="workspace-files" aria-label="工作区文件">
     <div className="file-tools">
       <strong title={folder ?? defaultFolder ?? undefined}>{folder?.split(/[/\\]/).filter(Boolean).at(-1) ?? "本地工作区"}</strong>
-      <div>
+      <div className="file-actions">
         <button className="icon-label" onClick={choose} disabled={busy || folderBusy} title={hasWorkspace ? "更换工作区" : "选择工作区"}><Icon name="folder" />{hasWorkspace ? "更换" : "选择"}</button>
-        {resetLabel && <button onClick={reset} disabled={busy || folderBusy}>{resetLabel}</button>}
-        {folder && <button className="icon-label" onClick={refresh} disabled={busy || folderBusy} aria-label="刷新文件" title="刷新文件"><Icon name="refresh" /></button>}
+        {resetLabel && <button className="workspace-reset" onClick={reset} disabled={busy || folderBusy} aria-label={resetLabel} title={resetLabel}><Icon name="close" /></button>}
+        {folder && <button className="icon-label workspace-refresh" onClick={refresh} disabled={busy || folderBusy} aria-label="刷新文件" title="刷新文件"><Icon name="refresh" /></button>}
       </div>
     </div>
     <p className="workspace-output-path" title={folder ?? defaultFolder ?? "文档 / EngineerAgent 成果"}>保存位置 <span>{folder ?? defaultFolder ?? "文档 / EngineerAgent 成果"}</span></p>

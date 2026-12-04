@@ -13,7 +13,7 @@ const labels = {
 };
 const types = { CIRCLE: "圆", LINE: "直线", ARC: "圆弧", INSERT: "图块", TEXT: "文字",
   MTEXT: "多行文字", LWPOLYLINE: "轻量多段线", POLYLINE: "多段线", DIMENSION: "标注" };
-const pageSize = 60;
+const pageSize = 20;
 
 export function entityShape(entity) {
   const point = p => {
@@ -92,7 +92,9 @@ export default function EntityInspector({ result, selected, onSelect, openInChat
         <button onClick={() => { setQuery(""); setLayer(""); setType(""); setPage(Math.floor(selected / pageSize)); }}>定位到列表</button>
         {current.layer && <button onClick={() => { setLayer(current.layer); setQuery(""); setType(""); setPage(0); }}>只看此图层</button>}
       </section>}
-      <p role="status">匹配 {visible.length} / {result.total}</p>
+      <p className="entity-result-count" role="status">{visible.length
+        ? `显示 ${currentPage * pageSize + 1}–${Math.min((currentPage + 1) * pageSize, visible.length)} 项，共 ${visible.length}`
+        : "没有匹配的图元"}</p>
       <ul>{visible.slice(currentPage * pageSize, (currentPage + 1) * pageSize).map(({ entity, index }) =>
         <li key={index}><button aria-pressed={selected === index} onClick={() => onSelect(index)}>
           <strong>{types[entity.type] || entity.type} · #{entity.handle || index + 1}</strong><small>{entity.layer || "—"}</small>

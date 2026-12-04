@@ -55,7 +55,7 @@ def drawing_new(template_path: str | None = None) -> dict:
 
 
 @mcp.tool()
-@cad.on_sta
+@cad.on_sta(retry_busy=True)
 def drawing_open(path: str, read_only: bool = True) -> dict:
     """打开指定绝对路径的 DWG 文件，默认以只读方式打开。"""
     source = cad.file_path(path, ".dwg", True)

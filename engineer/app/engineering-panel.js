@@ -96,9 +96,25 @@ function Plan({ task, threadId, refresh }) {
     {Object.values(task.activityRuns ?? {}).map(activity =>
       <ChatActivity key={activity.id} run={activity} model={activity.model} label={activity.model} />)}
     {task.outdated && <p className="task-warning">工程参数已更新。此成果或计划使用旧参数；请重新规划，确认后生成新版本。</p>}
-    {plan.template && <p>模板原件：{plan.template.name} · 固定版本 <code title={plan.template.digest}>{plan.template.digest.slice(0, 12)}</code></p>}
+    {plan.template && <section className="task-resources" aria-label="模板来源">
+      <h4>模板来源</h4>
+      <p>{plan.template.name} · SHA-256 <code title={plan.template.digest}>{plan.template.digest.slice(0, 12)}</code></p>
+      {plan.template.profile && <p>档案：{[plan.template.profile.title, plan.template.profile.page_size,
+        plan.template.profile.unit].filter(Boolean).join(" · ") || "已固定"}
+        {plan.template.profileDigest && <> · 档案 SHA-256 <code title={plan.template.profileDigest}>{plan.template.profileDigest.slice(0, 12)}</code></>}
+      </p>}
+    </section>}
     {plan.unit && task.kind !== "create" && <p>单位：{plan.unit}</p>}
-    {plan.source && <p>来源：{plan.source} · 来源版本 <code>{plan.sourceDigest.slice(0, 12)}</code></p>}
+    {plan.source && <section className="task-resources" aria-label="来源图纸">
+      <h4>来源图纸</h4>
+      <p>{plan.sourcePath || plan.source} · SHA-256 <code title={plan.sourceDigest}>{plan.sourceDigest?.slice(0, 12) || "—"}</code></p>
+    </section>}
+    {plan.componentResources?.length > 0 && <section className="task-resources" aria-label="组件来源">
+      <h4>组件来源</h4>
+      <ul>{plan.componentResources.map(resource => <li key={resource.component_id}>
+        {resource.name} · {resource.category} · {resource.library} · {resource.source?.split(/[\\/]/).at(-1)} · SHA-256 <code title={resource.sha256}>{resource.sha256.slice(0, 12)}</code>
+      </li>)}</ul>
+    </section>}
     {plan.geometry?.stages?.length > 0 && <section aria-label="绘制计划">
       <h4>绘制计划</h4>
       <ol>{plan.geometry.stages.map((stage, index) =>
@@ -147,6 +163,7 @@ function Plan({ task, threadId, refresh }) {
 
 export default function EngineeringPanel({ threadId, kind, refreshKey, onDelivered = null }) {
   const [tasks, setTasks] = useState([]);
+  const [loaded, setLoaded] = useState(false);
   const [parameters, setParameters] = useState({ version: 0, rows: [] });
   const [draft, setDraft] = useState(null);
   const [error, setError] = useState("");
@@ -155,6 +172,8 @@ export default function EngineeringPanel({ threadId, kind, refreshKey, onDeliver
   const [tab, setTab] = useState("tasks");
   const panelId = useId();
   const delivered = useRef(new Set());
+  const previousStatuses = useRef(new Map());
+  const initializedStatuses = useRef(false);
   useEffect(() => {
     if (!onDelivered) return;
     const newFiles = tasks.filter(task => task.status === "completed" && task.result?.savedPath && !delivered.current.has(task.id));
@@ -163,6 +182,23 @@ export default function EngineeringPanel({ threadId, kind, refreshKey, onDeliver
       void onDelivered();
     }
   }, [tasks, onDelivered]);
+  useEffect(() => {
+    if (!loaded) return;
+    if (!initializedStatuses.current) {
+      for (const task of tasks) previousStatuses.current.set(task.id, task.status);
+      initializedStatuses.current = true;
+      return;
+    }
+    for (const task of tasks) {
+      const previous = previousStatuses.current.get(task.id);
+      if (previous && previous !== "completed" && task.status === "completed" && task.kind !== "wps" && task.result?.cadId) {
+        window.dispatchEvent(new CustomEvent("engineering-artifact-completed", { detail: {
+          threadId, source: task.plan.source || null, cadId: task.result.cadId, name: task.result.filename,
+        } }));
+      }
+      previousStatuses.current.set(task.id, task.status);
+    }
+  }, [tasks, loaded, threadId]);
   const visible = tasks.filter(task => task.kind in kinds && (!kind || task.kind === kind));
   const pending = visible.filter(task => ["awaiting_confirmation", "queued", "executing", "verifying"].includes(task.status)).length;
   const results = visible.filter(task => task.status === "completed");
@@ -171,16 +207,16 @@ export default function EngineeringPanel({ threadId, kind, refreshKey, onDeliver
     const response = await fetch(`/api/tasks?${new URLSearchParams({ thread: threadId })}`, { cache: "no-store" });
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || "任务列表读取失败。");
-    setTasks(data.tasks); setParameters(data.parameters);
+    setTasks(data.tasks); setParameters(data.parameters); setLoaded(true);
   }, [threadId]);
   useEffect(() => {
     let active = true;
     const load = () => { if (active) refresh().catch(e => active && setError(e.message)); };
     const updated = event => { if (event.detail === threadId) { setOpened(true); load(); } };
     load();
-    const timer = setInterval(load, pending ? 1000 : 4000);
+    const timer = pending ? setInterval(load, 1000) : null;
     window.addEventListener("engineering-task-updated", updated);
-    return () => { active = false; clearInterval(timer); window.removeEventListener("engineering-task-updated", updated); };
+    return () => { active = false; if (timer) clearInterval(timer); window.removeEventListener("engineering-task-updated", updated); };
   }, [refresh, threadId, refreshKey, Boolean(pending)]);
   function edit(index, key, value) { setDraft(old => ({ ...old, rows: old.rows.map((row, i) => i === index ? { ...row, [key]: value } : row) })); }
   const region = id => ({ id: `${panelId}-${id}`, role: "tabpanel", "aria-labelledby": `${panelId}-tab-${id}`, hidden: tab !== id, tabIndex: 0 });

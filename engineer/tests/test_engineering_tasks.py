@@ -86,6 +86,22 @@ class StoreTests(unittest.TestCase):
             bind_geometry({}, {'sourcePath': '孔半径'}, snapshot, 'mm')
 
 
+class ComponentResourceTests(unittest.TestCase):
+    def test_changed_component_source_or_metadata_invalidates_plan(self):
+        from agent_workflows import component_resource_digest, verify_component_resources
+
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / 'Valve.dwg'
+            sidecar = source.with_suffix('.components.json')
+            source.write_bytes(b'original-dwg')
+            sidecar.write_text('{"VALVE": {"name": "阀门"}}', encoding='utf-8')
+            resource = {'name': '阀门', 'source': str(source), 'sha256': component_resource_digest(source)}
+            verify_component_resources([resource])
+
+            sidecar.write_text('{"VALVE": {"name": "截止阀"}}', encoding='utf-8')
+            with self.assertRaises(HTTPException):
+                verify_component_resources([resource])
+
 class RuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         import agent_backend

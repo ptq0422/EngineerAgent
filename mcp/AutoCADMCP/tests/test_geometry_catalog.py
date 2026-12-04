@@ -1,0 +1,93 @@
+"""Entity catalog property extraction tests without a running AutoCAD session."""
+from array import array
+import sys
+from pathlib import Path
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from autocad_mcp import geometry  # noqa: E402
+from autocad_mcp.geometry import _inspect_info, _typed_entity  # noqa: E402
+
+
+class ModelSpace:
+    ObjectID = 10
+
+
+class Document:
+    ModelSpace = ModelSpace()
+
+
+class Entity:
+    Handle = "7F"
+    Layer = "0"
+    OwnerID = 10
+
+    def __init__(self, object_name, **properties):
+        self.ObjectName = object_name
+        for name, value in properties.items():
+            setattr(self, name, value)
+
+    def GetBoundingBox(self):
+        return (40.0, 20.0, 0.0), (60.0, 40.0, 0.0)
+
+
+class EntityCatalogTests(unittest.TestCase):
+    def test_block_reference_requests_its_specific_com_interface(self):
+        entity = Entity("AcDbBlockReference")
+        calls = []
+
+        class OleObject:
+            def QueryInterface(self, interface):
+                calls.append(interface)
+                return "typed-interface"
+
+        entity._oleobj_ = OleObject()
+        class Module:
+            IAcadBlockReference = lambda _, value: ("typed-block", value)
+
+        with patch.object(geometry.cad.pywintypes, "IID", return_value="block-reference-iid"), \
+                patch.object(geometry.gencache, "GetModuleForCLSID", return_value=Module()):
+            self.assertEqual(("typed-block", "typed-interface"), _typed_entity(entity))
+        self.assertEqual(["block-reference-iid"], calls)
+
+    def test_circle_center_and_radius_are_normalized_and_present(self):
+        entity = Entity("AcDbCircle", Center=array("d", [5, 6, 0]), Radius=2.5)
+        result = _inspect_info(Document(), entity, {"阀门": 1})
+        self.assertEqual([5, 6, 0], result["center"])
+        self.assertEqual(2.5, result["radius"])
+        self.assertEqual([], result["missing_fields"])
+
+    def test_xy_circle_uses_exact_bounds_when_com_properties_are_unavailable(self):
+        result = _inspect_info(Document(), Entity("AcDbCircle"))
+        self.assertEqual([50.0, 30.0, 0.0], result["center"])
+        self.assertEqual(10.0, result["radius"])
+        self.assertEqual([], result["missing_fields"])
+
+    def test_polyline_reports_unreadable_coordinates_and_length(self):
+        result = _inspect_info(Document(), Entity("AcDbPolyline"))
+        self.assertEqual(["coordinates", "length"], result["missing_fields"])
+        self.assertEqual(["coordinates", "length"], result["unavailable_fields"])
+
+    def test_block_reference_includes_transform_and_attribute_values(self):
+        class Attribute:
+            Handle = "80"
+            TagString = "型号"
+            TextString = "A-10"
+            InsertionPoint = array("d", [1, 2, 0])
+
+        entity = Entity("AcDbBlockReference", Name="阀门", InsertionPoint=array("d", [4, 5, 0]),
+                        Rotation=0.5, XScaleFactor=1.0, YScaleFactor=2.0, ZScaleFactor=1.0,
+                        HasAttributes=True)
+        entity.GetAttributes = lambda: [Attribute()]
+        result = _inspect_info(Document(), entity, {"阀门": 1})
+        self.assertEqual("阀门", result["block_name"])
+        self.assertEqual(0.5, result["rotation"])
+        self.assertEqual([{"handle": "80", "tag": "型号", "text": "A-10", "insertion_point": [1, 2, 0]}],
+                         result["block_attributes"])
+        self.assertEqual([], result["missing_fields"])
+
+
+if __name__ == "__main__":
+    unittest.main()

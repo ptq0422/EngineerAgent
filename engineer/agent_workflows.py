@@ -77,6 +77,28 @@ async def prepare_components(client, tool, calls):
     raise HTTPException(422, "所选组件当前无法读取，请在组件库重新查找。")
 
 
+def component_resource_digest(source):
+    """Digest the DWG together with its optional sidecar metadata."""
+    source = Path(source)
+    digest = sha256()
+    for path in (source, source.with_suffix(".components.json")):
+        digest.update(path.name.encode("utf-8"))
+        digest.update(b"\0")
+        if path.is_file():
+            digest.update(path.read_bytes())
+        else:
+            digest.update(b"\xff")
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
+def verify_component_resources(resources):
+    for resource in resources or []:
+        source = Path(resource["source"])
+        if not source.is_file() or component_resource_digest(source) != resource["sha256"]:
+            raise HTTPException(409, f"组件“{resource['name']}”在任务确认后发生变化，请重新搜索并规划。")
+
+
 
 
 
@@ -207,3 +229,4 @@ async def wps_workflow(writer, tool, path, edits, phase=None):
 # Public entry points retained for backend callers.
 from cad_create_workflow import cad_workflow
 from cad_modify_workflow import modify_cad_workflow
+from cad_inspect_workflow import inspect_cad_workflow

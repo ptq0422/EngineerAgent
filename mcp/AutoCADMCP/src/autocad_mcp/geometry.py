@@ -1,8 +1,43 @@
 from math import isfinite
+from collections.abc import Sequence
 from typing import Literal
+
+from win32com.client import gencache
 
 from . import activex as cad
 from .protocol import CadError, DimensionPoints, Point, PolylineVertices, mcp
+
+_ENTITY_INTERFACE_IIDS = {
+    "AcDbArc": ("{99E613C9-9B3B-43B2-99B7-76DA8877C37E}", "IAcadArc"),
+    "AcDbBlockReference": ("{B1C3F89C-366A-41D0-9FFD-B49D47D0149B}", "IAcadBlockReference"),
+    "AcDbCircle": ("{32A08AE9-632C-46F9-936A-7A0D6D02663B}", "IAcadCircle"),
+    "AcDbLine": ("{0C3FF8D9-DF63-4B64-8291-B04431B64553}", "IAcadLine"),
+    "AcDbMText": ("{40294D17-F10C-4A4C-B73A-53DF64E91750}", "IAcadMText"),
+    "AcDbPolyline": ("{365FEF00-D730-41E7-BE17-C5767CB27E74}", "IAcadLWPolyline"),
+    "AcDbText": ("{3FADAC5A-EEF7-4F9D-A3C9-43C788704232}", "IAcadText"),
+}
+
+
+def _typed_entity(entity):
+    interface_info = _ENTITY_INTERFACE_IIDS.get(str(entity.ObjectName))
+    if interface_info is None:
+        return entity
+    interface_iid, interface_name = interface_info
+    try:
+        interface = entity._oleobj_.QueryInterface(cad.pywintypes.IID(interface_iid))
+        module = gencache.GetModuleForCLSID(cad.pywintypes.IID(interface_iid))
+        return getattr(module, interface_name)(interface)
+    except (AttributeError, TypeError, cad.pywintypes.com_error):
+        return entity
+
+
+def _block_name(entity):
+    for candidate in (entity, _typed_entity(entity)):
+        try:
+            return str(candidate.Name)
+        except (AttributeError, cad.pywintypes.com_error):
+            continue
+    return None
 
 
 def _doc(drawing):
@@ -27,6 +62,88 @@ def _entity(doc, handle):
 
 def _info(entity):
     return {"handle": str(entity.Handle), "type": str(entity.ObjectName), "layer": str(entity.Layer)}
+
+
+def _inspect_info(doc, entity, reference_counts=None):
+    result = _info(entity)
+    result["editable_model_space"] = int(entity.OwnerID) == int(doc.ModelSpace.ObjectID)
+    try:
+        lower, upper = entity.GetBoundingBox()
+        result["bounds"] = [list(lower), list(upper)]
+    except (AttributeError, cad.pywintypes.com_error):
+        pass
+    unavailable = []
+    if result["type"] == "AcDbBlockReference":
+        name = _block_name(entity)
+        if name is None:
+            unavailable.append("block_name")
+        else:
+            result["block_name"] = name
+            if reference_counts is None:
+                result["reference_count"] = sum(1 for item in doc.ModelSpace
+                                                 if str(item.ObjectName) == "AcDbBlockReference"
+                                                 and _block_name(item) == result["block_name"])
+            else:
+                result["reference_count"] = reference_counts.get(result["block_name"], 0)
+    typed_entity = entity if result["type"] == "AcDbBlockReference" else _typed_entity(entity)
+    properties = {
+        "color_index": "ColorIndex", "linetype": "Linetype", "lineweight": "Lineweight",
+        "transparency": "EntityTransparency", "coordinates": "Coordinates",
+        "start": "StartPoint", "end": "EndPoint", "center": "Center",
+        "insertion_point": "InsertionPoint", "length": "Length", "area": "Area",
+        "radius": "Radius", "volume": "Volume", "text": "TextString",
+        "measurement": "Measurement", "text_override": "TextOverride", "style_name": "StyleName",
+        "text_height": "TextHeight", "rotation": "Rotation", "x_scale_factor": "XScaleFactor",
+        "y_scale_factor": "YScaleFactor", "z_scale_factor": "ZScaleFactor",
+    }
+    required = {
+        "AcDbCircle": ("center", "radius"),
+        "AcDbArc": ("center", "radius", "start", "end"),
+        "AcDbLine": ("start", "end", "length"),
+        "AcDbPolyline": ("coordinates", "length"),
+        "AcDb2dPolyline": ("coordinates", "length"),
+        "AcDb3dPolyline": ("coordinates", "length"),
+        "AcDbText": ("insertion_point", "text", "text_height"),
+        "AcDbMText": ("insertion_point", "text", "text_height"),
+        "AcDbBlockReference": ("block_name", "insertion_point"),
+    }
+    for key, member in properties.items():
+        try:
+            value = typed_entity.TrueColor.ColorIndex if key == "color_index" else getattr(typed_entity, member)
+        except (AttributeError, cad.pywintypes.com_error):
+            if key in required.get(result["type"], ()):
+                unavailable.append(key)
+            continue
+        if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+            value = list(value)
+        result[key] = value
+    if result["type"] == "AcDbBlockReference":
+        try:
+            if bool(typed_entity.HasAttributes):
+                result["block_attributes"] = [
+                    {"handle": str(attribute.Handle), "tag": str(attribute.TagString),
+                     "text": str(attribute.TextString),
+                     "insertion_point": list(attribute.InsertionPoint)}
+                    for attribute in typed_entity.GetAttributes()
+                ]
+            else:
+                result["block_attributes"] = []
+        except (AttributeError, cad.pywintypes.com_error):
+            result["block_attributes"] = None
+            unavailable.append("block_attributes")
+    if result["type"] == "AcDbCircle" and ("center" not in result or "radius" not in result):
+        bounds = result.get("bounds")
+        if bounds and len(bounds) == 2 and all(len(point) >= 2 for point in bounds):
+            lower, upper = bounds
+            width, height = abs(upper[0] - lower[0]), abs(upper[1] - lower[1])
+            depth = abs(upper[2] - lower[2]) if len(lower) > 2 and len(upper) > 2 else None
+            if abs(width - height) <= max(width, height, 1) * 1e-9 and depth is not None and depth <= 1e-9:
+                result.setdefault("center", [(lower[index] + upper[index]) / 2 for index in range(3)])
+                result.setdefault("radius", width / 2)
+                unavailable = [field for field in unavailable if field not in ("center", "radius")]
+    result["missing_fields"] = [key for key in required.get(result["type"], ()) if key not in result]
+    result["unavailable_fields"] = unavailable
+    return result
 
 
 def _color(obj, index):
@@ -124,29 +241,36 @@ def entity_inspect(handle: str, drawing: str | None = None) -> dict:
     """查询实体属性及该类型支持的坐标、长度、面积、半径和体积。"""
     doc = _doc(drawing)
     entity = _entity(doc, handle)
-    result = _info(entity)
-    result["editable_model_space"] = int(entity.OwnerID) == int(doc.ModelSpace.ObjectID)
-    try:
-        lower, upper = entity.GetBoundingBox()
-        result["bounds"] = [list(lower), list(upper)]
-    except (AttributeError, cad.pywintypes.com_error):
-        pass
-    if result["type"] == "AcDbBlockReference":
-        result["block_name"] = str(entity.Name)
-        result["reference_count"] = sum(1 for item in doc.ModelSpace
-                                        if str(item.ObjectName) == "AcDbBlockReference" and str(item.Name) == str(entity.Name))
-    properties = {"color_index": "ColorIndex", "linetype": "Linetype", "lineweight": "Lineweight",
-                  "transparency": "EntityTransparency", "coordinates": "Coordinates",
-                  "start": "StartPoint", "end": "EndPoint", "center": "Center",
-                  "insertion_point": "InsertionPoint", "length": "Length", "area": "Area",
-                  "radius": "Radius", "volume": "Volume", "text": "TextString"}
-    for key, member in properties.items():
-        try:
-            value = entity.TrueColor.ColorIndex if key == "color_index" else getattr(entity, member)
-        except (AttributeError, cad.pywintypes.com_error):
+    return _inspect_info(doc, entity)
+
+
+@mcp.tool()
+@cad.on_sta
+def drawing_entity_catalog(drawing: str | None = None, layer: str | None = None,
+                          object_type: str | None = None, limit: int = 5000) -> dict:
+    """Read a bounded model-space entity catalog with properties and bounds."""
+    if not 1 <= limit <= 10000:
+        raise CadError("图元清单数量上限必须在 1 至 10000 之间。")
+    doc = _doc(drawing)
+    entities = []
+    matched_count = 0
+    reference_counts = {}
+    model_entities = list(doc.ModelSpace)
+    for entity in model_entities:
+        if str(entity.ObjectName) == "AcDbBlockReference":
+            name = _block_name(entity)
+            if name is None:
+                continue
+            reference_counts[name] = reference_counts.get(name, 0) + 1
+    for entity in model_entities:
+        if layer is not None and str(entity.Layer).casefold() != layer.casefold():
             continue
-        result[key] = list(value) if isinstance(value, tuple) else value
-    return result
+        if object_type is not None and str(entity.ObjectName).casefold() != object_type.casefold():
+            continue
+        matched_count += 1
+        if len(entities) < limit:
+            entities.append(_inspect_info(doc, entity, reference_counts))
+    return {"entities": entities, "matched_count": matched_count, "truncated": matched_count > limit}
 
 
 @mcp.tool()

@@ -9,9 +9,12 @@ from queue import Empty, Queue
 import subprocess
 from threading import Lock, Thread
 import time
+import ctypes
+from ctypes import wintypes
 
 import pythoncom
 import pywintypes
+import win32process
 from win32com.client import VARIANT
 from win32com.client.dynamic import Dispatch
 from win32com.shell import shell, shellcon
@@ -20,7 +23,8 @@ from .protocol import CadError
 
 logger = logging.getLogger(__name__)
 PROG_ID = "AutoCAD.Application.25.1"
-DEFAULT_EXE = r"D:\game\CAD2026\Autodesk\AutoCAD 2026\acad.exe"
+# 原值（作者机器）：D:\game\CAD2026\Autodesk\AutoCAD 2026\acad.exe
+DEFAULT_EXE = r"E:\AutoCad\CAD2026\AutoCAD 2026\acad.exe"
 _jobs = Queue()
 _worker_lock = Lock()
 _worker = None
@@ -177,6 +181,31 @@ def launch_autocad():
         raise CadError("MCP 宿主禁止启动独立的 AutoCAD 进程。请在桌面启动 AutoCAD 后重试。") from error
 
 
+def running_autocad_processes():
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    open_process = kernel32.OpenProcess
+    open_process.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    open_process.restype = wintypes.HANDLE
+    query_image = kernel32.QueryFullProcessImageNameW
+    query_image.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+    query_image.restype = wintypes.BOOL
+    close_handle = kernel32.CloseHandle
+    close_handle.argtypes = [wintypes.HANDLE]
+    process_ids = []
+    for pid in win32process.EnumProcesses():
+        handle = open_process(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            continue
+        try:
+            path = ctypes.create_unicode_buffer(32768)
+            length = wintypes.DWORD(len(path))
+            if query_image(handle, 0, path, ctypes.byref(length)) and Path(path.value).name.casefold() == "acad.exe":
+                process_ids.append(pid)
+        finally:
+            close_handle(handle)
+    return process_ids
+
+
 def is_quiescent(app):
     try:
         return bool(app.GetAcadState().IsQuiescent)
@@ -195,8 +224,16 @@ def start(*, launch=True, probe=False):
         try:
             app = application(required=False)
             if app is None:
+                existing = running_autocad_processes()
                 if probe:
-                    return {"state": "not_running", "executable": os.environ.get("AUTOCAD_EXE", DEFAULT_EXE)}
+                    state = "running_unavailable" if existing else "not_running"
+                    return {"state": state, "process_ids": existing,
+                            "executable": os.environ.get("AUTOCAD_EXE", DEFAULT_EXE)}
+                if existing and process is None:
+                    raise CadError(
+                        "检测到 AutoCAD 进程，但当前工程服务无法取得其 COM 自动化对象。"
+                        "请让 AutoCAD 与工程工作台使用相同的 Windows 权限级别，并确保只保留一个 AutoCAD 实例。"
+                    )
                 if launch and process is None:
                     process = launch_autocad()
                 elif process is not None and (exit_code := process.poll()) not in (None, 0):
