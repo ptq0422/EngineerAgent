@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory
 
 from pydantic import BaseModel, Field, model_validator
 from starlette.exceptions import HTTPException
+from agent_activity import activity
 
 logger = logging.getLogger(__name__)
 
@@ -52,7 +53,7 @@ class RadialPart(BaseModel):
 
 
 def server_config(engineer):
-    default = engineer.parent.parent / "SWMCP" / "SolidworksMCP-python-main" / ".venv/Scripts/solidworks-mcp.exe"
+    default = engineer.parent / "mcp" / "SolidworksMCP" / ".venv/Scripts/solidworks-mcp.exe"
     exe = Path(os.getenv("SOLIDWORKS_MCP_EXE") or default)
     year = os.getenv("SOLIDWORKS_MCP_YEAR", "2026")
     return exe, ["--year", year, "--mode", "local"]
@@ -93,31 +94,36 @@ async def build_radial_part(service, tool, target, plan, template, phase):
                 return await call(name, **params)
 
             try:
-                created = await call("create_part", name=f"EngineerAgent-{target.stem}", template=str(template), units="mm")
-                document = Path(created["part"]["name"])
-                await change("create_sketch", plane="Front", sketch_name="Radial profile")
-                for x, y, radius in plan.circles():
-                    await change("add_circle", center_x=x, center_y=y, radius=radius)
-                await change("exit_sketch")
-                await change("create_extrusion", depth=plan.thickness)
-                await change("save_file", file_path=str(staged))
-                document = staged
-                await change("close_model", save=False)
-                document = None
+                with activity("step", "prepare"):
+                    created = await call("create_part", name=f"EngineerAgent-{target.stem}", template=str(template), units="mm")
+                    document = Path(created["part"]["name"])
+                with activity("step", "sketch"):
+                    await change("create_sketch", plane="Front", sketch_name="Radial profile")
+                    for x, y, radius in plan.circles():
+                        await change("add_circle", center_x=x, center_y=y, radius=radius)
+                    await change("exit_sketch")
+                with activity("step", "extrude"):
+                    await change("create_extrusion", depth=plan.thickness)
+                with activity("step", "save"):
+                    await change("save_file", file_path=str(staged))
+                    document = staged
+                    await change("close_model", save=False)
+                    document = None
 
                 await phase("verifying")
-                if not staged.is_file() or not staged.stat().st_size:
-                    raise HTTPException(502, "SolidWorks 未生成可复验的零件文件。")
-                await call("open_model", file_path=str(staged))
-                document = staged
-                await check_active()
-                bodies = await call("list_bodies")
-                measured = await call("get_mass_properties")
-                volume = measured["mass_properties"]["volume"]["value"]
-                if bodies.get("count") != 1 or not math.isclose(volume, plan.volume(), rel_tol=0.001):
-                    raise HTTPException(502, "重新打开零件后，实体数或体积与任务单不符。")
-                await change("close_model", save=False)
-                document = None
+                with activity("step", "validate"):
+                    if not staged.is_file() or not staged.stat().st_size:
+                        raise HTTPException(502, "SolidWorks 未生成可复验的零件文件。")
+                    await call("open_model", file_path=str(staged))
+                    document = staged
+                    await check_active()
+                    bodies = await call("list_bodies")
+                    measured = await call("get_mass_properties")
+                    volume = measured["mass_properties"]["volume"]["value"]
+                    if bodies.get("count") != 1 or not math.isclose(volume, plan.volume(), rel_tol=0.001):
+                        raise HTTPException(502, "重新打开零件后，实体数或体积与任务单不符。")
+                    await change("close_model", save=False)
+                    document = None
             finally:
                 if document is not None:
                     try:

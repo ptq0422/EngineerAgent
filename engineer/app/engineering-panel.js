@@ -19,6 +19,41 @@ const tabs = [
 ];
 const activeStatuses = ["queued", "executing", "verifying"];
 
+function WorkflowSteps({ task }) {
+  const stages = task.plan.geometry?.stages || [];
+  const operation = {
+    create: [["prepare", "准备图纸"], ...(stages.length ? stages.map((stage, index) =>
+      [`draw_${index + 1}`, stage.title, `${stage.entity_count} 个图元`]) : [["draw_1", "绘制图元"]])],
+    modify: [["prepare", "核对原图副本"], ["apply", "修改图元"]],
+    solidworks: [["prepare", "创建零件"], ["sketch", "绘制草图"], ["extrude", "拉伸实体"]],
+    wps: [["replace", "写入设计章节"]],
+  }[task.kind];
+  const planned = task.kind === "wps" ? [
+    ["project_sources", "检索项目资料", task.plan.projectScoped ? `${task.plan.projectSources?.length || 0} 个资料片段` : "无绑定目录"],
+    ["read_template", "读取模板"], ["draft", "编制章节"],
+  ] : [];
+  const execution = [...operation, ["save", "保存"], ["validate", "校验"], ["deliver", "交付"]];
+  const latest = Object.values(task.activityRuns ?? {}).filter(run => run.id !== "planning").at(-1);
+  const events = new Map((latest?.events ?? []).filter(event => event.kind === "step").map(event => [event.name, event.status]));
+  const statusLabel = { done: "完成", running: "进行中", failed: "失败", stopped: "中断", waiting: "待执行" };
+  const statusFor = id => {
+    if (task.status === "completed") return id === "deliver" && (task.result?.saveError || task.error) ? "failed" : "done";
+    return task.status === "queued" ? "waiting" : events.get(id) || "waiting";
+  };
+  return <section aria-label="工作流步骤">
+    <h4>工作流步骤</h4>
+    <ol className="workflow-steps">
+      {[...planned, ...execution].map(([id, label, detail]) => {
+        const status = planned.some(([key]) => key === id) ? "done" : statusFor(id);
+        return <li key={id} className={`workflow-step ${status}`}>
+          <span>{label}{detail && <small>{detail}</small>}</span>
+          <span>{status === "running" && <span className="progress-spinner" aria-hidden="true" />}{statusLabel[status]}</span>
+        </li>;
+      })}
+    </ol>
+  </section>;
+}
+
 function GeometryTable({ entities, unit }) {
   return <div className="confirmation-scroll"><table className="geometry-table">
     <caption>生成参数{unit && <small>{unit}</small>}</caption>
@@ -157,11 +192,7 @@ function Plan({ task, threadId, refresh }) {
         {resource.name} · {resource.category} · {resource.library} · {resource.source?.split(/[\\/]/).at(-1)} · SHA-256 <code title={resource.sha256}>{resource.sha256.slice(0, 12)}</code>
       </li>)}</ul>
     </section>}
-    {plan.geometry?.stages?.length > 0 && <section aria-label="绘制计划">
-      <h4>绘制计划</h4>
-      <ol>{plan.geometry.stages.map((stage, index) =>
-        <li key={index}>{stage.title} · {stage.entity_count} 个图元</li>)}</ol>
-    </section>}
+    <WorkflowSteps task={task} />
     {plan.geometry?.assumptions?.length > 0 && <section aria-label="建议默认参数">
       <h4>建议默认参数</h4>
       <ul>{plan.geometry.assumptions.map((value, index) => <li key={index}>{value}</li>)}</ul>
@@ -190,7 +221,18 @@ function Plan({ task, threadId, refresh }) {
       <button onClick={() => setPreviewOpen(value => !value)}>{previewOpen ? "收起定位预览" : "在原图高亮修改目标"}</button>
       {previewOpen && <div className="task-dwg-preview"><DwgPreview file={preview} highlights={plan.rows.map(row => row.original)} /></div>}
     </>}
-    {task.kind === "wps" && <div className="confirmation-scroll"><table><caption>文档任务副本 · 正文替换计划</caption><thead><tr><th>原文</th><th>新文本</th><th>范围</th></tr></thead><tbody>{plan.replacements.map((row, index) => <tr key={index}><td>{row.old_text}</td><td>{row.new_text || "（清空）"}</td><td>{row.replace_all ? "全部匹配" : "首个匹配"}</td></tr>)}</tbody></table></div>}
+    {task.kind === "wps" && <>
+      {plan.projectSources?.length > 0 && <details><summary>项目资料 · {plan.projectSources.length}</summary>
+        <ul>{plan.projectSources.map(source => <li key={source.id}>{source.path} · {source.section}</li>)}</ul>
+      </details>}
+      <section aria-label="设计文档章节"><h4>设计文档章节</h4>
+        {plan.replacements.map((row, index) => <details className="wps-section" key={index}>
+          <summary>{row.section || row.old_text}{row.source_ids?.length > 0 && <small>{row.source_ids.join(" · ")}</small>}</summary>
+          <small>{row.old_text ? `模板位置 · ${row.old_text}` : "追加到模板末尾"}</small>
+          <p>{row.new_text || "（清空）"}</p>
+        </details>)}
+      </section>
+    </>}
     {task.parameters.length > 0 && <details><summary>本任务使用的工程参数快照</summary><ul>{task.parameters.map(row => <li key={row.name}>{row.name}：{row.value} {row.unit} · 来源：{row.source || "用户录入"}</li>)}</ul></details>}
     {canConfirm && <div className="task-confirm"><label><input type="checkbox" checked={agreed} disabled={busy} onChange={e => setAgreed(e.target.checked)} />我已核对本版本参数、目标及影响范围</label><button className="primary" disabled={!agreed || busy} onClick={() => void run({ action: "confirm" })}>{busy ? "提交中…" : "确认并执行此版本"}</button></div>}
     {task.nextAttempt === "automatic" && <p role="status">首次执行失败，已安排自动重试（1/1）。</p>}

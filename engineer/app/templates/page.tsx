@@ -36,7 +36,7 @@ export default function Page() {
   } | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [scope, setScope] = useState<{ path?: string; id?: string; description?: string } | null>(null);
+  const [scope, setScope] = useState<{ path?: string; id?: string; projectId?: string; projectName?: string; description?: string } | null>(null);
   useEffect(() => {
     try {
       const current = conversationScope(JSON.parse(localStorage.getItem(conversationsKey) ?? "null"));
@@ -46,7 +46,8 @@ export default function Page() {
       setSelected(current.thread.wpsTemplate || "");
       setCadTemplate(current.thread.cadTemplate || "");
       setModelProfile(localStorage.getItem("engineering-chat:last-connection") || "agent");
-      setScope({ ...current.binding, description: current.project?.description });
+      setScope({ ...current.binding, projectId: current.project?.binding?.id, projectName: current.project?.name,
+        description: current.project?.description });
     } catch { setScope({}); }
     engineering("?kind=cad-templates").then(data => setCadFiles(data.files)).catch(e => setError(e.message));
     request().then(data => {
@@ -129,9 +130,10 @@ export default function Page() {
           <button disabled={busy || !threadId}>上传并绑定模板</button>
         </form>
       </section>
-      <section><h2>创建生成任务</h2>
+      <section><h2>编制设计文档</h2>
         {activity && <ChatActivity run={activity} model="规划文档" label="规划文档" setRun={setActivity} />}
         {scope?.path && <p className="workspace-output-path">保存到当前对话工作区 {scope.path}</p>}
+        {scope?.projectName && <p>资料范围 · {scope.projectName}</p>}
         <form onSubmit={event => {
           event.preventDefault();
           setTask(null);
@@ -147,6 +149,7 @@ export default function Page() {
                 action: generationAvailable ? "generate" : "create", activityId: id,
                 templateId: selected, instruction, modelProfile, threadId,
                 ...(scope?.id && { workspaceId: scope.id }), ...(scope?.description && { projectDescription: scope.description }),
+                ...(scope?.projectId && { projectId: scope.projectId }),
               }));
               planned = true;
             } finally {
@@ -163,9 +166,9 @@ export default function Page() {
             <option value="">选择模板</option>{templates.filter(item => item.title.toLowerCase().includes(search.toLowerCase()) || item.id === selected).map(item => <option key={item.id} value={item.id}>{item.title}</option>)}
           </select></label>
           <label>交给智能体的任务说明<textarea rows={4} maxLength={6000} value={instruction} required
-            placeholder={generationAvailable ? "例如：把模板标题改成设备验收记录，正文保留" : undefined}
+            placeholder={generationAvailable ? "例如：编制本项目的机械设计说明，补齐设计依据、关键参数和验证方案" : undefined}
             onChange={e => setInstruction(e.target.value)} /></label>
-          <button className="primary" disabled={busy || !scope || !selected || !threadId}>{generationAvailable ? "生成 Word 文档" : "创建文档副本"}</button>
+          <button className="primary" disabled={busy || !scope || !selected || !threadId}>{generationAvailable ? "编制任务单" : "创建文档副本"}</button>
         </form>
         {task && <div className="wps-task">
           <strong>{task.status === "completed" ? "任务已完成" : task.engineeringTask ? "任务单已保存，请在下方确认执行" : "副本已就绪"}</strong>

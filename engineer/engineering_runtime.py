@@ -13,7 +13,7 @@ from starlette.responses import FileResponse
 
 from engineering_tasks import TaskStore, digest
 from agent_outputs import artifact_filename
-from agent_activity import capture
+from agent_activity import activity, capture
 from deepseek_search import reference_decided
 from solidworks_workflow import RadialPart, build_radial_part
 
@@ -175,7 +175,8 @@ async def execute_task(task):
             result['parameterVersion'] = task['parameterVersion']
             STORE.checkpoint(task, result, artifact_path)
             # Delivery is separate from successful execution: recovery never repeats desktop writes.
-            await deliver(task, result)
+            with activity("step", "deliver"):
+                await deliver(task, result)
         except asyncio.CancelledError:
             try:
                 result = STORE.recovered_result(task)

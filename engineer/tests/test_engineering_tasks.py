@@ -198,7 +198,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual('completed', result['status'])
         run = next(iter(result["activityRuns"].values()))
         self.assertEqual("done", run["status"])
-        self.assertEqual([("drawing_save", "done")], [(event["name"], event["status"]) for event in run["events"]])
+        self.assertEqual([("drawing_save", "done"), ("deliver", "done")],
+                         [(event["name"], event["status"]) for event in run["events"]])
         self.assertEqual(['awaiting_confirmation', 'queued', 'executing', 'verifying', 'completed'], [event['status'] for event in result['events']])
 
     async def test_official_recommendation_requires_decision_and_saves_excerpt(self):

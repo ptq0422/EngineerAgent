@@ -31,7 +31,7 @@
 
 ### SolidWorks MCP 配置
 
-使用 Windows 桌面 SolidWorks，以及源码项目 `SolidworksMCP-python` 已安装的 Python 环境。本工作台调用该项目的可执行入口。默认自动查找工作台仓库旁边的 `SWMCP/SolidworksMCP-python-main/.venv/Scripts/solidworks-mcp.exe`。其他目录可在启动工作台前设置：
+Windows 上使用桌面 SolidWorks。上游 2.2.0 运行源码、MIT 许可证和依赖锁文件位于 `mcp/SolidworksMCP`。先在该目录执行 `uv sync --locked --no-dev`（Python 3.13 或以上）。工作台默认启动该目录下的 `.venv/Scripts/solidworks-mcp.exe`，无需相邻项目。通过以下可选环境变量覆盖本机配置：
 
 ```powershell
 $env:SOLIDWORKS_MCP_EXE = 'C:\path\to\SolidworksMCP-python\.venv\Scripts\solidworks-mcp.exe'
@@ -46,7 +46,11 @@ $env:SOLIDWORKS_PART_TEMPLATE = 'C:\ProgramData\SOLIDWORKS\SOLIDWORKS 2026\templ
 
 ## WPS 文档
 
-`agent_backend.py` 读取当前对话绑定的模板和替换指令，保存正文替换项与模板摘要；共享参数在计划中展开。用户确认后，`agent_workflows.py` 通过 WPS MCP 在独立副本中替换、查询替换结果、保存并校验 DOCX，条件允许时导出 PDF。一个模板可以连续生成多份独立成果。
+模板库的「编制设计文档」入口优先检索当前项目绑定目录。独立对话使用当前工作区。检索覆盖 UTF-8 文本、DOCX、含文本层的 PDF、XLSX 等，会把相关段落、出处和共享参数提供给模型。文档可填写模板中的章节位置，或在末尾追加缺失的章节。各章可附实际采用的相对路径及章节来源，资料缺失或冲突的内容列为待确认。
+
+任务单固定模板摘要、检索来源和章节草稿。用户核对后，`agent_workflows.py` 在独立副本中调用 WPS MCP 写入并保存，检查生成的 DOCX 是否包含已确认的章节内容，并按可用性导出 PDF。一个模板可以生成多份独立成果。
+
+任务单内的「工作流步骤」展示规划和执行阶段。CAD 多阶段绘制、SolidWorks 草图与拉伸、WPS 资料查找与章节写入按各自流程展开。前端从任务记录读取阶段的完成、进行中、失败或中断状态。
 
 ## 共用的确认、执行和交付
 

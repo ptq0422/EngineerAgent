@@ -10,25 +10,29 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 from zipfile import BadZipFile, ZipFile
+from xml.etree import ElementTree
 
 from starlette.exceptions import HTTPException
 
 from openjiuwen.core.session import WORKFLOW_EXECUTE_TIMEOUT
 from openjiuwen.core.workflow import End, Start, Workflow, WorkflowCard, create_workflow_session
 from openjiuwen.core.workflow.components.component import WorkflowComponent
+from agent_activity import activity
 
 logger = logging.getLogger(__name__)
 
 
 class Step(WorkflowComponent):
-    def __init__(self, action):
+    def __init__(self, name, action):
         super().__init__()
+        self.name = name
         self.action = action
         self.failure = None
 
     async def invoke(self, inputs, session, context):
         try:
-            return {"data": await self.action(inputs["data"])}
+            with activity("step", self.name):
+                return {"data": await self.action(inputs["data"])}
         except HTTPException as exc:
             self.failure = exc
             raise
@@ -40,7 +44,7 @@ async def execute(workflow_id, inputs, *actions):
     previous = "start"
     steps = []
     for name, action in actions:
-        step = Step(action)
+        step = Step(name, action)
         steps.append(step)
         flow.add_workflow_comp(name, step, inputs_schema={"data": f"${{{previous}.data}}"})
         flow.add_connection(previous, name)
@@ -172,14 +176,23 @@ def cad_value_matches(actual, expected):
     return actual == expected
 
 
-def validate_docx(path, original_hash):
+def validate_docx(path, original_hash, expected_text=()):
     if sha256(path.read_bytes()).digest() == original_hash:
         raise HTTPException(502, "WPS 保存后的文档与原副本相同。")
     try:
         with ZipFile(path) as archive:
             if "word/document.xml" not in archive.namelist() or archive.testzip() is not None:
                 raise HTTPException(502, "保存后的 WPS 文档未通过 DOCX 校验。")
-    except BadZipFile as exc:
+            root = ElementTree.fromstring(archive.read("word/document.xml"))
+            ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+            paragraphs = []
+            for paragraph in root.iter(ns + "p"):
+                paragraphs.append("".join((node.text or "") if node.tag == ns + "t" else " "
+                                          for node in paragraph.iter() if node.tag in {ns + "t", ns + "br", ns + "tab", ns + "cr"}))
+            text = " ".join(" ".join(paragraphs).split())
+            if any(" ".join(value.split()) not in text for value in expected_text if value.strip()):
+                raise HTTPException(502, "保存后的文档缺少任务单章节内容。")
+    except (BadZipFile, ElementTree.ParseError) as exc:
         raise HTTPException(502, "保存后的 WPS 文档未通过 DOCX 校验。") from exc
 
 
@@ -190,18 +203,21 @@ async def wps_workflow(writer, tool, path, edits, phase=None):
         async def replace(data):
             count = 0
             for edit in data["edits"]:
+                text = edit["new_text"].replace("\n", "\r")
+                if not edit["old_text"]:
+                    current = await tool(client, "wps_writer_text", params={"operation": "read", "document": name})
+                    await tool(client, "wps_writer_text", params={
+                        "operation": "insert", "document": name, "position": max(0, current["end"] - 1),
+                        "text": ("\r" if current["text"].strip() else "") + text,
+                    })
+                    count += 1
+                    continue
                 result = await tool(client, "wps_writer_text", params={
                     "operation": "replace_matches", "document": name, "text": edit["old_text"],
-                    "replacement": edit["new_text"], "match_case": True, "replace_all": edit["replace_all"],
+                    "replacement": text, "match_case": True, "replace_all": edit["replace_all"],
                 })
                 if not result["replaced_count"]:
                     raise HTTPException(422, f"模板中未找到指定文字「{edit['old_text'][:100]}」。")
-                if edit["new_text"]:
-                    found = await tool(client, "wps_writer_text", params={
-                        "operation": "find", "document": name, "text": edit["new_text"], "match_case": True, "max_results": 1,
-                    })
-                    if not found["matches"]:
-                        raise HTTPException(502, "WPS 替换后的文本校验失败。")
                 count += result["replaced_count"]
             return {"replacedCount": count}
 
@@ -214,7 +230,7 @@ async def wps_workflow(writer, tool, path, edits, phase=None):
         async def validate(data):
             if phase:
                 await phase("verifying")
-            await asyncio.to_thread(validate_docx, path, original_hash)
+            await asyncio.to_thread(validate_docx, path, original_hash, [edit.new_text for edit in edits])
             preview_path = path.with_name("preview.pdf")
             try:
                 await document("export_pdf", document=name, file_path=str(preview_path), overwrite=True)
