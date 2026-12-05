@@ -7,7 +7,7 @@ import ChatActivity from "./chat-activity";
 import { DocumentRecommendation, WebReferences } from "./web-reference";
 
 const states = { superseded: "已由新任务接续", awaiting_input: "待补充", awaiting_confirmation: "待确认", queued: "排队中", executing: "执行中", verifying: "校验中", completed: "已完成", failed: "失败", interrupted: "中断待核对" };
-const kinds = { create: "生成图纸", modify: "修改图纸", wps: "生成文档" };
+const kinds = { create: "生成图纸", modify: "修改图纸", wps: "生成文档", solidworks: "SolidWorks 零件" };
 const propertyNames = { radius: "半径", center: "圆心", start: "起点", insertion_point: "插入点", layer: "图层", color_index: "颜色索引", text: "文字" };
 const properties = value => Object.entries(value || {}).map(([key, item]) => `${propertyNames[key] || key}：${Array.isArray(item) ? item.join(", ") : item}`).join("；");
 const show = value => typeof value === "object" ? JSON.stringify(value) : String(value ?? "—");
@@ -42,15 +42,57 @@ function GeometryTable({ entities, unit }) {
   </table></div>;
 }
 
+function PartDimensions({ part }) {
+  const bolt = part.bolt_pattern;
+  return <dl className="shape-spec">
+    <div><dt>外径</dt><dd>{part.outer_diameter} mm</dd></div>
+    <div><dt>厚度</dt><dd>{part.thickness} mm</dd></div>
+    {part.bore_diameter > 0 && <div><dt>中心通孔</dt><dd>⌀{part.bore_diameter} mm</dd></div>}
+    {bolt && <div><dt>安装通孔</dt><dd>{bolt.count} × ⌀{bolt.hole_diameter} mm · PCD {bolt.pitch_diameter} mm</dd></div>}
+  </dl>;
+}
+
+function SolidWorksPreview({ task, name, threadId, caption }) {
+  const dialog = useRef(null);
+  const part = task.plan.radialPart;
+  const bolt = part.bolt_pattern;
+  const dimension = part.outer_diameter;
+  const bounds = dimension * .55;
+  return <>
+    <button className="result-preview icon-label" type="button" aria-label={`预览 ${name}`}
+      onClick={() => dialog.current.showModal()}>{caption}</button>
+    <dialog ref={dialog} className="settings-dialog" aria-label={`预览 ${name}`}>
+      <h3>{name}</h3>
+      <svg role="img" aria-label="已确认几何的正视示意" viewBox={`-${bounds} -${bounds} ${bounds * 2} ${bounds * 2}`}
+        width="100%" height="220" fill="#f2f6f8" stroke="#36616e" strokeWidth={dimension / 180}>
+        <circle r={dimension / 2} />
+        {part.bore_diameter > 0 && <circle r={part.bore_diameter / 2} fill="white" />}
+        {bolt && Array.from({ length: bolt.count }, (_, index) => {
+          const angle = index * 2 * Math.PI / bolt.count;
+          return <circle key={index} cx={bolt.pitch_diameter / 2 * Math.cos(angle)}
+            cy={-bolt.pitch_diameter / 2 * Math.sin(angle)} r={bolt.hole_diameter / 2} fill="white" />;
+        })}
+      </svg>
+      <PartDimensions part={part} />
+      {task.result?.verified && <p>复验 · {task.result.bodies} 个实体 · {Math.round(task.result.volumeMm3).toLocaleString()} mm³</p>}
+      <form method="dialog" className="settings-actions">
+        <a href={`/api/tasks?${new URLSearchParams({ thread: threadId, file: task.id })}`}>下载 SLDPRT</a>
+        <button>关闭</button>
+      </form>
+    </dialog>
+  </>;
+}
+
 function ResultRow({ task, threadId }) {
   const wps = task.kind === "wps";
+  const solidworks = task.kind === "solidworks";
   const name = task.result?.filename || task.result?.savedPath?.split(/[\\/]/).at(-1) ||
-    task.plan.outputTitle || (wps ? "Word 文档" : "DWG 图纸");
+    task.plan.outputTitle || (wps ? "Word 文档" : solidworks ? "SolidWorks 零件" : "DWG 图纸");
   const caption = <><Icon name="eye" />预览</>;
   return <li className="result-row">
-    <span className="result-icon"><Icon name={wps ? "file" : "drawing"} /></span>
+    <span className="result-icon"><Icon name={wps ? "file" : solidworks ? "block" : "drawing"} /></span>
     <span className="result-name" title={name}>{name}</span>
-    {wps && task.result?.preview
+    {solidworks ? <SolidWorksPreview task={task} name={name} threadId={threadId} caption={caption} /> : wps && task.result?.preview
       ? <a className="result-preview icon-label" href={`/api/wps-library?preview=${task.plan.documentId}`} target="_blank" rel="noreferrer" aria-label={`预览 ${name}`}>{caption}</a>
       : <button className="result-preview icon-label" type="button" disabled={wps} title={wps ? "此文档尚无 PDF 预览" : undefined}
           aria-label={`预览 ${name}`} onClick={() => window.dispatchEvent(new CustomEvent("engineering-artifact-open",
@@ -130,6 +172,9 @@ function Plan({ task, threadId, refresh }) {
       <DocumentRecommendation reference={plan.webRecommendation} threadId={threadId} />
     </details>}
     {task.kind === "create" && <GeometryTable entities={plan.geometry.entities} unit={plan.unit} />}
+    {task.kind === "solidworks" && <section aria-label="SolidWorks 建模参数">
+      <h4>SolidWorks 建模参数</h4><PartDimensions part={plan.radialPart} />
+    </section>}
     {task.kind === "modify" && <>
       <p>影响 {new Set(plan.rows.map(row => row.handle)).size} 个实体；新增 {plan.calls.length} 个实体。范围：{{ selected: "选中实体", same_radius: "模型空间内全部同半径圆", current_block: "仅当前图块参照整体属性" }[plan.scope]}</p>
       {canConfirm && <div className="scope-controls"><label>作用范围<select disabled={busy} value={plan.scope} onChange={e => void run({ action: "scope", scope: e.target.value })}>

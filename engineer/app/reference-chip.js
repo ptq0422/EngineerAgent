@@ -3,7 +3,7 @@
 import Icon from "./ui-icon";
 
 export const fileReference = path => ({
-  kind: /\.dwg$/i.test(path) ? "drawing" : "document",
+  kind: /\.(dwg|sldprt)$/i.test(path) ? "drawing" : "document",
   path,
   label: path.split(/[\\/]/).at(-1),
 });

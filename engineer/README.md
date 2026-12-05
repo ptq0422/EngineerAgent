@@ -1,5 +1,7 @@
 # 工程成果工作台
 
+当前的 AutoCAD、SolidWorks、WPS 执行路径及配置见 [工程工作流](./ENGINEERING_WORKFLOWS.md)。
+
 基于 Next.js 和 assistant-ui 的本地工程对话工作台。支持浏览器本地 DWG 图元检查、PDF 与 GLB 预览，并自动将生成的工程成果保存到所选工作区。首次启动默认进入本地演示模式，无需 API 密钥。
 
 ## 启动

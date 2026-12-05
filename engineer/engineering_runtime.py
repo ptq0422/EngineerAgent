@@ -15,11 +15,20 @@ from engineering_tasks import TaskStore, digest
 from agent_outputs import artifact_filename
 from agent_activity import capture
 from deepseek_search import reference_decided
+from solidworks_workflow import RadialPart, build_radial_part
 
 ROOT = Path(__file__).resolve().parent / '.data' / 'engineering'
 STORE = TaskStore(ROOT)
 JOBS = {}
-QUEUES = {'cad': asyncio.Lock(), 'wps': asyncio.Lock()}
+QUEUES = {name: asyncio.Lock() for name in ('cad', 'wps', 'solidworks')}
+
+
+def task_artifact(task, data):
+    if task['kind'] == 'wps':
+        return Path(task['plan']['documentPath'])
+    if task['kind'] == 'solidworks':
+        return data / 'solidworks' / (task['id'] + '.sldprt')
+    return data / 'cad' / (task['id'] + '.dwg')
 
 
 class Parameter(BaseModel):
@@ -93,13 +102,13 @@ async def execute_task(task):
     import agent_backend as app
     from agent_workflows import (cad_workflow, modify_cad_workflow, verify_component_resources,
                                  wps_workflow)
-    category = 'wps' if task['kind'] == 'wps' else 'cad'
+    category = task['kind'] if task['kind'] in ('wps', 'solidworks') else 'cad'
     async with QUEUES[category]:
         task = STORE.get(task['owner'], task['id'])
         if task['status'] != 'queued':
             return
         plan = task['plan']
-        artifact_path = Path(plan['documentPath']) if category == 'wps' else app.DATA / 'cad' / (task['id'] + '.dwg')
+        artifact_path = task_artifact(task, app.DATA)
         started = False
         try:
             recovered = STORE.recovered_result(task)
@@ -113,8 +122,8 @@ async def execute_task(task):
                 raise HTTPException(409, '模板快照内容已变化，任务终止。')
             if category == 'cad':
                 verify_component_resources(plan.get('componentResources'))
-            if category == 'cad' and artifact_path.exists():
-                raise HTTPException(409, '已有未经完整校验的图纸，请先核对成果。')
+            if category != 'wps' and artifact_path.exists():
+                raise HTTPException(409, '已有未经完整校验的成果，请先核对。')
             if category == 'wps' and (not artifact_path.is_file() or digest(artifact_path) != plan['documentDigest']):
                 raise HTTPException(409, '文档任务副本已变化，请核对已有文件后重新规划。')
             if not STORE.claim(task):
@@ -134,6 +143,9 @@ async def execute_task(task):
                 edits = app.CadModification.model_validate({'source': plan['source'], 'edits': plan['edits']}).edits
                 result = await modify_cad_workflow(app.service, app.tool, app.DATA, Path(plan['sourcePath']), plan['sourceDigest'],
                                                    edits, plan['calls'], app.UNITS, artifact_id=task['id'], phase=phase)
+            elif task['kind'] == 'solidworks':
+                result = await build_radial_part(app.service, app.tool, artifact_path,
+                                                 RadialPart.model_validate(plan['radialPart']), Path(template['snapshot']), phase)
             else:
                 @asynccontextmanager
                 async def writer(read_only, discard=lambda: False):
@@ -201,16 +213,17 @@ def handle_failure(task, exc, artifact_path, started):
 async def deliver(task, result):
     import agent_backend as app
     plan = task['plan']
+    path = task_artifact(task, app.DATA)
     if task['kind'] == 'wps':
-        path = Path(plan['documentPath'])
         filename = artifact_filename(plan.get("outputTitle"), f"文档-{plan['documentId']}", ".docx")
         # Keep the existing download/preview API compatible with background tasks.
         metadata = {'completedAt': __import__('datetime').datetime.now(__import__('datetime').timezone.utc).isoformat(), **result}
         marker = path.with_name('completed')
         if not marker.exists():
             marker.write_text(json.dumps(metadata, ensure_ascii=False), encoding='utf-8')
+    elif task['kind'] == 'solidworks':
+        filename = artifact_filename(plan.get('outputTitle'), '零件-' + task['id'], '.sldprt')
     else:
-        path = app.DATA / 'cad' / (task['id'] + '.dwg')
         filename = artifact_filename(plan.get('outputTitle'), ('修改图纸-' if task['kind'] == 'modify' else '图纸-') + task['id'], '.dwg')
     delivery = await app.publish_output(path, plan.get('outputFolder'), filename)
     STORE.state(task, 'completed', result={**result, **delivery, 'filename': Path(delivery['savedPath']).name if delivery.get('savedPath') else filename}, error=None)
@@ -334,7 +347,7 @@ async def file_request(request):
     elif task['status'] == 'completed':
         if STORE.recovered_result(task) is None:
             raise HTTPException(409, '成果缺少完整校验记录，请先核对。')
-        path = Path(task['plan']['documentPath']) if task['kind'] == 'wps' else app.DATA / 'cad' / (task['id'] + '.dwg')
+        path = task_artifact(task, app.DATA)
     else:
         raise HTTPException(409, '尚无可下载的完整成果。')
     return FileResponse(path, filename=task.get("result", {}).get("filename", path.name) if not preview else path.name)
