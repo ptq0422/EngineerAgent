@@ -11,7 +11,7 @@ const imageTypes = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg",
 export function WorkspaceBrowser({ folder, defaultFolder, hasWorkspace, files, limited, picked, setPicked, onReference, open, choose, reset, resetLabel, refresh, busy, folderBusy, note }) {
   const [filter, setFilter] = useState("");
   const visible = files.filter(file => file.path.toLocaleLowerCase().includes(filter.trim().toLocaleLowerCase()));
-  return <section className="file-browser" id="workspace-files" aria-label="工作区文件">
+  return <section className="file-browser workspace-panel" id="workspace-files" aria-label="工作区文件">
     <div className="file-tools">
       <strong title={folder ?? defaultFolder ?? undefined}>{folder?.split(/[/\\]/).filter(Boolean).at(-1) ?? "本地工作区"}</strong>
       <div className="file-actions">

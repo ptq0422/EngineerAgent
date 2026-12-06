@@ -14,7 +14,7 @@ a { color: var(--brand); font-size: var(--font-size-base); text-underline-offset
 .top h1 { font-size: var(--font-size-xl); }
 .mark { display: grid; place-items: center; width: 33px; height: 33px; border-radius: var(--radius-md); background: var(--brand); color: var(--text-on-brand); font-size: var(--font-size-2xl); }
 main { display: grid; grid-template-columns: minmax(320px, 2fr) minmax(420px, 3fr); gap: 16px; padding: 16px; height: calc(100dvh - 66px); }
-.chat, .preview { min-height: 0; min-width: 0; display: flex; flex-direction: column; background: var(--surface-panel); border: 1px solid var(--border-default); border-radius: var(--radius-lg); overflow: hidden; }
+.chat, .preview { min-height: 0; min-width: 0; display: flex; flex-direction: column; }
 .panel-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 62px; padding: 12px 16px; border-bottom: 1px solid var(--border-default); }
 h2 { font-size: var(--font-size-lg); }
 select { max-width: 63%; font-size: var(--font-size-base); }
@@ -102,14 +102,13 @@ nav button[aria-pressed=true], .settings-tabs button[aria-pressed=true] { backgr
 .file-tools > div { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .file-tools button { white-space: nowrap; font-size: var(--font-size-sm); padding: 6px 8px; }
 main { grid-template-columns: minmax(145px, 13%) minmax(285px, 32%) minmax(390px, 1fr); }
-.conversation-sidebar { background: var(--surface-hover); border: 1px solid var(--border-default); border-radius: var(--radius-lg); min-height: 0; min-width: 0; display: flex; flex-direction: column; }
+.conversation-sidebar { background: var(--surface-hover); min-height: 0; min-width: 0; display: flex; flex-direction: column; }
 .conversation-heading { padding: 12px; display: grid; gap: 10px; }
 .conversation-heading button { text-align: left; font-size: var(--font-size-base); }
 .conversation-sidebar nav { display: grid; align-content: start; overflow: auto; padding: 0 8px 10px; }
 .conversation-sidebar nav button { min-width: 0; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; background: transparent; border-color: transparent; }
 .conversation-sidebar nav button[aria-current] { background: var(--brand-soft); color: var(--brand-strong); }
-.preview-layout { display: grid; grid-template-columns: minmax(170px, 30%) minmax(0, 1fr); flex: 1; min-height: 0; }
-.file-browser { display: flex; flex-direction: column; min-height: 0; min-width: 0; gap: 10px; border-right: 1px solid var(--border-default); padding: 12px; background: var(--surface-hover); }
+.file-browser { display: flex; flex-direction: column; min-height: 0; min-width: 0; gap: var(--space-2); padding: var(--space-3); background: var(--surface-hover); }
 .file-browser p { color: var(--text-secondary); font-size: var(--font-size-sm); line-height: 1.5; overflow-wrap: anywhere; }
 .file-tools { display: grid; gap: 8px; }
 .file-tools strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--font-size-base); }
@@ -125,7 +124,7 @@ main { grid-template-columns: minmax(145px, 13%) minmax(285px, 32%) minmax(390px
 .workspace-file-list small { color: var(--text-secondary); margin-top: 2px; }
 .workspace-file-list input { flex: none; accent-color: var(--brand); }
 .workspace-file-list .workspace-reference-button { flex: none; padding-inline: 6px; color: var(--brand); }
-.preview-document { display: flex; flex-direction: column; min-height: 0; min-width: 0; }
+.preview-document { display: flex; flex-direction: column; flex: 1; min-height: 0; min-width: 0; }
 .asset-title h3 { min-width: 0; overflow-wrap: anywhere; }
 .asset-title span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .local-image { width: 100%; height: 100%; object-fit: contain; display: block; }
@@ -150,7 +149,6 @@ main { grid-template-columns: minmax(145px, 13%) minmax(285px, 32%) minmax(390px
 @media (max-width: 620px) { main { grid-template-columns: 1fr; padding: 12px; } .conversation-sidebar nav { display: flex; flex-wrap: nowrap; } .conversation-sidebar nav button { max-width: 180px; flex: none; } }
 @media (max-width: 560px) {
   .preview { height: 760px; }
-  .preview-layout { grid-template-columns: 1fr; grid-template-rows: minmax(160px, 34%) minmax(0, 1fr); }
   .file-browser { border-right: 0; border-bottom: 1px solid var(--border-default); }
 }
 .wps-library { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,350px),1fr)); gap: 16px; padding: 18px; }
@@ -327,14 +325,7 @@ body:has(.cad-workspace) :focus-visible { outline-color: var(--focus-ring); }
 .workbench-top > a { color: var(--text-tertiary); }
 .workbench-top > a:hover { color: var(--brand-strong); }
 .workbench-top .settings-toggle { color: var(--text-on-brand); background: var(--brand); border-color: var(--brand); }
-.cad-workspace { grid-template-areas: "sidebar preview chat"; grid-template-columns: clamp(180px, 17vw, 245px) minmax(0, 1fr) clamp(320px, 27vw, 405px); gap: 10px; height: auto; min-height: 0; padding: 10px; background: var(--surface-page); }
-.cad-workspace > .conversation-sidebar,
-.cad-workspace > .chat,
-.cad-workspace > .preview { min-height: 0; border: 1px solid var(--border-default); border-radius: var(--radius-md); color: var(--text-primary); background: var(--surface-panel); box-shadow: var(--shadow-1); }
-.cad-workspace > .conversation-sidebar { grid-area: sidebar; min-height: 0; }
-.cad-workspace > .chat { grid-area: chat; min-height: 0; }
-.cad-workspace > .preview { grid-area: preview; }
-.cad-workspace .preview-layout { grid-template-columns: minmax(135px, 17%) minmax(0, 1fr) minmax(185px, 21%); }
+.cad-workspace > .preview { min-height: 0; }
 .cad-workspace .engineering-panel { margin: 0 8px 8px; overflow: auto; max-height: 36%; border-radius: var(--radius-sm); }
 .cad-workspace .conversation-heading { border-color: var(--border-subtle); }
 .cad-workspace .conversation-heading h2 { color: var(--text-tertiary); }
@@ -437,8 +428,6 @@ body:has(.cad-workspace) :focus-visible { outline-color: var(--focus-ring); }
 }
 
 /* Density pass for the desktop workbench */
-.cad-workspace { grid-template-columns: clamp(220px, 15vw, 250px) minmax(0, 1fr) clamp(420px, 27vw, 470px); gap: 14px; padding: 14px; }
-.cad-workspace .preview-layout { grid-template-columns: minmax(190px, 210px) minmax(0, 1fr) minmax(270px, 290px); }
 .cad-workspace .conversation-sidebar { overflow: hidden; }
 .cad-workspace .conversation-heading { padding: 14px 12px 12px; }
 .cad-workspace .conversation-sidebar nav { gap: 4px; padding: 0 10px 12px; }
@@ -487,34 +476,19 @@ body:has(.cad-workspace) :focus-visible { outline-color: var(--focus-ring); }
 .cad-workspace .engineering-panel { margin: 0 14px 12px; max-height: 30%; }
 .cad-workspace .composer { margin: 0 14px 14px; }
 @media (max-width: 1280px) and (min-width: 851px) {
-  .cad-workspace { grid-template-columns: 190px minmax(0, 1fr) minmax(350px, 31vw); gap: 10px; padding: 10px; }
-  .cad-workspace .preview-layout { grid-template-columns: 145px minmax(0, 1fr) 195px; }
   .cad-workspace .messages { padding-inline: 14px; }
   .cad-workspace .engineering-panel { margin-inline: 9px; }
   .cad-workspace .composer { margin-inline: 9px; }
 }
 @media (max-width: 1000px) and (min-width: 851px) {
-  .cad-workspace { grid-template-columns: 170px minmax(0, 1fr) 350px; gap: 8px; padding: 8px; }
-  .cad-workspace .preview-layout { grid-template-columns: 130px minmax(0, 1fr) 170px; }
 }
 @media (max-width: 1180px) and (min-width: 851px) {
-  .cad-workspace { grid-template-columns: 165px minmax(0, 1fr) 330px; }
-  .cad-workspace .preview-layout { grid-template-columns: 125px minmax(0, 1fr) 175px; }
   .workbench-top { gap: 10px; padding-inline: 12px; }
 }
 @media (max-width: 850px) {
-  .workbench-shell { height: auto; min-height: 100dvh; overflow: visible; grid-template-rows: 56px auto; }
   .workbench-top { height: var(--topbar-height); gap: var(--space-2); padding-inline: var(--space-2); }
   .workbench-top h1 { max-width: 31vw; overflow: hidden; text-overflow: ellipsis; }
   .workbench-top > a { font-size: var(--font-size-xs); }
-  .cad-workspace { grid-template-areas: "preview" "chat" "sidebar"; grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(430px, 56dvh) minmax(530px, auto) auto; height: auto; padding: 8px; }
-  .cad-workspace > .preview { min-height: 430px; }
-  .cad-workspace > .chat { min-height: 530px; }
-  .cad-workspace > .conversation-sidebar { min-height: 150px; }
-  .cad-workspace .preview-layout { grid-template-columns: 155px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) 180px; }
-  .cad-workspace .preview-document { grid-column: 1 / -1; grid-row: 1; }
-  .cad-workspace .file-browser { grid-column: 1; grid-row: 2; border-top: 1px solid var(--border-subtle); }
-  .cad-workspace .entity-panel { grid-column: 2; grid-row: 2; max-height: 180px; overflow: auto; border-top: 1px solid var(--border-subtle); }
   .cad-workspace .engineering-panel { max-height: 42%; }
 }
 @media (max-width: 520px) {
@@ -523,11 +497,6 @@ body:has(.cad-workspace) :focus-visible { outline-color: var(--focus-ring); }
   .workbench-top > a { gap: 4px; }
   .workbench-top > a .ui-icon { width: 13px; height: 13px; }
   .workbench-top .settings-toggle { padding: 6px 7px; font-size: var(--font-size-xs); }
-  .cad-workspace { grid-template-rows: minmax(390px, 55dvh) minmax(540px, auto) auto; }
-  .cad-workspace .preview-layout { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) 150px 170px; }
-  .cad-workspace .preview-document { grid-column: 1; grid-row: 1; }
-  .cad-workspace .file-browser { grid-column: 1; grid-row: 2; border-right: 0; }
-  .cad-workspace .entity-panel { grid-column: 1; grid-row: 3; border-left: 0; }
 }
 .conversation-heading button { padding-inline: 7px; text-align: center; white-space: nowrap; }
 .conversation-sidebar nav { gap: 13px; }
@@ -626,7 +595,6 @@ button:focus-visible, a:focus-visible { outline: 2px solid var(--info); outline-
 .composer-model span { flex-shrink: 0; }
 .composer-model select { min-width: 0; max-width: 100%; }
 .composer-actions > button { flex-shrink: 0; }
-.preview-layout { grid-template-columns: minmax(100px, 17%) minmax(0, 1fr) minmax(175px, 28%); }
 .entity-panel { padding: 10px; display: flex; flex-direction: column; gap: 7px; min-height: 0; min-width: 0; overflow: auto; border-left: 1px solid var(--border-subtle); background: var(--surface-subtle); font-size: var(--font-size-sm); }
 .entity-panel h2 { margin: 0; font-size: var(--font-size-lg); }
 .entity-panel p { color: var(--text-tertiary); margin: 0; }
@@ -649,7 +617,6 @@ button:focus-visible, a:focus-visible { outline: 2px solid var(--info); outline-
 @media (min-width: 1050px) { main { grid-template-columns: clamp(140px, 12vw, 190px) minmax(240px, 24vw) minmax(0, 1fr); gap: 10px; } }
 @media (max-width: 760px) {
   .preview { height: auto; }
-  .preview-layout { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); grid-template-rows: auto auto; }
   .preview-document { grid-column: 1 / -1; grid-row: 1; height: 360px; }
   .entity-panel, .file-browser { max-height: 340px; }
 }
@@ -669,7 +636,7 @@ button:focus-visible, a:focus-visible { outline: 2px solid var(--info); outline-
 .mark { color: var(--brand); background: var(--brand-soft); }
 .mark .ui-icon { width: 19px; height: 19px; }
 .conversation-sidebar, .file-browser, .entity-panel { background: var(--surface-panel); }
-.chat, .preview, .conversation-sidebar { border-color: var(--border-subtle); }
+.workspace-panel { border-color: var(--border-subtle); }
 .panel-header, .file-browser { border-color: var(--border-subtle); }
 .viewer { background: var(--surface-subtle); }
 .message.user { border: 0; background: var(--surface-hover); }
@@ -683,7 +650,6 @@ button:focus-visible, a:focus-visible { outline: 2px solid var(--info); outline-
 .workspace-output-path span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .preview { container-type: inline-size; }
 @container (max-width: 570px) {
-  .preview-layout { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); grid-template-rows: minmax(200px, 1.4fr) minmax(125px, 1fr); }
   .preview-document { grid-column: 1 / -1; grid-row: 1; height: auto; min-height: 0; border-bottom: 1px solid var(--border-subtle); }
   .file-browser, .entity-panel { grid-row: 2; overflow: auto; }
 }
@@ -740,11 +706,6 @@ button:focus-visible, a:focus-visible { outline: 2px solid var(--info); outline-
 }
 
 /* Reference-style canvas and assistant split */
-.cad-workspace { grid-template-columns: 190px minmax(0, 1fr) 440px; gap: 14px; }
-.cad-workspace .preview-layout { grid-template-columns: 190px minmax(0, 1fr); }
-.cad-workspace .preview-layout > .entity-panel { display: none; }
-.cad-workspace .preview-inspector-open .preview-layout { grid-template-columns: 190px minmax(0, 1fr) 280px; }
-.cad-workspace .preview-inspector-open .preview-layout > .entity-panel { display: flex; }
 .cad-workspace .inspector-toggle { color: var(--brand); background: var(--brand-soft); border-color: var(--brand-border); }
 .cad-workspace .inspector-toggle[aria-pressed="true"] { color: var(--brand-strong); background: var(--brand-soft); border-color: var(--brand-strong); }
 .cad-workspace .asset-title > div:last-child { display: flex; align-items: center; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
@@ -755,18 +716,68 @@ button:focus-visible, a:focus-visible { outline: 2px solid var(--info); outline-
 .cad-workspace .message.user { max-width: 340px; }
 .cad-workspace .engineering-panel { max-height: 26%; }
 @media (max-width: 1280px) and (min-width: 851px) {
-  .cad-workspace { grid-template-columns: 180px minmax(0, 1fr) 390px; gap: 10px; padding: 10px; }
-  .cad-workspace .preview-layout { grid-template-columns: 165px minmax(0, 1fr); }
-  .cad-workspace .preview-inspector-open .preview-layout { grid-template-columns: 165px minmax(0, 1fr) 235px; }
 }
 @media (max-width: 850px) {
-  .cad-workspace .preview-layout { grid-template-columns: minmax(0, 1fr); }
-  .cad-workspace .preview-inspector-open .preview-layout { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) 180px; }
-  .cad-workspace .preview-inspector-open .preview-layout > .entity-panel { grid-column: 1; grid-row: 2; display: flex; max-height: 180px; }
 }
 
-/* Give project navigation and the assistant controls room at common desktop widths. */
-.cad-workspace { grid-template-columns: var(--sidebar-width) minmax(0, 1fr) minmax(390px, 430px); gap: 14px; padding: 14px; }
+/* 四栏工作台：导航 / 文件 / 画布 / 助手，列宽由布局状态经 inline style 提供。 */
+.cad-workspace {
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-2);
+  min-height: 0;
+  overflow: hidden;
+  background: var(--surface-page);
+}
+.workspace-panel {
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-lg);
+  background: var(--surface-panel);
+  box-shadow: var(--shadow-1);
+}
+.panel-slot { position: relative; display: flex; min-width: 0; min-height: 0; }
+/* 画布区：图纸 + 可折叠图元检查器 */
+.preview-body { display: grid; grid-template-columns: minmax(0, 1fr); flex: 1; min-height: 0; min-width: 0; }
+.preview-body > .entity-panel { display: none; }
+.preview-inspector-open .preview-body { grid-template-columns: minmax(0, 1fr) var(--inspector-width); }
+.preview-inspector-open .preview-body > .entity-panel { display: flex; }
+@media (max-width: 1000px) {
+  .preview-inspector-open .preview-body { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) 180px; }
+  .preview-inspector-open .preview-body > .entity-panel { grid-column: 1; grid-row: 2; max-height: 180px; }
+}
+.panel-slot > * { flex: 1; min-width: 0; }
+.panel-resizer {
+  position: absolute; top: 0; right: calc(var(--space-2) / -2); z-index: 6;
+  width: var(--space-2); height: 100%; cursor: col-resize; touch-action: none;
+}
+.panel-resizer--left { right: auto; left: calc(var(--space-2) / -2); }
+.panel-resizer::after {
+  content: ""; position: absolute; inset: 20% 3px;
+  border-radius: var(--radius-pill); background: transparent; transition: background var(--transition-fast);
+}
+.panel-resizer:hover::after, .panel-resizer:focus-visible::after { background: var(--brand-border); }
+.layout-switches { display: inline-flex; align-items: center; gap: 2px; padding: 2px; border-radius: var(--radius-md); background: var(--surface-hover); }
+.layout-switches button {
+  display: grid; place-items: center; width: var(--control-height-sm); height: var(--control-height-sm);
+  padding: 0; border: 0; border-radius: var(--radius-sm); color: var(--text-tertiary); background: transparent;
+}
+.layout-switches button[aria-pressed="true"] { color: var(--brand-strong); background: var(--brand-soft); }
+.layout-switches button:hover { color: var(--text-primary); }
+/* 窄屏：四栏改为单列堆叠，面板各自保留滚动区域 */
+@media (max-width: 1024px) {
+  .workbench-shell { height: auto; min-height: 100dvh; overflow: visible; grid-template-rows: var(--topbar-height) auto; }
+  .cad-workspace--stacked { grid-template-columns: minmax(0, 1fr); grid-auto-rows: auto; height: auto; overflow: visible; }
+  .cad-workspace--stacked .panel-slot { display: block; }
+  .cad-workspace--stacked .panel-slot > * { width: 100%; }
+  .cad-workspace--stacked > .preview { min-height: 420px; }
+  .cad-workspace--stacked .panel-slot > .chat { min-height: 520px; }
+  .cad-workspace--stacked .panel-slot > .conversation-sidebar { max-height: 280px; }
+  .cad-workspace--stacked .panel-slot > .file-browser { max-height: 320px; }
+  .cad-workspace--stacked .panel-resizer { display: none; }
+}
 .cad-workspace .conversation-sidebar { container-type: inline-size; }
 .cad-workspace .conversation-heading { grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
 .cad-workspace .conversation-heading h2 { grid-column: 1 / -1; margin-bottom: 2px; }
@@ -787,7 +798,6 @@ button:focus-visible, a:focus-visible { outline: 2px solid var(--info); outline-
 .cad-workspace .composer-attach,
 .cad-workspace .composer-actions .composer-search { min-height: 34px; padding-inline: 8px; }
 .cad-workspace .composer-model { gap: 7px; }
-.cad-workspace .preview-layout { grid-template-columns: minmax(190px, 210px) minmax(0, 1fr); }
 .cad-workspace .file-browser { padding: 15px 13px; gap: 12px; }
 .cad-workspace .file-tools { gap: 11px; }
 .cad-workspace .file-actions { display: flex; flex-wrap: wrap; gap: 6px; }
@@ -812,23 +822,13 @@ button:focus-visible, a:focus-visible { outline: 2px solid var(--info); outline-
   .cad-workspace .composer-actions .primary { grid-column: 2; grid-row: 2; justify-self: end; }
 }
 @media (max-width: 1280px) and (min-width: 851px) {
-  .cad-workspace { grid-template-columns: 205px minmax(0, 1fr) minmax(360px, 390px); gap: 10px; padding: 10px; }
-  .cad-workspace .preview-layout { grid-template-columns: 170px minmax(0, 1fr); }
   .cad-workspace .messages { padding-inline: 16px; }
   .cad-workspace .composer { margin-inline: 10px; }
 }
 @media (max-width: 1000px) and (min-width: 851px) {
-  .cad-workspace { grid-template-columns: 180px minmax(0, 1fr) 350px; gap: 8px; padding: 8px; }
-  .cad-workspace .preview-layout { grid-template-columns: 145px minmax(0, 1fr); }
 }
 @media (max-width: 850px) {
-  .cad-workspace { grid-template-columns: minmax(0, 1fr); }
   .cad-workspace .thread-row .thread-icon { opacity: 1; }
-  .cad-workspace .preview-layout { grid-template-columns: 155px minmax(0, 1fr); }
-  .cad-workspace .preview-document { grid-column: 1 / -1; grid-row: 1; }
-  .cad-workspace .file-browser { grid-column: 1; grid-row: 2; }
-  .cad-workspace .preview-inspector-open .preview-layout { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) 180px; }
-  .cad-workspace .preview-inspector-open .preview-layout > .entity-panel { grid-column: 1; grid-row: 2; }
 }
 @media (prefers-reduced-motion: reduce) {
   .cad-workspace .thread-row .thread-icon { transition: none; }

@@ -22,6 +22,7 @@ import useCadAnalysis from "../hooks/use-cad-analysis";
 import useWorkspaceFiles from "../hooks/use-workspace-files";
 import useCadDocument from "../hooks/use-cad-document";
 import useAttachments from "../hooks/use-attachments";
+import useLayout from "../hooks/use-layout";
 import { createChatAdapter } from "../lib/chat-adapter";
 import { defaultSelection, modelChoices } from "../lib/model-choices";
 
@@ -140,7 +141,7 @@ function Chat({ threadId, selection, setSelection, settings, folderBusy, project
   const running = useAuiState(state => state.thread.isRunning);
   const fileInput = useRef(null);
   const prompts = ["帮我生成一张二维图纸，先和我核对所需参数", "修改已有 DWG，请先核对来源和修改目标", "查找项目制图规范"];
-  return <ThreadPrimitive.Root className="chat">
+  return <ThreadPrimitive.Root className="chat workspace-panel">
     <div className="panel-header"><div><h2>对话</h2>{project && <p className="chat-project">{project.name}</p>}</div>
       <button className="icon-label" disabled={running || folderBusy} onClick={openSettings} aria-label="对话设置" title="对话设置"><Icon name="sliders" /></button></div>
     <ThreadPrimitive.Viewport className="messages">
@@ -214,7 +215,7 @@ function RememberHistory({ id, enabled, onTitle }) {
   return null;
 }
 
-function Preview({ active, setActive, local, generatedCad, generatedName, browserProps, onReference, onImport,
+function Preview({ active, setActive, local, generatedCad, generatedName, onReference, onImport,
   analysis, analysisBusy, analysisError, analyzeCurrentDwg, threadId }) {
   const [entityResult, setEntityResult] = useState(null);
   const [selectedEntity, setSelectedEntity] = useState(null);
@@ -241,12 +242,11 @@ function Preview({ active, setActive, local, generatedCad, generatedName, browse
   const cad = !local && Boolean(generatedCad || cadFile);
   const sourceKey = local?.path || generatedCad || cadFile?.name;
   useEffect(() => { setSelectedEntity(null); }, [local?.path, generatedCad, cadFile]);
-  return <section className={`preview ${inspectorOpen ? "preview-inspector-open" : ""}`} aria-label="成果预览">
+  return <section className={`preview workspace-panel ${inspectorOpen ? "preview-inspector-open" : ""}`} aria-label="成果预览">
     <div className="panel-header">
       <h2 className="icon-label"><Icon name="eye" />预览</h2>
     </div>
-    <div className="preview-layout">
-      <WorkspaceBrowser {...browserProps} busy={busy} />
+    <div className="preview-body">
       <div className="preview-document">
         <div className="asset-title">
           <div>
@@ -305,6 +305,7 @@ function Preview({ active, setActive, local, generatedCad, generatedName, browse
 
 export default function Workspace({ initialSettings }) {
   const [settings, setSettings] = useState(initialSettings);
+  const layout = useLayout();
   const [selection, setSelection] = useState(() => defaultSelection(initialSettings));
   const [threads, setThreads] = useState(defaultThreads);
   const [restored, setRestored] = useState(false);
@@ -336,6 +337,12 @@ export default function Workspace({ initialSettings }) {
     <header className="top workbench-top">
       <div className="mark"><Icon name="drawing" /></div><h1>工程成果工作台</h1>
       <a className="icon-label" href="/library"><Icon name="books" />知识库</a><a className="icon-label" href="/templates"><Icon name="file" />模板库</a><a className="icon-label" href="/settings"><Icon name="sliders" />设置</a>
+      <div className="layout-switches" role="group" aria-label="面板显示">
+        <button type="button" aria-pressed={layout.nav} onClick={() => layout.toggle("nav")} title="项目导航"><Icon name="panel" /></button>
+        <button type="button" aria-pressed={layout.files} onClick={() => layout.toggle("files")} title="工程文件"><Icon name="folder" /></button>
+        <button type="button" aria-pressed={layout.agent} onClick={() => layout.toggle("agent")} title="AI 助手"><Icon name="chat" /></button>
+        <button type="button" aria-pressed={layout.maximized} onClick={layout.toggleMaximized} title="画布最大化"><Icon name="expand" /></button>
+      </div>
       <ThemeToggle />
       <ConnectionSettings settings={settings} onSaved={(next, savedMode, reset, profileId) => {
         const updated = { ...next, presets: settings.presets, preferredPreset: settings.preferredPreset };
@@ -350,6 +357,7 @@ export default function Workspace({ initialSettings }) {
       changeBinding={value => setThreads(previous => ({ ...previous, list: previous.list.map(item =>
         item.id === previous.current ? { ...item, binding: value } : item) }))}
       restored={restored} selection={selection} setSelection={selectConnection} settings={settings}
+      layout={layout}
       onTitle={(id, title) => setThreads(previous => {
         if (previous.list.find(thread => thread.id === id)?.title) return previous;
         return { ...previous, list: previous.list.map(thread => thread.id === id ? { ...thread, title } : thread) };
@@ -381,8 +389,13 @@ export default function Workspace({ initialSettings }) {
   </div>;
 }
 
+function FilePanel(props) {
+  const busy = useAuiState(state => state.thread.isRunning);
+  return <WorkspaceBrowser {...props} busy={busy} />;
+}
+
 function Conversation({ threadId, restored, selection, setSelection, settings, state, switchThread, newThread, remove, edit, onTitle,
-  project, binding, changeBinding }) {
+  project, binding, changeBinding, layout }) {
   const currentThread = state.list.find(item => item.id === threadId);
   const [run, setRun] = useState(null);
   const [webSearch, setWebSearch] = useState(false);
@@ -453,31 +466,76 @@ function Conversation({ threadId, restored, selection, setSelection, settings, s
     else setNote("当前工作区找不到该文件。请选择原工作区，再刷新文件列表。");
   }
 
+  // 拖动分隔条调整栏宽；AI 助手在右侧，位移方向取反。
+  function startResize(key, event) {
+    event.preventDefault();
+    const startX = event.clientX;
+    const startWidth = key === "nav" ? layout.navWidth : key === "files" ? layout.filesWidth : layout.agentWidth;
+    const invert = key === "agent";
+    const move = next => layout.resize(key, startWidth + (invert ? -(next.clientX - startX) : next.clientX - startX));
+    const finish = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", finish);
+      document.body.style.removeProperty("cursor");
+      document.body.style.removeProperty("user-select");
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", finish);
+    document.body.style.cursor = "col-resize";
+    document.body.style.userSelect = "none";
+  }
+
+  // 键盘调整：方向键移动分隔条，Shift 加大步长；语义与拖拽一致。
+  function nudge(key, event) {
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+    event.preventDefault();
+    const current = key === "nav" ? layout.navWidth : key === "files" ? layout.filesWidth : layout.agentWidth;
+    const step = event.shiftKey ? 40 : 10;
+    const delta = (event.key === "ArrowRight" ? step : -step) * (key === "agent" ? -1 : 1);
+    layout.resize(key, current + delta);
+  }
+
 
   return <AssistantRuntimeProvider runtime={runtime}>
     <LiveActivity.Provider value={{ run, setRun }}>
     <OpenPreview.Provider value={openPreview}>
       <RememberHistory id={threadId} enabled={restored} onTitle={onTitle} />
-      <main className="cad-workspace">
-        <ProjectSidebar {...{ state, switchThread, newThread, edit, remove, restored }} />
-        <Chat threadId={threadId} selection={selection} setSelection={setSelection} settings={settings}
-          references={references} attachments={attachments}
-          attachmentBusy={attachmentBusy} attachmentError={attachmentError} onAttach={attachFiles} removeReference={removeReference}
-          onDelivered={loadFolder} webSearch={webSearch} setWebSearch={setWebSearch}
-          folderBusy={folderBusy} project={project}
-          openSettings={() => edit({ thread: currentThread })} />
+      <main className={`cad-workspace${layout.stacked ? " cad-workspace--stacked" : ""}`}
+        style={layout.stacked ? undefined : { gridTemplateColumns: layout.columns }}>
+        {layout.nav && <div className="panel-slot">
+          <ProjectSidebar {...{ state, switchThread, newThread, edit, remove, restored }} />
+          <span className="panel-resizer" role="separator" aria-orientation="vertical" tabIndex={0} aria-label="调整项目导航宽度"
+            aria-valuenow={layout.navWidth} aria-valuemin={layout.limits.nav.min} aria-valuemax={layout.limits.nav.max}
+            onPointerDown={event => startResize("nav", event)} onKeyDown={event => nudge("nav", event)} />
+        </div>}
+        {layout.files && <div className="panel-slot">
+          <FilePanel
+            folder={folder} defaultFolder={defaultFolder} hasWorkspace={Boolean(binding)}
+            files={files} limited={limited} picked={picked} setPicked={setPicked} note={note} folderBusy={folderBusy}
+            open={entry => {
+              setLocal(entry); setGeneratedCad(null); setGeneratedName(null);
+              rememberDwg(/\.dwg$/i.test(entry.path) ? { kind: "workspace", path: entry.path, root: folder } : null);
+            }}
+            onReference={path => addReference(fileReference(path))}
+            resetLabel={currentThread.binding ? "清除对话目录" : undefined}
+            choose={() => loadFolder("choose")} reset={() => loadFolder("reset")} refresh={() => loadFolder()} />
+          <span className="panel-resizer" role="separator" aria-orientation="vertical" tabIndex={0} aria-label="调整工程文件宽度"
+            aria-valuenow={layout.filesWidth} aria-valuemin={layout.limits.files.min} aria-valuemax={layout.limits.files.max}
+            onPointerDown={event => startResize("files", event)} onKeyDown={event => nudge("files", event)} />
+        </div>}
         <Preview active={active} setActive={openPreview} local={local} generatedCad={generatedCad} generatedName={generatedName} onReference={addReference} onImport={importDwg}
-          analysis={cadAnalysis} analysisBusy={analysisBusy} analysisError={analysisError} analyzeCurrentDwg={analyzeCurrentDwg} threadId={threadId}
-          browserProps={{
-          folder, defaultFolder, hasWorkspace: Boolean(binding), files, limited, picked, setPicked, note, folderBusy,
-          open: entry => {
-            setLocal(entry); setGeneratedCad(null); setGeneratedName(null);
-            rememberDwg(/\.dwg$/i.test(entry.path) ? { kind: "workspace", path: entry.path, root: folder } : null);
-          },
-          onReference: path => addReference(fileReference(path)),
-          resetLabel: currentThread.binding ? "清除对话目录" : undefined,
-          choose: () => loadFolder("choose"), reset: () => loadFolder("reset"), refresh: () => loadFolder(),
-        }} />
+          analysis={cadAnalysis} analysisBusy={analysisBusy} analysisError={analysisError} analyzeCurrentDwg={analyzeCurrentDwg} threadId={threadId} />
+        {layout.agent && <div className="panel-slot">
+          <span className="panel-resizer panel-resizer--left" role="separator" aria-orientation="vertical" tabIndex={0} aria-label="调整 AI 助手宽度"
+            aria-valuenow={layout.agentWidth} aria-valuemin={layout.limits.agent.min} aria-valuemax={layout.limits.agent.max}
+            onPointerDown={event => startResize("agent", event)} onKeyDown={event => nudge("agent", event)} />
+          <Chat threadId={threadId} selection={selection} setSelection={setSelection} settings={settings}
+            references={references} attachments={attachments}
+            attachmentBusy={attachmentBusy} attachmentError={attachmentError} onAttach={attachFiles} removeReference={removeReference}
+            onDelivered={loadFolder} webSearch={webSearch} setWebSearch={setWebSearch}
+            folderBusy={folderBusy} project={project}
+            openSettings={() => edit({ thread: currentThread })} />
+        </div>}
       </main>
     </OpenPreview.Provider>
     </LiveActivity.Provider>

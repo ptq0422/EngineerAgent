@@ -4,7 +4,7 @@
 
 - 唯一来源：`app/style.css` 的 `:root`（浅色）与 `[data-theme="dark"]`（深色）
 - 主题机制：`html[data-theme="dark"]`，由顶栏「深色 / 浅色」按钮切换，选择保存在 `localStorage`
-- 原则：**改主色、边框、文字、圆角、字号、布局尺寸，只改变量**
+- 原则：**改主色、边框、文字、圆角、字号、布局尺寸，只改变量**；用户可调的栏宽由 `use-layout.js` 的 `limits` 决定（见 §5.1）
 
 ---
 
@@ -133,13 +133,37 @@
 | Token | 值 | 说明 |
 |---|---|---|
 | `--topbar-height` | 56px | 顶栏高度 |
-| `--sidebar-width` | 220px | 左侧项目/对话栏 |
-| `--file-panel-width` | 240px | 预览区文件栏（预留） |
-| `--agent-panel-width` | 360px | 右侧对话栏（预留） |
-| `--inspector-width` | 280px | 图元检查器（预留） |
+| `--sidebar-width` | 220px | 项目导航栏默认宽度 |
+| `--file-panel-width` | 240px | 工程文件栏默认宽度 |
+| `--agent-panel-width` | 360px | AI 助手栏默认宽度 |
+| `--inspector-width` | 280px | 图元检查器展开宽度 |
 | `--control-height-sm` | 32px | 小按钮、图标按钮 |
 | `--control-height-md` | 36px | 常规按钮（预留） |
 | `--control-height-lg` | 40px | 主操作按钮（预留） |
+
+### 5.1 工作台四栏布局
+
+结构：`导航 / 工程文件 / 画布 / AI 助手`，每个面板都带 `.workspace-panel`（边框、圆角、底色、阴影）并包在 `.panel-slot` 里（承载分隔条）。
+
+列宽不写死在 CSS，由 `app/hooks/use-layout.js` 通过 inline `gridTemplateColumns` 下发；上面的 `--sidebar-width` 等 token 只作为默认值来源。
+
+| 能力 | 实现 |
+|---|---|
+| 折叠面板 | 顶栏 `.layout-switches` 四个按钮，`aria-pressed` 反映状态 |
+| 拖拽调宽 | `.panel-resizer`（8px 热区居中在栏间距上），助手栏方向取反 |
+| 键盘调宽 | 分隔条 `tabIndex=0`，方向键 ±10px、Shift ±40px，带 `aria-valuenow/min/max` |
+| 画布最大化 | 只渲染画布，其余面板让位 |
+| 持久化 | `localStorage["engineering-chat:layout"]`，拖拽时 250ms 防抖写入 |
+
+断点行为：
+
+| 宽度 | 布局 |
+|---|---|
+| ≥1280px | 四栏并排 |
+| 1024–1280px | 自动收起文件栏（仍可手动打开） |
+| <1024px | `.cad-workspace--stacked` 单列堆叠，页面整体滚动，分隔条隐藏 |
+
+新增面板时：给面板根元素加 `workspace-panel`，包一层 `panel-slot` 并放置 `panel-resizer`，再在 `use-layout.js` 的 `limits` / `defaults` / `visible` 里补一项。
 
 ---
 
@@ -178,7 +202,6 @@
 | Token | 原因 |
 |---|---|
 | `--cad-canvas` | DWG 预览是 `<img>` 位图，线条颜色由文件决定。直接铺深色底，白底图纸会变成白色贴片，需用真实图纸验证 |
-| `--file-panel-width`、`--agent-panel-width`、`--inspector-width` | 属于布局调整，等布局阶段统一接入 |
 | `--space-1/3/6/8`、`--control-height-md/lg`、`--radius-xl` | 规范预留，新增组件时优先使用 |
 | `--surface-active`、`--warning-border`、`--success-border` | 预留，用于按下态和状态描边 |
 
