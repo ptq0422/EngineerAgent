@@ -381,8 +381,8 @@ export default function Workspace({ initialSettings }) {
   </div>;
 }
 
-function Conversation({ threadId, restored, selection, state, switchThread, newThread, remove, edit, onTitle,
-  project, binding, changeBinding, ...chatProps }) {
+function Conversation({ threadId, restored, selection, setSelection, settings, state, switchThread, newThread, remove, edit, onTitle,
+  project, binding, changeBinding }) {
   const currentThread = state.list.find(item => item.id === threadId);
   const [run, setRun] = useState(null);
   const [webSearch, setWebSearch] = useState(false);
@@ -426,12 +426,12 @@ function Conversation({ threadId, restored, selection, state, switchThread, newT
   }, [restored, folderBusy, folder, files, activeDwg?.kind, activeDwg?.id, activeDwg?.path, activeDwg?.root]);
 
   const adapter = useMemo(() => createChatAdapter({
-    threadId, selection, settings: chatProps.settings, references, attachments, folder, picked, files,
+    threadId, selection, settings, references, attachments, folder, picked, files,
     bindingId: binding?.id, projectDescription: project?.description, cadTemplate: currentThread.cadTemplate,
     activeDwg, webSearch,
     setDraftReferences, setAttachments, setRun, setActive, setLocal,
     setGeneratedCad, setGeneratedName, rememberDwg, loadFolder,
-  }), [selection, folder, picked, files, attachments, binding?.id, project?.description, local, generatedCad, activeDwg, currentThread.cadTemplate, chatProps.settings, references, webSearch, threadId]);
+  }), [selection, folder, picked, files, attachments, binding?.id, project?.description, local, generatedCad, activeDwg, currentThread.cadTemplate, settings, references, webSearch, threadId]);
   const runtime = useLocalRuntime(adapter, { initialMessages: history });
 
   function openPreview(sample, localPath, drawingId = null) {
@@ -460,7 +460,8 @@ function Conversation({ threadId, restored, selection, state, switchThread, newT
       <RememberHistory id={threadId} enabled={restored} onTitle={onTitle} />
       <main className="cad-workspace">
         <ProjectSidebar {...{ state, switchThread, newThread, edit, remove, restored }} />
-        <Chat {...chatProps} threadId={threadId} selection={selection} references={references} attachments={attachments}
+        <Chat threadId={threadId} selection={selection} setSelection={setSelection} settings={settings}
+          references={references} attachments={attachments}
           attachmentBusy={attachmentBusy} attachmentError={attachmentError} onAttach={attachFiles} removeReference={removeReference}
           onDelivered={loadFolder} webSearch={webSearch} setWebSearch={setWebSearch}
           folderBusy={folderBusy} project={project}
