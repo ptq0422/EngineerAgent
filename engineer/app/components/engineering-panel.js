@@ -42,6 +42,47 @@ function GeometryTable({ entities, unit }) {
   </table></div>;
 }
 
+function AnnotationTable({ geometry }) {
+  const dimensions = geometry?.dimensions || [];
+  const texts = geometry?.texts || [];
+  if (!dimensions.length && !texts.length) return null;
+  return <div className="confirmation-scroll"><table className="geometry-table">
+    <caption>工程图表达设置</caption>
+    <thead><tr><th scope="col">类型</th><th scope="col">内容与位置</th></tr></thead>
+    <tbody>
+      {dimensions.map((item, index) => <tr key={`dimension-${index}`}><th>尺寸标注</th>
+        <td>{item.kind} · {item.points.map(point => `(${point.join(", ")})`).join(" → ")} · 图层 {item.layer || "当前图层"}</td></tr>)}
+      {texts.map((item, index) => <tr key={`text-${index}`}><th>{item.role === "view" ? "视图名称" : item.role === "title" ? "标题栏" : "技术说明"}</th>
+        <td>{item.content} · 插入点 ({item.insertion_point.join(", ")}) · 字高 {item.height} · 图层 {item.layer || "当前图层"}</td></tr>)}
+    </tbody>
+  </table></div>;
+}
+
+function CadPlanTable({ plan }) {
+  if (!plan) return null;
+  const entries = [
+    ...plan.features.map(item => ({ id: item.id, group: "特征", kind: item.kind, inputs: { view: item.view, geometry: item.geometry }, outputs: item.properties })),
+    ...plan.views.map(item => ({ id: item.id, group: "视图", kind: item.name ? `${item.kind} · ${item.name}` : item.kind, inputs: { parent_view: item.parent_view, origin: item.origin, direction: item.direction, scale: item.scale, coordinate_space: item.coordinate_space, section: item.section }, outputs: {} })),
+    ...plan.operations.map(item => ({ id: item.id, group: "操作", kind: item.kind, inputs: item.inputs, outputs: { outputs: item.outputs, parameters: item.parameters, depends_on: item.depends_on } })),
+    ...plan.annotations.map(item => ({ id: item.id, group: "标注", kind: item.kind, inputs: item.inputs, outputs: { outputs: item.outputs, parameters: item.parameters, depends_on: item.depends_on } })),
+    ...plan.requirements.map(item => ({ id: item.id || item.kind, group: `验收 · ${item.severity}`, kind: item.kind, inputs: { target: item.target, view: item.view }, outputs: item.expected })),
+  ];
+  return <section className="confirmation-scroll" aria-label="v2 工程图计划">
+    <table className="geometry-table">
+      <caption>工程图计划 · v{plan.plan_version} · {plan.unit}</caption>
+      <thead><tr><th scope="col">类别 / ID</th><th scope="col">类型</th><th scope="col">输入 / 参数</th><th scope="col">输出</th></tr></thead>
+      <tbody>{entries.map((item, index) => <tr key={`${item.group}-${item.id}-${index}`}>
+        <th scope="row">{item.group}<small>{item.id}</small></th>
+        <td>{item.kind}</td>
+        <td><code>{JSON.stringify(item.inputs)}</code></td>
+        <td><code>{JSON.stringify(item.outputs)}</code></td>
+      </tr>)}</tbody>
+    </table>
+    {Object.keys(plan.coordinate_system || {}).length > 0 && <p>坐标系：<code>{JSON.stringify(plan.coordinate_system)}</code></p>}
+    {Object.keys(plan.presentation || {}).length > 0 && <p>呈现设置：<code>{JSON.stringify(plan.presentation)}</code></p>}
+  </section>;
+}
+
 function ResultRow({ task, threadId }) {
   const wps = task.kind === "wps";
   const name = task.result?.filename || task.result?.savedPath?.split(/[\\/]/).at(-1) ||
@@ -129,7 +170,9 @@ function Plan({ task, threadId, refresh }) {
       <summary>先确认是否收录推荐文档</summary>
       <DocumentRecommendation reference={plan.webRecommendation} threadId={threadId} />
     </details>}
-    {task.kind === "create" && <GeometryTable entities={plan.geometry.entities} unit={plan.unit} />}
+    {task.kind === "create" && <>{plan.planV2
+      ? <CadPlanTable plan={plan.planV2} />
+      : <><GeometryTable entities={plan.geometry.entities} unit={plan.unit} /><AnnotationTable geometry={plan.geometry} /></>}</>}
     {task.kind === "modify" && <>
       <p>影响 {new Set(plan.rows.map(row => row.handle)).size} 个实体；新增 {plan.calls.length} 个实体。范围：{{ selected: "选中实体", same_radius: "模型空间内全部同半径圆", current_block: "仅当前图块参照整体属性" }[plan.scope]}</p>
       {canConfirm && <div className="scope-controls"><label>作用范围<select disabled={busy} value={plan.scope} onChange={e => void run({ action: "scope", scope: e.target.value })}>
@@ -212,7 +255,14 @@ export default function EngineeringPanel({ threadId, kind, refreshKey, onDeliver
   useEffect(() => {
     let active = true;
     const load = () => { if (active) refresh().catch(e => active && setError(e.message)); };
-    const updated = event => { if (event.detail === threadId) { setOpened(true); load(); } };
+    const updated = event => {
+      const detail = event.detail;
+      if (detail === threadId) { setOpened(true); load(); return; }
+      if (detail?.threadId !== threadId) return;
+      setOpened(true);
+      if (detail.task?.id) setTasks(previous => [detail.task, ...previous.filter(task => task.id !== detail.task.id)]);
+      load();
+    };
     load();
     const timer = pending ? setInterval(load, 1000) : null;
     window.addEventListener("engineering-task-updated", updated);

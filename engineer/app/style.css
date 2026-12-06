@@ -136,8 +136,13 @@ main { grid-template-columns: minmax(145px, 13%) minmax(285px, 32%) minmax(390px
 .dwg-view { display: flex; flex-direction: column; height: 100%; background: var(--surface-panel); }
 .dwg-toolbar { display: flex; gap: 5px; justify-content: flex-end; padding: 7px; border-bottom: 1px solid var(--border-default); }
 .dwg-toolbar button { min-width: 34px; padding: 4px 7px; }
-.dwg-canvas { flex: 1; min-height: 0; overflow: auto; }
+.dwg-canvas { flex: 1; min-height: 0; overflow: auto; cursor: grab; touch-action: none; overscroll-behavior: contain; }
+.dwg-canvas:active { cursor: grabbing; }
 .dwg-canvas img { display: block; object-fit: contain; margin: auto; }
+.dwg-readable-notes { flex: none; max-height: 160px; overflow: auto; padding: 6px 10px; border-bottom: 1px solid var(--border-default); background: var(--surface-subtle); color: var(--text-primary); font-size: var(--font-size-sm); line-height: 1.45; }
+.dwg-readable-notes summary { cursor: pointer; font-weight: 600; }
+.dwg-readable-notes ol { margin: 5px 0 0 20px; padding: 0; }
+.dwg-readable-notes li { padding: 2px 0; overflow-wrap: anywhere; }
 .dwg-inspector-toggle { margin-right: auto; }
 .dwg-inspector { overflow: auto; max-height: 40%; padding: 10px; background: var(--surface-hover); border-bottom: 1px solid var(--border-default); font-size: var(--font-size-sm); }
 .dwg-entity-controls { display: flex; flex-wrap: wrap; gap: 6px; }
@@ -145,6 +150,11 @@ main { grid-template-columns: minmax(145px, 13%) minmax(285px, 32%) minmax(390px
 .dwg-entity-controls input { border: 1px solid var(--border-default); border-radius: var(--radius-sm); }
 .dwg-inspector dl > div { display: grid; grid-template-columns: minmax(85px, 30%) minmax(0, 1fr); gap: 7px; padding: 3px 0; }
 .dwg-inspector dd { margin: 0; overflow-wrap: anywhere; }
+.cad-drawing-tools { display: flex; flex-direction: column; gap: 7px; padding: 8px 16px; border-bottom: 1px solid var(--border-default); background: var(--surface-subtle); }
+.cad-drawing-tools-buttons { display: flex; flex-wrap: wrap; gap: 6px; }
+.cad-drawing-tools-buttons button { min-height: 34px; padding: 5px 9px; }
+.cad-drawing-tools-buttons button[aria-pressed="true"] { color: var(--brand-strong); background: var(--brand-soft); border-color: var(--brand-border); }
+.cad-drawing-tools-status { margin: 0; color: var(--text-secondary); font-size: var(--font-size-xs); }
 @media (max-width: 950px) { main { grid-template-columns: 145px minmax(0, 1fr); height: auto; } .conversation-sidebar { grid-row: span 2; } .chat, .preview { height: 560px; } }
 @media (max-width: 620px) { main { grid-template-columns: 1fr; padding: 12px; } .conversation-sidebar nav { display: flex; flex-wrap: nowrap; } .conversation-sidebar nav button { max-width: 180px; flex: none; } }
 @media (max-width: 560px) {
@@ -609,7 +619,9 @@ button:focus-visible, a:focus-visible { outline: 2px solid var(--info); outline-
 .entity-selection dd { margin: 0; overflow-wrap: anywhere; }
 .entity-selection small { display: block; }
 .dwg-image-stack { position: relative; min-width: 0; min-height: 0; margin-inline: auto; }
-.dwg-canvas .dwg-image-stack img, .dwg-pick-layer { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: fill; }
+.dwg-canvas .dwg-image-stack img, .dwg-vector-preview, .dwg-vector-preview > svg, .dwg-pick-layer { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: fill; display: block; }
+.dwg-vector-preview { overflow: hidden; pointer-events: none; text-rendering: geometricPrecision; --dwg-default-stroke: var(--text-primary); }
+.dwg-vector-preview text { stroke: none !important; fill: var(--text-primary); font-family: "Microsoft YaHei", "SimHei", sans-serif; font-weight: 400; }
 .dwg-pick-layer { pointer-events: none; }
 .dwg-hit-shape { pointer-events: stroke; cursor: crosshair; stroke: transparent; stroke-width: 10px; }
 .dwg-hit-shape:hover { stroke: var(--info); stroke-width: 2px; }

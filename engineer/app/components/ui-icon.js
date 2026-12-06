@@ -23,6 +23,9 @@ const paths = {
   moon: "M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5z",
   panel: "M4 4h16v16H4z M10 4v16",
   expand: "M9 4H4v5M15 4h5v5M15 20h5v-5M9 20H4v-5",
+  ruler: "M3 16 16 3l5 5L8 21H3z M12 7l2 2m-5 1 2 2m-5 1 2 2",
+  layout: "M4 5h16v14H4z M4 11h16 M10 11v8",
+  note: "M5 4h14v16H5z M8 9h8m-8 4h8m-8 4h5",
 };
 
 export default function Icon({ name }) {

@@ -100,7 +100,9 @@ export function createChatAdapter({
           setGeneratedName(data.savedPath ? fileReference(data.savedPath).label : null);
           rememberDwg({ kind: "artifact", id: data.cadId });
         }
-        if (ok && data.engineeringTask) window.dispatchEvent(new CustomEvent("engineering-task-updated", { detail: threadId }));
+        if (ok && data.engineeringTask) window.dispatchEvent(new CustomEvent("engineering-task-updated", {
+          detail: { threadId, task: data.engineeringTask },
+        }));
         const text = ok ? data.text : data.error;
         if (ok && folder && data.savedPath) {
           await loadFolder();

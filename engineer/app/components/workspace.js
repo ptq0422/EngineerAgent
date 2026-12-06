@@ -12,6 +12,7 @@ import DwgPreview from "./dwg-preview";
 import EntityInspector from "./entity-inspector";
 import { fileReference, ReferenceChip, referenceKey } from "./reference-chip";
 import Icon from "./ui-icon";
+import CadDrawingTools, { defaultCadDisplay } from "./cad-drawing-tools";
 import { DocumentRecommendation, WebReferences } from "./web-reference";
 import OpenOutput from "../lib/open-output";
 import { WorkspaceBrowser, LocalFileContent } from "./workspace-browser";
@@ -216,7 +217,7 @@ function RememberHistory({ id, enabled, onTitle }) {
 }
 
 function Preview({ active, setActive, local, generatedCad, generatedName, onReference, onImport,
-  analysis, analysisBusy, analysisError, analyzeCurrentDwg, threadId }) {
+  analysis, analysisBusy, analysisError, analyzeCurrentDwg, threadId, cadDisplay, setCadDisplay }) {
   const [entityResult, setEntityResult] = useState(null);
   const [selectedEntity, setSelectedEntity] = useState(null);
   const inspector = { selected: selectedEntity, onSelect: setSelectedEntity, onResult: setEntityResult };
@@ -277,6 +278,9 @@ function Preview({ active, setActive, local, generatedCad, generatedName, onRefe
               }} />
             </label>}
         </div>
+        {(cad || (local?.path && /\.dwg$/i.test(local.path))) &&
+          <CadDrawingTools value={cadDisplay} onChange={setCadDisplay}
+            entities={entityResult?.allEntities || entityResult?.entities} disabled={busy} />}
         {importing && <p className="preview-message" role="status">正在导入图纸，使其可用于当前对话…</p>}
         {sourceError && <p className="preview-message" role="alert">{sourceError} 当前文件仍可预览，但暂不能用于修改。</p>}
         {analysisError && <p className="preview-message" role="alert">{analysisError}</p>}
@@ -286,9 +290,9 @@ function Preview({ active, setActive, local, generatedCad, generatedName, onRefe
           <a href={`/api/cad-analysis/${encodeURIComponent(analysis.reportId)}?thread=${encodeURIComponent(threadId)}`}>下载 Excel 报告</a>
         </section>}
         <div className="viewer">
-          {local ? <LocalFileContent key={local.path} entry={local} ModelPreview={ModelPreview} inspector={inspector} /> :
+          {local ? <LocalFileContent key={local.path} entry={local} ModelPreview={ModelPreview} inspector={inspector} displayFilters={cadDisplay} /> :
             cad ? (generatedCad && !generated ? <p role="status">{previewError || "正在加载生成的 DWG…"}</p> :
-              <DwgPreview file={generatedCad ? generated : cadFile} inspector={inspector} />) : <div className="preview-empty"><Icon name="drawing" /><p>打开文件查看预览</p></div>}
+              <DwgPreview file={generatedCad ? generated : cadFile} inspector={inspector} displayFilters={cadDisplay} />) : <div className="preview-empty"><Icon name="drawing" /><p>打开文件查看预览</p></div>}
         </div>
       </div>
       <EntityInspector key={sourceKey || "empty"} result={entityResult} selected={selectedEntity} onSelect={setSelectedEntity}
@@ -399,6 +403,7 @@ function Conversation({ threadId, restored, selection, setSelection, settings, s
   const currentThread = state.list.find(item => item.id === threadId);
   const [run, setRun] = useState(null);
   const [webSearch, setWebSearch] = useState(false);
+  const [cadDisplay, setCadDisplay] = useState(defaultCadDisplay);
   const [history] = useState(() => restored ? threadHistory(threadId) : []);
   const { active, setActive, generatedCad, generatedName, setGeneratedCad, setGeneratedName,
     activeDwg, local, setLocal, rememberDwg, importDwg } = useCadDocument({ threadId });
@@ -524,7 +529,8 @@ function Conversation({ threadId, restored, selection, setSelection, settings, s
             onPointerDown={event => startResize("files", event)} onKeyDown={event => nudge("files", event)} />
         </div>}
         <Preview active={active} setActive={openPreview} local={local} generatedCad={generatedCad} generatedName={generatedName} onReference={addReference} onImport={importDwg}
-          analysis={cadAnalysis} analysisBusy={analysisBusy} analysisError={analysisError} analyzeCurrentDwg={analyzeCurrentDwg} threadId={threadId} />
+          analysis={cadAnalysis} analysisBusy={analysisBusy} analysisError={analysisError} analyzeCurrentDwg={analyzeCurrentDwg} threadId={threadId}
+          cadDisplay={cadDisplay} setCadDisplay={setCadDisplay} />
         {layout.agent && <div className="panel-slot">
           <span className="panel-resizer panel-resizer--left" role="separator" aria-orientation="vertical" tabIndex={0} aria-label="调整 AI 助手宽度"
             aria-valuenow={layout.agentWidth} aria-valuemin={layout.limits.agent.min} aria-valuemax={layout.limits.agent.max}

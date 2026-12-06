@@ -8,7 +8,8 @@ const labels = {
   lineType: "线型", lineweight: "线宽编码", center: "圆心", radius: "半径",
   startPoint: "起点", endPoint: "终点", startAngle: "起始角（弧度）", endAngle: "结束角（弧度）",
   vertices: "顶点（最多显示 200 个）", numberOfVertices: "顶点数", position: "位置",
-  insertionPoint: "插入点", text: "文字", textHeight: "字高", name: "名称",
+  insertionPoint: "插入点", text: "文字", textHeight: "字高", styleName: "文字样式",
+  fontName: "字体", bigFontName: "大字体", name: "名称",
   rotation: "旋转角（弧度）", elevation: "高程", thickness: "厚度", extrusionDirection: "挤出方向",
 };
 const types = { CIRCLE: "圆", LINE: "直线", ARC: "圆弧", INSERT: "图块", TEXT: "文字",

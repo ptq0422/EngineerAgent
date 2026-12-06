@@ -47,7 +47,7 @@ export function WorkspaceBrowser({ folder, defaultFolder, hasWorkspace, files, l
   </section>;
 }
 
-export function LocalFileContent({ entry, ModelPreview, inspector }) {
+export function LocalFileContent({ entry, ModelPreview, inspector, displayFilters }) {
   const [preview, setPreview] = useState({ type: "loading" });
   useEffect(() => {
     let current = true;
@@ -80,7 +80,7 @@ export function LocalFileContent({ entry, ModelPreview, inspector }) {
   }, [entry]);
 
   if (preview.type === "pdf") return <iframe src={preview.url} title={entry.name} />;
-  if (preview.type === "dwg") return <DwgPreview file={preview.file} inspector={inspector} />;
+  if (preview.type === "dwg") return <DwgPreview file={preview.file} inspector={inspector} displayFilters={displayFilters} />;
   if (preview.type === "glb") return <ModelPreview url={preview.url} format="glb" />;
   if (preview.type === "image") return <img className="local-image" src={preview.url} alt={entry.name} />;
   if (preview.type === "text") return <pre className="local-text">{preview.content}{preview.shortened && "\n\n[仅显示前 160 KB]"}</pre>;
