@@ -6,37 +6,30 @@ import { AssistantRuntimeProvider, ComposerPrimitive, MessagePrimitive, ThreadPr
 import dynamic from "next/dynamic";
 import { hasSample, samples } from "./samples";
 import EngineeringPanel from "./engineering-panel";
-import { streamLines } from "./stream-lines";
-import ChatActivity, { fetchChatActivity } from "./chat-activity";
+import ChatActivity from "./chat-activity";
 import ConnectionSettings from "./connection-settings";
 import DwgPreview from "./dwg-preview";
 import EntityInspector from "./entity-inspector";
 import { fileReference, ReferenceChip, referenceKey } from "./reference-chip";
 import Icon from "./ui-icon";
-import { DocumentRecommendation, WebReferences, recommendationPreference } from "./web-reference";
+import { DocumentRecommendation, WebReferences } from "./web-reference";
 import OpenOutput from "./open-output";
 import { WorkspaceBrowser, LocalFileContent } from "./workspace-browser";
-import { conversationScope, conversationsKey, readContext, workspaceEntries, workspaceRequest } from "./local-workspace";
-import { inputLimit, isTextFile, usableContext } from "./workspace-files";
+import { conversationScope, conversationsKey } from "./local-workspace";
 import { ProjectSidebar, ScopeEditor } from "./project-sidebar";
+import ThemeToggle from "./theme-toggle";
+import useCadAnalysis from "./hooks/use-cad-analysis";
+import useWorkspaceFiles from "./hooks/use-workspace-files";
+import useCadDocument from "./hooks/use-cad-document";
+import useAttachments from "./hooks/use-attachments";
+import { createChatAdapter } from "./lib/chat-adapter";
+import { defaultSelection, modelChoices } from "./lib/model-choices";
 
 const ModelPreview = dynamic(() => import("./model-preview"), { ssr: false });
 const OpenPreview = createContext(null);
 const LiveActivity = createContext(null);
 const selectionKey = "engineering-chat:last-connection";
 
-function modelChoices(settings) {
-  return [
-    ...(settings.presets ?? []).map(name => ({ value: `model:preset/${name}`, name })),
-    ...(settings.defaultModel ? [{ value: "model:default", name: settings.defaultModel.name }] : []),
-    ...settings.models.filter(model => model.keySet).map(model => ({ value: `model:${model.id}`, name: model.name })),
-  ];
-}
-
-function defaultSelection(settings) {
-  const choices = modelChoices(settings);
-  return (choices.find(item => item.value === `model:preset/${settings.preferredPreset}`) ?? choices[0])?.value || "";
-}
 
 const defaultThreads = { current: "initial", list: [{ id: "initial", name: "对话 1" }], projects: [] };
 
@@ -343,6 +336,7 @@ export default function Workspace({ initialSettings }) {
     <header className="top workbench-top">
       <div className="mark"><Icon name="drawing" /></div><h1>工程成果工作台</h1>
       <a className="icon-label" href="/library"><Icon name="books" />知识库</a><a className="icon-label" href="/templates"><Icon name="file" />模板库</a><a className="icon-label" href="/settings"><Icon name="sliders" />设置</a>
+      <ThemeToggle />
       <ConnectionSettings settings={settings} onSaved={(next, savedMode, reset, profileId) => {
         const updated = { ...next, presets: settings.presets, preferredPreset: settings.preferredPreset };
         setSettings(updated);
@@ -390,79 +384,28 @@ export default function Workspace({ initialSettings }) {
 function Conversation({ threadId, restored, selection, state, switchThread, newThread, remove, edit, onTitle,
   project, binding, changeBinding, ...chatProps }) {
   const currentThread = state.list.find(item => item.id === threadId);
-  const activeDwgKey = `engineering-chat:active-dwg:${threadId}`;
   const [run, setRun] = useState(null);
   const [webSearch, setWebSearch] = useState(false);
   const [history] = useState(() => restored ? threadHistory(threadId) : []);
-  const [active, setActive] = useState("cad");
-  const [generatedCad, setGeneratedCad] = useState(null);
-  const [generatedName, setGeneratedName] = useState(null);
-  const [activeDwg, setActiveDwg] = useState(null);
-  const [cadAnalysis, setCadAnalysis] = useState(null);
-  const [analysisBusy, setAnalysisBusy] = useState(false);
-  const [analysisError, setAnalysisError] = useState("");
-  const analysisRequest = useRef(0);
-  useEffect(() => {
-    analysisRequest.current += 1;
-    setCadAnalysis(null);
-    setAnalysisError("");
-    setAnalysisBusy(false);
-  }, [activeDwg?.kind, activeDwg?.id, activeDwg?.path]);
-  useEffect(() => {
-    const opened = event => { if (event.detail.threadId === threadId) {
-      setGeneratedCad(event.detail.cadId); setGeneratedName(event.detail.name); setLocal(null);
-      rememberDwg({ kind: "artifact", id: event.detail.cadId }); setActive("cad");
-    } };
-    window.addEventListener("engineering-artifact-open", opened);
-    return () => window.removeEventListener("engineering-artifact-open", opened);
-  }, [threadId]);
-  const [local, setLocal] = useState(null);
-  const [folder, setFolder] = useState(null);
-  const [defaultFolder, setDefaultFolder] = useState(null);
-  const [files, setFiles] = useState([]);
-  const [picked, setPicked] = useState([]);
-  const [draftReferences, setDraftReferences] = useState([]);
-  const [attachments, setAttachments] = useState([]);
-  const [attachmentBusy, setAttachmentBusy] = useState(false);
-  const [attachmentError, setAttachmentError] = useState("");
-  const references = useMemo(() => [...picked.map(fileReference), ...draftReferences, ...attachments], [picked, draftReferences, attachments]);
-  const addReference = ref => setDraftReferences(items =>
-    items.some(item => referenceKey(item) === referenceKey(ref)) ? items : [...items, ref]);
-  const removeReference = ref => {
-    setDraftReferences(items => items.filter(item => referenceKey(item) !== referenceKey(ref)));
-    setAttachments(items => items.filter(item => referenceKey(item) !== referenceKey(ref)));
-    if (ref.kind !== "entity") setPicked(paths => paths.filter(path => path !== ref.path));
-  };
-  const [limited, setLimited] = useState(false);
-  const [folderBusy, setFolderBusy] = useState(true);
-  const [note, setNote] = useState("");
+  const { active, setActive, generatedCad, generatedName, setGeneratedCad, setGeneratedName,
+    activeDwg, local, setLocal, rememberDwg, importDwg } = useCadDocument({ threadId });
+  const { folder, defaultFolder, files, picked, setPicked, limited, folderBusy, note, setNote,
+    loadFolder, folderChange } = useWorkspaceFiles({
+    restored, bindingId: binding?.id, threadId, hasThreadBinding: Boolean(currentThread.binding), changeBinding,
+  });
+  const { references, attachments, busy: attachmentBusy, error: attachmentError,
+    setDraftReferences, setAttachments, addReference, removeReference, clearDrafts, clearAll,
+    attachFiles } = useAttachments({ picked, setPicked, importDwg });
+  const { analysis: cadAnalysis, busy: analysisBusy, error: analysisError,
+    analyze: analyzeCurrentDwg } = useCadAnalysis({ activeDwg, threadId, bindingId: binding?.id });
 
-  function rememberDwg(source) {
-    setActiveDwg(source);
-    if (source) localStorage.setItem(activeDwgKey, JSON.stringify(source));
-    else localStorage.removeItem(activeDwgKey);
-  }
-
+  // 目录变化后由这里统一清理关联状态：换目录清空引用与预览，同目录则保留仍存在的文件。
   useEffect(() => {
-    const completed = event => {
-      const detail = event.detail;
-      if (detail.threadId !== threadId) return;
-      const current = (activeDwg?.kind === "workspace" ? activeDwg.path : activeDwg?.id) ?? null;
-      if (current !== detail.source) return;
-      setLocal(null);
-      setGeneratedCad(detail.cadId);
-      setGeneratedName(detail.name || null);
-      rememberDwg({ kind: "artifact", id: detail.cadId });
-      setActive("cad");
-    };
-    window.addEventListener("engineering-artifact-completed", completed);
-    return () => window.removeEventListener("engineering-artifact-completed", completed);
-  }, [threadId, activeDwg]);
-
-  useEffect(() => {
-    try { setActiveDwg(JSON.parse(localStorage.getItem(activeDwgKey) || "null")); }
-    catch { setActiveDwg(null); }
-  }, [activeDwgKey]);
+    if (!folderChange) return;
+    const { nextFiles, folderChanged } = folderChange;
+    if (folderChanged) { clearDrafts(); setLocal(null); }
+    else setLocal(entry => nextFiles.find(file => file.path === entry?.path) ?? null);
+  }, [folderChange?.seq]);
 
   useEffect(() => {
     if (!restored || folderBusy || !activeDwg) return;
@@ -482,190 +425,12 @@ function Conversation({ threadId, restored, selection, state, switchThread, newT
     }
   }, [restored, folderBusy, folder, files, activeDwg?.kind, activeDwg?.id, activeDwg?.path, activeDwg?.root]);
 
-  useEffect(() => {
-    if (!restored) return;
-    let current = true;
-    workspaceRequest(undefined, binding?.id, threadId).then(result => {
-      if (current) {
-        setFolder(result.outputFolder ?? null);
-        setDefaultFolder(result.defaultOutputFolder ?? null);
-        setFiles(workspaceEntries(result, binding?.id, threadId));
-        setLimited(result.limited);
-        setNote(result.error ?? "");
-      }
-    }).catch(error => { if (current) setNote(error.message); })
-      .finally(() => { if (current) setFolderBusy(false); });
-    return () => { current = false; };
-  }, [restored, binding?.id]);
-
-  async function loadFolder(action) {
-    setFolderBusy(true);
-    setNote("");
-    try {
-      if (action === "choose") {
-        const selected = await workspaceRequest("choose-workspace", binding?.id);
-        if (selected.binding) changeBinding(selected.binding);
-        return;
-      }
-      if (action === "reset") {
-        if (currentThread.binding) { changeBinding(undefined); return; }
-        return;
-      }
-      const result = await workspaceRequest(undefined, binding?.id, threadId);
-      const nextFiles = workspaceEntries(result, binding?.id, threadId);
-      setFolder(result.outputFolder ?? null);
-      setDefaultFolder(result.defaultOutputFolder ?? null);
-      setFiles(nextFiles);
-      setLimited(result.limited);
-      setNote(result.error ?? "");
-      if ((result.outputFolder ?? null) !== folder) {
-        setPicked([]);
-        setDraftReferences([]);
-        setLocal(null);
-      } else {
-        setPicked(paths => paths.filter(path => nextFiles.some(file => file.path === path)));
-        setLocal(entry => nextFiles.find(file => file.path === entry?.path) ?? null);
-      }
-    } catch (error) {
-      setNote(error.message);
-    } finally { setFolderBusy(false); }
-  }
-
-  async function analyzeCurrentDwg() {
-    if (!activeDwg) return;
-    const requestId = ++analysisRequest.current;
-    setAnalysisBusy(true);
-    setAnalysisError("");
-    try {
-      const response = await fetch("/api/cad-analysis", {
-        method: "POST",
-        signal: AbortSignal.timeout(195_000),
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          threadId,
-          source: activeDwg.kind === "workspace" ? activeDwg.path : activeDwg.id,
-          binding: binding?.id,
-        }),
-      });
-      const result = await response.json();
-      if (!response.ok) throw new Error(result.error || "图纸分析失败。");
-      if (requestId === analysisRequest.current) setCadAnalysis(result.analysis);
-    } catch (error) {
-      if (requestId === analysisRequest.current) {
-        setAnalysisError(error.name === "TimeoutError" ? "图纸分析超过程序保护时限（195 秒），这不是对话设置。请确认 AutoCAD 已打开目标 DWG 且处于空闲状态后重试。" : error.message || "图纸分析失败。");
-      }
-    } finally {
-      if (requestId === analysisRequest.current) setAnalysisBusy(false);
-    }
-  }
-
-  const adapter = useMemo(() => ({
-    async *run({ messages, abortSignal }) {
-      const id = crypto.randomUUID();
-      const [mode, profileId] = selection.split(":");
-      const model = modelChoices(chatProps.settings).find(item => item.value === selection)?.name;
-      const userMessageId = messages.findLast(message => message.role === "user")?.id;
-      let traceStarted = false;
-      const inputReferences = references.map(({ content, ...reference }) => reference);
-      setDraftReferences([]);
-      setAttachments([]);
-      const initial = { id, model, userMessageId, inputReferences, status: "running", events: [] };
-      setRun(initial);
-
-      async function finish(status) {
-        const events = traceStarted && !abortSignal.aborted
-          ? await fetchChatActivity(id, AbortSignal.any([abortSignal, AbortSignal.timeout(2000)])).catch(() => undefined)
-          : undefined;
-        return { ...initial, status, events: events ?? [] };
-      }
-
-      try {
-        let context = [];
-        if (mode !== "demo" && folder && picked.length) {
-          try { context = await readContext(files.filter(file => picked.includes(file.path))); }
-          catch (error) {
-            const text = error.name === "Error" ? error.message : "无法读取所选文件，请刷新工作区列表。";
-            yield { content: [{ type: "text", text }], metadata: { custom: { inputReferences, activity: await finish("failed") } } };
-            return;
-          }
-        }
-        const attachmentContext = attachments.filter(file => file.content).map(({ path, content }) => ({ path, content }));
-        const contextBytes = [...context, ...attachmentContext].reduce((total, file) =>
-          total + new TextEncoder().encode(file.content).byteLength, 0);
-        if (contextBytes > inputLimit) {
-          setAttachments(attachments);
-          yield { content: [{ type: "text", text: "所选工作区资料和附件合计超过 48 KB，请减少文件后重试。" }],
-            metadata: { custom: { inputReferences, activity: await finish("failed") } } };
-          return;
-        }
-        context = usableContext([...context, ...attachmentContext]);
-        if (mode !== "demo") {
-          // Establish the local user cookie before the chat and its activity reads race.
-          const session = await fetch("/api/chat", { cache: "no-store", signal: abortSignal });
-          traceStarted = session.ok;
-          setRun(current => current?.id === id ? { ...current, poll: traceStarted } : current);
-        }
-        const response = await fetch("/api/chat", {
-          method: "POST", headers: { "Content-Type": "application/json", Accept: "application/x-ndjson" }, signal: abortSignal,
-          body: JSON.stringify({ mode, profileId, activityId: id, messages: messages.map((message, index) => ({
-            role: message.role,
-            content: (() => {
-              const text = message.content.filter(part => part.type === "text").map(part => part.text).join("\n");
-              if (message.role !== "user") return text;
-              const refs = message.id === userMessageId ? inputReferences : messages[index + 1]?.metadata?.custom?.inputReferences;
-              return refs?.length ? `${text}\n\n引用（文件路径与图元句柄）：${JSON.stringify(refs)}` : text;
-            })(),
-            cadId: message.metadata?.custom?.cadId,
-          })), ...((folder || context.length) && { workspace: { enabled: true, files: context } }),
-          activeDwg: activeDwg?.kind === "workspace" ? activeDwg.path : activeDwg?.id,
-          threadId, requestId: userMessageId, cadTemplate: currentThread.cadTemplate || null, workspaceId: binding?.id, projectDescription: project?.description,
-          webSearch, recommendDocuments: localStorage.getItem(recommendationPreference) !== "off" }),
-        });
-        let data;
-        if (response.headers.get("content-type")?.includes("application/x-ndjson")) {
-          let partial = "";
-          for await (const line of streamLines(response.body)) {
-            const frame = JSON.parse(line);
-            if (frame.delta) {
-              partial += frame.delta;
-              yield { content: [{ type: "text", text: partial }] };
-            }
-            if (frame.final) data = frame.final;
-          }
-          data ??= { error: "模型输出流提前结束。" };
-        } else {
-          data = await response.json();
-        }
-        const ok = response.ok && !data.error;
-        if (ok && data.cadId) {
-          setActive("cad");
-          setLocal(null);
-          setGeneratedCad(data.cadId);
-           setGeneratedName(data.savedPath ? fileReference(data.savedPath).label : null);
-           rememberDwg({ kind: "artifact", id: data.cadId });
-        }
-        if (ok && data.engineeringTask) window.dispatchEvent(new CustomEvent("engineering-task-updated", { detail: threadId }));
-        const text = ok ? data.text : data.error;
-        if (ok && folder && data.savedPath) {
-          await loadFolder();
-        }
-        yield { content: [{ type: "text", text }],
-          metadata: { custom: { inputReferences, activity: await finish(ok ? "done" : "failed"), fileId: ok ? data.fileId ?? null : null,
-            cadId: ok ? data.cadId : undefined,
-            cadVerification: ok ? data.cadVerification : undefined,
-            cadClarification: ok ? data.cadClarification : undefined,
-            savedPath: ok ? data.savedPath : undefined, saveError: ok ? data.saveError : undefined,
-            outputReceipt: ok ? data.outputReceipt : undefined,
-            workspaceReferences: ok ? data.workspaceReferences : undefined,
-            sources: ok ? data.sources : undefined, drawingUnit: ok ? data.drawingUnit : undefined,
-            webSources: ok ? data.webSources : undefined, webRecommendation: ok ? data.webRecommendation : undefined,
-            webWarning: ok ? data.webWarning : undefined, threadId } } };
-      } catch {
-        if (abortSignal.aborted) return;
-        yield { content: [{ type: "text", text: "请求失败，请检查本地服务后再试。" }],
-          metadata: { custom: { inputReferences, activity: await finish("failed") } } };
-      }
-    },
+  const adapter = useMemo(() => createChatAdapter({
+    threadId, selection, settings: chatProps.settings, references, attachments, folder, picked, files,
+    bindingId: binding?.id, projectDescription: project?.description, cadTemplate: currentThread.cadTemplate,
+    activeDwg, webSearch,
+    setDraftReferences, setAttachments, setRun, setActive, setLocal,
+    setGeneratedCad, setGeneratedName, rememberDwg, loadFolder,
   }), [selection, folder, picked, files, attachments, binding?.id, project?.description, local, generatedCad, activeDwg, currentThread.cadTemplate, chatProps.settings, references, webSearch, threadId]);
   const runtime = useLocalRuntime(adapter, { initialMessages: history });
 
@@ -688,67 +453,6 @@ function Conversation({ threadId, restored, selection, state, switchThread, newT
     else setNote("当前工作区找不到该文件。请选择原工作区，再刷新文件列表。");
   }
 
-  async function importDwg(file) {
-    setGeneratedCad(null);
-    setGeneratedName(null);
-    rememberDwg(null);
-    const form = new FormData();
-    form.set("file", file);
-    const response = await fetch("/api/cad", { method: "POST", body: form });
-    const data = await response.json();
-    if (!response.ok) throw new Error(data.error || "DWG 导入失败。");
-    setLocal(null);
-    setGeneratedCad(data.id);
-    setGeneratedName(data.name);
-    rememberDwg({ kind: "artifact", id: data.id });
-    return data;
-  }
-
-  async function attachFiles(nextFiles) {
-    setAttachmentBusy(true);
-    setAttachmentError("");
-    try {
-      if (nextFiles.length > 6) throw new Error("一次最多添加 6 个附件。");
-      const next = [];
-      for (const file of nextFiles) {
-        if (!file.size) throw new Error(`「${file.name}」为空文件，无法添加。`);
-        if (/\.dwg$/i.test(file.name)) {
-          if (file.size > 50_000_000) throw new Error(`「${file.name}」超过 50 MB DWG 上限。`);
-          const imported = await importDwg(file);
-          next.push({ kind: "drawing", cadId: imported.id, path: `上传/${file.name}`, label: file.name });
-          continue;
-        }
-        const reference = { kind: "document", path: `上传/${file.name}`, label: file.name };
-        if (isTextFile(file.name)) {
-          if (file.size > 48_000) throw new Error(`「${file.name}」超过 48 KB 文本上下文上限。`);
-          try { reference.content = new TextDecoder("utf-8", { fatal: true }).decode(await file.arrayBuffer()); }
-          catch { throw new Error(`「${file.name}」不是有效的 UTF-8 文本。`); }
-        } else if (/\.(?:pdf|docx|xlsx)$/i.test(file.name)) {
-          if (file.size > 20_000_000) throw new Error(`「${file.name}」超过 20 MB 文档上限。`);
-          const bytes = new Uint8Array(await file.arrayBuffer());
-          let binary = "";
-          for (let offset = 0; offset < bytes.length; offset += 0x8000) {
-            binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
-          }
-          const response = await fetch("/api/chat-attachments", {
-            method: "POST", headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ name: file.name, contentBase64: btoa(binary) }),
-          });
-          const result = await response.json();
-          if (!response.ok) throw new Error(result.error || `「${file.name}」解析失败。`);
-          reference.content = result.content;
-        } else {
-          throw new Error(`「${file.name}」格式暂不支持。可添加 DWG、文本、PDF、DOCX 或 XLSX。`);
-        }
-        next.push(reference);
-      }
-      setAttachments(previous => [...previous, ...next].slice(-8));
-    } catch (error) {
-      setAttachmentError(error.message || "附件读取失败，请重试。");
-    } finally {
-      setAttachmentBusy(false);
-    }
-  }
 
   return <AssistantRuntimeProvider runtime={runtime}>
     <LiveActivity.Provider value={{ run, setRun }}>
