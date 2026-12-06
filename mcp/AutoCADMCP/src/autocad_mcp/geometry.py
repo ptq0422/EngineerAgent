@@ -365,10 +365,18 @@ def layer_delete(name: str, drawing: str | None = None) -> dict:
 @mcp.tool()
 @cad.on_sta
 def text_create(content: str, insertion_point: Point, height: float,
-                layer: str | None = None, drawing: str | None = None) -> dict:
+                layer: str | None = None, drawing: str | None = None,
+                style: str | None = None) -> dict:
     """在模型空间创建单行文字。"""
     _positive(height)
-    return cad.add_entity(_doc(drawing), layer, "AddText", content, cad.point(insertion_point), height)
+    doc = _doc(drawing)
+    style_name = doc.TextStyles.Item(style).Name if style else None
+    result = cad.add_entity(doc, layer, "AddText", content, cad.point(insertion_point), height)
+    if style_name:
+        entity = _entity(doc, result["handle"])
+        entity.StyleName = style_name
+        result = _info(entity)
+    return result
 
 
 @mcp.tool()
@@ -389,10 +397,14 @@ def text_update(handle: str, content: str | None = None, style: str | None = Non
 
 @mcp.tool()
 @cad.on_sta
-def text_style_create(name: str, font_file: str, drawing: str | None = None) -> dict:
-    """创建文字样式，字体为 AutoCAD 可解析的 SHX 或 TTF 文件名或路径。"""
+def text_style_create(name: str, font_file: str, drawing: str | None = None,
+                      reuse_existing: bool = False) -> dict:
+    """创建文字样式。reuse_existing 为真时保留已有同名样式及其字体。"""
     doc = _doc(drawing)
-    if any(str(style.Name).casefold() == name.casefold() for style in doc.TextStyles):
+    style = next((item for item in doc.TextStyles if str(item.Name).casefold() == name.casefold()), None)
+    if style is not None:
+        if reuse_existing:
+            return {"name": str(style.Name), "font_file": str(style.fontFile)}
         raise CadError("同名文字样式已存在。")
     style = doc.TextStyles.Add(name)
     try:

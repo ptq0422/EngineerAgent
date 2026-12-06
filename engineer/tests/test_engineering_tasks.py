@@ -144,6 +144,36 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         task = await self.planned(workspace)
         self.assertEqual(workspace, Path(task['plan']['outputFolder']))
 
+    async def test_v2_plan_is_saved_for_confirmation_and_execution(self):
+        v2 = {
+            'plan_version': 2,
+            'unit': 'mm',
+            'coordinate_system': {'model': 'world', 'sheet': 'paper'},
+            'features': [{'id': 'bore', 'kind': 'circle', 'geometry': {
+                'center': [10, 20], 'radius': 16,
+            }}],
+            'operations': [{'id': 'axis', 'kind': 'centerline',
+                            'inputs': {'feature_refs': ['bore']}}],
+            'requirements': [{'id': 'bore_exists', 'kind': 'entity_exists',
+                              'entity_type': 'CIRCLE', 'minimum': 1}],
+        }
+
+        async def model(query, instructions, *tools, **kwargs):
+            await tools[0](plan=v2)
+            return 'planned'
+
+        body = self.app.ChatRequest(user_id=self.owner, thread_id='V2', request_id='v2',
+                                    messages=[{'role': 'user', 'content': 'plan'}])
+        with patch.object(self.app, 'ability', lambda fn, *_: fn), patch.object(self.app, 'run_react', model):
+            result = await self.app.chat(body)
+
+        task = result['engineeringTask']
+        self.assertEqual('awaiting_confirmation', task['status'])
+        self.assertEqual('world', task['plan']['planV2']['coordinate_system']['model'])
+        self.assertEqual('paper', task['plan']['planV2']['coordinate_system']['sheet'])
+        self.assertEqual(['bore', 'axis.bore.x', 'axis.bore.y'], task['plan']['callOutputs'])
+        self.assertEqual('CIRCLE', task['plan']['requirements'][0]['expected']['entity_type'])
+
     async def test_create_workflow_draws_confirmed_stages_in_order(self):
         from cad_create_workflow import cad_workflow
         operations = []
@@ -169,6 +199,42 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(3, result['entities'])
         self.assertEqual(['draw_polyline', 'draw_circle', 'draw_circle', 'drawing_save'],
                          [name for name in operations if name.startswith('draw_') or name == 'drawing_save'])
+
+    async def test_create_workflow_filters_entity_requirements_by_view(self):
+        from cad_create_workflow import cad_workflow
+
+        @asynccontextmanager
+        async def service(_):
+            yield object()
+
+        async def tool(_, name, /, **args):
+            if name == 'drawing_new':
+                return {'name': 'draft'}
+            if name == 'drawing_save':
+                Path(args['new_path']).write_bytes(b'AC1032test')
+                return {'name': 'saved'}
+            if name == 'drawing_entity_catalog':
+                return {'entities': [
+                    {'handle': 'A', 'type': 'AcDbCircle', 'layer': '0'},
+                    {'handle': 'B', 'type': 'AcDbCircle', 'layer': '0'},
+                ]}
+            if name == 'system_variable':
+                return {'value': 4}
+            if name == 'layer_list':
+                return {'layers': []}
+            if name == 'draw_circle':
+                return {'handle': 'A'}
+            return {}
+
+        with self.assertRaises(HTTPException) as error:
+            await cad_workflow(
+                service, tool, self.root, [('draw_circle', {'center': [0, 0], 'radius': 5})],
+                '毫米', 4, None, call_outputs=['front_bore'], call_views=['front'],
+                requirements=[{'id': 'two_front_circles', 'kind': 'entity_exists', 'view': 'front',
+                               'expected': {'entity_type': 'CIRCLE', 'minimum': 2}}],
+            )
+
+        self.assertEqual(502, error.exception.status_code)
 
     async def test_plan_has_no_write_confirm_executes_exactly_once(self):
         service = AsyncMock()

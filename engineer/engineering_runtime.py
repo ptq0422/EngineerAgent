@@ -127,7 +127,9 @@ async def execute_task(task):
             if task['kind'] == 'create':
                 result = await cad_workflow(app.service, app.tool, app.DATA, plan['calls'], plan['unit'], plan['unitCode'],
                                             Path(template['snapshot']) if template else None, artifact_id=task['id'], phase=phase,
-                                            stages=plan['geometry'].get('stages'))
+                                            stages=plan['geometry'].get('stages'), call_outputs=plan.get('callOutputs'),
+                                            call_views=plan.get('callViews'),
+                                            runtime_operations=plan.get('runtimeOperations'), requirements=plan.get('requirements'))
                 result['template'] = template['name'] if template else None
                 result['workflow'] = 'create'
             elif task['kind'] == 'modify':

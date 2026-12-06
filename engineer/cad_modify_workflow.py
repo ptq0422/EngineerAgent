@@ -10,7 +10,7 @@ from starlette.exceptions import HTTPException
 logger = logging.getLogger(__name__)
 
 async def modify_cad_workflow(service, tool, data_root, source, digest, edits, additions, units, artifact_id=None, phase=None):
-    from agent_workflows import execute, prepare_components, cad_source_copy, cad_value_matches
+    from agent_workflows import execute, prepare_components, prepare_call_layers, prepare_text_style, cad_source_copy, cad_value_matches
     drawing_id = artifact_id or uuid4()
     target = data_root / "cad" / f"{drawing_id}.dwg"
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -24,7 +24,9 @@ async def modify_cad_workflow(service, tool, data_root, source, digest, edits, a
             for edit in edits:
                 originals[edit.handle] = await tool(client, "entity_inspect", drawing=path, handle=edit.handle)
             await prepare_components(client, tool, additions)
-            return {"unit_code": original_unit["value"], "originals": originals}
+            created_layers = await prepare_call_layers(client, tool, path, additions)
+            await prepare_text_style(client, tool, path, additions)
+            return {"unit_code": original_unit["value"], "originals": originals, "created_layers": created_layers}
 
         async def apply(data):
             path = drawing["path"]
@@ -39,7 +41,8 @@ async def modify_cad_workflow(service, tool, data_root, source, digest, edits, a
             for name, arguments in additions:
                 entity = await tool(client, name, drawing=path, **arguments)
                 added.append(entity["handle"])
-            return {"expected": expected, "added": added, "unit_code": data["unit_code"]}
+            return {"expected": expected, "added": added, "unit_code": data["unit_code"],
+                    "created_layers": data["created_layers"]}
 
         async def save(data):
             saved = await tool(client, "drawing_save", drawing=drawing["path"], new_path=str(staged))
@@ -59,6 +62,12 @@ async def modify_cad_workflow(service, tool, data_root, source, digest, edits, a
                     raise HTTPException(502, f"修改后的实体 {handle} 未通过属性校验。")
             for handle in data["added"]:
                 await tool(client, "entity_inspect", drawing=path, handle=handle)
+            created_layers = data.get("created_layers", [])
+            if created_layers:
+                layers = await tool(client, "layer_list", drawing=path)
+                existing = {str(layer["name"]).casefold() for layer in layers.get("layers", [])}
+                if not all(name.casefold() in existing for name in created_layers):
+                    raise HTTPException(502, "修改后的图纸缺少计划中的标注图层。")
             await tool(client, "drawing_close", drawing=path)
             drawing["path"] = None
             with staged.open("rb") as stream:

@@ -77,6 +77,29 @@ async def prepare_components(client, tool, calls):
     raise HTTPException(422, "所选组件当前无法读取，请在组件库重新查找。")
 
 
+async def prepare_call_layers(client, tool, drawing, calls):
+    requested = {arguments["layer"] for _, arguments in calls
+                 if isinstance(arguments.get("layer"), str) and arguments["layer"].strip()}
+    if not requested:
+        return []
+    existing = await tool(client, "layer_list", drawing=drawing)
+    names = {str(layer["name"]).casefold() for layer in existing.get("layers", [])}
+    created = []
+    for name in sorted(requested):
+        if name.casefold() not in names:
+            await tool(client, "layer_create", name=name, drawing=drawing)
+            created.append(name)
+    return created
+
+
+async def prepare_text_style(client, tool, drawing, calls):
+    if not any(name == "text_create" and str(arguments.get("style") or "").casefold() == "engineer_cn"
+               for name, arguments in calls):
+        return
+    await tool(client, "text_style_create", name="ENGINEER_CN", font_file=r"C:\Windows\Fonts\simhei.ttf",
+               drawing=drawing, reuse_existing=True)
+
+
 def component_resource_digest(source):
     """Digest the DWG together with its optional sidecar metadata."""
     source = Path(source)
