@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
-import { cookieName, getConnections, modelProfiles, saveConnection } from "../../connections";
-import { requestUpstream } from "../../upstream";
+import { cookieName, getConnections, modelProfiles, saveConnection } from "../../lib/connections";
+import { requestUpstream } from "../../lib/upstream";
 
 export async function POST(request) {
   const origin = request.headers.get("origin");

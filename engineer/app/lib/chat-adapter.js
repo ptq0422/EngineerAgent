@@ -1,11 +1,11 @@
 // 聊天运行时适配器：把一次对话请求（含工作区上下文、附件、流式增量）收敛成一个生成器。
 // 纯逻辑，不持有状态，所有状态与副作用由调用方通过参数注入。
-import { fetchChatActivity } from "../chat-activity";
-import { fileReference } from "../reference-chip";
-import { recommendationPreference } from "../web-reference";
-import { inputLimit, usableContext } from "../workspace-files";
-import { readContext } from "../local-workspace";
-import { streamLines } from "../stream-lines";
+import { fetchChatActivity } from "../components/chat-activity";
+import { fileReference } from "../components/reference-chip";
+import { recommendationPreference } from "../components/web-reference";
+import { inputLimit, usableContext } from "./workspace-files";
+import { readContext } from "./local-workspace";
+import { streamLines } from "./stream-lines";
 import { modelChoices } from "./model-choices";
 
 export function createChatAdapter({

@@ -1,10 +1,10 @@
 "use client";
 import { useEffect, useState, type FormEvent } from "react";
-import { engineering } from "../engineering-client";
-import EngineeringPanel from "../engineering-panel";
-import ChatActivity, { fetchChatActivity } from "../chat-activity";
-import OpenOutput from "../open-output";
-import { conversationScope, conversationsKey } from "../local-workspace";
+import { engineering } from "../lib/engineering-client";
+import EngineeringPanel from "../components/engineering-panel";
+import ChatActivity, { fetchChatActivity } from "../components/chat-activity";
+import OpenOutput from "../lib/open-output";
+import { conversationScope, conversationsKey } from "../lib/local-workspace";
 
 type Template = { id: string; title: string };
 type Task = { id: string; windowsPath: string; containerPath: string; status: string; download?: string;

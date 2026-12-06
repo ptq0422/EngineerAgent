@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
-import { isId } from "../../../wps-library";
+import { isId } from "../../../lib/wps-library";
 
 export async function GET(request, { params }) {
   const { id } = await params;

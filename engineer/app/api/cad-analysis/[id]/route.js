@@ -1,5 +1,5 @@
-import { localRequest, localUser } from "../../../local-agent";
-import { isId } from "../../../wps-library";
+import { localRequest, localUser } from "../../../lib/local-agent";
+import { isId } from "../../../lib/wps-library";
 
 export async function GET(request, { params }) {
   if (!localRequest(request)) return new Response(null, { status: 403 });

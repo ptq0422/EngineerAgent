@@ -1,8 +1,8 @@
 "use client";
 
 import { useMemo, useState } from "react";
-import { fileReference, referenceKey } from "../reference-chip";
-import { isTextFile } from "../workspace-files";
+import { fileReference, referenceKey } from "../components/reference-chip";
+import { isTextFile } from "../lib/workspace-files";
 
 /**
  * 引用与附件：草稿引用、已上传附件、读取进度与错误，以及发送时清空的入口。

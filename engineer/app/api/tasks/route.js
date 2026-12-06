@@ -1,4 +1,4 @@
-import { localRequest, localUser, callLocalAgent } from "../../local-agent";
+import { localRequest, localUser, callLocalAgent } from "../../lib/local-agent";
 
 export const runtime = "nodejs";
 

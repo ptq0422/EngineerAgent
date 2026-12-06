@@ -2,9 +2,9 @@ import { lstat, readFile, readdir } from "node:fs/promises";
 import { resolve } from "node:path";
 import { createHash } from "node:crypto";
 import { NextRequest } from "next/server";
-import { callLocalAgent, localRequest, localUser } from "../../local-agent";
-import { listWorkspace, readWorkspaceFile } from "../../workspace-catalog";
-import { resolveWorkspace } from "../../workspace-binding";
+import { callLocalAgent, localRequest, localUser } from "../../lib/local-agent";
+import { listWorkspace, readWorkspaceFile } from "../../lib/workspace-catalog";
+import { resolveWorkspace } from "../../lib/workspace-binding";
 import { ACTIONS, handleUpload } from "./actions";
 import { accepted, directory, listCadResources, maxBytes, respond } from "./shared";
 

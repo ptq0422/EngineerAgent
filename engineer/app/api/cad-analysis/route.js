@@ -1,6 +1,6 @@
-import { localRequest, localUser, callLocalAgent } from "../../local-agent";
-import { resolveWorkspace } from "../../workspace-binding";
-import { isId } from "../../wps-library";
+import { localRequest, localUser, callLocalAgent } from "../../lib/local-agent";
+import { resolveWorkspace } from "../../lib/workspace-binding";
+import { isId } from "../../lib/wps-library";
 
 const respond = (body, status = 200) => Response.json(body, {
   status, headers: { "Cache-Control": "no-store" },

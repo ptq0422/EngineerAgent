@@ -4,10 +4,10 @@ import { lstat, mkdir, rename, unlink, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { NextRequest } from "next/server";
-import { validateCadTemplateProfile, validateComponentMetadata } from "../../cad-library";
-import { callLocalAgent, localUser } from "../../local-agent";
-import { registerWorkspace, resolveWorkspace } from "../../workspace-binding";
-import { FolderPickerError, pickWindowsFolder } from "../../windows-folder-picker";
+import { validateCadTemplateProfile, validateComponentMetadata } from "../../lib/cad-library";
+import { callLocalAgent, localUser } from "../../lib/local-agent";
+import { registerWorkspace, resolveWorkspace } from "../../lib/workspace-binding";
+import { FolderPickerError, pickWindowsFolder } from "../../lib/windows-folder-picker";
 import { accepted, directory, maxBytes, respond, sidecarName, templateProfileName, units } from "./shared";
 
 export type ActionContext = { body: Record<string, any>; request: NextRequest };

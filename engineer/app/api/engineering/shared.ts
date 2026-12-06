@@ -1,7 +1,7 @@
 // engineering 接口的共享常量与工具，供 route.ts 与 actions.ts 复用。
 import { readFile, readdir } from "node:fs/promises";
 import { extname, resolve } from "node:path";
-import { templateTechnicalMetadata, validateCadTemplateProfile, validateComponentMetadata } from "../../cad-library";
+import { templateTechnicalMetadata, validateCadTemplateProfile, validateComponentMetadata } from "../../lib/cad-library";
 
 export const maxBytes = 20_000_000;
 export const formats = new Set([".md", ".txt", ".docx", ".pdf", ".xlsx"]);

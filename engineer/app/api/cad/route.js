@@ -1,7 +1,7 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
-import { localRequest, localUser } from "../../local-agent";
+import { localRequest, localUser } from "../../lib/local-agent";
 
 const maxBytes = 50_000_000;
 const respond = (data, status = 200) => Response.json(data, {

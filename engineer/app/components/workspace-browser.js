@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { contextCount, isTextFile } from "./workspace-files";
+import { contextCount, isTextFile } from "../lib/workspace-files";
 import DwgPreview from "./dwg-preview";
 import Icon from "./ui-icon";
 

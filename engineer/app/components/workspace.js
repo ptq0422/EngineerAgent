@@ -4,7 +4,7 @@ import { createContext, useContext, useEffect, useMemo, useRef, useState } from 
 import { AssistantRuntimeProvider, ComposerPrimitive, MessagePrimitive, ThreadPrimitive,
   useAui, useAuiState, useLocalRuntime } from "@assistant-ui/react";
 import dynamic from "next/dynamic";
-import { hasSample, samples } from "./samples";
+import { hasSample, samples } from "../lib/samples";
 import EngineeringPanel from "./engineering-panel";
 import ChatActivity from "./chat-activity";
 import ConnectionSettings from "./connection-settings";
@@ -13,17 +13,17 @@ import EntityInspector from "./entity-inspector";
 import { fileReference, ReferenceChip, referenceKey } from "./reference-chip";
 import Icon from "./ui-icon";
 import { DocumentRecommendation, WebReferences } from "./web-reference";
-import OpenOutput from "./open-output";
+import OpenOutput from "../lib/open-output";
 import { WorkspaceBrowser, LocalFileContent } from "./workspace-browser";
-import { conversationScope, conversationsKey } from "./local-workspace";
+import { conversationScope, conversationsKey } from "../lib/local-workspace";
 import { ProjectSidebar, ScopeEditor } from "./project-sidebar";
 import ThemeToggle from "./theme-toggle";
-import useCadAnalysis from "./hooks/use-cad-analysis";
-import useWorkspaceFiles from "./hooks/use-workspace-files";
-import useCadDocument from "./hooks/use-cad-document";
-import useAttachments from "./hooks/use-attachments";
-import { createChatAdapter } from "./lib/chat-adapter";
-import { defaultSelection, modelChoices } from "./lib/model-choices";
+import useCadAnalysis from "../hooks/use-cad-analysis";
+import useWorkspaceFiles from "../hooks/use-workspace-files";
+import useCadDocument from "../hooks/use-cad-document";
+import useAttachments from "../hooks/use-attachments";
+import { createChatAdapter } from "../lib/chat-adapter";
+import { defaultSelection, modelChoices } from "../lib/model-choices";
 
 const ModelPreview = dynamic(() => import("./model-preview"), { ssr: false });
 const OpenPreview = createContext(null);

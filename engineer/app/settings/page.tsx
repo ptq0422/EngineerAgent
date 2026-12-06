@@ -1,7 +1,7 @@
 "use client";
 import { useEffect, useState, type FormEvent } from "react";
-import { engineering } from "../engineering-client";
-import { recommendationPreference } from "../web-reference";
+import { engineering } from "../lib/engineering-client";
+import { recommendationPreference } from "../components/web-reference";
 
 const units = { mm: "毫米", cm: "厘米", m: "米", in: "英寸", ft: "英尺" };
 type CadResources = { components: { name: string; metadataPresent: boolean; metadataValid: boolean; metadataErrors: string[] }[];

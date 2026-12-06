@@ -1,6 +1,6 @@
-import Workspace from "./workspace";
+import Workspace from "./components/workspace";
 import { cookies } from "next/headers";
-import { cookieName, getConnections, publicSettings } from "./connections";
+import { cookieName, getConnections, publicSettings } from "./lib/connections";
 
 export const dynamic = "force-dynamic";
 

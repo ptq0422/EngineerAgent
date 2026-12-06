@@ -1,6 +1,6 @@
 "use client";
 import { useEffect, useState } from "react";
-import { engineering } from "../engineering-client";
+import { engineering } from "../lib/engineering-client";
 
 type Hit = { name: string; section: string; text: string };
 const fileUrl = (name: string) => "/api/engineering?" + new URLSearchParams({ kind: "cad", name });

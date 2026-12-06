@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { useAuiState } from "@assistant-ui/react";
-import { workspaceRequest } from "./local-workspace";
+import { workspaceRequest } from "../lib/local-workspace";
 import Icon from "./ui-icon";
 
 export function ProjectSidebar({ state, switchThread, newThread, edit, remove, restored }) {

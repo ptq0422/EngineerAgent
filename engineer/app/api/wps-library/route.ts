@@ -1,9 +1,9 @@
 import { timingSafeEqual } from "node:crypto";
 import { NextRequest } from "next/server";
-import { completeTask, createTask, docxType, downloadTask, getTask, isId, listTemplates, maxDocxBytes, previewTask, uploadTemplate } from "../../wps-library";
-import { localRequest, localUser, scopedAgentError } from "../../local-agent";
-import { cookieName, getConnections, presetModel, resolveConnection } from "../../connections";
-import { resolveWorkspace } from "../../workspace-binding";
+import { completeTask, createTask, docxType, downloadTask, getTask, isId, listTemplates, maxDocxBytes, previewTask, uploadTemplate } from "../../lib/wps-library";
+import { localRequest, localUser, scopedAgentError } from "../../lib/local-agent";
+import { cookieName, getConnections, presetModel, resolveConnection } from "../../lib/connections";
+import { resolveWorkspace } from "../../lib/workspace-binding";
 
 export const runtime = "nodejs";
 const respond = (body: unknown, status = 200) => Response.json(body, { status, headers: { "Cache-Control": "no-store" } });

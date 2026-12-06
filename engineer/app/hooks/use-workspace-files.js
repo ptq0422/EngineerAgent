@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { workspaceEntries, workspaceRequest } from "../local-workspace";
+import { workspaceEntries, workspaceRequest } from "../lib/local-workspace";
 
 /**
  * 工作区文件列表：folder / files / picked / limited / note 与刷新动作。

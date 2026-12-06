@@ -1,4 +1,4 @@
-import { callLocalAgent, localRequest, localUser } from "../../local-agent";
+import { callLocalAgent, localRequest, localUser } from "../../lib/local-agent";
 
 const maxBase64Length = 27_000_000;
 
