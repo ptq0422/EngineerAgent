@@ -782,12 +782,17 @@ button:focus-visible, a:focus-visible { outline: 2px solid var(--info); outline-
 .cad-workspace .conversation-heading { grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
 .cad-workspace .conversation-heading h2 { grid-column: 1 / -1; margin-bottom: 2px; }
 .cad-workspace .conversation-heading button { min-width: 0; justify-content: center; padding-inline: 8px; }
+/* 侧栏较窄时按钮改为单列，避免两列挤压导致文字溢出边框 */
+@container (max-width: 210px) {
+  .cad-workspace .conversation-heading { grid-template-columns: minmax(0, 1fr); }
+  .cad-workspace .conversation-heading button { justify-content: flex-start; }
+}
 .cad-workspace .thread-row { grid-template-columns: minmax(0, 1fr) 28px 28px; gap: 2px; }
 .cad-workspace .thread-row .thread-icon { opacity: 0; transition: opacity var(--transition-fast); }
 .cad-workspace .thread-row:hover .thread-icon,
 .cad-workspace .thread-row:focus-within .thread-icon { opacity: 1; }
 .cad-workspace .messages { padding: 22px 22px; }
-.cad-workspace .message { max-width: min(100%, 430px); margin-bottom: 22px; line-height: var(--line-height-base)5; }
+.cad-workspace .message { max-width: min(100%, 430px); margin-bottom: 22px; line-height: var(--line-height-base); }
 .cad-workspace .message.user { max-width: min(88%, 360px); }
 .cad-workspace .welcome { margin: 42px 0; }
 .cad-workspace .suggestions { gap: 9px; margin-top: 18px; }
