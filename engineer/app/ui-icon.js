@@ -19,6 +19,8 @@ const paths = {
   more: "M5 12h.1m6.9 0h.1m6.9 0h.1",
   chat: "M4 4h16v12H9l-5 4z",
   books: "M4 4h5v16H4zm5 0h5v16H9zm5 1 4-1 4 15-4 1z",
+  sun: "M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8z M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M19 5l-1.5 1.5M6.5 17.5 5 19",
+  moon: "M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5z",
 };
 
 export default function Icon({ name }) {

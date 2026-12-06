@@ -6,3 +6,7 @@ __pycache__/
 *.log
 /engineer/logs/
 .cache/
+# 本机启动配置（含本机路径探测），不入库
+engineer/start-local.ps1
+engineer/stop-local.ps1
+.workbuddy/
