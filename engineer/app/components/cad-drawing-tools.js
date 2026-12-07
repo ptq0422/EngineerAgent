@@ -1,5 +1,7 @@
 "use client";
 
+import { useId } from "react";
+import Button from "./ui/button";
 import Icon from "./ui-icon";
 
 export const defaultCadDisplay = {
@@ -43,23 +45,28 @@ export function cadEntityVisible(entity, filters, layer) {
 }
 
 export default function CadDrawingTools({ value, onChange, entities, disabled }) {
+  const id = useId();
   const display = { ...defaultCadDisplay, ...(value || {}) };
+  const hiddenCount = items.filter(([key]) => !display[key]).length;
   const counts = {};
   for (const entity of entities || []) {
     const category = cadDisplayCategory(entity);
     if (category) counts[category] = (counts[category] || 0) + 1;
   }
-  return <section className="cad-drawing-tools" aria-label="工程图显示筛选">
-    <div className="cad-drawing-tools-buttons">
+  return <>
+    <Button size="sm" icon="eye" className="cad-display-toggle" disabled={disabled} popoverTarget={id}>
+      显示{hiddenCount > 0 && <span className="cad-display-count" title={`已隐藏 ${hiddenCount} 类标注`}>{hiddenCount}</span>}
+    </Button>
+    <div id={id} popover="auto" className="cad-display-options" role="group" aria-label="图纸显示选项">
       {items.map(([key, label, icon]) => {
         const count = counts[key] || 0;
-        return <button key={key} type="button" className="icon-label" disabled={disabled}
-          aria-pressed={display[key]} title={display[key] ? `隐藏${label}` : `显示${label}`}
-          onClick={() => onChange({ ...display, [key]: !display[key] })}>
-          <Icon name={icon} />{label}{count > 0 && <small> {count}</small>}
-        </button>;
+        return <label key={key} className="cad-display-option">
+          <Icon name={icon} />
+          <span>{label}{count > 0 && <small aria-hidden="true">{count}</small>}</span>
+          <input type="checkbox" checked={display[key]} disabled={disabled}
+            onChange={event => onChange({ ...display, [key]: event.target.checked })} />
+        </label>;
       })}
     </div>
-    <p className="cad-drawing-tools-status">这些按钮只控制当前预览的显示，不会改变图纸内容。生成图纸时，助手会按需求一次性规划并生成相应内容。</p>
-  </section>;
+  </>;
 }

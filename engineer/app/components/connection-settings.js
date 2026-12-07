@@ -1,5 +1,6 @@
 "use client";
 
+import Button from "./ui/button";
 import { useRef, useState } from "react";
 
 function ConnectionForm({ mode, current, onSaved, pending, setPending }) {
@@ -58,7 +59,7 @@ function ConnectionForm({ mode, current, onSaved, pending, setPending }) {
     {error && <p role="alert" className="settings-error">{error}</p>}
     {passed && <p role="status" className="settings-notice">连接成功，接口返回了有效回复。</p>}
     <div className="settings-actions">
-      <button className="primary" type="submit" value="save" disabled={pending}>{pending === "save" ? "正在保存…" : "保存配置"}</button>
+      <Button variant="primary" type="submit" value="save" disabled={pending}>{pending === "save" ? "正在保存…" : "保存配置"}</Button>
       <button type="submit" value="test" disabled={pending}>{pending === "test" ? "正在测试…" : "测试连接"}</button>
       {current.override && <button type="submit" formNoValidate value="reset" disabled={pending}>清除本次配置</button>}
     </div>

@@ -1,5 +1,6 @@
 "use client";
 
+import Button from "./ui/button";
 import { useEffect, useState } from "react";
 import { ReferenceChip } from "./reference-chip";
 
@@ -55,7 +56,7 @@ export function DocumentRecommendation({ reference, threadId }) {
     {decision ? <small role="status">{decision}</small> : <>
       <p>是否将这份文档的节选与原文链接加入 CAD 知识库？</p>
       <div className="scope-controls">
-        <button type="button" className="primary" disabled={busy} onClick={() => void decide(true)}>加入知识库</button>
+        <Button variant="primary" type="button" disabled={busy} onClick={() => void decide(true)}>加入知识库</Button>
         <button type="button" disabled={busy} onClick={() => void decide(false)}>本次跳过</button>
       </div>
     </>}

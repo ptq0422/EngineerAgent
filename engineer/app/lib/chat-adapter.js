@@ -109,6 +109,7 @@ export function createChatAdapter({
         }
         yield { content: [{ type: "text", text }],
           metadata: { custom: { inputReferences, activity: await finish(ok ? "done" : "failed"), fileId: ok ? data.fileId ?? null : null,
+            engineeringTaskId: ok ? data.engineeringTask?.id ?? null : null,
             cadId: ok ? data.cadId : undefined,
             cadVerification: ok ? data.cadVerification : undefined,
             cadClarification: ok ? data.cadClarification : undefined,

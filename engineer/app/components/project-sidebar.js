@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { useAuiState } from "@assistant-ui/react";
 import { workspaceRequest } from "../lib/local-workspace";
 import Icon from "./ui-icon";
+import Button from "./ui/button";
 
 export function ProjectSidebar({ state, switchThread, newThread, edit, remove, restored }) {
   const disabled = useAuiState(value => value.thread.isRunning) || !restored;
@@ -17,8 +18,8 @@ export function ProjectSidebar({ state, switchThread, newThread, edit, remove, r
   </div>);
   return <aside className="conversation-sidebar workspace-panel" aria-label="项目和对话">
     <div className="conversation-heading"><h2>项目和对话</h2>
-      <button className="icon-label" onClick={() => newThread(null)} disabled={disabled}><Icon name="plus" />新对话</button>
-      <button className="icon-label" onClick={() => edit({ project: {} })} disabled={disabled}><Icon name="folder" />新建项目</button>
+      <Button variant="secondary" size="sm" icon="plus" onClick={() => newThread(null)} disabled={disabled}>新对话</Button>
+      <Button variant="secondary" size="sm" icon="folder" onClick={() => edit({ project: {} })} disabled={disabled}>新建项目</Button>
     </div>
     <nav aria-label="切换对话">
       {state.projects.map(project => <section className="project-group" key={project.id}>
@@ -83,7 +84,7 @@ export function ScopeEditor({ editor, projects, save, close }) {
       </div>
       {error && <p role="alert">{error}</p>}
       <div className="settings-actions"><button type="button" disabled={busy} onClick={close}>取消</button>
-        <button className="primary" disabled={busy || Boolean(project && (!name.trim() || !binding))}>保存</button></div>
+        <Button variant="primary" disabled={busy || Boolean(project && (!name.trim() || !binding))}>保存</Button></div>
     </form>
   </dialog>;
 }

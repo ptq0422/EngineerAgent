@@ -165,6 +165,35 @@
 
 新增面板时：给面板根元素加 `workspace-panel`，包一层 `panel-slot` 并放置 `panel-resizer`，再在 `use-layout.js` 的 `limits` / `defaults` / `visible` 里补一项。
 
+### 5.2 对话与任务展示
+
+组件按职责拆在 `app/components/agent/`，聊天框架仍是 assistant-ui：
+
+| 组件 | 职责 |
+|---|---|
+| `agent-panel.js` | 右侧容器：装配头部、消息、工程任务、输入区，并拉取一次任务数据 |
+| `thread-header.js` | 对话名称、当前项目、运行/待处理状态、设置入口 |
+| `message-list.js` | 消息视口与空态；`UserMessage` 也在其中 |
+| `agent-message.js` | 助手消息：工具调用 → 正文 → 任务进度 → 产物 → 来源/校验 |
+| `composer.js` | 多行输入（2–8 行自适应）、附件、模型、联网搜索、发送/停止 |
+
+配套组件：`tool-call-card.js`（工具调用卡片 + 列表）、`task-timeline.js`（任务进度）、`artifact-card.js`（DWG/文档产物）。
+
+**任务进度只由真实数据推导**，不做乐观填充：
+
+| 阶段 | 依据 |
+|---|---|
+| 需求分析 | `task.events` 出现 `awaiting_confirmation`；文案取 `plan.geometry.entities` / `plan.rows` |
+| 生成图纸 | 出现 `queued`/`executing` 为进行中，出现 `verifying`/`completed` 为完成；文案取 `plan.geometry.stages` |
+| 图纸检查 | 出现 `verifying` 为进行中，`completed` 为完成 |
+| 导出文件 | 仅 `completed` 时显示 `task.result.filename`，否则写"完成后导出" |
+
+失败或中断时，当前进行中的阶段标红，后续阶段保持待执行。时间戳取自 `task.events` 对应状态的 `at`。
+
+任务与消息的关联：`metadata.custom.engineeringTaskId` 优先；历史消息没有该字段时退回用 `cadId` 匹配 `task.result.cadId`。
+
+数据流：`use-thread-tasks.js` 按线程拉 `/api/tasks`，有活跃任务时 1.2s 轮询，并监听 `engineering-task-updated` 事件；结果通过 `ThreadTasks` Context 同时供消息里的进度卡和底部工程任务面板使用，避免两处各自轮询。
+
 ---
 
 ## 6. 主题机制

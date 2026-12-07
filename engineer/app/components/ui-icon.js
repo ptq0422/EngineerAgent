@@ -14,6 +14,7 @@ const paths = {
   chevron: "m9 5 7 7-7 7",
   close: "m6 6 12 12M18 6 6 18",
   plus: "M12 5v14M5 12h14",
+  minus: "M5 12h14",
   refresh: "M20 10a8 8 0 1 0 0 5m0-10v5h-5",
   folder: "M3 7V5h7l2 2h9v13H3z",
   more: "M5 12h.1m6.9 0h.1m6.9 0h.1",
@@ -26,6 +27,11 @@ const paths = {
   ruler: "M3 16 16 3l5 5L8 21H3z M12 7l2 2m-5 1 2 2m-5 1 2 2",
   layout: "M4 5h16v14H4z M4 11h16 M10 11v8",
   note: "M5 4h14v16H5z M8 9h8m-8 4h8m-8 4h5",
+  check: "M4 12.5 9 18 20 6",
+  alert: "M12 3.5 21 20H3z M12 10v4.5m0 2.6h.01",
+  stop: "M7 7h10v10H7z",
+  clock: "M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0z M12 7v5l3.5 2",
+  spark: "M12 3v4m0 10v4M3 12h4m10 0h4M5.6 5.6l2.8 2.8m7.2 7.2 2.8 2.8m0-12.8-2.8 2.8m-7.2 7.2-2.8 2.8",
 };
 
 export default function Icon({ name }) {
