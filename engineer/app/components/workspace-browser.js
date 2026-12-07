@@ -4,51 +4,72 @@ import { useEffect, useState } from "react";
 import { contextCount, isTextFile } from "../lib/workspace-files";
 import DwgPreview from "./dwg-preview";
 import Icon from "./ui-icon";
+import Button from "./ui/button";
+import EmptyState from "./ui/empty-state";
+import IconButton from "./ui/icon-button";
 
 const imageTypes = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg",
   gif: "image/gif", webp: "image/webp", bmp: "image/bmp", avif: "image/avif" };
 
-export function WorkspaceBrowser({ folder, defaultFolder, hasWorkspace, files, limited, picked, setPicked, onReference, open, choose, reset, resetLabel, refresh, busy, folderBusy, note }) {
+export function WorkspaceBrowser({ folder, defaultFolder, hasWorkspace, files, limited, picked, setPicked,
+  referenced = picked, onReference, open, choose, reset, resetLabel, refresh, busy, folderBusy, note, currentPath }) {
   const [filter, setFilter] = useState("");
-  const visible = files.filter(file => file.path.toLocaleLowerCase().includes(filter.trim().toLocaleLowerCase()));
+  const query = filter.trim().toLocaleLowerCase();
+  const visible = files.filter(file => file.path.toLocaleLowerCase().includes(query));
   return <section className="file-browser workspace-panel" id="workspace-files" aria-label="工作区文件">
     <div className="file-tools">
       <strong title={folder ?? defaultFolder ?? undefined}>{folder?.split(/[/\\]/).filter(Boolean).at(-1) ?? "本地工作区"}</strong>
       <div className="file-actions">
-        <button className="icon-label" onClick={choose} disabled={busy || folderBusy} title={hasWorkspace ? "更换工作区" : "选择工作区"}><Icon name="folder" />{hasWorkspace ? "更换" : "选择"}</button>
-        {resetLabel && <button className="workspace-reset" onClick={reset} disabled={busy || folderBusy} aria-label={resetLabel} title={resetLabel}><Icon name="close" /></button>}
-        {folder && <button className="icon-label workspace-refresh" onClick={refresh} disabled={busy || folderBusy} aria-label="刷新文件" title="刷新文件"><Icon name="refresh" /></button>}
+        <Button size="sm" icon="folder" onClick={choose} disabled={busy || folderBusy} title={hasWorkspace ? "更换工作区" : "选择工作区"}>
+          {hasWorkspace ? "更换" : "选择"}
+        </Button>
+        {resetLabel && <IconButton className="workspace-reset" size="sm" icon="close" label={resetLabel} onClick={reset} disabled={busy || folderBusy} />}
+        {folder && <IconButton className="workspace-refresh" size="sm" icon="refresh" label="刷新文件" onClick={refresh} disabled={busy || folderBusy} />}
       </div>
     </div>
     <p className="workspace-output-path" title={folder ?? defaultFolder ?? "文档 / EngineerAgent 成果"}>保存位置 <span>{folder ?? defaultFolder ?? "文档 / EngineerAgent 成果"}</span></p>
     {note && <p role="status">{note}</p>}
-    {folder && <>
+    {folder ? <>
       <div className="file-toolbar">
         <input type="search" aria-label="筛选工作区文件" placeholder="筛选文件" value={filter} onChange={event => setFilter(event.target.value)} />
-        <span title="已引用文本 / 上限">{picked.length}/{contextCount}</span>
+        <span>文本引用 {picked.length}/{contextCount}</span>
       </div>
       {limited && <p>文件夹较大，仅列出扫描范围内的文件。可选择更小的子文件夹。</p>}
-      <ul className="workspace-file-list">
-        {visible.map(file => <li key={file.path}>
-          <button title={file.path} aria-label={file.path} onClick={() => open(file)}>
-            <span className="workspace-file-name"><Icon name={/\.dwg$/i.test(file.name) ? "drawing" : "file"} /><span>{file.name}</span></span>
-            {file.path !== file.name && <small>{file.path.slice(0, -(file.name.length + 1))}</small>}
-          </button>
-          {isTextFile(file.path) ? <input type="checkbox" aria-label={`发送给模型：${file.path}`}
-            disabled={busy || (!picked.includes(file.path) && picked.length >= contextCount)}
-            checked={picked.includes(file.path)} onChange={event => setPicked(event.target.checked
-              ? [...picked, file.path] : picked.filter(path => path !== file.path))} />
-            : <button className="workspace-reference-button" disabled={busy} title="引用文件"
-                aria-label={`引用 ${file.path}`} onClick={() => onReference(file.path)}><Icon name="clip" /></button>}
-        </li>)}
-      </ul>
-      {!visible.length && <p>{filter ? "没有匹配的文件。" : "文件夹中没有可列出的文件。"}</p>}
-    </>}
+      {visible.length > 0 ? <ul className="workspace-file-list">
+        {visible.map(file => {
+          const text = isTextFile(file.path);
+          const isReferenced = referenced.includes(file.path);
+          const directory = file.path === file.name ? "" : file.path.slice(0, -(file.name.length + 1));
+          return <li key={file.path} className={isReferenced ? "workspace-file-referenced" : undefined}>
+            <button className="workspace-file-open" title={file.path} aria-label={file.path}
+              aria-current={file.path === currentPath ? "true" : undefined} onClick={() => open(file)}>
+              <span className="workspace-file-name"><Icon name={/\.dwg$/i.test(file.name) ? "drawing" : "file"} /><span>{file.name}</span></span>
+              {(directory || isReferenced) && <span className="workspace-file-meta">
+                {directory && <small>{directory}</small>}
+                {isReferenced && <small className="workspace-file-reference-state">已引用</small>}
+              </span>}
+            </button>
+            {text ? <input type="checkbox" aria-label={`发送给模型：${file.path}`}
+              disabled={busy || (!picked.includes(file.path) && picked.length >= contextCount)}
+              checked={picked.includes(file.path)} onChange={event => setPicked(event.target.checked
+                ? [...picked, file.path] : picked.filter(path => path !== file.path))} />
+              : <IconButton className="workspace-reference-button" size="sm" icon={isReferenced ? "check" : "clip"}
+                  label={`${isReferenced ? "已引用" : "引用"} ${file.path}`} title={isReferenced ? "已引用到对话" : "引用到对话"}
+                  disabled={busy || isReferenced} onClick={() => onReference(file.path)} />}
+          </li>;
+        })}
+      </ul> : folderBusy ? <p role="status">正在读取文件…</p> : <EmptyState className="workspace-file-empty"
+        title={query ? "没有匹配的文件" : "此文件夹暂无文件"}
+        action={query ? <Button size="sm" onClick={() => setFilter("")}>清除筛选</Button>
+          : <Button size="sm" icon="refresh" disabled={busy} onClick={refresh}>刷新列表</Button>} />}
+    </> : !folderBusy && !note && <EmptyState className="workspace-file-empty"
+      title="选择工程文件夹" description="使用上方的「选择」按钮，在这里浏览图纸、文档和生成的成果。" />}
   </section>;
 }
 
 export function LocalFileContent({ entry, ModelPreview, inspector, displayFilters }) {
   const [preview, setPreview] = useState({ type: "loading" });
+  const [retry, setRetry] = useState(0);
   useEffect(() => {
     let current = true;
     let objectUrl;
@@ -77,15 +98,21 @@ export function LocalFileContent({ entry, ModelPreview, inspector, displayFilter
       current = false;
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
-  }, [entry]);
+  }, [entry, retry]);
 
   if (preview.type === "pdf") return <iframe src={preview.url} title={entry.name} />;
   if (preview.type === "dwg") return <DwgPreview file={preview.file} inspector={inspector} displayFilters={displayFilters} />;
   if (preview.type === "glb") return <ModelPreview url={preview.url} format="glb" />;
   if (preview.type === "image") return <img className="local-image" src={preview.url} alt={entry.name} />;
   if (preview.type === "text") return <pre className="local-text">{preview.content}{preview.shortened && "\n\n[仅显示前 160 KB]"}</pre>;
-  const message = { loading: "正在读取文件…", error: "无法读取此文件，请刷新列表或重新授权。",
-    large: "GLB 超出 100 MB 预览上限，请导出简化模型。",
-    unsupported: "此格式暂无网页预览。可用原应用打开，或导出为 PDF、图片或 GLB 后预览。" };
-  return <p className="preview-message" role="status">{message[preview.type]}</p>;
+  if (preview.type === "loading") return <p className="preview-message" role="status">正在读取文件…</p>;
+  if (preview.type === "error") return <EmptyState icon="alert" title="无法读取文件"
+    description="请确认文件仍在工作区，并检查目录授权。"
+    action={<Button size="sm" icon="refresh" onClick={() => {
+      setPreview({ type: "loading" });
+      setRetry(count => count + 1);
+    }}>重试读取</Button>} />;
+  return <EmptyState icon="file" title={preview.type === "large" ? "模型超出预览上限" : "此格式暂无网页预览"}
+    description={preview.type === "large" ? "请导出小于 100 MB 的简化 GLB 后再打开。"
+      : "可用原应用打开，或导出为 PDF、图片或 GLB 后预览。"} />;
 }

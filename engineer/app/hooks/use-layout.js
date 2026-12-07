@@ -6,9 +6,9 @@ import { useCallback, useEffect, useState } from "react";
 const storageKey = "engineering-chat:layout";
 
 const limits = {
-  nav: { min: 160, max: 340, fallback: 220 },
-  files: { min: 180, max: 420, fallback: 240 },
-  agent: { min: 300, max: 560, fallback: 360 },
+  nav: { min: 160, max: 340, fallback: 180 },
+  files: { min: 180, max: 420, fallback: 216 },
+  agent: { min: 300, max: 560, fallback: 328 },
 };
 
 const defaults = {
@@ -31,12 +31,20 @@ function useMediaQuery(query) {
 export default function useLayout() {
   const [state, setState] = useState(defaults);
   const compact = useMediaQuery("(max-width: 1280px)");
-  const tiny = useMediaQuery("(max-width: 1024px)");
+  const mobile = useMediaQuery("(max-width: 1024px)");
 
   useEffect(() => {
     try {
       const stored = JSON.parse(localStorage.getItem(storageKey) ?? "null");
-      if (stored && typeof stored === "object") setState(current => ({ ...current, ...stored }));
+      if (stored && typeof stored === "object") {
+        const oldDefaults = stored.navWidth === 220 && stored.filesWidth === 240 && stored.agentWidth === 360;
+        if (oldDefaults) {
+          delete stored.navWidth;
+          delete stored.filesWidth;
+          delete stored.agentWidth;
+        }
+        setState(current => ({ ...current, ...stored }));
+      }
     } catch {}
   }, []);
 
@@ -54,6 +62,8 @@ export default function useLayout() {
   }), []);
 
   const toggleMaximized = useCallback(() => setState(current => ({ ...current, maximized: !current.maximized })), []);
+  const showAgent = useCallback(() => setState(current => current.agent && !current.maximized
+    ? current : { ...current, agent: true, maximized: false }), []);
 
   const resize = useCallback((key, width) => setState(current => {
     const limit = limits[key];
@@ -62,27 +72,24 @@ export default function useLayout() {
     return { ...current, [`${key}Width`]: next };
   }), []);
 
-  // 窄屏改为单列堆叠，面板按用户开关显示；中等宽度自动收起文件栏，保证画布可读。
-  // 最大化时只留画布，其余面板让位。
-  const stacked = tiny;
+  // 中等宽度把文件移入抽屉，窄屏通过独立视图切换图纸和对话。
   const maximized = state.maximized;
   const visible = {
-    nav: state.nav && !maximized,
-    files: state.files && (stacked || !compact) && !maximized,
-    agent: state.agent && !maximized,
+    nav: state.nav && !mobile && !maximized,
+    files: state.files && !compact && !maximized,
+    agent: mobile || (state.agent && !maximized),
   };
 
-  const columns = maximized
-    ? "minmax(0, 1fr)"
-    : [
-      visible.nav ? `${state.navWidth}px` : null,
-      visible.files ? `${state.filesWidth}px` : null,
-      "minmax(0, 1fr)",
-      visible.agent ? `${state.agentWidth}px` : null,
-    ].filter(Boolean).join(" ");
+  const panelTrack = key => visible[key] ? `minmax(${limits[key].min}px, ${state[`${key}Width`]}px)` : null;
+  const columns = [
+    panelTrack("nav"),
+    panelTrack("files"),
+    "minmax(360px, 1fr)",
+    panelTrack("agent"),
+  ].filter(Boolean).join(" ");
 
   return {
-    ...state, ...visible, columns, compact, tiny, stacked, limits,
-    toggle, toggleMaximized, resize,
+    ...state, ...visible, columns, compact, mobile, limits,
+    toggle, toggleMaximized, showAgent, resize,
   };
 }

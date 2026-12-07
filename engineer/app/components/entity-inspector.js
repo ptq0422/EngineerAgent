@@ -1,10 +1,13 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import Icon from "./ui-icon";
+import Button from "./ui/button";
+import EmptyState from "./ui/empty-state";
+import IconButton from "./ui/icon-button";
 
 const labels = {
-  type: "类型", handle: "句柄", layer: "图层", colorIndex: "颜色索引", colorName: "颜色",
+  colorIndex: "颜色索引", colorName: "颜色",
   lineType: "线型设置", effectiveLineType: "实际线型", lineweight: "线宽编码", center: "圆心", radius: "半径",
   startPoint: "起点", endPoint: "终点", startAngle: "起始角（弧度）", endAngle: "结束角（弧度）",
   vertices: "顶点（最多显示 200 个）", numberOfVertices: "顶点数", position: "位置",
@@ -15,6 +18,20 @@ const labels = {
 const types = { CIRCLE: "圆", LINE: "直线", ARC: "圆弧", INSERT: "图块", TEXT: "文字",
   MTEXT: "多行文字", LWPOLYLINE: "轻量多段线", POLYLINE: "多段线", DIMENSION: "标注", HATCH: "图案填充" };
 const pageSize = 20;
+const axisLabels = { x: "X", y: "Y", z: "Z", bulge: "凸度", startWidth: "起点宽度", endWidth: "终点宽度" };
+const coordinateFields = new Set(["center", "startPoint", "endPoint", "position", "insertionPoint", "extrusionDirection", "vertices"]);
+
+function PropertyValue({ value, coordinates }) {
+  if (value == null || typeof value !== "object") return String(value ?? "—");
+  if (Array.isArray(value) && !(coordinates && value.length >= 2 && value.length <= 3 && value.every(Number.isFinite))) {
+    return <ol className="entity-property-list">{value.map((entry, index) =>
+      <li key={index}><PropertyValue value={entry} coordinates={coordinates} /></li>)}</ol>;
+  }
+  return <span className="entity-property-parts">{Object.entries(value).map(([key, entry]) => {
+    const label = Array.isArray(value) ? ["X", "Y", "Z"][key] : axisLabels[key] || key;
+    return <span key={key}><span>{label} </span><PropertyValue value={entry} /></span>;
+  })}</span>;
+}
 
 export function entityShape(entity) {
   const point = p => {
@@ -68,30 +85,28 @@ export function entityShape(entity) {
   return null;
 }
 
-export default function EntityInspector({ result, selected, onSelect, openInChat, layer = "", onLayerChange }) {
+export default function EntityInspector({ id, result, selected, onSelect, openInChat, onClose, layer = "", onLayerChange }) {
   const [query, setQuery] = useState("");
   const [type, setType] = useState("");
   const [page, setPage] = useState(0);
+  const [locateRequest, setLocateRequest] = useState(0);
+  const list = useRef(null);
   const entities = result?.entities;
   const allEntities = result?.allEntities ?? entities;
   const options = useMemo(() => ({
     layers: [...new Set((allEntities ?? []).map(entity => entity.layer).filter(Boolean))].sort(),
     types: [...new Set((entities ?? []).map(entity => entity.type).filter(Boolean))].sort(),
   }), [allEntities, entities]);
-  function selectLayer(nextLayer) {
-    setQuery("");
-    setType("");
-    setPage(0);
-    onLayerChange(nextLayer);
-  }
   const visible = useMemo(() => {
     const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
     return (entities ?? []).map((entity, index) => ({ entity, index })).filter(({ entity }) =>
-      (!layer || entity.layer === layer) && (!type || entity.type === type) &&
+      (!type || entity.type === type) &&
       tokens.every(token => [entity.handle, "#" + entity.handle, entity.type, types[entity.type], entity.layer, entity.name, entity.text]
         .filter(Boolean).join(" ").toLowerCase().includes(token)));
-  }, [entities, query, layer, type]);
+  }, [entities, query, type]);
   const current = entities?.[selected];
+  const properties = current && Object.entries(current).filter(([key, value]) =>
+    labels[key] && value != null && value !== "" && (!Array.isArray(value) || value.length));
   useEffect(() => {
     if (selected == null) return;
     const index = visible.findIndex(item => item.index === selected);
@@ -99,9 +114,36 @@ export default function EntityInspector({ result, selected, onSelect, openInChat
   }, [selected, visible]);
   const lastPage = Math.max(0, Math.ceil(visible.length / pageSize) - 1);
   const currentPage = Math.min(page, lastPage);
-  return <aside className="entity-panel" aria-label="图元信息">
-    <h2>图元信息</h2>
-    {!entities ? <p>{result?.error || "打开 DWG，查看图层、尺寸和图元句柄。"}</p> : <>
+  useEffect(() => {
+    if (!locateRequest) return;
+    const button = list.current?.querySelector('[aria-pressed="true"]');
+    button?.focus({ preventScroll: true });
+    button?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [locateRequest]);
+
+  function clearListFilters() {
+    setQuery("");
+    setType("");
+    setPage(0);
+  }
+
+  function selectLayer(nextLayer) {
+    clearListFilters();
+    onLayerChange(nextLayer);
+  }
+
+  function locateInList() {
+    clearListFilters();
+    setPage(Math.floor(selected / pageSize));
+    setLocateRequest(request => request + 1);
+  }
+
+  return <aside id={id} className="entity-panel" aria-label="图元信息">
+    <header className="entity-heading">
+      <h2>图元信息</h2>
+      {onClose && <IconButton size="sm" icon="close" label="关闭图元信息" onClick={onClose} />}
+    </header>
+    {!entities ? <p role="status">{result?.error || "正在读取图元…"}</p> : <>
       <input type="search" aria-label="搜索图元" placeholder="句柄、图层、文字或图块名" value={query}
         onChange={e => { setQuery(e.target.value); setPage(0); }} />
       <div className="entity-filters">
@@ -112,26 +154,39 @@ export default function EntityInspector({ result, selected, onSelect, openInChat
           <option value="">全部类型</option>{options.types.map(value => <option key={value} value={value}>{types[value] || value}</option>)}
         </select>
       </div>
-      {current && <section className="entity-selection" aria-label="当前图元">
-        <strong>{types[current.type] || current.type} · #{current.handle || selected + 1}</strong>
-        {!entityShape(current) && <small>此图元可查看属性，预览暂无轮廓定位。</small>}
-        <dl>{Object.entries(current).filter(([key, value]) => labels[key] && value !== "").map(([key, value]) =>
-          <div key={key}><dt>{labels[key]}</dt><dd>{typeof value === "object" ? JSON.stringify(value) : String(value)}</dd></div>)}</dl>
-        {current.handle && openInChat && <button className="icon-label" onClick={() => openInChat(current)}><Icon name="clip" />引用</button>}
-        <button onClick={() => { setQuery(""); setType(""); setPage(Math.floor(selected / pageSize)); }}>定位到列表</button>
-        {current.layer && layer !== current.layer && <button onClick={() => selectLayer(current.layer)}>只看此图层</button>}
+      {current && <section key={selected} className="entity-selection" aria-label="当前图元">
+        <div className="entity-selection-title">
+          <Icon name="entity" />
+          <strong title={current.type}>{types[current.type] || current.type}</strong>
+        </div>
+        <dl className="entity-summary">
+          <div><dt>图层</dt><dd title={current.layer}>{current.layer || "—"}</dd></div>
+          <div><dt>句柄</dt><dd><code>{current.handle ? `#${current.handle}` : "—"}</code></dd></div>
+        </dl>
+        <div className="entity-selection-actions">
+          {current.handle && openInChat && <Button size="sm" variant="primary" icon="clip" onClick={() => openInChat(current)}>引用到对话</Button>}
+          <Button size="sm" onClick={locateInList}>定位到列表</Button>
+          {current.layer && layer !== current.layer && <Button size="sm" onClick={() => selectLayer(current.layer)}>只看此图层</Button>}
+        </div>
+        {properties.length > 0 && <details className="entity-properties">
+          <summary>详细属性</summary>
+          <dl tabIndex={0} aria-label="图元详细属性">{properties.map(([key, value]) =>
+            <div key={key}><dt>{labels[key]}</dt><dd><PropertyValue value={value} coordinates={coordinateFields.has(key)} /></dd></div>)}</dl>
+          {!entityShape(current) && <p>预览暂无此图元的定位轮廓。</p>}
+        </details>}
       </section>}
       <p className="entity-result-count" role="status">{visible.length
         ? `显示 ${currentPage * pageSize + 1}–${Math.min((currentPage + 1) * pageSize, visible.length)} 项，共 ${visible.length}`
         : "没有匹配的图元"}</p>
-      <ul>{visible.slice(currentPage * pageSize, (currentPage + 1) * pageSize).map(({ entity, index }) =>
+      {visible.length > 0 ? <ul ref={list} className="entity-list">{visible.slice(currentPage * pageSize, (currentPage + 1) * pageSize).map(({ entity, index }) =>
         <li key={index}><button aria-pressed={selected === index} onClick={() => onSelect(index)}>
           <strong>{types[entity.type] || entity.type} · #{entity.handle || index + 1}</strong><small>{entity.layer || "—"}</small>
-        </button></li>)}</ul>
-      {lastPage > 0 && <div className="entity-filters">
-        <button disabled={currentPage === 0} onClick={() => setPage(currentPage - 1)}>上一页</button>
+        </button></li>)}</ul> : <EmptyState icon={null}
+          action={(query || layer || type) && <Button size="sm" onClick={() => selectLayer("")}>清除筛选</Button>} />}
+      {lastPage > 0 && <div className="entity-filters entity-pagination">
+        <Button size="sm" disabled={currentPage === 0} onClick={() => setPage(currentPage - 1)}>上一页</Button>
         <span>{currentPage + 1} / {lastPage + 1}</span>
-        <button disabled={currentPage === lastPage} onClick={() => setPage(currentPage + 1)}>下一页</button>
+        <Button size="sm" disabled={currentPage === lastPage} onClick={() => setPage(currentPage + 1)}>下一页</Button>
       </div>}
     </>}
   </aside>;

@@ -7,7 +7,7 @@ import { useEffect, useState } from "react";
  * 只负责「打开的是哪张图」以及来源记忆，不处理文件列表与提示信息，
  * 保证它可以先于其它 hook 初始化。
  */
-export default function useCadDocument({ threadId }) {
+export default function useCadDocument({ threadId, onOpenArtifact }) {
   const activeDwgKey = `engineering-chat:active-dwg:${threadId}`;
   const [active, setActive] = useState("cad");
   const [generatedCad, setGeneratedCad] = useState(null);
@@ -29,10 +29,11 @@ export default function useCadDocument({ threadId }) {
       setLocal(null);
       rememberDwg({ kind: "artifact", id: event.detail.cadId });
       setActive("cad");
+      onOpenArtifact?.();
     };
     window.addEventListener("engineering-artifact-open", opened);
     return () => window.removeEventListener("engineering-artifact-open", opened);
-  }, [threadId]);
+  }, [threadId, onOpenArtifact]);
 
   useEffect(() => {
     const completed = event => {

@@ -1,8 +1,11 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { cadDisplayCategory, cadEntityVisible, defaultCadDisplay } from "./cad-drawing-tools";
 import EntityInspector, { entityShape } from "./entity-inspector";
+import Button from "./ui/button";
+import IconButton from "./ui/icon-button";
+import EmptyState from "./ui/empty-state";
 
 const noHighlights = [];
 function isTextEntity(entity) {
@@ -33,9 +36,12 @@ export default function DwgPreview({ file, highlights = noHighlights, inspector,
   const [zoom, setZoom] = useState(100);
   const [inspect, setInspect] = useState(false);
   const [focusMode, setFocusMode] = useState(null);
+  const [retry, setRetry] = useState(0);
   const [internalSelection, setInternalSelection] = useState(null);
   const [internalLayer, setInternalLayer] = useState("");
   const canvasRef = useRef(null);
+  const paperRef = useRef(null);
+  const zoomAnchor = useRef(null);
   const dragRef = useRef(null);
   const movedRef = useRef(false);
   const selected = inspector ? inspector.selected : internalSelection;
@@ -45,9 +51,14 @@ export default function DwgPreview({ file, highlights = noHighlights, inspector,
   const filters = displayFilters || defaultCadDisplay;
   const visibleEntities = useMemo(() => (result.entities || []).filter(entity => cadEntityVisible(entity, filters, layer)),
     [result.entities, filters, layer]);
-  const technicalNotes = useMemo(() => visibleEntities.filter(isTechnicalNote), [visibleEntities]);
-  const viewBox = (focusMode === "notes" && technicalNotesViewBox(technicalNotes)) || result.viewBox;
-  const displayResult = useMemo(() => ({ entities: visibleEntities, allEntities: result.entities,
+  const technicalNotes = useMemo(() => (result.entities || []).filter(isTechnicalNote), [result.entities]);
+  const notesVisible = filters.technicalNotes !== false;
+  const notesViewBox = useMemo(() => technicalNotesViewBox(visibleEntities.filter(isTechnicalNote)), [visibleEntities]);
+  const notesFocused = focusMode === "notes" && Boolean(notesViewBox);
+  const viewBox = (notesFocused && notesViewBox) || result.viewBox;
+  const [, , drawingWidth, drawingHeight] = viewBox?.trim().split(/\s+/).map(Number) ?? [];
+  const aspectRatio = drawingWidth > 0 && drawingHeight > 0 ? drawingWidth / drawingHeight : 1;
+  const displayResult = useMemo(() => ({ entities: result.entities ? visibleEntities : undefined, allEntities: result.entities,
     total: visibleEntities.length, error: result.error, renderNote: result.renderNote }), [result.entities, result.error, result.renderNote, visibleEntities]);
   const hitShapes = useMemo(() => visibleEntities.map((entity, index) => {
     const shape = entityShape(entity);
@@ -62,7 +73,7 @@ export default function DwgPreview({ file, highlights = noHighlights, inspector,
     return () => onResult?.(null);
   }, [onResult, displayResult]);
   useEffect(() => { onSelect(null); }, [displayFilters, layer, onSelect]);
-  useEffect(() => { setFocusMode(null); }, [layer]);
+  useEffect(() => { setFocusMode(null); }, [layer, notesVisible]);
   useEffect(() => {
     setResult({});
     setZoom(100);
@@ -101,7 +112,7 @@ export default function DwgPreview({ file, highlights = noHighlights, inspector,
       clearTimeout(timeout);
       worker.terminate();
     };
-  }, [file, JSON.stringify(highlights)]);
+  }, [file, JSON.stringify(highlights), retry]);
 
   useEffect(() => {
     if (!result.svgSource || !result.entities) return;
@@ -123,24 +134,50 @@ export default function DwgPreview({ file, highlights = noHighlights, inspector,
     setResult(current => current.svgSource === result.svgSource ? { ...current, svgDisplay: svg } : current);
   }, [result.svgSource, result.entities, layer, visibleEntities, viewBox]);
 
+  useLayoutEffect(() => {
+    const canvas = canvasRef.current;
+    const anchor = zoomAnchor.current;
+    if (!canvas || !paperRef.current || !anchor) return;
+    const bounds = canvas.getBoundingClientRect();
+    const paper = paperRef.current.getBoundingClientRect();
+    canvas.scrollLeft += paper.left + anchor.u * paper.width - bounds.left - anchor.x;
+    canvas.scrollTop += paper.top + anchor.v * paper.height - bounds.top - anchor.y;
+    zoomAnchor.current = null;
+  }, [zoom]);
+
+  const zoomAt = useCallback((next, x, y) => {
+    const canvas = canvasRef.current;
+    const paper = paperRef.current?.getBoundingClientRect();
+    if (!canvas || !paper?.width || !paper.height || next === zoom) return;
+    const bounds = canvas.getBoundingClientRect();
+    const anchorX = x ?? canvas.clientWidth / 2;
+    const anchorY = y ?? canvas.clientHeight / 2;
+    zoomAnchor.current = {
+      x: anchorX, y: anchorY,
+      u: (bounds.left + anchorX - paper.left) / paper.width,
+      v: (bounds.top + anchorY - paper.top) / paper.height,
+    };
+    setZoom(next);
+  }, [zoom]);
+
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas || !result.svgDisplay) return;
-    const pending = dragRef.current?.zoomAnchor;
-    if (!pending) return;
-    requestAnimationFrame(() => {
-      const factor = zoom / pending.zoom;
-      canvas.scrollLeft = pending.left * factor - pending.x;
-      canvas.scrollTop = pending.top * factor - pending.y;
-      dragRef.current = null;
-    });
-  }, [zoom, result.svgDisplay]);
+    function handleWheel(event) {
+      if (event.ctrlKey || event.metaKey) return;
+      event.preventDefault();
+      const rect = canvas.getBoundingClientRect();
+      const next = Math.max(25, Math.min(2400, Math.round((zoom * (event.deltaY < 0 ? 1.15 : 1 / 1.15)) / 5) * 5));
+      zoomAt(next, event.clientX - rect.left, event.clientY - rect.top);
+    }
+    canvas.addEventListener("wheel", handleWheel, { passive: false });
+    return () => canvas.removeEventListener("wheel", handleWheel);
+  }, [result.svgDisplay, zoom, zoomAt]);
 
-  function zoomAt(next, x, y) {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    dragRef.current = { zoomAnchor: { zoom, left: canvas.scrollLeft + x, top: canvas.scrollTop + y, x, y } };
-    setZoom(next);
+  function resetZoom() {
+    zoomAnchor.current = null;
+    canvasRef.current?.scrollTo(0, 0);
+    setZoom(100);
   }
 
   function focusSelectedText() {
@@ -163,72 +200,74 @@ export default function DwgPreview({ file, highlights = noHighlights, inspector,
 
   function focusTechnicalNotes() {
     setFocusMode(mode => mode === "notes" ? null : "notes");
-    setZoom(100);
-    dragRef.current = null;
+    resetZoom();
   }
 
-  if (!file || result.error || !result.entities) return <p className="preview-message" role="status">
-    {result.error || (file ? "正在解析 DWG…" : "选择 DWG 文件，或从工作区列表中点击图纸。")}
+  if (result.error) return <EmptyState icon="alert" title="无法预览 DWG" description={result.error}
+    action={file?.size <= 50_000_000 && <Button size="sm" icon="refresh"
+      onClick={() => { setResult({}); setRetry(count => count + 1); }}>重新解析</Button>} />;
+  if (!file || !result.entities) return <p className="preview-message" role="status">
+    {file ? "正在解析 DWG…" : "选择 DWG 文件，或从工作区列表中点击图纸。"}
   </p>;
   return <div className="dwg-view">
     {highlights.length > 0 && <p className="highlight-legend">橙色轮廓为本任务修改目标（{new Set(highlights.map(row => row.handle)).size} 个实体）。图块以整体包围框定位。</p>}
-    <div className="dwg-toolbar" aria-label="DWG 缩放">
-      {!inspector && <button className="dwg-inspector-toggle" aria-expanded={inspect}
-        onClick={() => setInspect(!inspect)}>图元信息（{result.total}）</button>}
-      {visibleEntities[selected] && ["TEXT", "MTEXT"].includes(visibleEntities[selected].type) &&
-        <button className="dwg-focus-text" type="button" onClick={focusSelectedText}>放大所选文字</button>}
-      {technicalNotes.length > 0 && <button className="dwg-focus-text" type="button" aria-pressed={focusMode === "notes"}
-        onClick={focusTechnicalNotes}>{focusMode === "notes" ? "返回整图" : `技术说明聚焦（${technicalNotes.length}）`}</button>}
-      {result.svgDisplay && <>
-      <button aria-label="缩小图纸" disabled={zoom <= 25} onClick={() => zoomAt(Math.max(25, zoom - 25), 0, 0)}>−</button>
-      <button aria-label="重置缩放" title="重置缩放" onClick={() => { dragRef.current = null; setZoom(100); }}>{zoom}%</button>
-      <button aria-label="放大图纸" disabled={zoom >= 2400} onClick={() => zoomAt(Math.min(2400, zoom + 25), 0, 0)}>＋</button>
-      </>}
-    </div>
-    {technicalNotes.length > 0 && <details className="dwg-readable-notes" open>
-      <summary>技术说明（{technicalNotes.length}）</summary>
-      <ol>{technicalNotes.map(entity => <li key={entity.handle || entity.text}>{entity.text}</li>)}</ol>
-    </details>}
+    {!inspector && <div className="dwg-inspector-tools"><Button size="sm" icon="entity" aria-expanded={inspect}
+      onClick={() => setInspect(!inspect)}>图元信息（{result.total}）</Button></div>}
     {inspect && <EntityInspector result={displayResult} selected={selected} onSelect={onSelect}
       layer={internalLayer} onLayerChange={setInternalLayer} />}
-    <div className="dwg-canvas" ref={canvasRef} onWheel={event => {
-      if (!result.svgDisplay || event.ctrlKey || event.metaKey) return;
-      event.preventDefault();
-      const rect = event.currentTarget.getBoundingClientRect();
-      const next = Math.max(25, Math.min(2400, Math.round((zoom * (event.deltaY < 0 ? 1.15 : 1 / 1.15)) / 5) * 5));
-      zoomAt(next, event.clientX - rect.left, event.clientY - rect.top);
-    }} onPointerDown={event => {
-      if (event.button !== 0 || !result.svgDisplay) return;
-      movedRef.current = false;
-      dragRef.current = { x: event.clientX, y: event.clientY, left: event.currentTarget.scrollLeft,
-        top: event.currentTarget.scrollTop, zoomAnchor: null };
-      event.currentTarget.setPointerCapture(event.pointerId);
-    }} onPointerMove={event => {
-      const drag = dragRef.current;
-      if (!drag || drag.zoomAnchor) return;
-      const dx = event.clientX - drag.x, dy = event.clientY - drag.y;
-      if (Math.abs(dx) + Math.abs(dy) > 3) movedRef.current = true;
-      if (movedRef.current) {
-        event.currentTarget.scrollLeft = drag.left - dx;
-        event.currentTarget.scrollTop = drag.top - dy;
-      }
-    }} onPointerUp={() => {
-      if (dragRef.current && !dragRef.current.zoomAnchor) dragRef.current = null;
-    }} onPointerCancel={() => { dragRef.current = null; }} onClickCapture={event => {
-      if (movedRef.current) { event.stopPropagation(); movedRef.current = false; }
-    }}>
-      {result.svgDisplay ? <div className="dwg-image-stack" style={{ width: `${zoom}%`, height: `${zoom}%` }}>
-        <div className="dwg-vector-preview" role="img" aria-label={file.name} dangerouslySetInnerHTML={{ __html: result.svgDisplay }} />
-        {viewBox && <svg className="dwg-pick-layer" viewBox={viewBox} preserveAspectRatio="xMinYMin meet"
-          fill="none" aria-label="图元定位" onClick={event => {
-            const index = event.target.getAttribute("data-entity");
-            if (index !== null) onSelect(Number(index));
-          }}>
-          {hitShapes}
-          {SelectedShape && <SelectedShape {...selectedShapeProps} data-entity={selected}
-            className="dwg-selected-shape" vectorEffect="non-scaling-stroke" />}
-        </svg>}
-      </div> : <p className="preview-message" role="status">{result.renderNote}</p>}
+    <div className="dwg-viewport">
+      <div className="dwg-canvas" ref={canvasRef} onPointerDown={event => {
+        if (event.button !== 0 || !result.svgDisplay) return;
+        movedRef.current = false;
+        dragRef.current = { pointerId: event.pointerId, x: event.clientX, y: event.clientY,
+          left: event.currentTarget.scrollLeft, top: event.currentTarget.scrollTop };
+      }} onPointerMove={event => {
+        const drag = dragRef.current;
+        if (drag?.pointerId !== event.pointerId) return;
+        const dx = event.clientX - drag.x;
+        const dy = event.clientY - drag.y;
+        if (!movedRef.current && Math.abs(dx) + Math.abs(dy) > 3) {
+          event.currentTarget.setPointerCapture(event.pointerId);
+          movedRef.current = true;
+        }
+        if (movedRef.current) {
+          event.currentTarget.scrollLeft = drag.left - dx;
+          event.currentTarget.scrollTop = drag.top - dy;
+        }
+      }} onPointerUp={() => { dragRef.current = null; }} onPointerLeave={() => {
+        if (!movedRef.current) dragRef.current = null;
+      }} onPointerCancel={() => { dragRef.current = null; }} onClickCapture={event => {
+        if (movedRef.current) { event.stopPropagation(); movedRef.current = false; }
+      }}>
+        {result.svgDisplay ? <div className="dwg-stage" style={{ "--dwg-scale": zoom / 100, "--dwg-aspect": aspectRatio }}>
+          <div className="dwg-image-stack" ref={paperRef}>
+            <div className="dwg-vector-preview" role="img" aria-label={file.name} dangerouslySetInnerHTML={{ __html: result.svgDisplay }} />
+            {viewBox && <svg className="dwg-pick-layer" viewBox={viewBox} preserveAspectRatio="xMinYMin meet"
+              fill="none" aria-label="图元定位" onClick={event => {
+                const index = event.target.getAttribute("data-entity");
+                if (index !== null) onSelect(Number(index));
+              }}>
+              {hitShapes}
+              {SelectedShape && <SelectedShape {...selectedShapeProps} data-entity={selected}
+                className="dwg-selected-shape" vectorEffect="non-scaling-stroke" />}
+            </svg>}
+          </div>
+        </div> : <p className="preview-message" role="status">{result.renderNote}</p>}
+      </div>
+      {technicalNotes.length > 0 && <details className="dwg-readable-notes">
+        <summary>阅读技术说明 <span>{technicalNotes.length}</span></summary>
+        <ol>{technicalNotes.map(entity => <li key={entity.handle || entity.text}>{entity.text}</li>)}</ol>
+        {notesVisible && notesViewBox ? <Button size="sm" icon="expand" onClick={focusTechnicalNotes}>
+          {notesFocused ? "返回整图" : "在图纸中定位"}
+        </Button> : !notesVisible && <small>在「显示」中勾选技术说明后即可定位。</small>}
+      </details>}
+      {result.svgDisplay && <div className="dwg-toolbar" role="group" aria-label="图纸缩放">
+        {visibleEntities[selected] && ["TEXT", "MTEXT"].includes(visibleEntities[selected].type) &&
+          <IconButton icon="expand" label="放大所选文字" onClick={focusSelectedText} />}
+        <IconButton icon="minus" label="缩小图纸" disabled={zoom <= 25} onClick={() => zoomAt(Math.max(25, zoom - 25))} />
+        <Button variant="ghost" size="sm" aria-label="重置缩放" title="重置缩放" onClick={resetZoom}>{zoom}%</Button>
+        <IconButton icon="plus" label="放大图纸" disabled={zoom >= 2400} onClick={() => zoomAt(Math.min(2400, zoom + 25))} />
+      </div>}
     </div>
   </div>;
 }
