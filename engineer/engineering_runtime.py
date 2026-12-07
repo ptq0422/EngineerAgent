@@ -351,4 +351,6 @@ async def file_request(request):
         path = task_artifact(task, app.DATA)
     else:
         raise HTTPException(409, '尚无可下载的完整成果。')
-    return FileResponse(path, filename=task.get("result", {}).get("filename", path.name) if not preview else path.name)
+    media_type = "application/octet-stream" if task["kind"] == "solidworks" else None
+    return FileResponse(path, media_type=media_type,
+                        filename=task.get("result", {}).get("filename", path.name) if not preview else path.name)

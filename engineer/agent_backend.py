@@ -285,7 +285,7 @@ async def service(name: str):
         params={"command": str(python), "args": args, "cwd": str(project), "env": env},
     ))
     async with LOCKS[name]:
-        if not await client.connect(timeout=20):
+        if not await client.connect(timeout=45 if name == "solidworks" else 20):
             raise HTTPException(502, f"{folder} stdio 连接失败。")
         try:
             yield client

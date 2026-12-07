@@ -256,6 +256,7 @@ TOOL_HINTS: dict[str, ToolHints] = {
     "create_sketch": _adds("Create Sketch"),
     "add_line": _adds("Add Sketch Line"),
     "add_circle": _adds("Add Sketch Circle"),
+    "add_circles": _adds("Add Sketch Circles"),
     "add_rectangle": _adds("Add Sketch Rectangle"),
     "exit_sketch": _sets("Exit Sketch"),
     "check_sketch_fully_defined": _reads("Check Sketch Fully Defined"),

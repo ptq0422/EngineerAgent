@@ -44,10 +44,23 @@ class SolidWorksTests(unittest.IsolatedAsyncioTestCase):
                 active.write_bytes(b"solidworks-test")
             if name == "open_model":
                 active = Path(input_data["file_path"])
-            if name == "list_bodies":
-                return {"count": 1}
-            if name == "get_mass_properties":
-                return {"mass_properties": {"volume": {"value": part.volume()}}}
+            if name == "add_circles":
+                self.assertEqual(input_data["document"], active.name)
+                self.assertEqual(
+                    [(c["center_x"], c["center_y"], c["radius"]) for c in input_data["circles"]],
+                    list(part.circles()),
+                )
+            if name == "verify_model":
+                self.assertEqual(input_data["bounding_box_mm"], [150, 150, 20])
+                self.assertEqual(input_data["volume_mm3"], part.volume())
+                return {"verdict": "pass", "measured": {"solid_body_count": 1,
+                        "volume_mm3": part.volume(), "bounding_box_mm": {"size": [150, 150, 20]}}}
+            if name == "list_faces":
+                return {"faces": [
+                    {"axis_point_mm": [x, y, 0], "radius_mm": radius, "axis": [0, 0, 1],
+                     "role": "hole" if i else "boss", "box_mm": [0, 0, 0, 0, 0, 20]}
+                    for i, (x, y, radius) in enumerate(part.circles())
+                ]}
             return {"status": "success"}
 
         phase = AsyncMock()
@@ -56,8 +69,10 @@ class SolidWorksTests(unittest.IsolatedAsyncioTestCase):
             result = await build_radial_part(service, tool, target, part, Path("test.prtdot"), phase)
             self.assertEqual(target.read_bytes(), b"solidworks-test")
         self.assertEqual([name for name in calls if name != "get_model_info"], [
-            "create_part", "create_sketch", *(["add_circle"] * 7), "exit_sketch", "create_extrusion",
-            "save_file", "close_model", "open_model", "list_bodies", "get_mass_properties", "close_model",
+            "create_part", "create_sketch", "add_circles", "exit_sketch", "create_extrusion",
+            "save_file", "close_model", "open_model", "verify_model", "list_faces", "close_model",
         ])
+        self.assertEqual(len(calls), 18)
         self.assertEqual(result["bodies"], 1)
+        self.assertEqual(len(result["measuredProfile"]), 7)
         phase.assert_awaited_once_with("verifying")

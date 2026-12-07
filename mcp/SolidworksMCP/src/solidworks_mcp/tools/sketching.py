@@ -5,6 +5,7 @@ lines, circles, rectangles, arcs, and constraints.
 """
 
 import math
+from pathlib import PureWindowsPath
 from typing import Annotated, Any, Literal, TypeVar
 
 from fastmcp import FastMCP
@@ -150,6 +151,20 @@ class AddCircleInput(CompatInput):
         """
         if self.radius <= 0:
             raise ValueError("radius must be positive")
+
+
+class AddCirclesInput(CompatInput):
+    """Add several circles to the active sketch of an expected document."""
+
+    document: str = Field(min_length=1, description="Saved document path or unsaved document title")
+    circles: list[AddCircleInput] = Field(min_length=1, max_length=100)
+
+    @model_validator(mode="after")
+    def validate_finite_coordinates(self) -> "AddCirclesInput":
+        for circle in self.circles:
+            if not all(math.isfinite(value) for value in (circle.center_x, circle.center_y, circle.radius)):
+                raise ValueError("Circle centres and radii must be finite")
+        return self
 
 
 class AddRectangleInput(CompatInput):
@@ -762,6 +777,9 @@ async def register_sketching_tools(
             dict[str, Any]: The circle added.
         """
         input_data = normalize_input(input_data, AddCircleInput)
+        return await _draw_circle(input_data)
+
+    async def _draw_circle(input_data: AddCircleInput) -> dict[str, Any]:
         if hasattr(adapter, "add_sketch_circle"):
             result = await adapter.add_sketch_circle(
                 input_data.center_x,
@@ -793,6 +811,35 @@ async def register_sketching_tools(
             },
             "execution_time": result.execution_time,
         }
+
+    @mcp.tool()
+    async def add_circles(input_data: AddCirclesInput) -> dict[str, Any]:
+        """Add circles in mm to an open sketch after checking the active document.
+
+        Supply the saved path or unsaved title. If a circle fails, stop at that
+        circle. Earlier circles remain in the sketch.
+        """
+        input_data = normalize_input(input_data, AddCirclesInput)
+        active_result = await adapter.get_model_info()
+        active = active_result.data or {}
+        expected = PureWindowsPath(input_data.document)
+        path = active.get("path")
+        title = active.get("title")
+        document_matches = (
+            PureWindowsPath(path) == expected if path and expected.is_absolute()
+            else not path and title and not expected.is_absolute()
+            and PureWindowsPath(title).stem.casefold() == expected.stem.casefold()
+        )
+        if not active_result.is_success or not document_matches:
+            return {
+                "status": "error",
+                "error_type": "active_document_changed",
+                "message": "The expected document is no longer active.",
+            }
+        circles = []
+        for circle in input_data.circles:
+            circles.append((await _draw_circle(circle))["circle"])
+        return {"status": "success", "circles": circles}
 
     @mcp.tool()
     async def add_rectangle(input_data: AddRectangleInput) -> dict[str, Any]:

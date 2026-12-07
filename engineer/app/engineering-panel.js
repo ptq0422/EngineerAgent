@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import DwgPreview from "./dwg-preview";
 import Icon from "./ui-icon";
+import OpenOutput from "./open-output";
 import ChatActivity from "./chat-activity";
 import { DocumentRecommendation, WebReferences } from "./web-reference";
 
@@ -25,7 +26,10 @@ function WorkflowSteps({ task }) {
     create: [["prepare", "准备图纸"], ...(stages.length ? stages.map((stage, index) =>
       [`draw_${index + 1}`, stage.title, `${stage.entity_count} 个图元`]) : [["draw_1", "绘制图元"]])],
     modify: [["prepare", "核对原图副本"], ["apply", "修改图元"]],
-    solidworks: [["prepare", "创建零件"], ["sketch", "绘制草图"], ["extrude", "拉伸实体"]],
+    solidworks: [
+      ...(task.status === "completed" && !task.result?.measuredProfile ? [] : [["connect", "连接 SolidWorks MCP"]]),
+      ["prepare", "创建零件"], ["sketch", "批量绘制草图"], ["extrude", "拉伸实体"],
+    ],
     wps: [["replace", "写入设计章节"]],
   }[task.kind];
   const planned = task.kind === "wps" ? [
@@ -92,28 +96,40 @@ function SolidWorksPreview({ task, name, threadId, caption }) {
   const part = task.plan.radialPart;
   const bolt = part.bolt_pattern;
   const dimension = part.outer_diameter;
-  const bounds = dimension * .55;
+  const measured = task.result?.measuredProfile;
+  const circles = measured ?? [
+    { x: 0, y: 0, radius: dimension / 2 },
+    ...(part.bore_diameter > 0 ? [{ x: 0, y: 0, radius: part.bore_diameter / 2 }] : []),
+    ...(bolt ? Array.from({ length: bolt.count }, (_, index) => {
+      const angle = index * 2 * Math.PI / bolt.count;
+      return { x: bolt.pitch_diameter / 2 * Math.cos(angle),
+        y: bolt.pitch_diameter / 2 * Math.sin(angle), radius: bolt.hole_diameter / 2 };
+    }) : []),
+  ];
+  const bounds = circles[0].radius * 1.1;
+  const previewLabel = measured ? "从已保存模型读取的正视轮廓" : "任务参数正视示意";
   return <>
     <button className="result-preview icon-label" type="button" aria-label={`预览 ${name}`}
       onClick={() => dialog.current.showModal()}>{caption}</button>
     <dialog ref={dialog} className="settings-dialog" aria-label={`预览 ${name}`}>
       <h3>{name}</h3>
-      <svg role="img" aria-label="已确认几何的正视示意" viewBox={`-${bounds} -${bounds} ${bounds * 2} ${bounds * 2}`}
+      <p>{previewLabel}</p>
+      <svg role="img" aria-label={previewLabel}
+        viewBox={`${circles[0].x - bounds} ${-circles[0].y - bounds} ${bounds * 2} ${bounds * 2}`}
         width="100%" height="220" fill="#f2f6f8" stroke="#36616e" strokeWidth={dimension / 180}>
-        <circle r={dimension / 2} />
-        {part.bore_diameter > 0 && <circle r={part.bore_diameter / 2} fill="white" />}
-        {bolt && Array.from({ length: bolt.count }, (_, index) => {
-          const angle = index * 2 * Math.PI / bolt.count;
-          return <circle key={index} cx={bolt.pitch_diameter / 2 * Math.cos(angle)}
-            cy={-bolt.pitch_diameter / 2 * Math.sin(angle)} r={bolt.hole_diameter / 2} fill="white" />;
-        })}
+        {circles.map(({ x, y, radius }, index) => <circle key={index} cx={x} cy={-y}
+          r={radius} fill={index === 0 ? undefined : "white"} />)}
       </svg>
       <PartDimensions part={part} />
-      {task.result?.verified && <p>复验 · {task.result.bodies} 个实体 · {Math.round(task.result.volumeMm3).toLocaleString()} mm³</p>}
+      {task.result?.verified && <p>复验 · {task.result.bodies} 个实体 · {task.result.volumeMm3.toLocaleString(undefined, { maximumFractionDigits: 2 })} mm³</p>}
+      {task.result?.boundingBoxMm && <p>外形尺寸 {task.result.boundingBoxMm.join(" × ")} mm</p>}
+      {task.result?.savedPath && <details><summary>已保存到工作区</summary><p>{task.result.savedPath}</p></details>}
+      {task.result?.saveError && <p role="status" className="task-warning">{task.result.saveError}</p>}
       <form method="dialog" className="settings-actions">
         <a href={`/api/tasks?${new URLSearchParams({ thread: threadId, file: task.id })}`}>下载 SLDPRT</a>
         <button>关闭</button>
       </form>
+        <OpenOutput receipt={task.result?.outputReceipt} />
     </dialog>
   </>;
 }

@@ -3,6 +3,7 @@
 import logging
 import math
 import os
+from contextlib import AsyncExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -68,13 +69,44 @@ def part_template():
     return template
 
 
+def measured_profile(plan, faces):
+    """Match the saved part's full-depth cylindrical faces to the sketch."""
+    expected = list(plan.circles())
+    remaining = list(faces)
+    profile = []
+    for index, circle in enumerate(expected):
+        role = "boss" if index == 0 else "hole"
+        for face in remaining:
+            x, y, _ = face["axis_point_mm"]
+            radius = face["radius_mm"]
+            box = face["box_mm"]
+            if (face["role"] == role
+                    and abs(face["axis"][2]) >= 0.999
+                    and math.isclose(box[5] - box[2], plan.thickness, abs_tol=0.001)
+                    and all(math.isclose(actual, nominal, abs_tol=0.001)
+                            for actual, nominal in zip((x, y, radius), circle))):
+                profile.append({"x": x, "y": y, "radius": radius})
+                remaining.remove(face)
+                break
+        else:
+            raise HTTPException(502, "重新打开零件后，外轮廓或通孔的位置、尺寸或贯通深度与任务单不符。")
+    if remaining:
+        raise HTTPException(502, "重新打开零件后，检测到任务单以外的圆柱面。")
+    return profile
+
+
 async def build_radial_part(service, tool, target, plan, template, phase):
     target.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix="sw-", dir=target.parent, ignore_cleanup_errors=True) as folder:
         staged = Path(folder) / target.name
-        async with service("solidworks") as client:
+        async with AsyncExitStack() as stack:
+            with activity("step", "connect"):
+                client = await stack.enter_async_context(service("solidworks"))
+
             async def call(name, /, **params):
                 result = await tool(client, name, **({"input_data": params} if params else {}))
+                if result.get("error_type") == "active_document_changed":
+                    raise HTTPException(409, "SolidWorks 活动文档已切换；请回到任务创建的零件。")
                 if result.get("status") == "error" or result.get("success") is False or result.get("error"):
                     raise HTTPException(502, f"SolidWorks {name}：{result.get('message') or result.get('error') or '工具执行失败'}")
                 return result
@@ -84,9 +116,9 @@ async def build_radial_part(service, tool, target, plan, template, phase):
             async def check_active():
                 info = (await call("get_model_info"))["model_info"]
                 active = Path(info.get("path") or info["title"])
-                if active.stem.casefold() != document.stem.casefold() or (
-                    document.is_absolute() and active != document
-                ):
+                if (active.is_absolute() != document.is_absolute()
+                        or active.stem.casefold() != document.stem.casefold()
+                        or (document.is_absolute() and active != document)):
                     raise HTTPException(409, "SolidWorks 活动文档已切换；请回到任务创建的零件。")
 
             async def change(name, /, **params):
@@ -99,8 +131,9 @@ async def build_radial_part(service, tool, target, plan, template, phase):
                     document = Path(created["part"]["name"])
                 with activity("step", "sketch"):
                     await change("create_sketch", plane="Front", sketch_name="Radial profile")
-                    for x, y, radius in plan.circles():
-                        await change("add_circle", center_x=x, center_y=y, radius=radius)
+                    await call("add_circles", document=str(document), circles=[
+                        {"center_x": x, "center_y": y, "radius": radius} for x, y, radius in plan.circles()
+                    ])
                     await change("exit_sketch")
                 with activity("step", "extrude"):
                     await change("create_extrusion", depth=plan.thickness)
@@ -117,11 +150,14 @@ async def build_radial_part(service, tool, target, plan, template, phase):
                     await call("open_model", file_path=str(staged))
                     document = staged
                     await check_active()
-                    bodies = await call("list_bodies")
-                    measured = await call("get_mass_properties")
-                    volume = measured["mass_properties"]["volume"]["value"]
-                    if bodies.get("count") != 1 or not math.isclose(volume, plan.volume(), rel_tol=0.001):
-                        raise HTTPException(502, "重新打开零件后，实体数或体积与任务单不符。")
+                    measured = await call("verify_model", solid_body_count=1, volume_mm3=plan.volume(),
+                                          bounding_box_mm=[plan.outer_diameter, plan.outer_diameter, plan.thickness],
+                                          relative_tolerance=0.001, length_tolerance_mm=0.001)
+                    if measured.get("verdict") != "pass":
+                        raise HTTPException(502, "重新打开零件后，实体数、体积或外形尺寸与任务单不符。")
+                    geometry = measured["measured"]
+                    faces = await call("list_faces", type="cylinder")
+                    profile = measured_profile(plan, faces["faces"])
                     await change("close_model", save=False)
                     document = None
             finally:
@@ -131,4 +167,6 @@ async def build_radial_part(service, tool, target, plan, template, phase):
                     except HTTPException:
                         logger.warning("Could not close SolidWorks task document", exc_info=True)
         staged.replace(target)
-    return {"workflow": "solidworks", "verified": True, "bodies": 1, "volumeMm3": volume}
+    return {"workflow": "solidworks", "verified": True, "bodies": geometry["solid_body_count"],
+            "volumeMm3": geometry["volume_mm3"], "boundingBoxMm": geometry["bounding_box_mm"]["size"],
+            "measuredProfile": profile}

@@ -31,7 +31,7 @@ export function WorkspaceBrowser({ folder, defaultFolder, hasWorkspace, files, l
       <ul className="workspace-file-list">
         {visible.map(file => <li key={file.path}>
           <button title={file.path} aria-label={file.path} onClick={() => open(file)}>
-            <span className="workspace-file-name"><Icon name={/\.dwg$/i.test(file.name) ? "drawing" : "file"} /><span>{file.name}</span></span>
+            <span className="workspace-file-name"><Icon name={/\.sldprt$/i.test(file.name) ? "block" : /\.dwg$/i.test(file.name) ? "drawing" : "file"} /><span>{file.name}</span></span>
             {file.path !== file.name && <small>{file.path.slice(0, -(file.name.length + 1))}</small>}
           </button>
           {isTextFile(file.path) ? <input type="checkbox" aria-label={`发送给模型：${file.path}`}
@@ -50,6 +50,10 @@ export function WorkspaceBrowser({ folder, defaultFolder, hasWorkspace, files, l
 export function LocalFileContent({ entry, ModelPreview, inspector }) {
   const [preview, setPreview] = useState({ type: "loading" });
   useEffect(() => {
+    if (/\.sldprt$/i.test(entry.name)) {
+      setPreview({ type: "solidworks" });
+      return;
+    }
     let current = true;
     let objectUrl;
     (async () => {
@@ -86,6 +90,7 @@ export function LocalFileContent({ entry, ModelPreview, inspector }) {
   if (preview.type === "text") return <pre className="local-text">{preview.content}{preview.shortened && "\n\n[仅显示前 160 KB]"}</pre>;
   const message = { loading: "正在读取文件…", error: "无法读取此文件，请刷新列表或重新授权。",
     large: "GLB 超出 100 MB 预览上限，请导出简化模型。",
+    solidworks: "工作台生成的 SolidWorks 零件可在「工程任务 → 成果」查看正视轮廓。原生零件可用桌面 SolidWorks 打开。",
     unsupported: "此格式暂无网页预览。可用原应用打开，或导出为 PDF、图片或 GLB 后预览。" };
   return <p className="preview-message" role="status">{message[preview.type]}</p>;
 }
