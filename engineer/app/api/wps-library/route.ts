@@ -78,8 +78,10 @@ export async function POST(request: NextRequest) {
       if (!agent || !token) return respond({ error: "请先启动本地工程智能体。" }, 503);
       const user = localRequest(request) ? localUser(request) : null;
       const workspacePath = body.workspaceId && user ? await resolveWorkspace(user.id, body.workspaceId) : null;
+      const projectPath = body.projectId && user ? await resolveWorkspace(user.id, body.projectId) : null;
       if (body.workspaceId && !workspacePath) return respond({ error: "工作区绑定不可用，请返回工作台重新选择文件夹。" }, 404);
-      if (workspacePath) {
+      if (body.projectId && !projectPath) return respond({ error: "项目目录绑定不可用，请返回工作台检查项目设置。" }, 404);
+      if (workspacePath || projectPath) {
         const error = await scopedAgentError(request.signal);
         if (error) return respond({ error }, 503);
       }
@@ -95,7 +97,7 @@ export async function POST(request: NextRequest) {
           headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
           body: JSON.stringify({ activity_id: user && typeof body.activityId === "string" && isId(body.activityId) ? body.activityId : undefined,
             template_title: task.title, template_id: body.templateId, thread_id: body.threadId || "initial", model_profile: preset, model_config_override: model, task_id: task.id, instruction, user_id: user?.id,
-            workspace_path: workspacePath, project_description: projectDescription }),
+            workspace_path: workspacePath, project_path: projectPath, project_description: projectDescription }),
         });
         const data = await result.json().catch(() => null);
         if (result.ok && data?.engineeringTask) return (user?.reply ?? respond)({ ...task, engineeringTask: data.engineeringTask, status: "awaiting_confirmation" }, 201);

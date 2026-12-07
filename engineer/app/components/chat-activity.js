@@ -3,8 +3,19 @@
 import { useEffect } from "react";
 
 const statusLabels = { running: "进行中", done: "已完成", failed: "失败", stopped: "已停止" };
-const kinds = { model: "模型", tool: "工具", mcp: "MCP" };
+const kinds = { model: "模型", tool: "工具", mcp: "MCP", step: "阶段" };
 const toolNames = {
+  project_sources: "检索项目资料",
+  read_template: "读取文档模板",
+  connect: "连接 SolidWorks MCP",
+  prepare: "准备任务文件",
+  replace: "写入设计章节",
+  apply: "修改图元",
+  sketch: "绘制草图",
+  extrude: "拉伸实体",
+  save: "保存成果",
+  validate: "校验成果",
+  deliver: "发布成果",
   clarify_cad: "整理待确认事项",
   inspect_drawing: "检查来源图纸",
   create_drawing: "规划图纸生成",

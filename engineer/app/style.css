@@ -633,6 +633,14 @@ button:focus-visible, a:focus-visible { outline: 2px solid var(--info); outline-
 .result-row { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 8px; padding: 6px; border: 1px solid var(--border-subtle); border-radius: var(--radius-md); }
 .result-name { font-weight: 550; }
 .result-preview { color: var(--brand); text-decoration: none; font-size: var(--font-size-sm); padding: 5px 7px; }
+.workflow-steps { list-style: none; padding: 0; margin: 0 0 10px; display: grid; gap: 3px; }
+.workflow-step { display: flex; justify-content: space-between; gap: 8px; padding: 4px 7px; border: 1px solid #edf0f3; border-radius: 6px; }
+.workflow-step > span:last-child { display: inline-flex; align-items: center; gap: 5px; flex: none; font-size: .72rem; color: #526173; }
+.workflow-step.running { background: #eef7f7; border-color: #bdd8dd; }
+.workflow-step.failed { background: #fff3ed; border-color: #f0d5c8; }
+.wps-section { border-bottom: 1px solid #edf0f3; padding: 6px; overflow-wrap: anywhere; }
+.wps-section summary { cursor: pointer; font-weight: 600; }
+.wps-section p { white-space: pre-wrap; }
 @media (prefers-reduced-motion: reduce) {
   .progress-spinner { animation: none; }
   .engineering-panel > summary > .ui-icon, .engineering-task > summary > .ui-icon { transition: none; }

@@ -101,6 +101,7 @@ export default function WpsTemplates({ thread, bind }: { thread: TemplateThread 
           action: library.generationAvailable ? "generate" : "create", activityId: id,
           templateId: bound.id, instruction, modelProfile: thread.modelProfile, threadId: thread.id,
           ...(thread.binding?.id && { workspaceId: thread.binding.id }),
+          ...(thread.projectBinding?.id && { projectId: thread.projectBinding.id }),
           ...(thread.projectDescription && { projectDescription: thread.projectDescription }),
         });
         setTask({ ...result, title: result.title || bound.title });

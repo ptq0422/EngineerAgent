@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import DwgPreview from "./dwg-preview";
 import Icon from "./ui-icon";
+import OpenOutput from "../lib/open-output";
 import EmptyState from "./ui/empty-state";
 import Button from "./ui/button";
 import IconButton from "./ui/icon-button";
@@ -14,7 +15,7 @@ import TaskReviewSummary, { modificationScopes } from "./task-review-summary";
 import { templateProfileSummary } from "../lib/cad-template-profile";
 
 const states = { superseded: "已由新任务接续", awaiting_input: "待补充", awaiting_confirmation: "待确认", queued: "排队中", executing: "执行中", verifying: "校验中", completed: "已完成", failed: "失败", interrupted: "中断待核对" };
-const kinds = { create: "生成图纸", modify: "修改图纸", wps: "生成文档" };
+const kinds = { create: "生成图纸", modify: "修改图纸", wps: "生成文档", solidworks: "SolidWorks 零件" };
 const propertyNames = { radius: "半径", center: "圆心", start: "起点", insertion_point: "插入点", layer: "图层", color_index: "颜色索引", text: "文字" };
 const properties = value => Object.entries(value || {}).map(([key, item]) => `${propertyNames[key] || key}：${Array.isArray(item) ? item.join(", ") : item}`).join("；");
 const show = value => typeof value === "object" ? JSON.stringify(value) : String(value ?? "—");
@@ -25,6 +26,44 @@ const tabs = [
   { id: "results", label: "成果", icon: "folder" },
 ];
 const activeStatuses = ["queued", "executing", "verifying"];
+
+function WorkflowSteps({ task }) {
+  const stages = task.plan.geometry?.stages || [];
+  const operation = {
+    create: [["prepare", "准备图纸"], ...(stages.length ? stages.map((stage, index) =>
+      [`draw_${index + 1}`, stage.title, `${stage.entity_count} 个图元`]) : [["draw_1", "绘制图元"]])],
+    modify: [["prepare", "核对原图副本"], ["apply", "修改图元"]],
+    solidworks: [
+      ...(task.status === "completed" && !task.result?.measuredProfile ? [] : [["connect", "连接 SolidWorks MCP"]]),
+      ["prepare", "创建零件"], ["sketch", "批量绘制草图"], ["extrude", "拉伸实体"],
+    ],
+    wps: [["replace", "写入设计章节"]],
+  }[task.kind];
+  const planned = task.kind === "wps" ? [
+    ["project_sources", "检索项目资料", task.plan.projectScoped ? `${task.plan.projectSources?.length || 0} 个资料片段` : "无绑定目录"],
+    ["read_template", "读取模板"], ["draft", "编制章节"],
+  ] : [];
+  const execution = [...operation, ["save", "保存"], ["validate", "校验"], ["deliver", "交付"]];
+  const latest = Object.values(task.activityRuns ?? {}).filter(run => run.id !== "planning").at(-1);
+  const events = new Map((latest?.events ?? []).filter(event => event.kind === "step").map(event => [event.name, event.status]));
+  const statusLabel = { done: "完成", running: "进行中", failed: "失败", stopped: "中断", waiting: "待执行" };
+  const statusFor = id => {
+    if (task.status === "completed") return id === "deliver" && (task.result?.saveError || task.error) ? "failed" : "done";
+    return task.status === "queued" ? "waiting" : events.get(id) || "waiting";
+  };
+  return <section aria-label="工作流步骤">
+    <h4>工作流步骤</h4>
+    <ol className="workflow-steps">
+      {[...planned, ...execution].map(([id, label, detail]) => {
+        const status = planned.some(([key]) => key === id) ? "done" : statusFor(id);
+        return <li key={id} className={`workflow-step ${status}`}>
+          <span>{label}{detail && <small>{detail}</small>}</span>
+          <span>{status === "running" && <span className="progress-spinner" aria-hidden="true" />}{statusLabel[status]}</span>
+        </li>;
+      })}
+    </ol>
+  </section>;
+}
 
 function GeometryTable({ entities, unit }) {
   return <div className="confirmation-scroll"><table className="geometry-table">
@@ -156,24 +195,79 @@ function TaskReviewDialog({ task, threadId, currentVersion, view, setView, refre
   </dialog>;
 }
 
+function PartDimensions({ part }) {
+  const bolt = part.bolt_pattern;
+  return <dl className="shape-spec">
+    <div><dt>外径</dt><dd>{part.outer_diameter} mm</dd></div>
+    <div><dt>厚度</dt><dd>{part.thickness} mm</dd></div>
+    {part.bore_diameter > 0 && <div><dt>中心通孔</dt><dd>⌀{part.bore_diameter} mm</dd></div>}
+    {bolt && <div><dt>安装通孔</dt><dd>{bolt.count} × ⌀{bolt.hole_diameter} mm · PCD {bolt.pitch_diameter} mm</dd></div>}
+  </dl>;
+}
+
+function SolidWorksPreview({ task, name, threadId, caption }) {
+  const dialog = useRef(null);
+  const part = task.plan.radialPart;
+  const bolt = part.bolt_pattern;
+  const dimension = part.outer_diameter;
+  const measured = task.result?.measuredProfile;
+  const circles = measured ?? [
+    { x: 0, y: 0, radius: dimension / 2 },
+    ...(part.bore_diameter > 0 ? [{ x: 0, y: 0, radius: part.bore_diameter / 2 }] : []),
+    ...(bolt ? Array.from({ length: bolt.count }, (_, index) => {
+      const angle = index * 2 * Math.PI / bolt.count;
+      return { x: bolt.pitch_diameter / 2 * Math.cos(angle),
+        y: bolt.pitch_diameter / 2 * Math.sin(angle), radius: bolt.hole_diameter / 2 };
+    }) : []),
+  ];
+  const bounds = circles[0].radius * 1.1;
+  const previewLabel = measured ? "从已保存模型读取的正视轮廓" : "任务参数正视示意";
+  return <>
+    <button className="result-preview icon-label" type="button" aria-label={`预览 ${name}`}
+      onClick={() => dialog.current.showModal()}>{caption}</button>
+    <dialog ref={dialog} className="settings-dialog" aria-label={`预览 ${name}`}>
+      <h3>{name}</h3>
+      <p>{previewLabel}</p>
+      <svg role="img" aria-label={previewLabel}
+        viewBox={`${circles[0].x - bounds} ${-circles[0].y - bounds} ${bounds * 2} ${bounds * 2}`}
+        width="100%" height="220" fill="#f2f6f8" stroke="#36616e" strokeWidth={dimension / 180}>
+        {circles.map(({ x, y, radius }, index) => <circle key={index} cx={x} cy={-y}
+          r={radius} fill={index === 0 ? undefined : "white"} />)}
+      </svg>
+      <PartDimensions part={part} />
+      {task.result?.verified && <p>复验 · {task.result.bodies} 个实体 · {task.result.volumeMm3.toLocaleString(undefined, { maximumFractionDigits: 2 })} mm³</p>}
+      {task.result?.boundingBoxMm && <p>外形尺寸 {task.result.boundingBoxMm.join(" × ")} mm</p>}
+      {task.result?.savedPath && <details><summary>已保存到工作区</summary><p>{task.result.savedPath}</p></details>}
+      {task.result?.saveError && <p role="status" className="task-warning">{task.result.saveError}</p>}
+      <form method="dialog" className="settings-actions">
+        <a href={`/api/tasks?${new URLSearchParams({ thread: threadId, file: task.id })}`}>下载 SLDPRT</a>
+        <button>关闭</button>
+      </form>
+        <OpenOutput receipt={task.result?.outputReceipt} />
+    </dialog>
+  </>;
+}
+
 function ResultRow({ task, threadId, currentVersion, onAcceptance }) {
   const wps = task.kind === "wps";
+  const solidworks = task.kind === "solidworks";
   const name = task.result?.filename || task.result?.savedPath?.split(/[\\/]/).at(-1) ||
-    task.plan.outputTitle || (wps ? "Word 文档" : "DWG 图纸");
+    task.plan.outputTitle || (wps ? "Word 文档" : solidworks ? "SolidWorks 零件" : "DWG 图纸");
   const fileUrl = `/api/tasks?${new URLSearchParams({ thread: threadId, file: task.id })}`;
   const caption = <><Icon name="eye" />预览</>;
   return <li className="result-row">
-    <span className="result-icon"><Icon name={wps ? "file" : "drawing"} /></span>
+    <span className="result-icon"><Icon name={wps ? "file" : solidworks ? "block" : "drawing"} /></span>
     <div className="result-description">
       <div className="result-name" title={name}>{name}</div>
       {!wps && <TaskVersion task={task} currentVersion={currentVersion} result />}
     </div>
     <div className="result-actions">
-      {wps && task.result?.preview
+      {solidworks ? <SolidWorksPreview task={task} name={name} threadId={threadId} caption={caption} />
+        : wps && task.result?.preview
         ? <a className="result-preview icon-label" href={fileUrl + "&preview=1"} target="_blank" rel="noreferrer" aria-label={`预览 ${name}`}>{caption}</a>
         : <Button variant="ghost" size="sm" disabled={wps} title={wps ? "此文档尚无 PDF 预览" : undefined}
             aria-label={`预览 ${name}`} onClick={() => openTaskDrawing(task, threadId, name)}>{caption}</Button>}
-      {!wps && <Button size="sm" aria-haspopup="dialog" onClick={() => onAcceptance(task.id)}>查看验收</Button>}
+      {!wps && !solidworks && <Button size="sm" aria-haspopup="dialog" onClick={() => onAcceptance(task.id)}>查看验收</Button>}
       {wps && <a className="result-preview icon-label" href={fileUrl} aria-label={`下载 ${name}`}>
         <Icon name="file" />下载 Word
       </a>}
@@ -276,7 +370,11 @@ function Plan({ task, threadId, refresh, currentVersion }) {
       <h4>建议默认参数</h4>
       <ul>{plan.geometry.assumptions.map((value, index) => <li key={index}>{value}</li>)}</ul>
     </section>}
+    {!plan.reportRows && <WorkflowSteps task={task} />}
     <WebReferences sources={plan.webSources} />
+    {task.kind === "solidworks" && <section aria-label="SolidWorks 建模参数">
+      <h4>SolidWorks 建模参数</h4><PartDimensions part={plan.radialPart} />
+    </section>}
     {task.kind === "create" && <>{plan.planV2
       ? <CadPlanTable plan={plan.planV2} requirements={plan.requirements} />
       : <><GeometryTable entities={plan.geometry.entities} unit={plan.unit} /><AnnotationTable geometry={plan.geometry} /></>}
@@ -296,18 +394,23 @@ function Plan({ task, threadId, refresh, currentVersion }) {
           <th>{row.item}</th><td>{row.finding}</td><td>{row.source}</td><td>{row.status}</td>
         </tr>)}</tbody>
       </table></div>
-      : <div className="confirmation-scroll"><table>
-        <caption>文档任务副本 · 正文替换计划</caption>
-        <thead><tr><th>原文</th><th>新文本</th><th>范围</th></tr></thead>
-        <tbody>{plan.replacements.map((row, index) => <tr key={index}>
-          <td>{row.old_text}</td><td>{row.new_text || "（清空）"}</td><td>{row.replace_all ? "全部匹配" : "首个匹配"}</td>
-        </tr>)}</tbody>
-      </table></div>)}
+      : <>
+      {plan.projectSources?.length > 0 && <details><summary>项目资料 · {plan.projectSources.length}</summary>
+        <ul>{plan.projectSources.map(source => <li key={source.id}>{source.path} · {source.section}</li>)}</ul>
+      </details>}
+      <section aria-label="设计文档章节"><h4>设计文档章节</h4>
+        {plan.replacements.map((row, index) => <details className="wps-section" key={index}>
+          <summary>{row.section || row.old_text}{row.source_ids?.length > 0 && <small>{row.source_ids.join(" · ")}</small>}</summary>
+          <small>{row.old_text ? `模板位置 · ${row.old_text}` : "追加到模板末尾"}</small>
+          <p>{row.new_text || "（清空）"}</p>
+        </details>)}
+      </section>
+    </>)}
     {parameterSnapshot}
   </>;
   return <div className="engineering-plan">
     {outdated && <p className="task-warning">工程参数已更新。请重新规划，再确认新版本。</p>}
-    {task.kind === "wps" ? resources : <TaskReviewSummary task={task} currentVersion={currentVersion}>
+    {["wps", "solidworks"].includes(task.kind) ? resources : <TaskReviewSummary task={task} currentVersion={currentVersion}>
       {scope}
       {plan.scope === "same_radius" && <p className="task-warning">同半径匹配可能包含不同用途的孔，请逐项核对位置。匹配范围为模型空间。</p>}
       {task.pendingWebRecommendation && <details open>
@@ -476,7 +579,7 @@ export default function EngineeringPanel({ threadId, kind, refreshKey, onDeliver
       {!visible.length && <EmptyState icon="task" title="暂无任务" description="在对话里描述工程需求，任务单会显示在这里。" />}
       {visible.map(task => task.kind !== "wps" ? <button type="button" className="engineering-task task-review-trigger"
         aria-haspopup="dialog" key={task.id} onClick={() => setReview({ taskId: task.id, view: "plan" })}>
-        <Icon name="drawing" />
+        <Icon name={task.kind === "solidworks" ? "block" : "drawing"} />
         <strong title={task.plan.outputTitle || kinds[task.kind]}>{task.plan.outputTitle || kinds[task.kind]}</strong>
         <span className={`task-status ${task.status}`}>{activeStatuses.includes(task.status) && <span className="progress-spinner" aria-hidden="true" />}{states[task.status]}</span>
         <Icon name="chevron" />

@@ -48,7 +48,7 @@ function checkStatus(kind, result) {
 }
 
 export function hasTaskAcceptance(task) {
-  return task.kind !== "wps" && (task.status === "completed" || validationFailed(task));
+  return ["create", "modify"].includes(task.kind) && (task.status === "completed" || validationFailed(task));
 }
 
 function reportRows(task) {

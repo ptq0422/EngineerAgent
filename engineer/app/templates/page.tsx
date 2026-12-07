@@ -12,7 +12,7 @@ import WpsTemplates from "./wps-templates";
 
 export type TemplateThread = {
   id: string; title: string; cadTemplate: string; wpsTemplate: string; modelProfile: string;
-  binding?: { id?: string; path?: string }; projectDescription?: string;
+  binding?: { id?: string; path?: string }; projectDescription?: string; projectBinding?: { id?: string };
 };
 type TemplateField = "cadTemplate" | "wpsTemplate";
 type Category = "cad" | "wps";
@@ -22,7 +22,7 @@ function readThread(requestedThreadId: string | null): TemplateThread | null {
   const { thread, project, binding } = conversationScope(saved, requestedThreadId ?? undefined);
   return thread ? {
     id: thread.id, title: thread.title || thread.name, cadTemplate: thread.cadTemplate || "", wpsTemplate: thread.wpsTemplate || "",
-    modelProfile: localStorage.getItem("engineering-chat:last-connection") || "agent", binding, projectDescription: project?.description,
+    modelProfile: localStorage.getItem("engineering-chat:last-connection") || "agent", binding, projectBinding: project?.binding, projectDescription: project?.description,
   } : null;
 }
 

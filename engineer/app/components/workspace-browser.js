@@ -43,7 +43,7 @@ export function WorkspaceBrowser({ folder, defaultFolder, hasWorkspace, files, l
           return <li key={file.path} className={isReferenced ? "workspace-file-referenced" : undefined}>
             <button className="workspace-file-open" title={file.path} aria-label={file.path}
               aria-current={file.path === currentPath ? "true" : undefined} onClick={() => open(file)}>
-              <span className="workspace-file-name"><Icon name={/\.dwg$/i.test(file.name) ? "drawing" : "file"} /><span>{file.name}</span></span>
+              <span className="workspace-file-name"><Icon name={/\.sldprt$/i.test(file.name) ? "block" : /\.dwg$/i.test(file.name) ? "drawing" : "file"} /><span>{file.name}</span></span>
               {(directory || isReferenced) && <span className="workspace-file-meta">
                 {directory && <small>{directory}</small>}
                 {isReferenced && <small className="workspace-file-reference-state">已引用</small>}
@@ -71,6 +71,10 @@ export function LocalFileContent({ entry, ModelPreview, inspector, displayFilter
   const [preview, setPreview] = useState({ type: "loading" });
   const [retry, setRetry] = useState(0);
   useEffect(() => {
+    if (/\.sldprt$/i.test(entry.name)) {
+      setPreview({ type: "solidworks" });
+      return;
+    }
     let current = true;
     let objectUrl;
     (async () => {
@@ -100,6 +104,8 @@ export function LocalFileContent({ entry, ModelPreview, inspector, displayFilter
     };
   }, [entry, retry]);
 
+  if (preview.type === "solidworks") return <EmptyState icon="block" title="SolidWorks 零件"
+    description="工作台生成的零件可在「工程任务 → 成果」查看正视轮廓。原生零件可用桌面 SolidWorks 打开。" />;
   if (preview.type === "pdf") return <iframe src={preview.url} title={entry.name} />;
   if (preview.type === "dwg") return <DwgPreview file={preview.file} inspector={inspector} displayFilters={displayFilters} />;
   if (preview.type === "glb") return <ModelPreview url={preview.url} format="glb" />;

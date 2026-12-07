@@ -36,7 +36,7 @@ def conversation_directory(setting, user_id, thread_id):
 
 def artifact_filename(title, fallback, extension):
     name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "-", title or "").strip(" .-")
-    name = re.sub(r"\.(?:dwg|dwt|docx|pdf)$", "", name, flags=re.I).rstrip(" .")
+    name = re.sub(r"\.(?:dwg|dwt|docx|pdf|sldprt)$", "", name, flags=re.I).rstrip(" .")
     name = name[:80].rstrip(" .")
     if not name or re.match(r"^(CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|$)", name, re.I):
         name = fallback

@@ -10,7 +10,7 @@ const statusLabels = {
   failed: "失败", interrupted: "中断待核对",
 };
 
-const kindLabels = { create: "生成图纸", modify: "修改图纸", wps: "生成文档" };
+const kindLabels = { create: "生成图纸", modify: "修改图纸", wps: "生成文档", solidworks: "生成 SolidWorks 零件" };
 
 const steps = [
   { key: "analyze", title: "需求分析" },
@@ -59,6 +59,7 @@ export function buildTaskSteps(task) {
   const geometry = plan.geometry ?? {};
   const stages = geometry.stages ?? [];
   const entities = geometry.entities ?? [];
+  const solidworks = task.kind === "solidworks";
   const rows = plan.rows ?? [];
   const replacements = plan.replacements ?? [];
   const stageEntities = stages.reduce((total, stage) => total + (stage.entity_count ?? 0), 0);
@@ -72,17 +73,18 @@ export function buildTaskSteps(task) {
       : entities.length ? `${entities.length} 个图元${unit}` : "已整理任务单",
     generate: stages.length ? `${stages.length} 个阶段 · ${stageEntities} 个图元`
       : task.kind === "modify" ? `修改 ${new Set(rows.map(row => row.handle)).size} 个实体`
-      : task.kind === "wps" ? "写入文档副本" : "创建几何实体",
-    verify: task.kind === "wps" ? "核对替换结果" : `图层与图纸结构检查${unit}`,
+      : task.kind === "wps" ? "写入文档副本" : solidworks ? "绘制草图并拉伸零件" : "创建几何实体",
+    verify: task.kind === "wps" ? "核对替换结果" : solidworks ? "重开零件并核对几何" : `图层与图纸结构检查${unit}`,
     export: exported
       ? (task.result?.filename || (task.kind === "wps" ? "文档已就绪" : "输出文件已就绪"))
-      : (task.kind === "wps" ? "完成后导出文档" : "完成后导出 DWG"),
+      : (task.kind === "wps" ? "完成后导出文档" : solidworks ? "完成后保存 SLDPRT" : "完成后导出 DWG"),
   };
 
   return steps.map((step, index) => ({
     ...step,
     title: step.key === "generate" ? kindLabels[task.kind] || step.title
-      : step.key === "verify" && task.kind === "wps" ? "文档检查" : step.title,
+      : step.key === "verify" && task.kind === "wps" ? "文档检查"
+      : step.key === "verify" && solidworks ? "零件复验" : step.title,
     status: states[index],
     detail: details[step.key],
     time: stepTime(step.key === "analyze" ? events : attemptEvents, step.key),
