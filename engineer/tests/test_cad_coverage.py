@@ -69,3 +69,34 @@ class DrawingCoverageTests(unittest.TestCase):
         right_edge = projection['outputs']['right_edge']
         facts[right_edge] = {'start': [29, 84], 'end': [29, 92], 'layer': 'HIDDEN'}
         self.assertFalse(check_geometry(projection, facts)[0])
+
+    def test_round_corner_rule_checks_native_quarter_arcs_and_rejects_a_square_fallback(self):
+        raw = {
+            'views': [{'id': 'front', 'kind': 'front', 'origin': [2, 3], 'scale': 2}],
+            'features': [{'id': 'body', 'kind': 'rounded_rectangle', 'view': 'front',
+                          'geometry': {'origin': [0, 0], 'width': 160, 'height': 90, 'radius': 10}}],
+        }
+        criteria = drawing_criteria('验收：正视图 圆角矩形 [0,0] 160×90 R10 mm。')
+        plan, compiled = normalize_plan(None, raw)
+        args = compiled['calls'][0][1]
+        self.assertTrue(args['closed'])
+        self.assertEqual(8, len(args['vertices']))
+        self.assertEqual(4, sum(bool(value) for value in args['bulges']))
+        _, saved_compiled = normalize_plan(None, plan.model_dump())
+        self.assertEqual(compiled, saved_compiled)
+        checklist, rules = check_drawing_coverage(criteria, plan, compiled)
+        self.assertEqual('planned', checklist[0]['status'])
+        check = rules[0]['expected']['geometry']
+
+        vertices = args['vertices']
+        bulges = args['bulges']
+        reversed_record = {'vertices': vertices[:1] + vertices[:0:-1], 'bulges': [-value for value in reversed(bulges)]}
+        self.assertTrue(check_geometry(check, {'body': reversed_record})[0])
+        self.assertFalse(check_geometry(check, {'body': {'vertices': vertices, 'bulges': [0] * 8}})[0])
+
+        raw['features'][0].update(kind='rectangular_plate', geometry={'width': 160, 'height': 90})
+        plan, compiled = normalize_plan(None, raw)
+        checklist, rules = check_drawing_coverage(criteria, plan, compiled)
+        self.assertEqual('geometry_mismatch', checklist[0]['status'])
+        self.assertIn('未检出四个等半径相切圆角', checklist[0]['planned'])
+        self.assertEqual([], rules)

@@ -20,7 +20,7 @@ export async function requestUpstream(connection, mode, messages, signal, timeou
       body: JSON.stringify(model ? { model: name, messages, ...(context.onDelta && { stream: true }) } : {
         messages, thread_id: context.threadId || "initial", request_id: context.requestId || "", cad_template: context.cadTemplate || null, model_config_override: context.modelConfig, ...(workspace && { workspace }), ...(context.projectDescription && { project_description: context.projectDescription }),
         ...(localUserId && { user_id: localUserId, model_profile: context.modelProfile, stream: Boolean(context.onDelta), activity_id: context.activityId, workspace_path: context.workspacePath, active_dwg: context.activeDwg,
-          web_search: context.webSearch, recommend_documents: context.recommendDocuments }),
+          web_search: context.webSearch, recommend_documents: context.recommendDocuments, attachment_ids: context.attachmentIds }),
       }),
     });
     if (!response.ok) {

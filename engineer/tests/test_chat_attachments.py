@@ -1,26 +1,92 @@
 import base64
+import io
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
-from uuid import uuid4
+from uuid import UUID, uuid4
+
+import httpx
+from docx import Document
+from openpyxl import Workbook
+from PIL import Image
 
 from starlette.exceptions import HTTPException
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from agent_backend import ChatAttachment, extract_chat_attachment
+from document_sources import load_visuals, read_visual_sources, source_catalog
 
 
 class ChatAttachmentTests(unittest.IsolatedAsyncioTestCase):
-    async def test_extracts_supported_document_into_request_context(self):
-        body = ChatAttachment(user_id=uuid4(), name="图纸说明.pdf",
-                              content_base64=base64.b64encode(b"fixture").decode("ascii"))
-        with patch("agent_backend.file_chunks", return_value=[{"section": "第 1 页", "text": "尺寸说明"}]) as extract:
-            result = await extract_chat_attachment(body)
-        self.assertEqual({"name": "图纸说明.pdf", "content": "[第 1 页]\n尺寸说明"}, result)
-        self.assertTrue(Path(extract.call_args.args[0]).name.endswith(".pdf"))
-        self.assertFalse(Path(extract.call_args.args[0]).exists())
+    async def asyncSetUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.data = Path(directory.name)
+        self.owner = uuid4()
+        override = patch("agent_backend.DATA", self.data)
+        override.start()
+        self.addCleanup(override.stop)
+
+    async def upload(self, name, content):
+        return await extract_chat_attachment(ChatAttachment(user_id=self.owner, name=name,
+                                     content_base64=base64.b64encode(content).decode("ascii")))
+
+    async def test_pdf_provides_page_text_and_an_owner_scoped_image(self):
+        path = Path(__file__).resolve().parents[1] / "public" / "samples" / "mounting-plate.pdf"
+        result = await self.upload(path.name, path.read_bytes())
+        self.assertIn("[第 1 页]", result["content"])
+        attachment_ids = [UUID(result["attachmentId"])]
+        images, notices = load_visuals(self.data, self.owner, attachment_ids)
+        self.assertEqual("第 1 页", images[0]["location"])
+        self.assertEqual([], notices)
+        with self.assertRaises(HTTPException):
+            load_visuals(self.data, uuid4(), attachment_ids)
+
+    async def test_docx_provides_text_tables_and_embedded_images(self):
+        pic, buffer = io.BytesIO(), io.BytesIO()
+        Image.new("RGB", (80, 50), "white").save(pic, format="PNG")
+        pic.seek(0)
+        document = Document()
+        document.add_heading("工程要求", level=1)
+        document.add_table(rows=1, cols=2).rows[0].cells[0].text = "尺寸记录"
+        document.add_picture(pic)
+        document.save(buffer)
+        result = await self.upload("说明.docx", buffer.getvalue())
+        self.assertIn("[工程要求]\n尺寸记录", result["content"])
+        images, _ = load_visuals(self.data, self.owner, [UUID(result["attachmentId"])])
+        self.assertEqual("插图 1", images[0]["location"])
+
+    async def test_xlsx_keeps_the_worksheet_location(self):
+        buffer = io.BytesIO()
+        workbook = Workbook()
+        workbook.active.title = "规格"
+        workbook.active.append(["孔径", "16 mm"])
+        workbook.save(buffer)
+        result = await self.upload("规格.xlsx", buffer.getvalue())
+        self.assertEqual({"name": "规格.xlsx", "content": "[规格]\n孔径 | 16 mm"}, result)
+
+    async def test_scan_without_text_can_be_sent_for_visual_reading(self):
+        buffer = io.BytesIO()
+        Image.new("RGB", (100, 120), "white").save(buffer, format="PDF")
+        result = await self.upload("扫描件.pdf", buffer.getvalue())
+        self.assertEqual("", result["content"])
+        images, _ = load_visuals(self.data, self.owner, [UUID(result["attachmentId"])])
+        self.assertEqual("第 1 页", images[0]["location"])
+        def recognize(request):
+            self.assertIn(b"data:image/jpeg;base64,", request.content)
+            content = '{"observations":[{"image":1,"detail":"孔径字样模糊","evidence":"左下角标注","status":"uncertain"}]}'
+            return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+        session = httpx.AsyncClient(transport=httpx.MockTransport(recognize))
+        config = SimpleNamespace(api_base="http://vision.local/v1", api_key="test")
+        with patch("document_sources.model_configs", return_value=(config, SimpleNamespace(model_name="vision"))), \
+             patch("document_sources.httpx.AsyncClient", return_value=session):
+            observations = await read_visual_sources(images, "读取孔径")
+        self.assertEqual("uncertain", observations[0]["status"])
+        self.assertEqual([{"id": 1, "path": "上传/扫描件.pdf", "location": "第 1 页"}], source_catalog([], observations))
 
     async def test_rejects_path_like_filename(self):
         body = ChatAttachment(user_id=uuid4(), name="../spec.pdf",
@@ -29,12 +95,9 @@ class ChatAttachmentTests(unittest.IsolatedAsyncioTestCase):
             await extract_chat_attachment(body)
         self.assertEqual(422, error.exception.status_code)
 
-    async def test_rejects_empty_extracted_content(self):
-        body = ChatAttachment(user_id=uuid4(), name="scan.pdf",
-                              content_base64=base64.b64encode(b"fixture").decode("ascii"))
-        with patch("agent_backend.file_chunks", return_value=[]):
-            with self.assertRaises(HTTPException) as error:
-                await extract_chat_attachment(body)
+    async def test_rejects_corrupt_document(self):
+        with self.assertRaises(HTTPException) as error:
+            await self.upload("scan.pdf", b"fixture")
         self.assertEqual(422, error.exception.status_code)
 
 

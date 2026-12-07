@@ -692,13 +692,74 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             template_title='固定模板', task_id=document_id, instruction='replace text')
         service = AsyncMock()
         with patch.object(self.app, 'WPS_ROOT', self.root), patch.dict('os.environ', {'WPS_TEMPLATE_ROOT': str(templates)}), \
-             patch.object(self.app, 'ability', lambda fn, *_: fn), patch.object(self.app, 'run_react', model), patch.object(self.app, 'service', service):
+             patch('wps_document_workflow.ability', lambda fn, *_: fn), patch.object(self.app, 'run_react', model), patch.object(self.app, 'service', service):
             result = await self.app.word(body)
         service.assert_not_called()
         plan = result['engineeringTask']['plan']
         self.assertEqual('固定模板', plan['template']['name'])
         self.assertEqual(plan['template']['digest'], json.loads(metadata.read_text(encoding='utf-8'))['templateDigest'])
         self.assertEqual(b'original-template', document.read_bytes())
+
+    async def test_document_report_uses_the_attachment_source_and_saves_only_after_confirmation(self):
+        from docx import Document
+
+        async def model(query, instructions, *tools, **kwargs):
+            self.assertEqual([{"id": 1, "path": "上传/规格.xlsx", "location": "孔表"}],
+                             json.loads(query)["document_sources"])
+            await next(tool for tool in tools if tool.__name__ == "create_document_report")(
+                output_title="安装孔核对表",
+                rows=[{"item": "孔径", "finding": "Ø16 mm", "source_id": 1, "status": "明确"}],
+            )
+            return "planned"
+
+        body = self.app.ChatRequest(
+            user_id=self.owner, thread_id="A", workspace_path=str(self.root),
+            messages=[{"role": "user", "content": "把规格附件做成 Word 核对表"}],
+            workspace={"files": [{"path": "上传/规格.xlsx", "content": "[孔表]\n孔径 | Ø16 mm"}]},
+        )
+        with patch.object(self.app, "WPS_ROOT", self.root), patch.object(self.app, "run_react", model), \
+             patch.object(self.app, "ability", lambda fn, *_: fn):
+            task = (await self.app.chat(body))["engineeringTask"]
+        path = Path(task["plan"]["documentPath"])
+        self.assertEqual("awaiting_confirmation", task["status"])
+        self.assertFalse(path.exists())
+
+        @asynccontextmanager
+        async def service(name):
+            self.assertEqual("wps", name)
+            yield object()
+
+        document = Document()
+
+        async def tool(client, tool_name, *, params):
+            match params["operation"]:
+                case "create":
+                    return {"full_name": "Untitled"}
+                case "insert":
+                    document.add_paragraph(params["text"].rstrip("\r"))
+                case "add":
+                    table = document.add_table(rows=0, cols=4)
+                    for values in params["data"]:
+                        for cell, value in zip(table.add_row().cells, values):
+                            cell.text = value
+                case "save":
+                    document.save(params["file_path"])
+                    return {"full_name": params["file_path"]}
+                case "export_pdf":
+                    raise HTTPException(502, "No preview")
+                case "close":
+                    return {}
+                case other:
+                    self.fail(f"Unexpected WPS operation {other}")
+
+        request = self.runtime.TaskRequest(user_id=str(self.owner), thread_id="A", task_id=task["id"], action="confirm")
+        with patch.object(self.app, "service", service), patch.object(self.app, "tool", tool):
+            await self.runtime.request(request)
+            await self.runtime.JOBS[task["id"]]
+        completed = self.store.get(self.owner, task["id"])
+        self.assertEqual("completed", completed["status"])
+        self.assertTrue(completed["result"]["verified"])
+        self.assertEqual("上传/规格.xlsx · 孔表", Document(path).tables[0].cell(1, 2).text)
 
 
 if __name__ == '__main__':

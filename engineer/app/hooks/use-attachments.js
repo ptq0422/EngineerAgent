@@ -2,7 +2,7 @@
 
 import { useMemo, useState } from "react";
 import { fileReference, referenceKey } from "../components/reference-chip";
-import { isTextFile } from "../lib/workspace-files";
+import { isDocumentAttachment, isTextFile } from "../lib/workspace-files";
 
 /**
  * 引用与附件：草稿引用、已上传附件、读取进度与错误，以及发送时清空的入口。
@@ -59,7 +59,7 @@ export default function useAttachments({ picked, setPicked, importDwg }) {
           if (file.size > 48_000) throw new Error(`「${file.name}」超过 48 KB 文本上下文上限。`);
           try { reference.content = new TextDecoder("utf-8", { fatal: true }).decode(await file.arrayBuffer()); }
           catch { throw new Error(`「${file.name}」不是有效的 UTF-8 文本。`); }
-        } else if (/\.(?:pdf|docx|xlsx)$/i.test(file.name)) {
+        } else if (isDocumentAttachment(file.name)) {
           if (file.size > 20_000_000) throw new Error(`「${file.name}」超过 20 MB 文档上限。`);
           const bytes = new Uint8Array(await file.arrayBuffer());
           let binary = "";
@@ -73,8 +73,9 @@ export default function useAttachments({ picked, setPicked, importDwg }) {
           const result = await response.json();
           if (!response.ok) throw new Error(result.error || `「${file.name}」解析失败。`);
           reference.content = result.content;
+          reference.attachmentId = result.attachmentId;
         } else {
-          throw new Error(`「${file.name}」格式暂不支持。可添加 DWG、文本、PDF、DOCX 或 XLSX。`);
+          throw new Error(`「${file.name}」格式暂不支持。可添加 DWG、文本、PDF、DOCX、XLSX、PNG、JPEG 或 WebP。`);
         }
         next.push(reference);
       }

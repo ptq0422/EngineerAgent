@@ -22,6 +22,7 @@ _POINT = rf"\[\s*({_NUMBER})\s*[,，]\s*({_NUMBER})\s*\]"
 _GEOMETRY_PATTERNS = {
     "hole_geometry": (rf"圆孔\s*{_POINT}\s*[Ø⌀Φφ]\s*({_NUMBER})", True),
     "slot_geometry": (rf"矩形槽\s*{_POINT}\s*({_NUMBER})\s*[×xX]\s*({_NUMBER})", True),
+    "rounded_profile": (rf"圆角矩形\s*{_POINT}\s*({_NUMBER})\s*[×xX]\s*({_NUMBER})\s*R\s*({_NUMBER})", True),
     "plate_thickness": (rf"板厚\s*({_NUMBER})", True),
     "dimension_value": (rf"尺寸(?:测量)?值\s*({_NUMBER})", True),
     "slot_projection": (rf"矩形槽\s*{_POINT}\s*隐藏边对齐", False),
@@ -75,7 +76,7 @@ def _parse_criterion(source):
                 continue
             coordinates = match.groups()[:-1] if has_size else match.groups()
             values = tuple(map(float, coordinates))
-            size_index = 2 if kind in {"hole_geometry", "slot_geometry", "slot_projection"} else 0
+            size_index = 2 if kind in {"hole_geometry", "slot_geometry", "slot_projection", "rounded_profile"} else 0
             if all(value > 0 for value in values[size_index:]):
                 return DrawingCriterion(source, kind, view=view_kind, section=section, values=values,
                                         millimeters=has_size and bool(match.groups()[-1]))
@@ -142,8 +143,10 @@ def _planned_evidence(plan, compiled):
             kinds.add("circle")
             if role == "hole" or (feature and feature.kind.casefold() in {"hole", "cylindrical_bore"}):
                 kinds.add("hole")
-        elif call == "draw_polyline" and role == "rectangular_slot" and parameters.get("closed"):
-            if rectangular_vertices(parameters["vertices"]):
+        elif call == "draw_polyline" and parameters.get("closed"):
+            if role != "rectangular_slot":
+                kinds.add("closed_profile")
+            elif not any(parameters.get("bulges", [])) and rectangular_vertices(parameters["vertices"]):
                 kinds.add("rectangular_slot")
                 proof["rectangle"] = True
         elif call == "draw_line":
@@ -277,8 +280,8 @@ def verify_saved_coverage(expected, rows, handles_by_id, saved_geometry):
             if not handle or handle in counted:
                 continue
             if proof.get("rectangle"):
-                points = saved_geometry.get(handle.upper(), {}).get("vertices", [])
-                if not rectangular_vertices(points):
+                polyline = saved_geometry.get(handle.upper(), {})
+                if any(polyline.get("bulges", [])) or not rectangular_vertices(polyline.get("vertices", [])):
                     continue
                 counted.add(handle)
                 break
