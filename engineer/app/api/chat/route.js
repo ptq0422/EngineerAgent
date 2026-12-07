@@ -87,6 +87,10 @@ async function chat(request, user, onDelta, signal = request.signal) {
     return Response.json({ error: "请打开接入设置，保存对应的配置后再试。" }, { status: 503 });
   }
   const local = Boolean(process.env.ENGINEER_AGENT_URL) && (model || connection.url === process.env.ENGINEER_AGENT_URL);
+  const attachmentIds = Array.isArray(body.attachmentIds) ? body.attachmentIds.filter(isId).slice(0, 8) : [];
+  if (attachmentIds.length && !local) {
+    return respond({ error: "请切换到工程工作台的本地智能体入口后识读 PDF 页面或图片。" }, 422);
+  }
   const modelMessages = model && !local ? [{ role: "system", content: `${rules}\n${fileRules}` }, ...messages] :
     local ? messages.map((message, index) => message.role === "assistant" && isId(history[index].cadId)
       ? { ...message, cad_id: history[index].cadId } : message) : messages;
@@ -104,7 +108,7 @@ async function chat(request, user, onDelta, signal = request.signal) {
   }
   const result = await requestUpstream(local ? { url: process.env.ENGINEER_AGENT_URL, key: process.env.AGENT_API_KEY } : connection,
     local ? "agent" : body.mode, modelMessages, signal, local ? 510_000 : model ? 120_000 : 45_000, workspace, local ? user?.id : undefined,
-    { onDelta, activityId: local && isId(body.activityId) ? body.activityId : undefined,
+    { onDelta, attachmentIds, activityId: local && isId(body.activityId) ? body.activityId : undefined,
       webSearch: local && body.webSearch === true, recommendDocuments: local && body.recommendDocuments === true,
       modelProfile: preset, threadId: body.threadId, requestId: body.requestId, cadTemplate: body.cadTemplate, modelConfig: local && model ? connection || undefined : undefined, projectDescription, workspacePath: workspacePath || workspaceRoot, activeDwg: typeof body.activeDwg === "string" && body.activeDwg.length <= 1500
       ? body.activeDwg : undefined });

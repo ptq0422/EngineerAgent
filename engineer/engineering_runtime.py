@@ -1,9 +1,7 @@
 """Confirmed plans execute without a second model interpretation."""
 import asyncio
 import json
-import shutil
-from contextlib import asynccontextmanager, contextmanager
-from tempfile import TemporaryDirectory
+from contextlib import contextmanager
 from uuid import uuid4
 from pathlib import Path
 
@@ -14,6 +12,7 @@ from starlette.responses import FileResponse
 from engineering_tasks import TaskStore, digest
 from agent_outputs import artifact_filename
 from agent_activity import capture
+from wps_document_workflow import execute_source_report, execute_template_document
 from deepseek_search import reference_decided
 
 ROOT = Path(__file__).resolve().parent / '.data' / 'engineering'
@@ -115,7 +114,7 @@ async def execute_task(task):
                 verify_component_resources(plan.get('componentResources'))
             if category == 'cad' and artifact_path.exists():
                 raise HTTPException(409, '已有未经完整校验的图纸，请先核对成果。')
-            if category == 'wps' and (not artifact_path.is_file() or digest(artifact_path) != plan['documentDigest']):
+            if category == 'wps' and not wps_input_unchanged(plan, artifact_path):
                 raise HTTPException(409, '文档任务副本已变化，请核对已有文件后重新规划。')
             if not STORE.claim(task):
                 return
@@ -137,29 +136,12 @@ async def execute_task(task):
                 result = await modify_cad_workflow(app.service, app.tool, app.DATA, Path(plan['sourcePath']), plan['sourceDigest'],
                                                    edits, plan['calls'], app.UNITS, artifact_id=task['id'], phase=phase)
             else:
-                @asynccontextmanager
-                async def writer(read_only, discard=lambda: False):
-                    async with app.service('wps') as client:
-                        async def document(operation, **params):
-                            return await app.tool(client, 'wps_documents', params={'operation': operation, 'component': 'writer', **params})
-                        opened = await document('open', file_path=str(path), read_only=read_only)
-                        name = opened['full_name']
-                        try:
-                            yield client, document, name
-                        finally:
-                            await document('close', document=name, discard_changes=discard())
-                from engineering_parameters import bind_text
-                for replacement in plan["replacements"]:
-                    if bind_text(replacement["new_text"], {"rows": task["parameters"]}) != replacement["new_text"]:
-                        raise HTTPException(409, "任务单仍含未解析共享参数，请重新规划。")
-                edits = app.Replacements.model_validate({'replacements': plan['replacements']}).replacements
-                with TemporaryDirectory(prefix='wps-attempt-', dir=artifact_path.parent, ignore_cleanup_errors=True) as folder:
-                    path = Path(folder) / artifact_path.name
-                    shutil.copyfile(artifact_path, path)
-                    result = await wps_workflow(writer, app.tool, path, edits, phase=phase)
-                    if result.get('preview'):
-                        path.with_name('preview.pdf').replace(artifact_path.with_name('preview.pdf'))
-                    path.replace(artifact_path)
+                if "reportRows" in plan:
+                    result = await execute_source_report(plan, artifact_path, app.service, app.tool, phase)
+                else:
+                    result = await execute_template_document(
+                        task, artifact_path, app.service, app.tool, wps_workflow, phase,
+                    )
                 result.update(documentId=plan['documentId'], workflow='wps')
             result['templateVersion'] = template['digest'] if template else None
             result['parameterVersion'] = task['parameterVersion']
@@ -180,6 +162,12 @@ async def execute_task(task):
             handle_failure(task, exc, artifact_path, started)
 
 
+def wps_input_unchanged(plan, path):
+    if "reportRows" in plan:
+        return not path.exists()
+    return path.is_file() and digest(path) == plan["documentDigest"]
+
+
 def handle_failure(task, exc, artifact_path, started):
     try:
         recovered = STORE.recovered_result(task)
@@ -187,8 +175,7 @@ def handle_failure(task, exc, artifact_path, started):
             STORE.state(task, 'completed', result=recovered, error='执行已完成，交付目录写入失败，可从任务成果下载。')
             return
         artifact_unchanged = (
-            artifact_path.is_file() and digest(artifact_path) == task['plan']['documentDigest']
-            if task['kind'] == 'wps' else not artifact_path.exists()
+            wps_input_unchanged(task['plan'], artifact_path) if task['kind'] == 'wps' else not artifact_path.exists()
         )
     except (OSError, HTTPException, ValueError, KeyError):
         artifact_unchanged = False
@@ -209,7 +196,7 @@ async def deliver(task, result):
         # Keep the existing download/preview API compatible with background tasks.
         metadata = {'completedAt': __import__('datetime').datetime.now(__import__('datetime').timezone.utc).isoformat(), **result}
         marker = path.with_name('completed')
-        if not marker.exists():
+        if "reportRows" not in plan and not marker.exists():
             marker.write_text(json.dumps(metadata, ensure_ascii=False), encoding='utf-8')
     else:
         path = app.DATA / 'cad' / (task['id'] + '.dwg')
@@ -337,6 +324,11 @@ async def file_request(request):
         if STORE.recovered_result(task) is None:
             raise HTTPException(409, '成果缺少完整校验记录，请先核对。')
         path = Path(task['plan']['documentPath']) if task['kind'] == 'wps' else app.DATA / 'cad' / (task['id'] + '.dwg')
+        if preview and task['kind'] == 'wps':
+            path = path.with_name('preview.pdf')
+            if not result.get('preview') or not path.is_file():
+                raise HTTPException(404, "尚无文档预览。")
+            return FileResponse(path, filename=path.name, content_disposition_type="inline")
     else:
         raise HTTPException(409, '尚无可下载的完整成果。')
     return FileResponse(path, filename=task.get("result", {}).get("filename", path.name) if not preview else path.name)

@@ -72,6 +72,7 @@ export function createChatAdapter({
             })(),
             cadId: message.metadata?.custom?.cadId,
           })), ...((folder || context.length) && { workspace: { enabled: true, files: context } }),
+          attachmentIds: attachments.map(file => file.attachmentId).filter(Boolean),
           activeDwg: activeDwg?.kind === "workspace" ? activeDwg.path : activeDwg?.id,
           threadId, requestId: userMessageId, cadTemplate: cadTemplate || null, workspaceId: bindingId,
           projectDescription,

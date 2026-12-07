@@ -74,12 +74,16 @@ def sections(path: Path):
         yield "正文", path.read_text(encoding="utf-8-sig")
 
 
+def validate_office_archive(path: Path):
+    with ZipFile(path) as archive:
+        entries = archive.infolist()
+        if len(entries) > 4000 or sum(entry.file_size for entry in entries) > 100_000_000:
+            raise ValueError("Office 文件超过解压上限")
+
+
 def file_chunks(path: Path):
     if path.suffix.lower() in {".docx", ".xlsx"}:
-        with ZipFile(path) as archive:
-            entries = archive.infolist()
-            if len(entries) > 4000 or sum(entry.file_size for entry in entries) > 100_000_000:
-                raise ValueError("Office 文件超过解压上限")
+        validate_office_archive(path)
     chunks = []
     for label, text in sections(path):
         text = text.strip()

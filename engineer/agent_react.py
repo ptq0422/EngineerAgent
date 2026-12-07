@@ -6,6 +6,7 @@ from functools import wraps
 from contextvars import ContextVar
 from uuid import uuid4
 
+from pydantic import BaseModel
 from starlette.exceptions import HTTPException
 
 from openjiuwen.core.foundation.tool import LocalFunction, ToolCard
@@ -17,6 +18,10 @@ from agent_activity import activity
 
 logger = logging.getLogger(__name__)
 TEXT_STREAM = ContextVar("text_stream", default=None)
+
+
+class NoInputs(BaseModel):
+    pass
 
 
 class ReActIterationLimit(HTTPException):

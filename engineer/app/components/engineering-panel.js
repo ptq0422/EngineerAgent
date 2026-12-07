@@ -104,15 +104,17 @@ function ResultRow({ task, threadId }) {
   const wps = task.kind === "wps";
   const name = task.result?.filename || task.result?.savedPath?.split(/[\\/]/).at(-1) ||
     task.plan.outputTitle || (wps ? "Word 文档" : "DWG 图纸");
+  const fileUrl = `/api/tasks?${new URLSearchParams({ thread: threadId, file: task.id })}`;
   const caption = <><Icon name="eye" />预览</>;
   return <li className="result-row">
     <span className="result-icon"><Icon name={wps ? "file" : "drawing"} /></span>
     <span className="result-name" title={name}>{name}</span>
     {wps && task.result?.preview
-      ? <a className="result-preview icon-label" href={`/api/wps-library?preview=${task.plan.documentId}`} target="_blank" rel="noreferrer" aria-label={`预览 ${name}`}>{caption}</a>
+      ? <a className="result-preview icon-label" href={fileUrl + "&preview=1"} target="_blank" rel="noreferrer" aria-label={`预览 ${name}`}>{caption}</a>
       : <button className="result-preview icon-label" type="button" disabled={wps} title={wps ? "此文档尚无 PDF 预览" : undefined}
           aria-label={`预览 ${name}`} onClick={() => window.dispatchEvent(new CustomEvent("engineering-artifact-open",
             { detail: { threadId, cadId: task.result?.cadId || task.id, name } }))}>{caption}</button>}
+    {wps && <a className="result-preview icon-label" href={fileUrl} aria-label={`下载 ${name}`}>下载 DOCX</a>}
   </li>;
 }
 
@@ -212,7 +214,9 @@ function Plan({ task, threadId, refresh }) {
       <button onClick={() => setPreviewOpen(value => !value)}>{previewOpen ? "收起定位预览" : "在原图高亮修改目标"}</button>
       {previewOpen && <div className="task-dwg-preview"><DwgPreview file={preview} highlights={plan.rows.map(row => row.original)} /></div>}
     </>}
-    {task.kind === "wps" && <div className="confirmation-scroll"><table><caption>文档任务副本 · 正文替换计划</caption><thead><tr><th>原文</th><th>新文本</th><th>范围</th></tr></thead><tbody>{plan.replacements.map((row, index) => <tr key={index}><td>{row.old_text}</td><td>{row.new_text || "（清空）"}</td><td>{row.replace_all ? "全部匹配" : "首个匹配"}</td></tr>)}</tbody></table></div>}
+    {task.kind === "wps" && (plan.reportRows
+      ? <div className="confirmation-scroll"><table><caption>{plan.outputTitle}</caption><thead><tr><th>核对项</th><th>识读结果</th><th>来源</th><th>状态</th></tr></thead><tbody>{plan.reportRows.map((row, index) => <tr key={index}><th>{row.item}</th><td>{row.finding}</td><td>{row.source}</td><td>{row.status}</td></tr>)}</tbody></table></div>
+      : <div className="confirmation-scroll"><table><caption>文档任务副本 · 正文替换计划</caption><thead><tr><th>原文</th><th>新文本</th><th>范围</th></tr></thead><tbody>{plan.replacements.map((row, index) => <tr key={index}><td>{row.old_text}</td><td>{row.new_text || "（清空）"}</td><td>{row.replace_all ? "全部匹配" : "首个匹配"}</td></tr>)}</tbody></table></div>)}
     {task.parameters.length > 0 && <details><summary>本任务使用的工程参数快照</summary><ul>{task.parameters.map(row => <li key={row.name}>{row.name}：{row.value} {row.unit} · 来源：{row.source || "用户录入"}</li>)}</ul></details>}
     {canConfirm && <div className="task-confirm"><label><input type="checkbox" checked={agreed} disabled={busy} onChange={e => setAgreed(e.target.checked)} />我已核对本版本参数、目标及影响范围</label><button className="primary" disabled={!agreed || busy} onClick={() => void run({ action: "confirm" })}>{busy ? "提交中…" : "确认并执行此版本"}</button></div>}
     {task.nextAttempt === "automatic" && <p role="status">首次执行失败，已安排自动重试（1/1）。</p>}

@@ -20,10 +20,13 @@ const toolNames = {
   entity_find: "查找图元",
   entity_inspect: "读取图元属性",
   "wps_documents · open": "打开文档",
+  "wps_documents · create": "新建文档",
   "wps_documents · save": "保存文档",
   "wps_documents · close": "关闭文档",
   "wps_documents · export_pdf": "导出 PDF 预览",
   "wps_writer_text · paragraphs": "读取文档正文",
+  "wps_writer_text · insert": "写入文档标题",
+  "wps_writer_tables · add": "写入核对表",
   "wps_writer_text · replace_matches": "替换文档文字",
 };
 
