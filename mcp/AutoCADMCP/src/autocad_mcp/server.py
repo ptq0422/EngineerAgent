@@ -2,7 +2,10 @@ import argparse
 from ipaddress import IPv4Address
 from math import isfinite
 import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import time
+from typing import Literal
 
 from . import activex as cad
 from . import component_geometry, components, events, geometry, workflows  # 导入各模块以注册 MCP 工具。
@@ -163,6 +166,28 @@ def layer_create(name: str, color_index: int = 7, drawing: str | None = None) ->
     return {"name": str(layer.Name), "color_index": int(layer.TrueColor.ColorIndex)}
 
 
+_DRAWING_LINETYPES = {"CENTER": (3, -0.75, 1, -0.75), "HIDDEN": (1.5, -0.75)}
+
+
+@mcp.tool()
+@cad.on_sta
+def layer_apply_drawing_linetype(name: str, role: Literal["CENTER", "HIDDEN"], drawing: str | None = None) -> dict:
+    """Assign an engineering linetype to a center or hidden line layer."""
+    _, doc = cad.ready_document(drawing)
+    layer = doc.Layers.Item(name)
+    linetype = f"EA_{role}"
+    pattern = _DRAWING_LINETYPES[role]
+    linetypes = doc.Linetypes
+    if not any(str(item.Name).casefold() == linetype.casefold() for item in linetypes):
+        with TemporaryDirectory(prefix="ea-linetype-") as folder:
+            definition = Path(folder) / "engineer.lin"
+            values = ",".join(str(length) for length in pattern)
+            definition.write_text(f"*{linetype},{role} line\nA,{values}\n", encoding="ascii")
+            cad.retry_busy(linetypes.Load, linetype, str(definition))
+    cad.retry_busy(cad.set_property, layer, "Linetype", linetype)
+    return {"linetype": linetype, "pattern": list(pattern), "global_scale": float(doc.GetVariable("LTSCALE"))}
+
+
 @mcp.tool()
 @cad.on_sta
 def layer_activate(name: str, drawing: str | None = None) -> dict:
@@ -175,11 +200,16 @@ def layer_activate(name: str, drawing: str | None = None) -> dict:
 @mcp.tool()
 @cad.on_sta
 def draw_line(start: Point, end: Point, layer: str | None = None,
-              drawing: str | None = None) -> dict:
+              drawing: str | None = None, linetype_scale: float | None = None) -> dict:
     """根据两个二维或三维世界坐标点绘制直线。"""
     start_point, end_point = cad.point(start), cad.point(end)
     _, doc = cad.ready_document(drawing)
-    return cad.add_entity(doc, layer, "AddLine", start_point, end_point)
+    properties = None
+    if linetype_scale is not None:
+        if not isfinite(linetype_scale) or linetype_scale <= 0:
+            raise CadError("线型比例必须为有限正数。")
+        properties = {"Linetype": "ByLayer", "LinetypeScale": linetype_scale}
+    return cad.add_entity(doc, layer, "AddLine", start_point, end_point, properties=properties)
 
 
 @mcp.tool()

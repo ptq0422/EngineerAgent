@@ -5,15 +5,15 @@ import Icon from "./ui-icon";
 
 const labels = {
   type: "类型", handle: "句柄", layer: "图层", colorIndex: "颜色索引", colorName: "颜色",
-  lineType: "线型", lineweight: "线宽编码", center: "圆心", radius: "半径",
+  lineType: "线型设置", effectiveLineType: "实际线型", lineweight: "线宽编码", center: "圆心", radius: "半径",
   startPoint: "起点", endPoint: "终点", startAngle: "起始角（弧度）", endAngle: "结束角（弧度）",
   vertices: "顶点（最多显示 200 个）", numberOfVertices: "顶点数", position: "位置",
   insertionPoint: "插入点", text: "文字", textHeight: "字高", styleName: "文字样式",
-  fontName: "字体", bigFontName: "大字体", name: "名称",
+  fontName: "字体", bigFontName: "大字体", name: "名称", patternName: "填充图案",
   rotation: "旋转角（弧度）", elevation: "高程", thickness: "厚度", extrusionDirection: "挤出方向",
 };
 const types = { CIRCLE: "圆", LINE: "直线", ARC: "圆弧", INSERT: "图块", TEXT: "文字",
-  MTEXT: "多行文字", LWPOLYLINE: "轻量多段线", POLYLINE: "多段线", DIMENSION: "标注" };
+  MTEXT: "多行文字", LWPOLYLINE: "轻量多段线", POLYLINE: "多段线", DIMENSION: "标注", HATCH: "图案填充" };
 const pageSize = 20;
 
 export function entityShape(entity) {
@@ -43,19 +43,28 @@ export function entityShape(entity) {
       const [x, y] = point(p); return `${x},${-y}`;
     }).join(" ") };
   }
+  if (entity.type === "HATCH" && entity.hatchOutline) {
+    return { tag: "path", d: entity.hatchOutline, transform: "scale(1,-1)" };
+  }
   return null;
 }
 
-export default function EntityInspector({ result, selected, onSelect, openInChat }) {
+export default function EntityInspector({ result, selected, onSelect, openInChat, layer = "", onLayerChange }) {
   const [query, setQuery] = useState("");
-  const [layer, setLayer] = useState("");
   const [type, setType] = useState("");
   const [page, setPage] = useState(0);
   const entities = result?.entities;
+  const allEntities = result?.allEntities ?? entities;
   const options = useMemo(() => ({
-    layers: [...new Set((entities ?? []).map(entity => entity.layer).filter(Boolean))].sort(),
+    layers: [...new Set((allEntities ?? []).map(entity => entity.layer).filter(Boolean))].sort(),
     types: [...new Set((entities ?? []).map(entity => entity.type).filter(Boolean))].sort(),
-  }), [entities]);
+  }), [allEntities, entities]);
+  function selectLayer(nextLayer) {
+    setQuery("");
+    setType("");
+    setPage(0);
+    onLayerChange(nextLayer);
+  }
   const visible = useMemo(() => {
     const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
     return (entities ?? []).map((entity, index) => ({ entity, index })).filter(({ entity }) =>
@@ -77,8 +86,8 @@ export default function EntityInspector({ result, selected, onSelect, openInChat
       <input type="search" aria-label="搜索图元" placeholder="句柄、图层、文字或图块名" value={query}
         onChange={e => { setQuery(e.target.value); setPage(0); }} />
       <div className="entity-filters">
-        <select aria-label="图元图层" value={layer} onChange={e => { setLayer(e.target.value); setPage(0); }}>
-          <option value="">全部图层</option>{options.layers.map(value => <option key={value}>{value}</option>)}
+        <select aria-label="图元图层" value={layer} onChange={e => selectLayer(e.target.value)}>
+          <option value="">全部图层</option>{options.layers.map(value => <option key={value} value={value}>{value}</option>)}
         </select>
         <select aria-label="图元类型" value={type} onChange={e => { setType(e.target.value); setPage(0); }}>
           <option value="">全部类型</option>{options.types.map(value => <option key={value} value={value}>{types[value] || value}</option>)}
@@ -90,8 +99,8 @@ export default function EntityInspector({ result, selected, onSelect, openInChat
         <dl>{Object.entries(current).filter(([key, value]) => labels[key] && value !== "").map(([key, value]) =>
           <div key={key}><dt>{labels[key]}</dt><dd>{typeof value === "object" ? JSON.stringify(value) : String(value)}</dd></div>)}</dl>
         {current.handle && openInChat && <button className="icon-label" onClick={() => openInChat(current)}><Icon name="clip" />引用</button>}
-        <button onClick={() => { setQuery(""); setLayer(""); setType(""); setPage(Math.floor(selected / pageSize)); }}>定位到列表</button>
-        {current.layer && <button onClick={() => { setLayer(current.layer); setQuery(""); setType(""); setPage(0); }}>只看此图层</button>}
+        <button onClick={() => { setQuery(""); setType(""); setPage(Math.floor(selected / pageSize)); }}>定位到列表</button>
+        {current.layer && layer !== current.layer && <button onClick={() => selectLayer(current.layer)}>只看此图层</button>}
       </section>}
       <p className="entity-result-count" role="status">{visible.length
         ? `显示 ${currentPage * pageSize + 1}–${Math.min((currentPage + 1) * pageSize, visible.length)} 项，共 ${visible.length}`

@@ -19,6 +19,11 @@ logger = logging.getLogger(__name__)
 TEXT_STREAM = ContextVar("text_stream", default=None)
 
 
+class ReActIterationLimit(HTTPException):
+    def __init__(self):
+        super().__init__(502, "模型在工具调用轮次上限内未完成请求。")
+
+
 def ability(function, description, parameters):
     @wraps(function)
     async def observed(*args, **kwargs):
@@ -63,22 +68,30 @@ async def run_react(query, instructions, *tools, max_iterations=4):
             with activity("model", request.model_name):
                 inputs = {"query": query, "conversation_id": uuid4().hex}
                 sink = TEXT_STREAM.get()
+                answer = {}
                 if sink is None:
-                    output = (await Runner.run_agent(agent, inputs)).get("output")
+                    answer = await Runner.run_agent(agent, inputs)
                 else:
-                    output = None
                     async for chunk in Runner.run_agent_streaming(agent, inputs):
                         if chunk.type == "llm_output" and chunk.payload.get("content"):
                             await sink({"delta": chunk.payload["content"]})
                         elif chunk.type == "answer":
-                            output = chunk.payload.get("output")
+                            answer = chunk.payload
+                output = answer.get("output")
+                if answer.get("truncated_by_max_iterations") or output == "Max iterations reached without completion":
+                    raise ReActIterationLimit()
                 if not isinstance(output, str) or not output.strip():
                     raise RuntimeError("ReActAgent returned no text")
         return output.strip()
     except TimeoutError as exc:
         raise HTTPException(504, "智能体响应超时，请先检查成果再重试。") from exc
+    except ReActIterationLimit:
+        raise
     except Exception as exc:
         logger.error("ReAct request failed for %s (%s)", request.model_name, type(exc).__name__)
+        detail = str(exc)
+        if "no_available_channel" in detail or "No available channel" in detail:
+            raise HTTPException(503, f"模型 {request.model_name} 当前没有可用通道，请切换模型或稍后重试。CAD 尚未执行。") from exc
         raise HTTPException(502, f"模型 {request.model_name} 未能完成请求，请检查服务端日志。") from exc
     finally:
         for tool_id in registered:

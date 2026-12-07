@@ -93,6 +93,7 @@ def _inspect_info(doc, entity, reference_counts=None):
         "insertion_point": "InsertionPoint", "length": "Length", "area": "Area",
         "radius": "Radius", "volume": "Volume", "text": "TextString",
         "measurement": "Measurement", "text_override": "TextOverride", "style_name": "StyleName",
+        "closed": "Closed", "pattern_name": "PatternName",
         "text_height": "TextHeight", "rotation": "Rotation", "x_scale_factor": "XScaleFactor",
         "y_scale_factor": "YScaleFactor", "z_scale_factor": "ZScaleFactor",
     }
@@ -417,15 +418,19 @@ def text_style_create(name: str, font_file: str, drawing: str | None = None,
 
 @mcp.tool()
 @cad.on_sta
-def dimension_create(kind: Literal["aligned", "angular", "radial", "diametric"],
+def dimension_create(kind: Literal["aligned", "rotated", "angular", "radial", "diametric"],
                      points: DimensionPoints, leader_length: float = 0,
-                     layer: str | None = None, drawing: str | None = None) -> dict:
-    """创建尺寸。points 中每个点为 [x, y] 或 [x, y, z]。aligned 依次传两个端点和文字位置，angular 传顶点、两边点和文字位置，radial 传圆心和圆周点，diametric 传直径两个端点。"""
-    method, count = {"aligned": ("AddDimAligned", 3), "angular": ("AddDimAngular", 4),
+                     layer: str | None = None, drawing: str | None = None, rotation: float = 0) -> dict:
+    """创建尺寸。aligned 和 rotated 使用两个测量点及尺寸线位置；rotated 的 rotation 为弧度。angular 使用顶点、两边点和文字位置，radial 使用圆心和圆周点，diametric 使用直径两个端点。"""
+    method, count = {"aligned": ("AddDimAligned", 3), "rotated": ("AddDimRotated", 3), "angular": ("AddDimAngular", 4),
                      "radial": ("AddDimRadial", 2), "diametric": ("AddDimDiametric", 2)}[kind]
     if len(points) != count:
         raise CadError(f"该标注需要 {count} 个坐标点。")
     args = [cad.point(point) for point in points]
+    if kind == "rotated":
+        if not isfinite(rotation):
+            raise CadError("尺寸线旋转角必须为有限数。")
+        args.append(rotation)
     if count == 2:
         if not isfinite(leader_length) or leader_length < 0:
             raise CadError("引线长度必须是非负有限数。")

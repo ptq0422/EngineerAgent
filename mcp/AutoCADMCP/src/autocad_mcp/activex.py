@@ -224,17 +224,17 @@ def start(*, launch=True, probe=False):
         try:
             app = application(required=False)
             if app is None:
-                existing = running_autocad_processes()
                 if probe:
+                    existing = running_autocad_processes()
                     state = "running_unavailable" if existing else "not_running"
                     return {"state": state, "process_ids": existing,
                             "executable": os.environ.get("AUTOCAD_EXE", DEFAULT_EXE)}
-                if existing and process is None:
-                    raise CadError(
-                        "检测到 AutoCAD 进程，但当前工程服务无法取得其 COM 自动化对象。"
-                        "请让 AutoCAD 与工程工作台使用相同的 Windows 权限级别，并确保只保留一个 AutoCAD 实例。"
-                    )
                 if launch and process is None:
+                    if running_autocad_processes():
+                        raise CadError(
+                            "检测到 AutoCAD 进程，但当前工程服务无法取得其 COM 自动化对象。"
+                            "请等待 AutoCAD 完成启动，并检查 Windows 会话和权限级别。"
+                        )
                     process = launch_autocad()
                 elif process is not None and (exit_code := process.poll()) not in (None, 0):
                     raise CadError(f"AutoCAD 启动后提前退出（退出码 0x{exit_code & 0xffffffff:08X}）。"

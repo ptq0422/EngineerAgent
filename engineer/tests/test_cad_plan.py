@@ -35,6 +35,204 @@ class CadPlanTests(unittest.TestCase):
         self.assertEqual(["profile"], compiled["runtime_operations"][0]["boundary_refs"])
         self.assertEqual("has_hatch", compiled["requirements"][0]["id"])
 
+    def test_raw_section_plan_keeps_each_material_hatch(self):
+        raw = {
+            "views": [
+                {"id": "front", "kind": "front", "origin": [0, 0]},
+                {"id": "cut", "kind": "section", "parent_view": "front", "origin": [360, 120],
+                 "section": {"label": "A-A", "cutting_line": [[20, 30], [110, 30]], "viewing_direction": "up"}},
+            ],
+            "features": [],
+            "operations": [],
+            "requirements": [
+                {"id": "hatch_count", "kind": "entity_exists", "view": "cut",
+                 "expected": {"entity_type": "HATCH", "layer": "SECTION", "minimum": 3}},
+            ],
+        }
+        for index, (left, right) in enumerate(((20, 34), (46, 82), (94, 110)), 1):
+            boundary = f"material_{index}"
+            raw["features"].append({"id": boundary, "kind": "polyline", "view": "cut", "geometry": {
+                "points": [[left, 0], [right, 0], [right, 10], [left, 10]], "closed": True,
+            }})
+            raw["operations"].append({"id": f"hatch_{index}", "kind": "hatch",
+                                      "inputs": {"view": "cut", "boundary": boundary},
+                                      "parameters": {"pattern": "ANSI31", "layer": "SECTION"}})
+
+        plan, compiled = normalize_plan(None, raw)
+
+        self.assertEqual(["hatch"] * 3, [op.kind for op in plan.operations])
+        self.assertEqual(
+            [([f"material_{i}"], [f"hatch_{i}"], "cut", "ANSI31", "SECTION") for i in range(1, 4)],
+            [(op["boundary_refs"], op["outputs"], op["view"], op["pattern"], op["layer"])
+             for op in compiled["runtime_operations"]],
+        )
+        self.assertEqual(3, compiled["requirements"][0]["expected"]["minimum"])
+
+    def test_plate_edge_view_and_dimensions_follow_the_same_hole_pattern(self):
+        def compile_with_first_column(x):
+            return normalize_plan(None, {
+                "views": [
+                    {"id": "front", "kind": "front", "origin": [0, 0]},
+                    {"id": "top", "kind": "top", "parent_view": "front", "origin": [0, 245]},
+                    {"id": "cut", "kind": "partial_section", "parent_view": "front", "origin": [360, 120],
+                     "section": {"label": "A-A", "cutting_line": [[20, 30], [160, 30]], "viewing_direction": "up"}},
+                ],
+                "features": [
+                    {"id": "body", "kind": "notched_plate", "view": "front", "geometry": {
+                        "width": 320, "height": 200,
+                        "notches": [{"edge": "top", "start": 160, "width": 28, "depth": 16}],
+                    }},
+                    {"id": "mounting", "kind": "hole_pattern", "view": "front",
+                     "geometry": {"diameter": 12, "grid": {"x": [x, 88], "y": [30, 170]}}},
+                    {"id": "slots", "kind": "slot_pattern", "view": "front",
+                     "geometry": {"width": 28, "height": 10, "grid": {"x": [116], "y": [25, 133]}}},
+                ],
+                "operations": [
+                    {"id": "top_edges", "kind": "plate_edge_view",
+                     "inputs": {"view": "top", "outline": "body", "feature_refs": ["mounting", "slots"]},
+                     "parameters": {"thickness": 10}},
+                    {"id": "section_aa", "kind": "plate_section_view",
+                     "inputs": {"view": "cut", "source": "top_edges"}},
+                ],
+                "annotations": [
+                    {"id": "hole_x", "kind": "hole_location_dimension",
+                     "inputs": {"view": "front", "feature_refs": ["mounting_1"]},
+                     "parameters": {"axis": "x", "datum": [0, 0], "position": [20, -15]}},
+                    {"id": "hole_y", "kind": "hole_location_dimension",
+                     "inputs": {"view": "front", "feature_refs": ["mounting_1"]},
+                     "parameters": {"axis": "y", "datum": [0, 0], "position": [-15, 15]}},
+                    {"id": "hole_diameter", "kind": "hole_diameter_dimension",
+                     "inputs": {"view": "front", "feature_refs": ["mounting_1"]}},
+                ],
+            })[1]
+
+        for x, first_edges in ((40, [34, 46]), (42, [36, 48])):
+            with self.subTest(x=x):
+                result = compile_with_first_column(x)
+                by_id = dict(zip(result["call_outputs"], result["calls"]))
+                self.assertEqual([x, 30], by_id["mounting_1"][1]["center"])
+                self.assertEqual([x, 170], by_id["mounting_3"][1]["center"])
+                self.assertEqual([[0, 245], [320, 245], [320, 255], [0, 255]], by_id["top_edges.outline"][1]["vertices"])
+                top_lines = [by_id[output][1] for output in result["view_outputs"]["top"] if by_id[output][0] == "draw_line"]
+                self.assertEqual([160, 188], [line["start"][0] for line in top_lines if line["layer"] == "0"])
+                self.assertEqual(first_edges + [82, 94, 116, 144],
+                                 [line["start"][0] for line in top_lines if line["layer"] == "HIDDEN"])
+                self.assertTrue(all(line["start"][1] == 245 and line["end"][1] == 255 for line in top_lines))
+                self.assertEqual(("dimension_create", {"kind": "rotated", "rotation": 0, "layer": "DIM",
+                                                        "points": [[0, 0], [x, 30], [20, -15]]}), by_id["hole_x"])
+                self.assertEqual([x, 30], by_id["hole_y"][1]["points"][1])
+                self.assertAlmostEqual(1.5707963267948966, by_id["hole_y"][1]["rotation"])
+                self.assertEqual([[x - 6, 30], [x + 6, 30]], by_id["hole_diameter"][1]["points"])
+                spans = [(20, first_edges[0]), (first_edges[1], 82), (94, 116), (144, 160)]
+                for index, (left, right) in enumerate(spans, 1):
+                    boundary = f"section_aa.material_{index}"
+                    hatch = f"section_aa.hatch_{index}"
+                    self.assertEqual(("draw_polyline", {"layer": "SECTION", "closed": True, "vertices": [
+                        [360 + left, 120], [360 + right, 120], [360 + right, 130], [360 + left, 130],
+                    ]}), by_id[boundary])
+                    self.assertEqual("cut", result["call_views"][result["call_outputs"].index(boundary)])
+                    self.assertEqual({"id": hatch, "kind": "hatch", "boundary_refs": [boundary], "view": "cut",
+                                      "pattern": "ANSI31", "layer": "SECTION", "outputs": [hatch]},
+                                     result["runtime_operations"][index - 1])
+                    self.assertIn(hatch, result["view_outputs"]["cut"])
+                self.assertIn("cut.cut_line", result["view_outputs"]["front"])
+                self.assertEqual("VIEW_LABEL", by_id["section_aa.caption"][1]["layer"])
+                self.assertEqual({"entity_type": "HATCH", "layer": "SECTION", "minimum": 4},
+                                 result["requirements"][0]["expected"])
+
+    def test_plate_section_clips_outline_and_uses_the_chord_for_off_center_holes(self):
+        raw = {
+            "views": [
+                {"id": "front", "kind": "front", "origin": [0, 0]},
+                {"id": "top", "kind": "top", "parent_view": "front", "origin": [0, 100]},
+                {"id": "cut", "kind": "section", "parent_view": "front", "origin": [200, 100],
+                 "section": {"label": "A-A", "cutting_line": [[25, 65], [25, 10]], "viewing_direction": "right"}},
+            ],
+            "features": [
+                {"id": "body", "kind": "notched_plate", "view": "front", "geometry": {
+                    "width": 100, "height": 60, "notches": [{"edge": "left", "start": 30, "width": 10, "depth": 30}],
+                }},
+                {"id": "off_center", "kind": "hole", "view": "front", "geometry": {"center": [28, 20], "radius": 5}},
+                {"id": "tangent", "kind": "hole", "view": "front", "geometry": {"center": [30, 50], "radius": 5}},
+            ],
+            "operations": [
+                {"id": "edge", "kind": "plate_edge_view",
+                 "inputs": {"view": "top", "outline": "body", "feature_refs": ["off_center", "tangent"]},
+                 "parameters": {"thickness": 8}},
+                {"id": "derived", "kind": "plate_section_view", "inputs": {"view": "cut", "source": "edge"}},
+            ],
+        }
+        plan, compiled = normalize_plan(None, raw)
+        by_id = dict(zip(compiled["call_outputs"], compiled["calls"]))
+        self.assertEqual([
+            [[140, 100], [160, 100], [160, 108], [140, 108]],
+            [[170, 100], [176, 100], [176, 108], [170, 108]],
+            [[184, 100], [190, 100], [190, 108], [184, 108]],
+        ], [by_id[f"derived.material_{i}"][1]["vertices"] for i in range(1, 4)])
+        self.assertEqual(compiled, normalize_plan(None, plan.model_dump(mode="json"))[1])
+        authored_label = {"id": "cut_label", "kind": "text", "inputs": {"view": "cut"},
+                          "parameters": {"content": "A-A 剖视 1:1", "insertion_point": [0, -16],
+                                         "height": 4, "layer": "VIEW_LABEL"}}
+        _, labeled = normalize_plan(None, {**raw, "operations": [*raw["operations"], authored_label]})
+        self.assertIn("cut_label", labeled["view_outputs"]["cut"])
+        self.assertNotIn("derived.caption", labeled["call_outputs"])
+
+        section = raw["views"][2]["section"]
+        section["cutting_line"] = [[110, 10], [110, 60]]
+        with self.assertRaisesRegex(ValueError, "没有可绘制的板件材料"):
+            normalize_plan(None, raw)
+        section["cutting_line"] = [[25, 10], [26, 60]]
+        with self.assertRaisesRegex(ValueError, "观察方向必须垂直"):
+            normalize_plan(None, raw)
+        raw["operations"][1]["inputs"]["source"] = "missing"
+        with self.assertRaisesRegex(ValidationError, "source 必须引用 plate_edge_view"):
+            normalize_plan(None, raw)
+
+    def test_plate_drawing_materializes_metadata_and_missing_overall_dimensions(self):
+        raw = {
+            "views": [
+                {"id": "front", "kind": "front", "name": "正视图", "origin": [0, 0]},
+                {"id": "top", "kind": "top", "name": "俯视图", "origin": [0, 80], "parent_view": "front"},
+            ],
+            "features": [{"id": "plate", "kind": "rectangular_plate", "view": "front",
+                          "geometry": {"width": 100, "height": 60}}],
+            "operations": [
+                {"id": "projection", "kind": "plate_edge_view", "inputs": {"view": "top", "outline": "plate"},
+                 "parameters": {"thickness": 10}},
+                {"id": "width_from_model", "kind": "aligned_dimension", "inputs": {"view": "front"},
+                 "parameters": {"points": [[0, 0], [100, 0], [50, -15]]}},
+            ],
+            "presentation": {"title": "阶梯安装板", "drawing_number": "EA-LINK-42",
+                             "technical_notes": ["板厚 10 mm。"]},
+        }
+        plan, compiled = normalize_plan(None, raw)
+        self.assertEqual(["rotated_dimension", "view_label", "view_label", "title_block", "title_block",
+                          "title_block", "technical_note"], [annotation.kind for annotation in plan.annotations])
+        dims = [args for name, args in compiled["calls"] if name == "dimension_create"]
+        self.assertEqual(2, len(dims))
+        self.assertEqual([[0, 0], [0, 60]], dims[-1]["points"][:2])
+        texts = {args["content"]: args["layer"] for name, args in compiled["calls"] if name == "text_create"}
+        self.assertEqual({"正视图": "VIEW_LABEL", "俯视图": "VIEW_LABEL",
+                          "阶梯安装板": "TITLE_BLOCK", "图号：EA-LINK-42": "TITLE_BLOCK",
+                          "单位：mm": "TITLE_BLOCK", "板厚 10 mm。": "TECHNICAL_NOTE"}, texts)
+        _, normalized_again = normalize_plan(None, plan.model_dump(mode="json"))
+        self.assertEqual(compiled["calls"], normalized_again["calls"])
+        authored_labels = [
+            {"id": f"label_{view}", "kind": "text", "inputs": {"view": view},
+             "parameters": {"content": f"{name} 1:1", "insertion_point": [28, -16], "height": 4, "layer": "VIEW_LABEL"}}
+            for view, name in (("front", "正视图"), ("top", "俯视图"))
+        ]
+        _, labeled = normalize_plan(None, {**raw, "operations": [*raw["operations"], *authored_labels]})
+        self.assertEqual(["正视图 1:1", "俯视图 1:1"], [args["content"] for name, args in labeled["calls"]
+                                                          if name == "text_create" and args["layer"] == "VIEW_LABEL"])
+
+        raw["presentation"]["omit_annotations"] = ["view_labels", "dimensions"]
+        _, filtered = normalize_plan(None, raw, include_title_block=False)
+        self.assertEqual([{"content": "板厚 10 mm。", "layer": "TECHNICAL_NOTE", "height": 3.5,
+                           "insertion_point": [120, 55], "style": "ENGINEER_CN"}],
+                         [args for name, args in filtered["calls"] if name == "text_create"])
+        self.assertEqual(1, sum(name == "dimension_create" for name, _ in filtered["calls"]))
+
     def test_legacy_geometry_converts_to_v2_operations(self):
         class Legacy:
             def model_dump(self, mode="python"):
@@ -165,6 +363,57 @@ class CadPlanTests(unittest.TestCase):
                 "operations": [{"id": "hidden", "kind": "hidden_line",
                                 "parameters": {"lines": [{"start": [0, 0], "end": [float("inf"), 1]}]}}],
             })
+
+    def test_centerline_points_compile_one_segment_per_operation(self):
+        operations = []
+        expected = []
+        outputs = []
+        for x in range(40, 281, 48):
+            for y in (30, 170):
+                for start, end in (([x - 9, y], [x + 9, y]), ([x, y - 9], [x, y + 9])):
+                    operation_id = f"axis_{len(operations) + 1}"
+                    output_id = f"line_{len(operations) + 1}"
+                    operations.append({
+                        "id": operation_id, "kind": "centerline", "inputs": {"view": "front"},
+                        "parameters": {"points": [start, end], "layer": "CENTER"},
+                        "outputs": [output_id],
+                    })
+                    expected.append(("draw_line", {"start": start, "end": end, "layer": "CENTER"}))
+                    outputs.append(output_id)
+
+        plan, compiled = normalize_plan(None, {
+            "views": [{"id": "front", "kind": "front"}],
+            "operations": operations,
+        })
+
+        self.assertEqual(24, len(plan.operations))
+        self.assertTrue(all("segments" in operation.parameters for operation in plan.operations))
+        self.assertEqual(expected, compiled["calls"])
+        self.assertEqual(outputs, compiled["view_outputs"]["front"])
+
+    def test_centerline_rejects_invalid_or_conflicting_points(self):
+        invalid_parameters = (
+            {"points": [[0, 0]]},
+            {"points": [[0, 0], [0, 0]]},
+            {"points": [[0, 0], [0, float("inf")]]},
+            {"points": [[0, 0], [0, 1]], "segments": [[[0, 0], [5, 0]]]},
+        )
+        for parameters in invalid_parameters:
+            with self.subTest(parameters=parameters), self.assertRaises(ValueError):
+                normalize_plan(None, {
+                    "operations": [{"id": "axis", "kind": "centerline", "parameters": parameters}],
+                })
+
+    def test_large_compiled_plan_replaces_oversized_stage(self):
+        plan, compiled = normalize_plan(None, {
+            "features": [{"id": f"line_{i}", "kind": "line",
+                          "geometry": {"points": [[i, 0], [i, 1]]}} for i in range(77)],
+            "stages": [{"title": "全部", "entity_count": 77}],
+        })
+
+        self.assertEqual(1, len(plan.stages))
+        self.assertEqual(77, len(compiled["calls"]))
+        self.assertEqual([60, 17], [stage["entity_count"] for stage in compiled["stages"]])
 
     def test_coordinate_frame_and_section_plane_are_typed_and_validated(self):
         plan = CadPlanV2.model_validate({

@@ -1,14 +1,10 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { cadDisplayCategory, defaultCadDisplay } from "./cad-drawing-tools";
+import { cadDisplayCategory, cadEntityVisible, defaultCadDisplay } from "./cad-drawing-tools";
 import EntityInspector, { entityShape } from "./entity-inspector";
 
 const noHighlights = [];
-function categoryVisible(entity, filters) {
-  const category = cadDisplayCategory(entity);
-  return !category || filters[category] !== false;
-}
 function isTextEntity(entity) {
   return ["TEXT", "MTEXT", "AcDbText", "AcDbMText"].includes(String(entity.type || ""));
 }
@@ -38,18 +34,19 @@ export default function DwgPreview({ file, highlights = noHighlights, inspector,
   const [inspect, setInspect] = useState(false);
   const [focusMode, setFocusMode] = useState(null);
   const [internalSelection, setInternalSelection] = useState(null);
+  const [internalLayer, setInternalLayer] = useState("");
   const canvasRef = useRef(null);
   const dragRef = useRef(null);
   const movedRef = useRef(false);
   const selected = inspector ? inspector.selected : internalSelection;
   const onSelect = inspector ? inspector.onSelect : setInternalSelection;
   const onResult = inspector?.onResult;
-  const technicalNotes = useMemo(() => (result.entities || []).filter(entity => isTechnicalNote(entity) && categoryVisible(entity,
-    displayFilters || defaultCadDisplay)), [result.entities, displayFilters]);
+  const layer = inspector ? inspector.layer : internalLayer;
+  const filters = displayFilters || defaultCadDisplay;
+  const visibleEntities = useMemo(() => (result.entities || []).filter(entity => cadEntityVisible(entity, filters, layer)),
+    [result.entities, filters, layer]);
+  const technicalNotes = useMemo(() => visibleEntities.filter(isTechnicalNote), [visibleEntities]);
   const viewBox = (focusMode === "notes" && technicalNotesViewBox(technicalNotes)) || result.viewBox;
-  const visibleEntities = useMemo(() => (result.entities || []).filter(entity => categoryVisible(entity,
-    displayFilters || defaultCadDisplay)),
-  [result.entities, displayFilters]);
   const displayResult = useMemo(() => ({ entities: visibleEntities, allEntities: result.entities,
     total: visibleEntities.length, error: result.error, renderNote: result.renderNote }), [result.entities, result.error, result.renderNote, visibleEntities]);
   const hitShapes = useMemo(() => visibleEntities.map((entity, index) => {
@@ -64,19 +61,21 @@ export default function DwgPreview({ file, highlights = noHighlights, inspector,
     onResult?.(displayResult);
     return () => onResult?.(null);
   }, [onResult, displayResult]);
-  useEffect(() => { onSelect(null); }, [displayFilters]);
+  useEffect(() => { onSelect(null); }, [displayFilters, layer, onSelect]);
+  useEffect(() => { setFocusMode(null); }, [layer]);
   useEffect(() => {
     setResult({});
     setZoom(100);
     setInspect(false);
     setFocusMode(null);
     setInternalSelection(null);
+    setInternalLayer("");
     if (!file) return;
     if (file.size > 50_000_000) {
       setResult({ error: "DWG 超出 50 MB 预览上限。" });
       return;
     }
-    const worker = new Worker("/dwg-worker.js?v=dimension-graphics", { type: "module" });
+    const worker = new Worker("/dwg-worker.js?v=linetypes", { type: "module" });
     let active = true;
     const timeout = setTimeout(() => {
       worker.terminate();
@@ -106,17 +105,23 @@ export default function DwgPreview({ file, highlights = noHighlights, inspector,
 
   useEffect(() => {
     if (!result.svgSource || !result.entities) return;
-    const filters = displayFilters || defaultCadDisplay;
-    const hiddenHandles = result.entities.filter(entity => !categoryVisible(entity, filters))
-      .map(entity => entity.handle).filter(Boolean);
+    const visibleHandles = new Set(visibleEntities.map(entity => String(entity.handle || "")).filter(Boolean));
+    const hiddenHandles = new Set(result.entities.map(entity => entity.handle).filter(Boolean).map(String)
+      .filter(handle => !visibleHandles.has(handle)));
     const document = new DOMParser().parseFromString(result.svgSource, "image/svg+xml");
     document.documentElement.setAttribute("preserveAspectRatio", "xMinYMin meet");
     if (viewBox) document.documentElement.setAttribute("viewBox", viewBox);
     const groups = new Map(Array.from(document.getElementsByTagName("g"), node => [node.getAttribute("id"), node]));
-    for (const handle of hiddenHandles) groups.get(String(handle))?.remove();
+    for (const handle of hiddenHandles) groups.get(handle)?.remove();
+    const hiddenHighlights = new Set([...hiddenHandles].map(handle => handle.toUpperCase()));
+    const visibleHighlights = new Set([...visibleHandles].map(handle => handle.toUpperCase()));
+    for (const highlight of document.querySelectorAll("[data-dwg-highlight]")) {
+      const handle = highlight.getAttribute("data-dwg-highlight").toUpperCase();
+      if (hiddenHighlights.has(handle) || (layer && !visibleHighlights.has(handle))) highlight.remove();
+    }
     const svg = new XMLSerializer().serializeToString(document.documentElement);
     setResult(current => current.svgSource === result.svgSource ? { ...current, svgDisplay: svg } : current);
-  }, [result.svgSource, result.entities, displayFilters, viewBox]);
+  }, [result.svgSource, result.entities, layer, visibleEntities, viewBox]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -184,7 +189,8 @@ export default function DwgPreview({ file, highlights = noHighlights, inspector,
       <summary>技术说明（{technicalNotes.length}）</summary>
       <ol>{technicalNotes.map(entity => <li key={entity.handle || entity.text}>{entity.text}</li>)}</ol>
     </details>}
-    {inspect && <EntityInspector result={displayResult} selected={selected} onSelect={onSelect} />}
+    {inspect && <EntityInspector result={displayResult} selected={selected} onSelect={onSelect}
+      layer={internalLayer} onLayerChange={setInternalLayer} />}
     <div className="dwg-canvas" ref={canvasRef} onWheel={event => {
       if (!result.svgDisplay || event.ctrlKey || event.metaKey) return;
       event.preventDefault();

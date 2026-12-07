@@ -64,6 +64,20 @@ class StartupTests(unittest.TestCase):
 
     @patch.object(cad.pythoncom, "PumpWaitingMessages")
     @patch.object(cad.time, "sleep")
+    @patch.object(cad, "launch_autocad")
+    @patch.object(cad, "application")
+    @patch.object(cad, "running_autocad_processes", return_value=[51900])
+    def test_waits_for_registration_after_backend_launch(self, running_processes, application, launch, sleep, _):
+        app = Mock(Version="25.1", HWND=42)
+        app.GetAcadState.side_effect = [SimpleNamespace(IsQuiescent=False), SimpleNamespace(IsQuiescent=True)]
+        application.side_effect = [None, app, app]
+
+        self.assertEqual({"version": "25.1", "hwnd": 42}, cad.start(launch=False))
+        self.assertEqual(2, sleep.call_count)
+        launch.assert_not_called()
+
+    @patch.object(cad.pythoncom, "PumpWaitingMessages")
+    @patch.object(cad.time, "sleep")
     @patch.object(cad, "document")
     @patch.object(cad, "application")
     def test_waits_for_document_proxy_after_autocad_reports_idle(self, application, document, sleep, _):

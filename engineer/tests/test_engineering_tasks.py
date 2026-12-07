@@ -174,6 +174,137 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(['bore', 'axis.bore.x', 'axis.bore.y'], task['plan']['callOutputs'])
         self.assertEqual('CIRCLE', task['plan']['requirements'][0]['expected']['entity_type'])
 
+    async def test_user_acceptance_rejects_an_incomplete_plan_before_confirmation(self):
+        from copy import deepcopy
+
+        base = {
+            'views': [{'id': 'front', 'kind': 'front', 'origin': [0, 0]},
+                      {'id': 'top', 'kind': 'top', 'parent_view': 'front', 'origin': [0, 80]}],
+            'features': [
+                {'id': 'plate', 'kind': 'rectangular_plate', 'view': 'front', 'geometry': {'width': 100, 'height': 60}},
+                {'id': 'bores', 'kind': 'hole_pattern', 'view': 'front',
+                 'geometry': {'diameter': 6, 'centers': [[10, 10], [30, 10], [50, 10]]}},
+                {'id': 'slots', 'kind': 'slot_pattern', 'view': 'front',
+                 'geometry': {'width': 10, 'height': 6, 'origins': [[15, 30], [35, 30]]}},
+            ],
+            'operations': [
+                {'id': 'edge', 'kind': 'plate_edge_view', 'inputs': {'view': 'top', 'outline': 'plate'},
+                 'parameters': {'thickness': 8}},
+                {'id': 'axis', 'kind': 'centerline', 'inputs': {'view': 'front', 'feature_refs': ['bores_1']}},
+            ],
+            'requirements': [{'id': 'model_slot_check', 'kind': 'entity_exists', 'view': 'front',
+                              'expected': {'entity_type': 'Polyline', 'minimum': 2}}],
+        }
+        requirement = '验收：正视图 3 个圆孔、正视图 4 个矩形槽、正视图 2 条中心线；俯视图。'
+
+        async def submit(raw, request_id, expected_status, history=(), current=requirement):
+            async def model(query, instructions, *tools, **kwargs):
+                result = await tools[0](plan=raw)
+                if expected_status == 'rejected':
+                    self.assertEqual('count_mismatch', result['coverage'][1]['status'])
+                    self.assertEqual(2, result['coverage'][1]['planned'])
+                else:
+                    self.assertEqual('awaiting_confirmation', result['status'])
+                return '计划已生成。'
+
+            body = self.app.ChatRequest(user_id=self.owner, thread_id='COVERAGE', request_id=request_id,
+                                        messages=[*history, {'role': 'user', 'content': current}])
+            with patch.object(self.app, 'ability', lambda fn, *_: fn), patch.object(self.app, 'run_react', model):
+                return await self.app.chat(body)
+
+        rejected = await submit(base, 'incomplete', 'rejected')
+        self.assertIn('「正视图 4 个矩形槽」要求 4 项，任务单实际规划 2 项', rejected['text'])
+        self.assertNotIn('engineeringTask', rejected)
+        self.assertEqual([], self.store.list(self.owner, 'COVERAGE'))
+
+        complete = deepcopy(base)
+        complete['features'][2]['geometry']['origins'].extend([[55, 30], [75, 30]])
+        response = await submit(complete, 'complete', 'ready', history=[{'role': 'user', 'content': '验收：99 个矩形槽'}])
+        submitted = response['engineeringTask']['plan']
+        self.assertEqual([3, 4, 2, 1], [row['planned'] for row in submitted['coverage']])
+        slot_rule = next(row for row in submitted['requirements'] if row['id'] == 'request_coverage_2')
+        self.assertEqual('request_coverage', slot_rule['kind'])
+        self.assertEqual(['slots_1', 'slots_2', 'slots_3', 'slots_4'], [group[0]['output'] for group in slot_rule['expected']['groups']])
+
+        followup = await submit(base, 'clarification', 'rejected', history=[
+            {'role': 'user', 'content': requirement}, {'role': 'assistant', 'content': '请先确认以下事项。\n板厚？'},
+        ], current='新建图纸确认\n板厚（板厚是多少？）：8 mm')
+        self.assertIn('「正视图 4 个矩形槽」要求 4 项，任务单实际规划 2 项', followup['text'])
+
+    async def test_compact_plate_plan_expands_cutouts_patterns_and_axes(self):
+        outer_notches = [
+            {'edge': 'bottom', 'start': 120, 'width': 24, 'depth': 16},
+            {'edge': 'top', 'start': 160, 'width': 28, 'depth': 16},
+            *[{'edge': edge, 'start': start, 'width': 20, 'depth': 20}
+              for edge in ('left', 'right') for start in (52, 128)],
+        ]
+        plan = {'plan_version': 2, 'unit': 'mm', 'features': [
+            {'id': 'plate', 'kind': 'notched_plate',
+             'geometry': {'width': 320, 'height': 200, 'notches': outer_notches}},
+            {'id': 'mounting', 'kind': 'hole_pattern',
+             'geometry': {'diameter': 12, 'grid': {'x': [40, 88, 136, 184, 232, 280], 'y': [30, 170]}}},
+            {'id': 'small', 'kind': 'hole_pattern',
+             'geometry': {'diameter': 8, 'grid': {'x': [65, 125, 195, 255], 'y': [83, 117]}}},
+            {'id': 'slots', 'kind': 'slot_pattern',
+             'geometry': {'width': 28, 'height': 10, 'grid': {'x': [52, 116, 180, 244], 'y': [55, 133]}}},
+        ], 'operations': [
+            {'id': 'axes', 'kind': 'centerline', 'inputs': {'feature_refs': ['mounting']},
+             'parameters': {'extension': 1.5, 'layer': 'CENTER'}},
+        ]}
+
+        async def model(query, instructions, *tools, **kwargs):
+            result = await tools[0](plan=plan)
+            self.assertEqual('awaiting_confirmation', result["status"])
+            return 'planned'
+
+        body = self.app.ChatRequest(user_id=self.owner, thread_id='PATTERNS', request_id='compact',
+                                    messages=[{'role': 'user', 'content': 'Create a 2D plate.'}])
+        with patch.object(self.app, 'ability', lambda fn, *_: fn), patch.object(self.app, 'run_react', model):
+            response = await self.app.chat(body)
+        task = response['engineeringTask']['plan']
+        calls = task['calls']
+
+        self.assertEqual(53, len(calls))
+        self.assertEqual([[0, 0], [120, 0], [120, 16], [144, 16], [144, 0],
+                          [320, 0], [320, 52], [300, 52], [300, 72], [320, 72],
+                          [320, 128], [300, 128], [300, 148], [320, 148], [320, 200],
+                          [188, 200], [188, 184], [160, 184], [160, 200], [0, 200],
+                          [0, 148], [20, 148], [20, 128], [0, 128], [0, 72], [20, 72],
+                          [20, 52], [0, 52]], calls[0][1]['vertices'])
+        self.assertEqual(20, sum(name == 'draw_circle' for name, _ in calls))
+        self.assertEqual(9, sum(name == 'draw_polyline' and args['closed'] for name, args in calls))
+        self.assertEqual(24, sum(name == 'draw_line' and args['layer'] == 'CENTER' for name, args in calls))
+        self.assertEqual([[244, 133], [272, 133], [272, 143], [244, 143]],
+                         calls[task['callOutputs'].index('slots_8')][1]['vertices'])
+        self.assertEqual({'start': [31, 30], 'end': [49, 30], 'layer': 'CENTER'},
+                         calls[task['callOutputs'].index('axes.mounting_1.x')][1])
+
+    async def test_iteration_limit_returns_a_task_if_already_created(self):
+        async def model(query, instructions, *tools, **kwargs):
+            await tools[0](entities=[{'kind': 'circle', 'points': [[0, 0]], 'radius': 10}])
+            raise self.app.ReActIterationLimit()
+
+        body = self.app.ChatRequest(user_id=self.owner, thread_id='LIMIT', request_id='created',
+                                    messages=[{'role': 'user', 'content': 'Create a circle.'}])
+        with patch.object(self.app, 'ability', lambda fn, *_: fn), patch.object(self.app, 'run_react', model):
+            response = await self.app.chat(body)
+        self.assertEqual('awaiting_confirmation', response['engineeringTask']['status'])
+        self.assertNotIn('cadId', response)
+
+    async def test_iteration_limit_reports_last_plan_rejection(self):
+        async def model(query, instructions, *tools, **kwargs):
+            await tools[0](entities=[])
+            raise self.app.ReActIterationLimit()
+
+        body = self.app.ChatRequest(user_id=self.owner, thread_id='LIMIT', request_id='rejected',
+                                    messages=[{'role': 'user', 'content': 'Create a circle.'}])
+        with patch.object(self.app, 'ability', lambda fn, *_: fn), patch.object(self.app, 'run_react', model):
+            with self.assertRaises(HTTPException) as error:
+                await self.app.chat(body)
+        self.assertEqual(422, error.exception.status_code)
+        self.assertIn("至少需要一个几何实体", error.exception.detail)
+        self.assertEqual([], self.store.list(self.owner, 'LIMIT'))
+
     async def test_create_workflow_draws_confirmed_stages_in_order(self):
         from cad_create_workflow import cad_workflow
         operations = []
@@ -235,6 +366,151 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             )
 
         self.assertEqual(502, error.exception.status_code)
+
+    async def test_plate_section_fills_generated_boundaries_and_checks_saved_hatches(self):
+        from cad_coverage import check_drawing_coverage, drawing_criteria
+        from cad_create_workflow import cad_workflow
+        from cad_plan import normalize_plan
+
+        plan, compiled = normalize_plan(None, {
+            'views': [
+                {'id': 'front', 'kind': 'front', 'origin': [0, 0]},
+                {'id': 'top', 'kind': 'top', 'parent_view': 'front', 'origin': [0, 100]},
+                {'id': 'cut.aa', 'kind': 'section', 'parent_view': 'front', 'origin': [140, 0],
+                 'section': {'label': 'A-A', 'cutting_line': [[0, 25], [100, 25]], 'viewing_direction': 'up'}},
+            ],
+            'features': [
+                {'id': 'body', 'kind': 'rectangular_plate', 'view': 'front', 'geometry': {'width': 100, 'height': 50}},
+                {'id': 'hole', 'kind': 'hole', 'view': 'front', 'geometry': {'center': [50, 25], 'radius': 5}},
+                {'id': 'slots', 'kind': 'slot_pattern', 'view': 'front',
+                 'geometry': {'width': 10, 'height': 6, 'origins': [[60, 35]]}},
+            ],
+            'operations': [
+                {'id': 'edge', 'kind': 'plate_edge_view',
+                 'inputs': {'view': 'top', 'outline': 'body', 'feature_refs': ['hole']}, 'parameters': {'thickness': 10}},
+                {'id': 'derived', 'kind': 'plate_section_view', 'inputs': {'view': 'cut.aa', 'source': 'edge'}},
+            ],
+        })
+        criteria = drawing_criteria('验收：A-A 剖视图 2 个 ANSI31 填充；正视图 1 个矩形槽；正视图 圆孔 [50,25] Ø10 mm。')
+        checklist, coverage_rules = check_drawing_coverage(criteria, plan, compiled)
+        self.assertEqual([2, 1, '圆心 [50, 25]，孔径 Ø10（mm）'], [item['planned'] for item in checklist])
+        requirements = [*compiled['requirements'], *coverage_rules]
+        skipped_hatch = None
+        open_slot = False
+        moved_hole = False
+        wrong_linetype = False
+        drawing_closed = False
+        catalog, layers, fills = {}, set(), []
+        hidden_style = {'linetype': 'EA_HIDDEN', 'pattern': [1.5, -0.75], 'global_scale': 3}
+
+        @asynccontextmanager
+        async def service(_):
+            yield object()
+
+        def entity(kind, layer=None, vertices=None):
+            handle = str(len(catalog) + 1)
+            catalog[handle] = {'handle': handle, 'type': kind, 'layer': layer, 'vertices': vertices}
+            return catalog[handle]
+
+        async def tool(_, name, /, **args):
+            nonlocal drawing_closed
+            if name == 'drawing_new':
+                drawing_closed = False
+                return {'name': 'draft'}
+            if name == 'drawing_save':
+                Path(args['new_path']).write_bytes(b'AC1032test')
+                return {'name': 'saved'}
+            if name == 'drawing_close':
+                drawing_closed = True
+            if name == 'system_variable':
+                return {'value': 4}
+            if name == 'layer_create':
+                layers.add(args['name'])
+            if name == 'layer_list':
+                return {'layers': [{'name': layer} for layer in layers]}
+            if name == 'layer_apply_drawing_linetype':
+                self.assertEqual(('HIDDEN', 'HIDDEN'), (args['name'], args['role']))
+                return hidden_style
+            if name == 'drawing_entity_catalog':
+                self.assertEqual('saved', args['drawing'])
+                return {'entities': [entry for handle, entry in catalog.items() if handle != skipped_hatch]}
+            if name == 'entity_style':
+                catalog[args['handle']]['layer'] = args['value']
+            if name == 'boundary_create':
+                self.assertEqual('ANSI31', args['pattern'])
+                boundary, = args['handles']
+                fills.append(catalog[boundary]['vertices'])
+                hatch = entity('AcDbHatch')
+                hatch['pattern_name'] = args['pattern']
+                return {'entities': [hatch]}
+            if name == 'draw_polyline':
+                return entity('AcDbPolyline', args.get('layer'), args['vertices'])
+            if name == 'draw_circle':
+                return {**entity('AcDbCircle', args.get('layer')), 'radius': args['radius']}
+            if name == 'draw_line' and args.get('layer') == 'HIDDEN':
+                self.assertAlmostEqual(10 / (2 * 2.25 * 3), args['linetype_scale'])
+                line = entity('AcDbLine', 'HIDDEN')
+                line.update(start=args['start'], end=args['end'], scale=args['linetype_scale'])
+                return line
+            if name.startswith('draw_') or name == 'text_create':
+                return entity(name, args.get('layer'), args.get('vertices'))
+            return {}
+
+        async def read_geometry(path, handles):
+            self.assertTrue(drawing_closed)
+            self.assertTrue(path.is_file())
+            circle, = [handle for handle in handles if catalog[handle]['type'] == 'AcDbCircle']
+            slot, = [handle for handle in handles if catalog[handle]['type'] == 'AcDbPolyline']
+            self.assertEqual([60, 35], catalog[slot]['vertices'][0])
+            facts = {circle: {'center': [52 if moved_hole else 50, 25], 'radius': 5}}
+            if not open_slot:
+                facts[slot] = {'vertices': catalog[slot]['vertices']}
+            for handle in handles - {circle, slot}:
+                line = catalog[handle]
+                facts[handle] = {**line, 'linetype': {
+                    'name': 'Continuous' if wrong_linetype else 'EA_HIDDEN', 'pattern': hidden_style['pattern'],
+                    'scale': line['scale'] * hidden_style['global_scale'],
+                }}
+            return facts
+
+        async def draw():
+            stages = [{'title': '主体', 'entity_count': 8},
+                      {'title': '剖视', 'entity_count': len(compiled['calls']) - 8}]
+            with patch('cad_create_workflow.read_saved_geometry', read_geometry):
+                return await cad_workflow(service, tool, self.root, compiled['calls'], '毫米', 4, None,
+                                          stages=stages,
+                                          call_outputs=compiled['call_outputs'], call_views=compiled['call_views'],
+                                          runtime_operations=compiled['runtime_operations'], requirements=requirements)
+
+        result = await draw()
+        self.assertEqual([{'id': 'derived', 'kind': 'entity_exists', 'passed': True},
+                          {'id': 'request_coverage_1', 'kind': 'request_coverage', 'passed': True, 'actual': 2},
+                          {'id': 'request_coverage_2', 'kind': 'request_coverage', 'passed': True, 'actual': 1},
+                          {'id': 'request_coverage_3', 'kind': 'request_coverage', 'passed': True,
+                           'actual': '圆心 [50, 25]，孔径 Ø10（mm）'},
+                          {'id': 'HIDDEN', 'kind': 'drawing_linetype', 'passed': True, 'actual': 'EA_HIDDEN'}],
+                         result['requirements'])
+        self.assertEqual([[[140, 0], [185, 0], [185, 10], [140, 10]],
+                          [[195, 0], [240, 0], [240, 10], [195, 10]]], fills)
+        skipped_hatch = str(len(catalog))
+        catalog.clear()
+        with self.assertRaisesRegex(HTTPException, '图纸验收未通过：derived'):
+            await draw()
+        skipped_hatch = None
+        open_slot = True
+        catalog.clear()
+        with self.assertRaisesRegex(HTTPException, 'DWG 完整性验收未通过.*实际核对到 0 项'):
+            await draw()
+        open_slot = False
+        moved_hole = True
+        catalog.clear()
+        with self.assertRaisesRegex(HTTPException, r'DWG 实测 圆心 \[52, 25\]'):
+            await draw()
+        moved_hole = False
+        wrong_linetype = True
+        catalog.clear()
+        with self.assertRaisesRegex(HTTPException, '线型验收未通过.*HIDDEN'):
+            await draw()
 
     async def test_plan_has_no_write_confirm_executes_exactly_once(self):
         service = AsyncMock()
@@ -344,6 +620,15 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         launch.assert_called_once()
         self.assertEqual([{"probe": True}, {"launch": False}, {"probe": True}],
                          [call.args[-1] for call in invoke.await_args_list])
+
+    async def test_waits_for_an_existing_autocad_process_to_register(self):
+        ready = {"version": "25.1", "hwnd": 42}
+        invoke = AsyncMock(side_effect=[{"state": "running_unavailable", "process_ids": [51900]}, ready])
+        client = object()
+        with patch.object(self.app, "invoke_mcp", invoke), patch.object(self.app.subprocess, "Popen") as launch:
+            self.assertEqual(ready, await self.app.ensure_autocad(client, 100))
+        launch.assert_not_called()
+        invoke.assert_awaited_with(client, "acad_start", 100, {"launch": False})
 
     async def test_recovery_never_reexecutes_uncertain_write(self):
         task = await self.planned()

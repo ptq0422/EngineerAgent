@@ -3,12 +3,13 @@ from array import array
 import sys
 from pathlib import Path
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from autocad_mcp import geometry  # noqa: E402
 from autocad_mcp.geometry import _inspect_info, _typed_entity  # noqa: E402
+from autocad_mcp.server import layer_apply_drawing_linetype  # noqa: E402
 
 
 class ModelSpace:
@@ -34,6 +35,23 @@ class Entity:
 
 
 class EntityCatalogTests(unittest.TestCase):
+    def test_loads_and_assigns_the_center_pattern(self):
+        layer = object()
+        linetypes = Mock()
+        collection = Mock()
+        collection.Item.return_value = layer
+        doc = Mock(Linetypes=linetypes, Layers=collection)
+        doc.GetVariable.return_value = 2
+        loaded_patterns = []
+        linetypes.__iter__ = Mock(return_value=iter([]))
+        linetypes.Load.side_effect = lambda name, path: loaded_patterns.append((name, Path(path).read_text(encoding="ascii")))
+        with patch.object(geometry.cad, "ready_document", return_value=(None, doc)), \
+                patch.object(geometry.cad, "set_property") as set_property:
+            result = layer_apply_drawing_linetype.__wrapped__("CENTER", "CENTER", "stage")
+        self.assertEqual([("EA_CENTER", "*EA_CENTER,CENTER line\nA,3,-0.75,1,-0.75\n")], loaded_patterns)
+        set_property.assert_called_once_with(layer, "Linetype", "EA_CENTER")
+        self.assertEqual({"linetype": "EA_CENTER", "pattern": [3, -0.75, 1, -0.75], "global_scale": 2}, result)
+
     def test_block_reference_requests_its_specific_com_interface(self):
         entity = Entity("AcDbBlockReference")
         calls = []

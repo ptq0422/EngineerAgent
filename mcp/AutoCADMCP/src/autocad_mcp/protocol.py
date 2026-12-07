@@ -48,7 +48,7 @@ class ChineseMCP(FastMCP):
                     message = "参数缺失或类型不正确：" + "、".join(fields)
                     roots = {item["loc"][0] for item in errors if item["loc"]}
                     if name == "dimension_create" and "kind" in roots:
-                        message += "。kind 可用值为 aligned、angular、radial、diametric（直径）"
+                        message += "。kind 可用值为 aligned、rotated（水平或垂直定位）、angular、radial、diametric（直径）"
                     if "points" in roots:
                         message += "。points 应为坐标点数组，例如 [[0, 0], [80, 0]]"
                     if "vertices" in roots:

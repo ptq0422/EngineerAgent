@@ -3,7 +3,6 @@
 import asyncio
 import base64
 import binascii
-import getpass
 import json
 import math
 import os
@@ -28,7 +27,7 @@ from openjiuwen.core.foundation.tool.mcp.client.stdio_client import StdioClient
 
 from agent_models import DEFAULT_MODEL, REQUEST_MODEL, available_models
 from agent_activity import activity, read as read_activity, track
-from agent_react import TEXT_STREAM, ability, run_react
+from agent_react import TEXT_STREAM, ReActIterationLimit, ability, run_react
 from agent_memory import (
     UNITS, Unit, cad_template, drawing_unit, output_folder, remember_output_folder, remember_template, remember_unit,
 )
@@ -39,7 +38,8 @@ from agent_workflows import (cad_workflow, component_resource_digest, inspect_ca
                              inspect_cad_workflow, modify_cad_workflow, wps_workflow)
 from cad_analysis import export_excel, file_digest, find_report, load_report, save_report, source_history
 from engineering_parameters import bind_geometry, bind_text
-from cad_plan import CadPlanV2, normalize_plan
+from cad_coverage import check_drawing_coverage, coverage_errors, drawing_criteria
+from cad_plan import MAX_STAGE_ENTITIES, CadPlanV2, normalize_plan
 from engineering_runtime import STORE, TaskRequest, request as task_request, file_request, recover, edit_rows
 from agent_outputs import conversation_directory, open_location, output_directory, pick_folder, publish_output
 
@@ -57,6 +57,7 @@ AUTOCAD_ENV = ("APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "ALLUSERSPROFILE", "PUB
                "COMMONPROGRAMFILES", "COMMONPROGRAMFILES(X86)", "HOMEDRIVE", "HOMEPATH")
 CAD_PROMPT = (
     "你是工程工作台的 AutoCAD 助手，使用简体中文。输入是按顺序排列的用户和助手消息。"
+    "当前 CAD 工作范围为二维工程图，正视、俯视和剖视均使用二维坐标。"
     "处理最新用户请求，参考历史中的尺寸和澄清。按用户意图自动选择工作流："
     "新建二维图纸使用 create_drawing；对已有 DWG 改尺寸、改属性、移动或增加实体使用 modify_drawing。"
     "修改必须先调用 inspect_drawing 读取来源、原图单位及目标实体，并以返回的真实句柄提交修改。"
@@ -76,6 +77,8 @@ CAD_PROMPT = (
     "新建零件工程图时，默认把适用的尺寸标注、视图名称、标题栏和技术说明与几何一起提交到同一份任务单，无需用户逐项点名。"
     "尺寸从用户已给定或计划中已明确的几何确定，标出表达该零件所需的总尺寸、孔槽尺寸与定位，生成实际尺寸实体。"
     "视图名称对应实际绘制的视图，标题栏使用已知图名、单位及可用模板，技术说明仅写可确认且适用的内容。"
+    "用户列出重点校核的几个尺寸时，仍需规划其余必要尺寸。板件联动图在 presentation 保留用户提供的 title、drawing_number 和 technical_notes。"
+    "用户明确省略某类内容时，在 presentation.omit_annotations 声明相应类别：dimensions、view_labels、title_block 或 technical_notes。"
     "材料、公差、工艺等未知数据不得编造。仅在缺少完成图纸所需的关键数据时询问，其余未知字段可留空。"
     "用户明确要求纯几何验收、草图或省略某类内容时，按指定范围出图。四个预览按钮只控制显示。"
     "新建单位使用后端给出的默认值，"
@@ -86,7 +89,27 @@ CAD_PROMPT = (
     "查找图块时先用简短名称调用 search_components，例如六角头螺钉，再按规格筛选结果并用组件 ID 构造 block。"
     "直线用两点，圆用圆心及半径，矩形用四顶点闭合折线。"
     "复杂新图可以在 create_drawing 的 plan 字段提交 plan_version=2 的通用计划，使用 features、views、operations、annotations、presentation 和 requirements。"
+    "新建所需尺寸已经在用户需求或对话中给全时，直接提交计划。沿用既有图纸作为参考时，只读核对确实缺失的数据。"
+    "工具返回 awaiting_confirmation 后结束规划并告知用户确认。"
     "v2 计划中的操作必须使用稳定 id、inputs 引用、outputs 和 depends_on；先规划特征和视图，再规划中心线、隐藏线、剖切线、hatch、尺寸、文字及验收规则。"
+    "重复孔、矩形槽和带缺口板优先使用二维参数特征，后端会展开实际实体。"
+    "上下文 drawing_acceptance 来自当前用户消息，必须逐项落实。完整性检查失败时按返回的缺项补全计划，缺少关键输入时先澄清。"
+    "几何验收中的圆孔坐标是视图局部圆心，矩形槽坐标是视图局部左下角。俯视板厚及槽隐藏边对齐用整板的 plate_edge_view 派生操作。"
+    "圆孔用 hole 或 hole_pattern。独立矩形槽用闭合 polyline 并设置 properties.role=rectangular_slot，成组矩形槽用 slot_pattern。"
+    "hole_pattern 的 geometry 用 diameter 和 grid；grid 用 x、y 两个坐标列表，取全部组合，也可用 centers 直接列圆心。"
+    "slot_pattern 的 geometry 用 width、height 和 grid，grid 给槽的左下角坐标，也可用 origins 直接列左下角。"
+    "notched_plate 的 geometry 用 origin、width、height、notches；每个缺口用 edge、start、width、depth。"
+    "edge 可取 bottom、right、top、left，水平边的 start 从板左侧递增，垂直边从板底部递增。"
+    "同一板件的俯视用 plate_edge_view：inputs.view 指向俯视，inputs.outline 引用父正视图的外轮廓，"
+    "inputs.feature_refs 引用正视图里的贯穿孔槽或阵列，parameters.thickness 指定板厚。正视和俯视共用 X 原点和比例。"
+    "同一板件的参数化剖视用 plate_section_view。先为剖视建立 kind=section 或 partial_section 的视图，其 parent_view 是同一正视图。"
+    "剖视 section 提供 label、正视局部坐标的 cutting_line 和与其垂直的 viewing_direction。剖切线两端限定局部剖视范围。"
+    "plate_section_view 仅用 inputs.view 引用目标剖视、inputs.source 引用已提交的 plate_edge_view 操作 ID；parameters.pattern 可选，默认 ANSI31。"
+    "板厚和贯穿孔槽从 source 读取。后端按水平或垂直剖切线生成材料轮廓、孔槽空白、填充和剖切标记，无需另提交这些图元或 outputs。"
+    "在 1:1 视图中，hole_diameter_dimension 和 hole_location_dimension 用 inputs.feature_refs 引用单个圆孔。"
+    "位置尺寸的 parameters.axis 为 x 或 y，datum 为二维基准点，position 为尺寸线位置。"
+    "网格展开的实体 ID 为阵列 ID 加下划线及从 1 开始的序号，先按每行的 x 顺序，再按 y 的顺序。"
+    "显式中心线使用 centerline 的 parameters.segments，其格式为 [[[x1,y1],[x2,y2]], ...]；也可以通过 inputs.feature_refs 引用圆形特征生成轴线。"
     "使用 plan 时，把几何写入 plan.features，并在 plan.annotations 或 plan.operations 中提交所有尺寸和文字实体。"
     "使用旧入口时，把几何、尺寸和文字分别写入顶层 entities、dimensions、texts。每份任务单内选择一种提交方式。"
     "视图名称、标题栏和技术说明可分别用 VIEW_LABEL、TITLE_BLOCK、TECHNICAL_NOTE 图层，绑定模板有专用图层时使用模板约定。"
@@ -177,7 +200,7 @@ class Shape(BaseModel):
 
 class DrawingStage(BaseModel):
     title: str = Field(min_length=1, max_length=80)
-    entity_count: int = Field(ge=1, le=60)
+    entity_count: int = Field(ge=1, le=MAX_STAGE_ENTITIES)
 
 
 class DimensionAnnotation(BaseModel):
@@ -326,15 +349,6 @@ async def ensure_autocad(client, wait_seconds):
     status = await invoke_mcp(client, "acad_start", 10, {"probe": True})
     if "version" in status:
         return status
-    if status.get("state") == "running_unavailable":
-        pids = ", ".join(str(pid) for pid in status.get("process_ids", []))
-        service_user = getpass.getuser()
-        raise HTTPException(
-            503,
-            "检测到 AutoCAD 进程，但工程服务无法取得 COM 自动化对象。"
-            f"AutoCAD PID：{pids}；工程服务账户：{service_user}。"
-            "请从运行 AutoCAD 的同一 Windows 桌面账户启动工程工作台，并保持相同权限级别；无需特意使用管理员权限。",
-        )
     if status["state"] == "not_running" and (_autocad_process is None or _autocad_process.poll() is not None):
         exe = Path(status["executable"])
         try:
@@ -538,6 +552,14 @@ async def validate_components(_: NoInputs):
 
 async def chat(body: ChatRequest):
     history = [m.model_dump(mode="json", exclude_none=True) for m in body.messages if m.role in {"user", "assistant"}]
+    acceptance = []
+    for message in reversed(body.messages):
+        if message.role != "user":
+            continue
+        acceptance = drawing_criteria(message.content)
+        # The clarification form supplies missing fields for the same drawing request.
+        if acceptance or not message.content.startswith(("新建图纸确认\n", "CAD 任务确认\n")):
+            break
     artifact_ids = {m.cad_id for m in body.messages if m.role == "assistant" and m.cad_id}
     if body.active_dwg:
         try:
@@ -551,6 +573,8 @@ async def chat(body: ChatRequest):
     completed_artifacts = [task["result"] for task in previous_tasks if task["status"] == "completed" and task.get("result", {}).get("cadId")]
     artifact_ids.update(UUID(result["cadId"]) for result in completed_artifacts)
     context = {"messages": history, "active_dwg": body.active_dwg, "engineering_artifacts": completed_artifacts[:20]}
+    if acceptance:
+        context["drawing_acceptance"] = [item.source for item in acceptance]
     if body.project_description:
         context["project_description"] = body.project_description
     if body.workspace:
@@ -571,6 +595,8 @@ async def chat(body: ChatRequest):
     inspection_units = {}
     searched_components = {}
     planned_task = None
+    plan_error = None
+    coverage_error = None
     parameter_snapshot = STORE.parameters(body.user_id, body.thread_id)
     context["engineering_parameters"] = parameter_snapshot
     context["engineering_parameter_rule"] = "已确认工程参数为本对话共同数据源，禁止自行改写。新要求与参数冲突时先要求用户在参数表更新。"
@@ -646,7 +672,7 @@ async def chat(body: ChatRequest):
 
     async def create_drawing(entities=None, dimensions=None, texts=None, unit=None, parameter_bindings=None,
                              stages=None, output_title=None, assumptions=None, plan=None):
-        nonlocal artifact, write_error, attempted, planned_task
+        nonlocal artifact, write_error, attempted, planned_task, plan_error, coverage_error
         if clarification:
             return {"status": "awaiting_user"}
         if attempted:
@@ -656,8 +682,14 @@ async def chat(body: ChatRequest):
             geometry = Geometry.model_validate({**bound, "parameter_bindings": parameter_bindings or {}, "stages": stages or [],
                                                 "assumptions": assumptions or [], "dimensions": dimensions or [], "texts": texts or [],
                                                 "plan": plan})
-            plan_v2, compiled = normalize_plan(geometry, plan)
+            plan_v2, compiled = normalize_plan(geometry, plan, include_title_block=not body.cad_template)
             calls = compiled["calls"]
+            coverage, coverage_rules = check_drawing_coverage(acceptance, plan_v2, compiled) if acceptance else ([], [])
+            issues = coverage_errors(coverage)
+            if issues:
+                coverage_error = "任务单完整性检查未通过，待确认任务单尚未生成。\n" + "\n".join(f"- {issue}" for issue in issues)
+                plan_error = coverage_error
+                return {"error": coverage_error, "coverage": coverage}
             if not calls:
                 raise ValueError("至少需要一个几何实体、尺寸标注或文字。")
             if not plan_v2.stages and len(calls) > 8:
@@ -669,7 +701,8 @@ async def chat(body: ChatRequest):
                                                  "plan": plan_v2})
             component_resources = pin_components(calls)
         except (ValueError, HTTPException) as exc:
-            return {"error": exc.detail if isinstance(exc, HTTPException) else f"几何参数无效：{exc}"}
+            plan_error = exc.detail if isinstance(exc, HTTPException) else f"几何参数无效：{exc}"
+            return {"error": plan_error}
         attempted = True
         selected = body.cad_template
         selected_unit = plan_v2.unit if plan_v2.unit in UNITS else (geometry.unit or preferred or "mm")
@@ -683,12 +716,14 @@ async def chat(body: ChatRequest):
                 template["profile"] = json.loads(profile_bytes.decode("utf-8-sig"))
                 template["profileDigest"] = __import__("hashlib").sha256(profile_bytes).hexdigest()
         payload = {"calls": calls, "callOutputs": compiled["call_outputs"], "callViews": compiled["call_views"],
-                   "runtimeOperations": compiled["runtime_operations"], "requirements": compiled["requirements"],
+                   "runtimeOperations": compiled["runtime_operations"], "requirements": [*compiled["requirements"], *coverage_rules],
                    "viewOutputs": compiled["view_outputs"],
                    "planV2": plan_v2.model_dump(mode="json"), "geometry": geometry.model_dump(),
                    "unit": unit, "unitCode": unit_code,
                    "template": template, "componentResources": component_resources,
                    "outputFolder": body.workspace_path or conversation_directory(await output_folder(body.user_id), body.user_id, body.thread_id)}
+        if coverage:
+            payload["coverage"] = coverage
         payload["outputTitle"] = output_title if isinstance(output_title, str) else plan_v2.output_title
         payload["webSources"] = [{key: hit[key] for key in ("title", "url", "host", "date", "official")} for hit in web_hits.values()]
         if web_references:
@@ -772,19 +807,23 @@ async def chat(body: ChatRequest):
             ability(search_components, "从项目组件库和本机自定义 DWG 文件查找可插入的具名图块。", ComponentQuery),
             *web_tools, max_iterations=10 if web_tools else 7,
         )
-    except HTTPException:
+    except HTTPException as exc:
         if artifact is None and clarification is None and planned_task is None:
             if write_error:
                 raise write_error
+            if isinstance(exc, ReActIterationLimit):
+                reason = f"最近一次提交被拒：{plan_error}" if plan_error else exc.detail
+                raise HTTPException(422, f"本轮未生成任务单。{reason}") from exc
             raise
-        if artifact:
-            reply = f"AutoCAD 已保存 DWG，并核对 {artifact['entities']} 个实体。"
+        reply = f"AutoCAD 已保存 DWG，并核对 {artifact['entities']} 个实体。" if artifact else ""
     if write_error:
         raise write_error
     if clarification:
         prompts = [f"{row.label}：{row.prompt}" + (f"（候选：{'、'.join(row.options)}）" if row.options else "")
                    for row in clarification.questions]
         reply = "请先确认以下事项。\n" + "\n".join(prompts)
+    elif coverage_error and planned_task is None:
+        reply = coverage_error
     response = {"text": reply, "sources": list(citations.values())[:8], "drawingUnit": preferred}
     response["webSources"] = [{key: hit[key] for key in ("title", "url", "host", "date", "official")} for hit in web_hits.values()][:8]
     response["webRecommendation"] = web_references[0] if web_references else None

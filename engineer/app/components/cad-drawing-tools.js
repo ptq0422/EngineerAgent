@@ -36,6 +36,12 @@ export function cadDisplayCategory(entity) {
   return null;
 }
 
+export function cadEntityVisible(entity, filters, layer) {
+  if (layer && entity.layer !== layer) return false;
+  const category = cadDisplayCategory(entity);
+  return !category || filters[category] !== false;
+}
+
 export default function CadDrawingTools({ value, onChange, entities, disabled }) {
   const display = { ...defaultCadDisplay, ...(value || {}) };
   const counts = {};

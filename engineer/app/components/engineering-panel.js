@@ -58,14 +58,14 @@ function AnnotationTable({ geometry }) {
   </table></div>;
 }
 
-function CadPlanTable({ plan }) {
+function CadPlanTable({ plan, requirements = plan?.requirements ?? [] }) {
   if (!plan) return null;
   const entries = [
     ...plan.features.map(item => ({ id: item.id, group: "特征", kind: item.kind, inputs: { view: item.view, geometry: item.geometry }, outputs: item.properties })),
     ...plan.views.map(item => ({ id: item.id, group: "视图", kind: item.name ? `${item.kind} · ${item.name}` : item.kind, inputs: { parent_view: item.parent_view, origin: item.origin, direction: item.direction, scale: item.scale, coordinate_space: item.coordinate_space, section: item.section }, outputs: {} })),
     ...plan.operations.map(item => ({ id: item.id, group: "操作", kind: item.kind, inputs: item.inputs, outputs: { outputs: item.outputs, parameters: item.parameters, depends_on: item.depends_on } })),
     ...plan.annotations.map(item => ({ id: item.id, group: "标注", kind: item.kind, inputs: item.inputs, outputs: { outputs: item.outputs, parameters: item.parameters, depends_on: item.depends_on } })),
-    ...plan.requirements.map(item => ({ id: item.id || item.kind, group: `验收 · ${item.severity}`, kind: item.kind, inputs: { target: item.target, view: item.view }, outputs: item.expected })),
+    ...requirements.filter(item => item.kind !== "request_coverage").map(item => ({ id: item.id || item.kind, group: `验收 · ${item.severity}`, kind: item.kind, inputs: { target: item.target, view: item.view }, outputs: item.expected })),
   ];
   return <section className="confirmation-scroll" aria-label="v2 工程图计划">
     <table className="geometry-table">
@@ -81,6 +81,23 @@ function CadPlanTable({ plan }) {
     {Object.keys(plan.coordinate_system || {}).length > 0 && <p>坐标系：<code>{JSON.stringify(plan.coordinate_system)}</code></p>}
     {Object.keys(plan.presentation || {}).length > 0 && <p>呈现设置：<code>{JSON.stringify(plan.presentation)}</code></p>}
   </section>;
+}
+
+function DrawingCoverage({ checklist, results }) {
+  if (!checklist?.length) return null;
+  const savedCounts = new Map((results || []).filter(item => item.kind === "request_coverage")
+    .map(item => [item.id, item.actual]));
+  return <div className="confirmation-scroll">
+    <table className="geometry-table">
+      <caption>需求完整性</caption>
+      <thead><tr><th scope="col">验收要求</th><th scope="col">预期</th><th scope="col">任务单</th>
+        {savedCounts.size > 0 && <th scope="col">DWG 实测</th>}</tr></thead>
+      <tbody>{checklist.map(item => <tr key={item.id}>
+        <th scope="row">{item.source}</th><td>{item.minimum ? `至少 ${item.expected}` : item.expected}</td><td>{item.planned}</td>
+        {savedCounts.size > 0 && <td>{savedCounts.get(item.id) ?? "—"}</td>}
+      </tr>)}</tbody>
+    </table>
+  </div>;
 }
 
 function ResultRow({ task, threadId }) {
@@ -114,6 +131,8 @@ function Plan({ task, threadId, refresh }) {
   const [previewOpen, setPreviewOpen] = useState(false);
   const [selected, setSelected] = useState((task.plan.seedRows || []).map(row => row.handle));
   const plan = task.plan;
+  const hatchCount = plan.runtimeOperations?.filter(operation => operation.kind === "hatch").length ?? 0;
+  const linetypes = task.result?.requirements?.filter(item => item.kind === "drawing_linetype") ?? [];
   const fileUrl = `/api/tasks?${new URLSearchParams({ thread: threadId, file: task.id })}`;
   const canConfirm = task.status === "awaiting_confirmation" && !task.outdated && !task.pendingWebRecommendation;
   const canRetry = task.status === "failed" && task.retryable !== false &&
@@ -159,7 +178,9 @@ function Plan({ task, threadId, refresh }) {
     {plan.geometry?.stages?.length > 0 && <section aria-label="绘制计划">
       <h4>绘制计划</h4>
       <ol>{plan.geometry.stages.map((stage, index) =>
-        <li key={index}>{stage.title} · {stage.entity_count} 个图元</li>)}</ol>
+        <li key={index}>{stage.title} · {stage.entity_count} 个图元</li>)}
+        {hatchCount > 0 && <li>图案填充 · {hatchCount} 个图元</li>}
+      </ol>
     </section>}
     {plan.geometry?.assumptions?.length > 0 && <section aria-label="建议默认参数">
       <h4>建议默认参数</h4>
@@ -171,8 +192,11 @@ function Plan({ task, threadId, refresh }) {
       <DocumentRecommendation reference={plan.webRecommendation} threadId={threadId} />
     </details>}
     {task.kind === "create" && <>{plan.planV2
-      ? <CadPlanTable plan={plan.planV2} />
-      : <><GeometryTable entities={plan.geometry.entities} unit={plan.unit} /><AnnotationTable geometry={plan.geometry} /></>}</>}
+      ? <CadPlanTable plan={plan.planV2} requirements={plan.requirements} />
+      : <><GeometryTable entities={plan.geometry.entities} unit={plan.unit} /><AnnotationTable geometry={plan.geometry} /></>}
+      <DrawingCoverage checklist={plan.coverage} results={task.result?.requirements} />
+      {linetypes.length > 0 && <p>DWG 线型验收通过 · {linetypes.map(item => `${item.id} ${item.actual}`).join(" · ")}</p>}
+    </>}
     {task.kind === "modify" && <>
       <p>影响 {new Set(plan.rows.map(row => row.handle)).size} 个实体；新增 {plan.calls.length} 个实体。范围：{{ selected: "选中实体", same_radius: "模型空间内全部同半径圆", current_block: "仅当前图块参照整体属性" }[plan.scope]}</p>
       {canConfirm && <div className="scope-controls"><label>作用范围<select disabled={busy} value={plan.scope} onChange={e => void run({ action: "scope", scope: e.target.value })}>

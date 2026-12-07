@@ -220,7 +220,8 @@ function Preview({ active, setActive, local, generatedCad, generatedName, onRefe
   analysis, analysisBusy, analysisError, analyzeCurrentDwg, threadId, cadDisplay, setCadDisplay }) {
   const [entityResult, setEntityResult] = useState(null);
   const [selectedEntity, setSelectedEntity] = useState(null);
-  const inspector = { selected: selectedEntity, onSelect: setSelectedEntity, onResult: setEntityResult };
+  const [visibleLayer, setVisibleLayer] = useState("");
+  const inspector = { selected: selectedEntity, onSelect: setSelectedEntity, onResult: setEntityResult, layer: visibleLayer };
   const busy = useAuiState(state => state.thread.isRunning);
   const [cadFile, setCadFile] = useState(null);
   const [generated, setGenerated] = useState(null);
@@ -242,7 +243,7 @@ function Preview({ active, setActive, local, generatedCad, generatedName, onRefe
   }, [generatedCad]);
   const cad = !local && Boolean(generatedCad || cadFile);
   const sourceKey = local?.path || generatedCad || cadFile?.name;
-  useEffect(() => { setSelectedEntity(null); }, [local?.path, generatedCad, cadFile]);
+  useEffect(() => { setSelectedEntity(null); setVisibleLayer(""); }, [local?.path, generatedCad, cadFile]);
   return <section className={`preview workspace-panel ${inspectorOpen ? "preview-inspector-open" : ""}`} aria-label="成果预览">
     <div className="panel-header">
       <h2 className="icon-label"><Icon name="eye" />预览</h2>
@@ -296,6 +297,7 @@ function Preview({ active, setActive, local, generatedCad, generatedName, onRefe
         </div>
       </div>
       <EntityInspector key={sourceKey || "empty"} result={entityResult} selected={selectedEntity} onSelect={setSelectedEntity}
+        layer={visibleLayer} onLayerChange={setVisibleLayer}
         openInChat={!busy && (local || generatedCad) ? entity => {
           onReference({
             kind: "entity", path: local?.path, cadId: local ? undefined : generatedCad,

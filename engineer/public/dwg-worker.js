@@ -1,4 +1,5 @@
 import { Dwg_File_Type, LibreDwg } from "/dwg-runtime/dist/libredwg-web.js";
+import { resolveDwgLineType, withLineTypeDashes } from "./dwg-line-types.mjs";
 
 function prepareDimensionGraphics(database) {
   const blocks = database.tables.BLOCK_RECORD.entries;
@@ -61,6 +62,40 @@ function finishDimensionGraphics(svg, { dimensionHandles, arrows, labels, paddin
   });
 }
 
+function linearHatchGraphics(entity) {
+  if (entity.type !== "HATCH" || entity.isVisible === false || entity.solidFill || !/^[a-f\d]+$/i.test(entity.handle || "")) return null;
+  const point = value => Number.isFinite(value?.x) && Number.isFinite(value?.y);
+  const extrusion = entity.extrusionDirection;
+  if (extrusion && (extrusion.x !== 0 || extrusion.y !== 0 || extrusion.z !== 1)) return null;
+  const paths = [];
+  for (const boundary of entity.boundaryPaths || []) {
+    let vertices;
+    if (boundary.vertices && boundary.isClosed && !boundary.vertices.some(vertex => vertex.bulge)) {
+      vertices = boundary.vertices;
+    } else if (boundary.edges?.every(edge => edge.type === 1 && point(edge.start) && point(edge.end))) {
+      const edges = boundary.edges;
+      if (!edges.every((edge, index) => {
+        const next = edges[(index + 1) % edges.length].start;
+        return Math.hypot(edge.end.x - next.x, edge.end.y - next.y) < 1e-7;
+      })) return null;
+      vertices = edges.map(edge => edge.start);
+    }
+    if (!vertices || vertices.length < 3 || !vertices.every(point)) return null;
+    paths.push(`M ${vertices.map(vertex => `${vertex.x} ${vertex.y}`).join(" L ")} Z`);
+  }
+  const [line] = entity.definitionLines || [];
+  if (!paths.length || entity.definitionLines?.length !== 1 || line.dashLengths?.length ||
+      !Number.isFinite(line.angle) || !point(line.base) || !point(line.offset)) return null;
+  const spacing = Math.abs(-Math.sin(line.angle) * line.offset.x + Math.cos(line.angle) * line.offset.y);
+  if (!Number.isFinite(spacing) || spacing < 1e-6) return null;
+  const angle = line.angle * 180 / Math.PI;
+  const patternId = `dwg-hatch-${entity.handle}`;
+  const outline = paths.join(" ");
+  const stroke = "var(--dwg-default-stroke, #242c38)";
+  const pattern = `<pattern id="${patternId}" patternUnits="userSpaceOnUse" width="${spacing}" height="${spacing}" patternTransform="translate(${line.base.x} ${line.base.y}) rotate(${angle})"><path d="M 0 0 H ${spacing} M 0 ${spacing} H ${spacing}" fill="none" stroke="${stroke}" stroke-width="0.18" stroke-linecap="square"/></pattern>`;
+  return { outline, pattern, group: `<g id="${entity.handle}"><path d="${outline}" fill="url(#${patternId})" fill-rule="evenodd" stroke="none"/></g>` };
+}
+
 self.onmessage = async ({ data }) => {
   const buffer = data.buffer || data;
   const highlights = data.highlights || [];
@@ -77,10 +112,23 @@ self.onmessage = async ({ data }) => {
     const fields = ["type", "handle", "layer", "colorIndex", "colorName", "lineType", "lineweight",
       "center", "radius", "startPoint", "endPoint", "startAngle", "endAngle",
       "vertices", "numberOfVertices", "position", "insertionPoint", "text", "textHeight", "styleName", "fontName", "bigFontName",
-      "name", "rotation", "elevation", "thickness", "extrusionDirection", "flag"];
-    const entities = database.entities.map(entity => Object.fromEntries(
-      fields.filter(field => entity[field] !== undefined).map(field =>
-        [field, Array.isArray(entity[field]) ? entity[field].slice(0, 200) : entity[field]])));
+      "name", "rotation", "elevation", "thickness", "extrusionDirection", "flag", "patternName"];
+    const hatchGraphics = new Map();
+    const lineTypes = new Map();
+    const resolveLineType = resolveDwgLineType(database);
+    const entities = database.entities.map(entity => {
+      const hatch = linearHatchGraphics(entity);
+      if (hatch) hatchGraphics.set(entity.handle, hatch);
+      const result = Object.fromEntries(fields.filter(field => entity[field] !== undefined).map(field =>
+        [field, Array.isArray(entity[field]) ? entity[field].slice(0, 200) : entity[field]]));
+      if (hatch) result.hatchOutline = hatch.outline;
+      if (entity.type === "LINE" && entity.handle) {
+        const linetype = resolveLineType(entity);
+        lineTypes.set(entity.handle.toUpperCase(), linetype);
+        result.effectiveLineType = linetype.name;
+      }
+      return result;
+    });
     const dimensionGraphics = prepareDimensionGraphics(database);
     // Adapt common CAD screen colors to the light preview canvas.
     let svg = reader.dwg_to_svg(database)
@@ -100,15 +148,22 @@ self.onmessage = async ({ data }) => {
         return `${prefix}style="${cleaned}"`;
       });
     svg = finishDimensionGraphics(svg, dimensionGraphics);
+    svg = withLineTypeDashes(svg, lineTypes);
+    if (hatchGraphics.size) {
+      const hatches = [...hatchGraphics.values()];
+      svg = svg.replace("</svg>", `<defs>${hatches.map(hatch => hatch.pattern).join("")}</defs><g transform="matrix(1,0,0,-1,0,0)">${hatches.map(hatch => hatch.group).join("")}</g></svg>`);
+    }
     if (highlights.length) {
       const valid = value => Number.isFinite(Number(value));
       const point = value => Array.isArray(value) && value.length >= 2 && value.every(valid);
       const overlay = highlights.map(entity => {
-        if (point(entity.center) && valid(entity.radius)) return `<circle cx="${Number(entity.center[0])}" cy="${Number(entity.center[1])}" r="${Number(entity.radius)}" />`;
-        if (point(entity.start) && point(entity.end)) return `<line x1="${Number(entity.start[0])}" y1="${Number(entity.start[1])}" x2="${Number(entity.end[0])}" y2="${Number(entity.end[1])}" />`;
+        const handle = String(entity.handle || "");
+        const marker = `data-dwg-highlight="${/^[a-f0-9]+$/i.test(handle) ? handle : ''}"`;
+        if (point(entity.center) && valid(entity.radius)) return `<circle ${marker} cx="${Number(entity.center[0])}" cy="${Number(entity.center[1])}" r="${Number(entity.radius)}" />`;
+        if (point(entity.start) && point(entity.end)) return `<line ${marker} x1="${Number(entity.start[0])}" y1="${Number(entity.start[1])}" x2="${Number(entity.end[0])}" y2="${Number(entity.end[1])}" />`;
         if (entity.bounds?.length === 2 && entity.bounds.every(point)) {
           const [a, b] = entity.bounds;
-          return `<rect x="${Number(a[0])}" y="${Number(a[1])}" width="${Number(b[0]) - Number(a[0])}" height="${Number(b[1]) - Number(a[1])}" />`;
+          return `<rect ${marker} x="${Number(a[0])}" y="${Number(a[1])}" width="${Number(b[0]) - Number(a[0])}" height="${Number(b[1]) - Number(a[1])}" />`;
         }
         return "";
       }).join("");
