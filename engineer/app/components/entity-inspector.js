@@ -37,11 +37,30 @@ export function entityShape(entity) {
     if (!sweep) return { tag: "circle", cx: x, cy: -y, r: radius };
     return { tag: "path", d: `M ${x + radius * Math.cos(start)} ${-y - radius * Math.sin(start)} A ${radius} ${radius} 0 ${sweep > Math.PI ? 1 : 0} 0 ${x + radius * Math.cos(end)} ${-y - radius * Math.sin(end)}` };
   }
-  if (entity.type === "LWPOLYLINE" && entity.vertices?.length > 1 && entity.vertices.length < 200 &&
-      !entity.vertices.some(vertex => vertex.bulge) && entity.vertices.every(point)) {
-    return { tag: entity.flag & 0x200 ? "polygon" : "polyline", points: entity.vertices.map(p => {
-      const [x, y] = point(p); return `${x},${-y}`;
-    }).join(" ") };
+  if (entity.type === "LWPOLYLINE" && entity.vertices?.length > 1 && entity.vertices.length < 200) {
+    const points = entity.vertices.map(point);
+    if (!points.every(Boolean)) return null;
+    const closed = Boolean(entity.flag & 0x200);
+    if (!entity.vertices.some(vertex => vertex.bulge)) {
+      return { tag: closed ? "polygon" : "polyline", points: points.map(([x, y]) => `${x},${-y}`).join(" ") };
+    }
+    const svgPoint = ([x, y]) => `${x} ${-y}`;
+    const segments = closed ? points.length : points.length - 1;
+    const commands = [`M ${svgPoint(points[0])}`];
+    for (let index = 0; index < segments; index++) {
+      const start = points[index], end = points[(index + 1) % points.length];
+      const bulge = entity.vertices[index].bulge ?? 0;
+      if (!Number.isFinite(bulge)) return null;
+      if (bulge === 0) {
+        commands.push(`L ${svgPoint(end)}`);
+      } else {
+        const chord = Math.hypot(end[0] - start[0], end[1] - start[1]);
+        const radius = chord * (1 + bulge ** 2) / (4 * Math.abs(bulge));
+        commands.push(`A ${radius} ${radius} 0 ${Math.abs(bulge) > 1 ? 1 : 0} ${bulge > 0 ? 0 : 1} ${svgPoint(end)}`);
+      }
+    }
+    if (closed) commands.push("Z");
+    return { tag: "path", d: commands.join(" ") };
   }
   if (entity.type === "HATCH" && entity.hatchOutline) {
     return { tag: "path", d: entity.hatchOutline, transform: "scale(1,-1)" };

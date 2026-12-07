@@ -99,6 +99,8 @@ CAD_PROMPT = (
     "hole_pattern 的 geometry 用 diameter 和 grid；grid 用 x、y 两个坐标列表，取全部组合，也可用 centers 直接列圆心。"
     "slot_pattern 的 geometry 用 width、height 和 grid，grid 给槽的左下角坐标，也可用 origins 直接列左下角。"
     "notched_plate 的 geometry 用 origin、width、height、notches；每个缺口用 edge、start、width、depth。"
+    "四角等半径的闭合轮廓用 rounded_rectangle，geometry 用 origin、width、height、radius。其他直线和圆弧混合轮廓用 polyline 的 geometry.bulges，每段一项，0 表示直线。"
+    "正交板件的视图派生不使用带圆弧的轮廓；圆角板的薄边视图单独按已知厚度绘制。"
     "edge 可取 bottom、right、top、left，水平边的 start 从板左侧递增，垂直边从板底部递增。"
     "同一板件的俯视用 plate_edge_view：inputs.view 指向俯视，inputs.outline 引用父正视图的外轮廓，"
     "inputs.feature_refs 引用正视图里的贯穿孔槽或阵列，parameters.thickness 指定板厚。正视和俯视共用 X 原点和比例。"

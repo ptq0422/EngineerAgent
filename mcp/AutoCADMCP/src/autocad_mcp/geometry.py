@@ -190,14 +190,26 @@ def draw_arc(center: Point, radius: float, start_angle: float, end_angle: float,
 @mcp.tool()
 @cad.on_sta
 def draw_polyline(vertices: PolylineVertices, closed: bool = False,
-                  layer: str | None = None, drawing: str | None = None) -> dict:
-    """绘制轻量二维多段线。各顶点为 [x, y]，闭合线至少需要三个顶点。"""
+                  layer: str | None = None, drawing: str | None = None, bulges: list[float] | None = None) -> dict:
+    """绘制轻量二维多段线。bulges 是每段凸度，0 为直线，非零为真圆弧。"""
     if len(vertices) < (3 if closed else 2) or any(
         len(v) != 2 or not all(map(isfinite, v)) for v in vertices
     ):
         raise CadError("请提供足够的二维有限坐标顶点。")
+    if bulges is not None:
+        ends = vertices[1:] + (vertices[:1] if closed else [])
+        if (len(bulges) != len(ends) or not all(map(isfinite, bulges))
+                or any(bulge and start == end for start, end, bulge in zip(vertices, ends, bulges))):
+            raise CadError("bulges 必须为每段提供有限凸度，非零凸度须连接不同顶点。")
+
+    def set_bulges(entity):
+        for index, bulge in enumerate(bulges):
+            if bulge:
+                cad.retry_busy(lambda index=index, bulge=bulge: entity.SetBulge(index, bulge))
+
     points = _array(cad.pythoncom.VT_R8, (value for vertex in vertices for value in vertex))
-    return cad.add_entity(_doc(drawing), layer, "AddLightWeightPolyline", points, properties={"Closed": closed})
+    return cad.add_entity(_doc(drawing), layer, "AddLightWeightPolyline", points, properties={"Closed": closed},
+                          configure=set_bulges if bulges is not None else None)
 
 
 @mcp.tool()

@@ -35,6 +35,22 @@ class Entity:
 
 
 class EntityCatalogTests(unittest.TestCase):
+    def test_polyline_stores_bulges_and_removes_a_partial_entity_on_failure(self):
+        entity = Mock(Handle="A1", ObjectName="AcDbPolyline", Layer="0")
+        doc = Mock()
+        doc.ModelSpace.AddLightWeightPolyline.return_value = entity
+        vertices = [[0, 0], [20, 0], [20, 20], [0, 20]]
+        with patch.object(geometry, "_doc", return_value=doc), patch.object(geometry.cad, "set_property") as set_property:
+            result = geometry.draw_polyline.__wrapped__(vertices, closed=True, bulges=[0, 0.5, 0, -0.5])
+            self.assertEqual("A1", result["handle"])
+            set_property.assert_called_once_with(entity, "Closed", True)
+            self.assertEqual([((1, 0.5), {}), ((3, -0.5), {})], entity.SetBulge.call_args_list)
+
+            entity.SetBulge.side_effect = RuntimeError("failed")
+            with self.assertRaisesRegex(RuntimeError, "failed"):
+                geometry.draw_polyline.__wrapped__(vertices, closed=True, bulges=[0, 0.5, 0, 0])
+            entity.Delete.assert_called_once_with()
+
     def test_loads_and_assigns_the_center_pattern(self):
         layer = object()
         linetypes = Mock()

@@ -332,7 +332,7 @@ def point(values):
     return VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_R8, coordinates(values))
 
 
-def add_entity(doc, layer, method, *args, properties=None):
+def add_entity(doc, layer, method, *args, properties=None, configure=None):
     target = retry_busy(lambda: str(doc.Layers.Item(layer).Name)) if layer is not None else None
     create = retry_busy(lambda: getattr(doc.ModelSpace, method))
     # A COM call rejected before execution can be retried without adding a second entity.
@@ -340,6 +340,8 @@ def add_entity(doc, layer, method, *args, properties=None):
     try:
         for name, value in (properties or {}).items():
             retry_busy(set_property, entity, name, value)
+        if configure is not None:
+            configure(entity)
         if target is not None:
             retry_busy(set_property, entity, "Layer", target)
         return retry_busy(lambda: {"handle": str(entity.Handle), "type": str(entity.ObjectName), "layer": str(entity.Layer)})

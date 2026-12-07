@@ -20,8 +20,8 @@ try {
     const handle = entity.handle?.toUpperCase();
     if (!requested.has(handle)) continue;
     if (entity.type === "LWPOLYLINE" && (entity.flag & 0x200)
-        && entity.vertices.every(vertex => point(vertex) && !vertex.bulge)) {
-      geometry[handle] = { vertices: entity.vertices.map(xy) };
+        && entity.vertices.every(vertex => point(vertex) && Number.isFinite(vertex.bulge ?? 0))) {
+      geometry[handle] = { vertices: entity.vertices.map(xy), bulges: entity.vertices.map(vertex => vertex.bulge ?? 0) };
     } else if (entity.type === "CIRCLE" && point(entity.center) && Number.isFinite(entity.radius)) {
       geometry[handle] = { center: xy(entity.center), radius: entity.radius };
     } else if (entity.type === "LINE" && point(entity.startPoint) && point(entity.endPoint)) {
