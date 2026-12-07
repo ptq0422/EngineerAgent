@@ -7,7 +7,7 @@ import { DocumentRecommendation, WebReferences } from "../web-reference";
 import OpenOutput from "../../lib/open-output";
 import { useLiveActivity, useOpenPreview, useThreadTasks } from "../../lib/chat-context";
 import ToolCallList from "../tool-call-card";
-import TaskTimeline from "../task-timeline";
+import TaskTimeline, { openTaskReview } from "../task-timeline";
 import ArtifactCard from "../artifact-card";
 import CadClarification from "./cad-clarification";
 
@@ -17,7 +17,7 @@ const unitNames = { mm: "毫米", cm: "厘米", m: "米", in: "英寸", ft: "英
 export default function AgentMessage() {
   const open = useOpenPreview();
   const live = useLiveActivity();
-  const { tasks } = useThreadTasks();
+  const { tasks, parameters } = useThreadTasks();
   const { id, metadata } = useAuiState(state => state.message);
   const activeReply = useAuiState(state => Boolean(live?.run) && state.thread.isRunning &&
     state.thread.messages.at(-1)?.id === id && state.thread.messages.at(-2)?.id === live?.run?.userMessageId);
@@ -38,6 +38,10 @@ export default function AgentMessage() {
   const artifactMeta = cadVerification
     ? [cadVerification.unit, `${cadVerification.entities} 个实体`].filter(Boolean).join(" · ")
     : task?.plan?.unit;
+  const taskArtifact = task?.kind !== "wps" && task?.status === "completed" &&
+    (!task.result?.cadId || task.result.cadId === drawingId);
+  const artifactVersion = taskArtifact ? task.result?.parameterVersion ?? task.parameterVersion : undefined;
+  const oldArtifact = artifactVersion != null && parameters?.version != null && artifactVersion !== parameters.version;
 
   return <MessagePrimitive.Root className="message assistant agent-message">
     <header className="agent-message-head">
@@ -52,6 +56,8 @@ export default function AgentMessage() {
       : <div className="agent-text"><MessagePrimitive.Parts /></div>}
 
     {drawingId && <ArtifactCard name={artifactName} kind="dwg" meta={artifactMeta}
+      status={oldArtifact ? `旧参数版本 ${artifactVersion}` : undefined}
+      onAcceptance={taskArtifact ? () => openTaskReview(task, threadId, "acceptance") : undefined}
       onOpen={() => open("cad", null, drawingId, artifactName)} downloadHref={`/api/cad/${encodeURIComponent(drawingId)}`} />}
     {task && <TaskTimeline task={task} threadId={threadId} afterArtifact={Boolean(drawingId)} />}
 

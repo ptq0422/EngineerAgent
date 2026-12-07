@@ -2,6 +2,21 @@ import { NextResponse } from "next/server";
 import { cookieName, getConnections, modelProfiles, saveConnection } from "../../lib/connections";
 import { requestUpstream } from "../../lib/upstream";
 
+export async function GET(request) {
+  const agent = process.env.ENGINEER_AGENT_URL;
+  let health;
+  try {
+    if (agent) {
+      const signal = AbortSignal.any([request.signal, AbortSignal.timeout(3000)]);
+      const response = await fetch(new URL("/health", agent), { cache: "no-store", redirect: "error", signal });
+      if (response.ok) health = await response.json();
+    }
+  } catch {}
+  const presets = Array.isArray(health?.models) ? health.models.filter(name => typeof name === "string") : [];
+  return Response.json({ presets, preferredPreset: typeof health?.model === "string" ? health.model : undefined },
+    { headers: { "Cache-Control": "no-store" } });
+}
+
 export async function POST(request) {
   const origin = request.headers.get("origin");
   const host = request.headers.get("host");

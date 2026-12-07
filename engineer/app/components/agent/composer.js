@@ -42,7 +42,7 @@ export default function Composer({ selection, setSelection, settings, folderBusy
         <label className="composer-model">
           <select aria-label="对话模型" value={selection} disabled={running || !hasModel}
             onChange={event => setSelection(event.target.value)}>
-            {!hasModel && <option value="">暂无可用模型</option>}
+            {!hasModel && <option value="">{settings.presetsLoading ? "正在读取模型…" : "暂无可用模型"}</option>}
             {modelChoices(settings).map(({ value, name }) => <option key={value} value={value}>{name}</option>)}
           </select>
         </label>

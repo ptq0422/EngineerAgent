@@ -6,7 +6,7 @@ import Button from "./ui/button";
 const kinds = { dwg: "DWG", pdf: "PDF", docx: "DOCX", xlsx: "XLSX", file: "文件" };
 
 // 工程产物卡片：图纸、文档等结果统一呈现，操作按钮按实际可用能力出现。
-export default function ArtifactCard({ name, kind = "dwg", meta, status, onOpen, downloadHref, children }) {
+export default function ArtifactCard({ name, kind = "dwg", meta, status, onOpen, onAcceptance, downloadHref, children }) {
   const label = kinds[kind] || kinds.file;
   return <article className="artifact-card">
     <span className={`artifact-icon artifact-icon--${kind}`} aria-hidden="true">
@@ -21,6 +21,7 @@ export default function ArtifactCard({ name, kind = "dwg", meta, status, onOpen,
       {onOpen && <Button size="sm" variant="primary" icon="eye" onClick={onOpen}>
         {kind === "dwg" ? "打开图纸" : "查看文件"}
       </Button>}
+      {onAcceptance && <Button size="sm" aria-haspopup="dialog" onClick={onAcceptance}>查看验收</Button>}
       {downloadHref && <a className="icon-label" href={downloadHref} download><Icon name="file" />下载</a>}
     </div>
   </article>;

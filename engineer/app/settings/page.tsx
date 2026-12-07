@@ -1,135 +1,141 @@
 "use client";
-import { useEffect, useState, type FormEvent } from "react";
-import { engineering } from "../lib/engineering-client";
+
+import { useEffect, useState } from "react";
+import ResourcePage from "../components/resource-page";
+import { ResourceLink } from "../components/workbench-navigation";
+import Button from "../components/ui/button";
+import Icon from "../components/ui-icon";
 import { recommendationPreference } from "../components/web-reference";
+import { engineering } from "../lib/engineering-client";
+import CadResourceSettings from "./cad-resources";
 
 const units = { mm: "毫米", cm: "厘米", m: "米", in: "英寸", ft: "英尺" };
-type CadResources = { components: { name: string; metadataPresent: boolean; metadataValid: boolean; metadataErrors: string[] }[];
-  templates: { name: string; size: number; dwgVersion: string; sha256: string; profileName: string; profilePresent: boolean;
-    profileComplete: boolean; missingProfileFields: string[]; profileErrors: string[]; profile: Record<string, unknown> | null }[] };
-type ComponentReport = { valid: boolean; dwg_count: number; sidecar_count: number; component_count: number;
-  errors: { message: string }[]; warnings: { message: string }[] };
+type Unit = keyof typeof units;
+type Preferences = { unit?: Unit; outputFolder?: string; defaultOutputFolder?: string };
+type Feedback = { message: string; error?: boolean };
 
-export default function Settings() {
-  const [unit, setUnit] = useState("");
-  const [folder, setFolder] = useState("");
-  const [defaultFolder, setDefaultFolder] = useState("");
-  const [notice, setNotice] = useState("");
-  const [error, setError] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [recommendDocuments, setRecommendDocuments] = useState(true);
-  const [cadResources, setCadResources] = useState<CadResources | null>(null);
-  const [componentReport, setComponentReport] = useState<ComponentReport | null>(null);
-  const [profileTemplate, setProfileTemplate] = useState("");
-  const [profileJson, setProfileJson] = useState("{}\n");
+function Status({ feedback }: { feedback: Feedback | null }) {
+  return feedback && <p className={`resource-feedback ${feedback.error ? "error" : "success"}`}
+    role={feedback.error ? "alert" : "status"}>{feedback.message}</p>;
+}
+
+function PreferenceSettings() {
+  const [preferences, setPreferences] = useState<Preferences | null>(null);
+  const [loadError, setLoadError] = useState("");
+  const [reload, setReload] = useState(0);
+  const [unit, setUnit] = useState<Unit | "">("");
+  const [unitWorking, setUnitWorking] = useState(false);
+  const [unitFeedback, setUnitFeedback] = useState<Feedback | null>(null);
+  const [folderWorking, setFolderWorking] = useState(false);
+  const [folderFeedback, setFolderFeedback] = useState<Feedback | null>(null);
+  const [recommendDocuments, setRecommendDocuments] = useState<boolean | null>(null);
+  const [searchFeedback, setSearchFeedback] = useState<Feedback | null>(null);
+
   useEffect(() => {
-    setRecommendDocuments(localStorage.getItem(recommendationPreference) !== "off");
-    engineering("?action=preferences").then(data => {
-      setUnit(data.unit || ""); setFolder(data.outputFolder || ""); setDefaultFolder(data.defaultOutputFolder || "");
-    }).catch(e => setError(e.message));
-    engineering("?action=cad-resources").then(setCadResources).catch(e => setError(e.message));
+    let active = true;
+    engineering("?action=preferences").then((data: Preferences) => {
+      if (!active) return;
+      setPreferences(data);
+      setUnit(data.unit ?? "");
+    }).catch(error => { if (active) setLoadError(error.message); });
+    return () => { active = false; };
+  }, [reload]);
+
+  useEffect(() => {
+    try { setRecommendDocuments(localStorage.getItem(recommendationPreference) !== "off"); }
+    catch { setSearchFeedback({ message: "无法读取此浏览器的联网搜索偏好。", error: true }); }
   }, []);
-  async function save(body: Record<string, unknown>) {
-    setError(""); setNotice(""); setBusy(true);
+
+  async function saveUnit() {
+    if (!unit) return;
+    setUnitWorking(true);
+    setUnitFeedback(null);
     try {
-      const data = await engineering("", body);
+      const data = await engineering("", { action: "preferences", unit });
+      const saved = data.unit || unit;
+      setUnit(saved);
+      setPreferences(previous => ({ ...previous, unit: saved }));
+      setUnitFeedback({ message: `已保存默认图纸单位 ${units[saved]}` });
+    } catch (error) { setUnitFeedback({ message: (error as Error).message, error: true }); }
+    finally { setUnitWorking(false); }
+  }
+
+  async function saveFolder(action: "choose-output" | "output-folder") {
+    setFolderWorking(true);
+    setFolderFeedback(null);
+    try {
+      const data = await engineering("", action === "choose-output" ? { action } : { action, folder: "" });
       if (data.cancelled) return;
-      if (body.action !== "preferences") setFolder(data.outputFolder || "");
-      setNotice("已保存。");
-    } catch (e) { setError((e as Error).message); } finally { setBusy(false); }
+      setPreferences(previous => ({
+        ...previous, outputFolder: data.outputFolder || "", defaultOutputFolder: data.defaultOutputFolder || previous.defaultOutputFolder,
+      }));
+      setFolderFeedback({ message: action === "choose-output" ? "已更新保存位置" : "已恢复默认保存位置" });
+    } catch (error) { setFolderFeedback({ message: (error as Error).message, error: true }); }
+    finally { setFolderWorking(false); }
   }
-  async function uploadComponents(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const form = event.currentTarget;
-    const data = new FormData(form);
-    data.set("kind", "components");
-    setError(""); setNotice(""); setBusy(true);
+
+  function changeRecommendation(enabled: boolean) {
     try {
-      const result = await engineering("", data);
-      setCadResources(await engineering("?action=cad-resources"));
-      setNotice(`已保存 ${result.name} 及其组件元数据。`);
-      form.reset();
-    } catch (e) { setError((e as Error).message); } finally { setBusy(false); }
+      localStorage.setItem(recommendationPreference, enabled ? "on" : "off");
+      setRecommendDocuments(enabled);
+      setSearchFeedback({ message: enabled ? "已开启官方专业文档推荐" : "已关闭官方专业文档推荐" });
+    } catch { setSearchFeedback({ message: "无法保存此浏览器的联网搜索偏好。", error: true }); }
   }
-  async function validateComponents() {
-    setError(""); setNotice(""); setBusy(true);
-    try {
-      const result = await engineering("", { action: "validate-components" }) as ComponentReport;
-      setComponentReport(result);
-      setNotice(`组件库校验完成：${result.dwg_count} 个 DWG，${result.sidecar_count} 个元数据文件，${result.component_count} 个组件。`);
-    } catch (e) { setError((e as Error).message); } finally { setBusy(false); }
-  }
-  async function saveTemplateProfile(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    setError(""); setNotice(""); setBusy(true);
-    try {
-      const template = profileTemplate || cadResources?.templates[0]?.name;
-      if (!template) throw new Error("当前没有 CAD 模板。");
-      const result = await engineering("", { action: "cad-template-profile", template, profile: JSON.parse(profileJson) });
-      setCadResources(await engineering("?action=cad-resources"));
-      setNotice(`已保存 ${result.profileName}`);
-    } catch (e) { setError((e as Error).message); } finally { setBusy(false); }
-  }
+
   return <>
-    <header className="top"><a href="/">← 工作台</a><h1>⚙ 设置</h1><a href="/library">知识库</a><a href="/templates">模板库</a></header>
-    <div className="simple-library">
-      <section><h2>◷ 长期记忆</h2>
-        <form className="library-toolbar" onSubmit={event => { event.preventDefault(); void save({ action: "preferences", unit }); }}>
-          <label>默认图纸单位 <select value={unit} onChange={event => setUnit(event.target.value)}>
-            <option value="">未设置（按毫米）</option>
+    <div className="settings-grid">
+      {loadError && <div className="resource-feedback error settings-wide" role="alert">{loadError} <Button size="sm"
+        onClick={() => { setLoadError(""); setReload(value => value + 1); }}>重试</Button></div>}
+      <section className="resource-surface" id="output-location">
+        <h2><Icon name="folder" />保存位置</h2>
+        <p className="resource-muted">有工作区的对话将成果写入工作区。其他对话首次产出时，会在下方位置创建独立文件夹。</p>
+        <dl className="resource-facts"><div><dt>当前保存位置</dt><dd>{preferences
+          ? preferences.outputFolder || preferences.defaultOutputFolder || "Windows 文档 / EngineerAgent 成果"
+          : loadError ? "暂不可用" : "正在读取…"}</dd></div></dl>
+        <div className="resource-actions">
+          <Button variant="primary" icon="folder" disabled={!preferences || folderWorking}
+            onClick={() => void saveFolder("choose-output")}>{folderWorking ? "处理中…" : "选择保存位置"}</Button>
+          <Button disabled={!preferences?.outputFolder || folderWorking} onClick={() => void saveFolder("output-folder")}>恢复默认</Button>
+        </div>
+        <Status feedback={folderFeedback} />
+      </section>
+      <section className="resource-surface" id="drawing-preferences">
+        <h2><Icon name="ruler" />长期记忆</h2>
+        <p className="resource-muted">新建图纸时优先采用任务指定的单位，默认单位用于未指定的任务。</p>
+        <dl className="resource-facts"><div><dt>当前默认单位</dt><dd>{preferences
+          ? units[preferences.unit] || "毫米（默认）" : loadError ? "暂不可用" : "正在读取…"}</dd></div></dl>
+        <form className="resource-form" onSubmit={event => { event.preventDefault(); void saveUnit(); }}>
+          <label>默认图纸单位 <select value={unit} disabled={!preferences || unitWorking}
+            onChange={event => { setUnit(event.target.value as Unit | ""); setUnitFeedback(null); }}>
+            <option value="" disabled>未设置（按毫米）</option>
             {Object.entries(units).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
           </select></label>
-          <button disabled={busy || !unit}>保存单位</button>
+          <Button type="submit" disabled={!preferences || !unit || unit === preferences.unit || unitWorking}>
+            {unitWorking ? "保存中…" : "保存单位"}
+          </Button>
         </form>
+        <Status feedback={unitFeedback} />
       </section>
-      <section><h2>▱ 保存位置</h2>
-        <p>已设置工作区的对话将成果直接写入工作区。其他对话首次产出时，会在此位置创建独立文件夹。</p>
-        <p><code>{folder || defaultFolder || "Windows 文档 / EngineerAgent 成果"}</code></p>
-        <div className="library-toolbar">
-          <button className="primary" disabled={busy} onClick={() => void save({ action: "choose-output" })}>选择保存位置</button>
-          <button disabled={busy || !folder} onClick={() => void save({ action: "output-folder", folder: "" })}>恢复默认</button>
-        </div>
+      <section className="resource-surface settings-wide" id="web-search">
+        <h2><Icon name="web" />联网搜索</h2>
+        <p className="resource-muted">对话开启联网后，符合条件的官方技术文档会提供预览，由你确认是否加入知识库。</p>
+        <label className="settings-checkbox"><input type="checkbox" checked={recommendDocuments === true}
+          disabled={recommendDocuments === null} onChange={event => changeRecommendation(event.target.checked)} /> 推荐官方专业文档</label>
+        <Status feedback={searchFeedback} />
       </section>
-      <section><h2>◎ 联网搜索</h2>
-        <label><input type="checkbox" checked={recommendDocuments} onChange={event => {
-          const enabled = event.target.checked;
-          localStorage.setItem(recommendationPreference, enabled ? "on" : "off");
-          setRecommendDocuments(enabled);
-        }} /> 推荐官方专业文档</label>
-        <p>对话开启联网后，符合条件的官方技术文档会提供预览，由你确认是否加入知识库。</p>
-      </section>
-      <section id="cad-components"><h2>CAD 自定义组件</h2>
-        <p>内置组件由 AutoCADMCP 管理。自定义组件上传 DWG 时，需要同时提供同名 `.components.json`。</p>
-        <form className="library-toolbar" onSubmit={event => void uploadComponents(event)}>
-          <label>组件 DWG<input type="file" name="file" accept=".dwg" required /></label>
-          <label>组件元数据<input type="file" name="metadata" accept=".json" required /></label>
-          <button className="primary" disabled={busy}>上传组件</button>
-        </form>
-        {cadResources?.components.length ? <ul className="library-files">{cadResources.components.map(item => <li key={item.name}>
-          <span>{item.name} · {item.metadataPresent ? (item.metadataValid ? "元数据有效" : item.metadataErrors.join("、")) : "缺少同名元数据"}</span>
-        </li>)}</ul> : <p>当前没有自定义组件。</p>}
-        <button disabled={busy} onClick={() => void validateComponents()}>校验自定义组件库</button>
-        {componentReport && <p role="status">{componentReport.valid ? "校验通过" : "校验失败"}，{componentReport.dwg_count} 个 DWG，{componentReport.component_count} 个组件，错误 {componentReport.errors.length} 项，警告 {componentReport.warnings.length} 项。</p>}
-      </section>
-      <section id="cad-template-profiles"><h2>CAD 模板档案</h2>
-        <p>模板 DWT/DWG 单独即可使用。档案只补充图幅、单位、图层、布局、标题栏和打印信息。</p>
-        {cadResources?.templates.length ? <>
-          <ul className="library-files">{cadResources.templates.map(item => <li key={item.name}>
-            <span>{item.name} · {item.dwgVersion} · {(item.size / 1024).toFixed(1)} KB · SHA-256 {item.sha256.slice(0, 12)}…</span>
-            <small>{item.profilePresent ? (item.profileErrors.length ? "档案格式有误，模板仍可使用" : item.profileComplete ? "档案完整" : `待补充 ${item.missingProfileFields.join("、")}`) : "无档案，模板仍可使用"}</small>
-          </li>)}</ul>
-          <form className="library-toolbar" onSubmit={event => void saveTemplateProfile(event)}>
-            <label>选择模板<select value={profileTemplate || cadResources.templates[0].name} onChange={event => {
-              setProfileTemplate(event.target.value);
-              const selected = cadResources.templates.find(item => item.name === event.target.value);
-              setProfileJson(JSON.stringify(selected?.profile ?? {}, null, 2));
-            }}>{cadResources.templates.map(item => <option key={item.name} value={item.name}>{item.name}</option>)}</select></label>
-            <label>模板档案 JSON<textarea rows={8} value={profileJson} onChange={event => setProfileJson(event.target.value)} /></label>
-            <button disabled={busy}>保存模板档案</button>
-          </form>
-        </> : <p>当前没有 CAD 模板。模板在模板库中上传。</p>}
-      </section>
-      {notice && <p role="status">{notice}</p>}{error && <p role="alert">{error}</p>}
     </div>
   </>;
+}
+
+export default function Settings() {
+  return <ResourcePage page="settings">
+    <nav className="resource-jump-nav" aria-label="设置分组">
+      <ResourceLink href="#output-location">保存位置</ResourceLink><ResourceLink href="#drawing-preferences">长期记忆</ResourceLink>
+      <ResourceLink href="#web-search">联网搜索</ResourceLink><ResourceLink href="#cad-resources">CAD 资源</ResourceLink>
+    </nav>
+    <div className="resource-stack">
+      <PreferenceSettings />
+      <CadResourceSettings />
+    </div>
+  </ResourcePage>;
 }

@@ -1,6 +1,7 @@
 "use client";
 
 import Icon from "./ui-icon";
+import { hasTaskAcceptance } from "./task-acceptance";
 
 // 任务状态文案与任务面板保持一致，避免同一状态出现两种说法。
 const statusLabels = {
@@ -96,16 +97,18 @@ function stepTime(events, key) {
   return Number.isNaN(date.getTime()) ? null : date.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" });
 }
 
+export function openTaskReview(task, threadId, view = "plan") {
+  window.dispatchEvent(new CustomEvent("engineering-task-focus", {
+    detail: { threadId: threadId || task.thread, taskId: task.id, view },
+  }));
+}
+
 export default function TaskTimeline({ task, threadId, afterArtifact }) {
   if (!task) return null;
   const items = buildTaskSteps(task);
   const done = items.filter(item => item.status === "done").length;
   const completed = task.status === "completed";
   const current = items.find(item => item.status === "failed" || item.status === "running");
-  // 打开底部工程任务面板并定位到这条任务单。
-  function openInPanel() {
-    window.dispatchEvent(new CustomEvent("engineering-task-focus", { detail: { threadId, taskId: task.id } }));
-  }
   const timeline =
     <ol className="task-steps">
       {items.map((item, index) => <li key={item.key} className={`task-step ${item.status}`}
@@ -132,8 +135,9 @@ export default function TaskTimeline({ task, threadId, afterArtifact }) {
         </strong>
         <small>{done} / {items.length} 步完成</small>
       </div>
-      <button type="button" className="task-timeline-link" onClick={openInPanel} title="在工程任务面板中查看任务单">
-        <Icon name="task" />任务单
+      <button type="button" className="task-timeline-link" aria-haspopup={task.kind !== "wps" ? "dialog" : undefined}
+        onClick={() => openTaskReview(task, threadId)}>
+        <Icon name="task" />{task.status === "awaiting_confirmation" && task.kind !== "wps" ? "核对任务单" : "任务单"}
       </button>
       <span className={`task-timeline-state ${task.status}`}>
         {statusLabels[task.status] || task.status}
@@ -143,6 +147,10 @@ export default function TaskTimeline({ task, threadId, afterArtifact }) {
       <summary>查看执行过程</summary>
       {timeline}
     </details> : timeline}
-    {task.error && <p className="task-timeline-error" role="status">{task.error}</p>}
+    {(task.error || (!completed && hasTaskAcceptance(task))) && <div className="task-timeline-error">
+      {task.error && <p role="status">{task.error}</p>}
+      {!completed && hasTaskAcceptance(task) && <button type="button" className="task-timeline-link"
+        aria-haspopup="dialog" onClick={() => openTaskReview(task, threadId, "acceptance")}>查看验收</button>}
+    </div>}
   </section>;
 }

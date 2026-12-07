@@ -1,95 +1,54 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { applyWorkbenchLayout, defaultLayout, layoutStorageKey, panelLimits, readWorkbenchLayout } from "../lib/workbench-layout";
 
-// 四栏布局状态：折叠、宽度、画布最大化。宽度做上下限约束，避免拖成不可用。
-const storageKey = "engineering-chat:layout";
-
-const limits = {
-  nav: { min: 160, max: 340, fallback: 180 },
-  files: { min: 180, max: 420, fallback: 216 },
-  agent: { min: 300, max: 560, fallback: 328 },
-};
-
-const defaults = {
-  nav: true, files: true, agent: true, maximized: false,
-  navWidth: limits.nav.fallback, filesWidth: limits.files.fallback, agentWidth: limits.agent.fallback,
-};
+const serverMediaSnapshot = () => false;
 
 function useMediaQuery(query) {
-  const [matches, setMatches] = useState(false);
-  useEffect(() => {
-    const list = window.matchMedia(query);
-    const update = () => setMatches(list.matches);
-    update();
-    list.addEventListener("change", update);
-    return () => list.removeEventListener("change", update);
+  const subscribe = useCallback(notify => {
+    const media = window.matchMedia(query);
+    media.addEventListener("change", notify);
+    return () => media.removeEventListener("change", notify);
   }, [query]);
-  return matches;
+  const snapshot = useCallback(() => window.matchMedia(query).matches, [query]);
+  return useSyncExternalStore(subscribe, snapshot, serverMediaSnapshot);
 }
 
 export default function useLayout() {
-  const [state, setState] = useState(defaults);
+  const [state, setState] = useState(defaultLayout);
+  const layout = useRef(defaultLayout);
   const compact = useMediaQuery("(max-width: 1280px)");
   const mobile = useMediaQuery("(max-width: 1024px)");
 
-  useEffect(() => {
-    try {
-      const stored = JSON.parse(localStorage.getItem(storageKey) ?? "null");
-      if (stored && typeof stored === "object") {
-        const oldDefaults = stored.navWidth === 220 && stored.filesWidth === 240 && stored.agentWidth === 360;
-        if (oldDefaults) {
-          delete stored.navWidth;
-          delete stored.filesWidth;
-          delete stored.agentWidth;
-        }
-        setState(current => ({ ...current, ...stored }));
-      }
-    } catch {}
+  useLayoutEffect(() => {
+    const restored = readWorkbenchLayout();
+    layout.current = restored;
+    applyWorkbenchLayout(restored);
+    setState(restored);
   }, []);
 
-  // 拖拽时会高频更新，延迟写入避免每次都落盘。
-  useEffect(() => {
-    const timer = setTimeout(() => {
-      try { localStorage.setItem(storageKey, JSON.stringify(state)); } catch {}
-    }, 250);
-    return () => clearTimeout(timer);
-  }, [state]);
+  const update = useCallback(change => {
+    const next = change(layout.current);
+    layout.current = next;
+    applyWorkbenchLayout(next);
+    setState(next);
+    try { localStorage.setItem(layoutStorageKey, JSON.stringify(next)); } catch {}
+  }, []);
 
-  const toggle = useCallback(key => setState(current => {
-    if (current.maximized) return { ...current, maximized: false, [key]: !current[key] };
-    return { ...current, [key]: !current[key] };
-  }), []);
-
-  const toggleMaximized = useCallback(() => setState(current => ({ ...current, maximized: !current.maximized })), []);
-  const showAgent = useCallback(() => setState(current => current.agent && !current.maximized
-    ? current : { ...current, agent: true, maximized: false }), []);
-
-  const resize = useCallback((key, width) => setState(current => {
-    const limit = limits[key];
-    if (!limit) return current;
-    const next = Math.min(limit.max, Math.max(limit.min, Math.round(width)));
-    return { ...current, [`${key}Width`]: next };
-  }), []);
-
-  // 中等宽度把文件移入抽屉，窄屏通过独立视图切换图纸和对话。
-  const maximized = state.maximized;
-  const visible = {
-    nav: state.nav && !mobile && !maximized,
-    files: state.files && !compact && !maximized,
-    agent: mobile || (state.agent && !maximized),
-  };
-
-  const panelTrack = key => visible[key] ? `minmax(${limits[key].min}px, ${state[`${key}Width`]}px)` : null;
-  const columns = [
-    panelTrack("nav"),
-    panelTrack("files"),
-    "minmax(360px, 1fr)",
-    panelTrack("agent"),
-  ].filter(Boolean).join(" ");
+  const toggle = useCallback(key => update(current => ({
+    ...current, maximized: false, [key]: !current[key],
+  })), [update]);
+  const toggleMaximized = useCallback(() => update(current => ({ ...current, maximized: !current.maximized })), [update]);
+  const showAgent = useCallback(() => {
+    if (!layout.current.agent || layout.current.maximized) update(current => ({ ...current, agent: true, maximized: false }));
+  }, [update]);
+  const resize = useCallback((key, width) => update(current => ({ ...current, [key + "Width"]: width })), [update]);
 
   return {
-    ...state, ...visible, columns, compact, mobile, limits,
-    toggle, toggleMaximized, showAgent, resize,
+    ...state, nav: state.nav && !mobile && !state.maximized,
+    files: state.files && !compact && !state.maximized,
+    agent: mobile || (state.agent && !state.maximized),
+    compact, mobile, toggle, toggleMaximized, showAgent, resize,
   };
 }

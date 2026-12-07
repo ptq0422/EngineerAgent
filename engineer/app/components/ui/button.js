@@ -15,7 +15,7 @@ function classes(variant, size, className) {
   ].filter(Boolean).join(" ");
 }
 
-export default function Button({ variant = "secondary", size = "md", icon, className = "", type = "button", children, ...rest }) {
+export default function Button({ variant = "secondary", size = "md", icon = null, className = "", type = "button", children, ...rest }) {
   const glyph = typeof icon === "string" ? <Icon name={icon} /> : icon;
   return <button type={type} className={classes(variant, size, className)} {...rest}>
     {glyph}

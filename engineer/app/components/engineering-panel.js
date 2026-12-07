@@ -5,9 +5,13 @@ import DwgPreview from "./dwg-preview";
 import Icon from "./ui-icon";
 import EmptyState from "./ui/empty-state";
 import Button from "./ui/button";
+import IconButton from "./ui/icon-button";
 import ChatActivity from "./chat-activity";
 import { readThreadTasks } from "../hooks/use-thread-tasks";
 import { DocumentRecommendation, WebReferences } from "./web-reference";
+import TaskAcceptance, { hasTaskAcceptance, TaskVersion, taskValue } from "./task-acceptance";
+import TaskReviewSummary, { modificationScopes } from "./task-review-summary";
+import { templateProfileSummary } from "../lib/cad-template-profile";
 
 const states = { superseded: "已由新任务接续", awaiting_input: "待补充", awaiting_confirmation: "待确认", queued: "排队中", executing: "执行中", verifying: "校验中", completed: "已完成", failed: "失败", interrupted: "中断待核对" };
 const kinds = { create: "生成图纸", modify: "修改图纸", wps: "生成文档" };
@@ -77,45 +81,102 @@ function CadPlanTable({ plan, requirements = plan?.requirements ?? [] }) {
       <tbody>{entries.map((item, index) => <tr key={`${item.group}-${item.id}-${index}`}>
         <th scope="row">{item.group}<small>{item.id}</small></th>
         <td>{item.kind}</td>
-        <td><code>{JSON.stringify(item.inputs)}</code></td>
-        <td><code>{JSON.stringify(item.outputs)}</code></td>
+        <td>{taskValue(item.inputs)}</td>
+        <td>{taskValue(item.outputs)}</td>
       </tr>)}</tbody>
     </table>
-    {Object.keys(plan.coordinate_system || {}).length > 0 && <p>坐标系：<code>{JSON.stringify(plan.coordinate_system)}</code></p>}
-    {Object.keys(plan.presentation || {}).length > 0 && <p>呈现设置：<code>{JSON.stringify(plan.presentation)}</code></p>}
+    {Object.keys(plan.coordinate_system || {}).length > 0 && <p>坐标系 {taskValue(plan.coordinate_system)}</p>}
+    {Object.keys(plan.presentation || {}).length > 0 && <p>呈现设置 {taskValue(plan.presentation)}</p>}
   </section>;
 }
 
-function DrawingCoverage({ checklist, results }) {
+function DrawingCoverage({ checklist }) {
   if (!checklist?.length) return null;
-  const savedCounts = new Map((results || []).filter(item => item.kind === "request_coverage")
-    .map(item => [item.id, item.actual]));
   return <div className="confirmation-scroll">
     <table className="geometry-table">
       <caption>需求完整性</caption>
-      <thead><tr><th scope="col">验收要求</th><th scope="col">预期</th><th scope="col">任务单</th>
-        {savedCounts.size > 0 && <th scope="col">DWG 实测</th>}</tr></thead>
+      <thead><tr><th scope="col">验收要求</th><th scope="col">预期</th><th scope="col">任务单</th></tr></thead>
       <tbody>{checklist.map(item => <tr key={item.id}>
         <th scope="row">{item.source}</th><td>{item.minimum ? `至少 ${item.expected}` : item.expected}</td><td>{item.planned}</td>
-        {savedCounts.size > 0 && <td>{savedCounts.get(item.id) ?? "—"}</td>}
       </tr>)}</tbody>
     </table>
   </div>;
 }
 
-function ResultRow({ task, threadId }) {
+function openTaskDrawing(task, threadId, name) {
+  window.dispatchEvent(new CustomEvent("engineering-artifact-open", {
+    detail: { threadId, cadId: task.result?.cadId || task.id, name },
+  }));
+}
+
+function TaskReviewDialog({ task, threadId, currentVersion, view, setView, refresh, onClose }) {
+  const dialog = useRef(null);
+  const heading = useRef(null);
+  const titleId = useId();
+  const completed = task.status === "completed";
+  const acceptance = view === "acceptance";
+  const name = task.result?.filename || task.plan.outputTitle || kinds[task.kind];
+  useEffect(() => {
+    const element = dialog.current;
+    element.showModal();
+    return () => element.close();
+  }, []);
+  useEffect(() => {
+    heading.current?.focus();
+    dialog.current?.querySelector(".task-review-content")?.scrollTo(0, 0);
+  }, [view]);
+
+  return <dialog className="task-review-dialog" ref={dialog} aria-labelledby={titleId}
+    onClose={event => { if (!event.currentTarget.open) onClose(); }}>
+    <div className="task-review-frame">
+      <header className="task-review-header">
+        <div>
+          <span className="task-review-context">{acceptance ? "图纸验收" : "任务单"}</span>
+          <h2 id={titleId} ref={heading} tabIndex={-1}>{name}</h2>
+        </div>
+        <span className={`task-status ${task.status}`} role="status">{states[task.status] || task.status}</span>
+        <IconButton icon="close" label="关闭任务窗口" onClick={() => dialog.current.close()} />
+      </header>
+      <div className="task-review-content">
+        {acceptance ? <>
+          <TaskVersion task={task} currentVersion={currentVersion} result={completed} />
+          <TaskAcceptance task={task} />
+        </> : <Plan key={task.revision} task={task} threadId={threadId} currentVersion={currentVersion} refresh={refresh} />}
+      </div>
+      {(hasTaskAcceptance(task) || acceptance) && <footer className="task-review-footer">
+        <Button size="sm" onClick={() => setView(acceptance ? "plan" : "acceptance")}>
+          {acceptance ? "查看任务单" : "查看验收"}
+        </Button>
+        {completed && <Button size="sm" variant="primary" icon="eye" onClick={() => {
+          dialog.current.close();
+          openTaskDrawing(task, threadId, name);
+        }}>打开图纸</Button>}
+      </footer>}
+    </div>
+  </dialog>;
+}
+
+function ResultRow({ task, threadId, currentVersion, onAcceptance }) {
   const wps = task.kind === "wps";
   const name = task.result?.filename || task.result?.savedPath?.split(/[\\/]/).at(-1) ||
     task.plan.outputTitle || (wps ? "Word 文档" : "DWG 图纸");
   const caption = <><Icon name="eye" />预览</>;
   return <li className="result-row">
     <span className="result-icon"><Icon name={wps ? "file" : "drawing"} /></span>
-    <span className="result-name" title={name}>{name}</span>
-    {wps && task.result?.preview
-      ? <a className="result-preview icon-label" href={`/api/wps-library?preview=${task.plan.documentId}`} target="_blank" rel="noreferrer" aria-label={`预览 ${name}`}>{caption}</a>
-      : <Button variant="ghost" size="sm" type="button" disabled={wps} title={wps ? "此文档尚无 PDF 预览" : undefined}
-          aria-label={`预览 ${name}`} onClick={() => window.dispatchEvent(new CustomEvent("engineering-artifact-open",
-            { detail: { threadId, cadId: task.result?.cadId || task.id, name } }))}>{caption}</Button>}
+    <div className="result-description">
+      <div className="result-name" title={name}>{name}</div>
+      {!wps && <TaskVersion task={task} currentVersion={currentVersion} result />}
+    </div>
+    <div className="result-actions">
+      {wps && task.result?.preview
+        ? <a className="result-preview icon-label" href={`/api/wps-library?preview=${task.plan.documentId}`} target="_blank" rel="noreferrer" aria-label={`预览 ${name}`}>{caption}</a>
+        : <Button variant="ghost" size="sm" disabled={wps} title={wps ? "此文档尚无 PDF 预览" : undefined}
+            aria-label={`预览 ${name}`} onClick={() => openTaskDrawing(task, threadId, name)}>{caption}</Button>}
+      {!wps && <Button size="sm" aria-haspopup="dialog" onClick={() => onAcceptance(task.id)}>查看验收</Button>}
+      {wps && <a className="result-preview icon-label" href={`/api/tasks?${new URLSearchParams({ thread: threadId, file: task.id })}`}>
+        <Icon name="file" />下载 Word
+      </a>}
+    </div>
   </li>;
 }
 
@@ -126,24 +187,31 @@ async function action(threadId, body) {
   return data;
 }
 
-function Plan({ task, threadId, refresh }) {
+function Plan({ task, threadId, refresh, currentVersion }) {
   const [agreed, setAgreed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [preview, setPreview] = useState(null);
   const [previewOpen, setPreviewOpen] = useState(false);
-  const [selected, setSelected] = useState((task.plan.seedRows || []).map(row => row.handle));
   const plan = task.plan;
+  const originalTargets = [...new Set((plan.rows ?? []).map(row => row.handle))];
+  const scopeOptions = [...new Set((plan.seedRows ?? []).map(row => row.handle))];
+  const [selected, setSelected] = useState(originalTargets);
+  const scopeChanged = task.kind === "modify" && plan.scope === "selected" &&
+    (originalTargets.length !== selected.length || originalTargets.some(handle => !selected.includes(handle)));
   const hatchCount = plan.runtimeOperations?.filter(operation => operation.kind === "hatch").length ?? 0;
-  const linetypes = task.result?.requirements?.filter(item => item.kind === "drawing_linetype") ?? [];
   const fileUrl = `/api/tasks?${new URLSearchParams({ thread: threadId, file: task.id })}`;
-  const canConfirm = task.status === "awaiting_confirmation" && !task.outdated && !task.pendingWebRecommendation;
+  const outdated = task.outdated || (task.parameterVersion != null && currentVersion != null && task.parameterVersion !== currentVersion);
+  const canConfirm = task.status === "awaiting_confirmation" && !outdated && !task.pendingWebRecommendation;
   const canRetry = task.status === "failed" && task.retryable !== false &&
-    task.confirmedRevision === task.revision && !task.outdated;
+    task.confirmedRevision === task.revision && !outdated;
   async function run(body) {
     setBusy(true); setError(""); setAgreed(false);
     try { await action(threadId, { task_id: task.id, revision: task.revision, ...body }); await refresh(); }
-    catch (e) { setError(e.message); }
+    catch (e) {
+      setError(e.message);
+      await refresh().catch(() => {});
+    }
     finally { setBusy(false); }
   }
   useEffect(() => {
@@ -155,19 +223,37 @@ function Plan({ task, threadId, refresh }) {
     }).then(setPreview).catch(e => { if (!controller.signal.aborted) setError(e.message); });
     return () => controller.abort();
   }, [previewOpen, fileUrl, task.kind, plan.source]);
-  return <div className="engineering-plan">
+  const confirm = canConfirm && <div className="task-confirm">
+    <label><input type="checkbox" checked={agreed} disabled={busy || scopeChanged} onChange={e => setAgreed(e.target.checked)} />我已核对本版本参数、目标及影响范围</label>
+    <Button variant="primary" icon="check" disabled={!agreed || busy || scopeChanged}
+      onClick={() => void run({ action: "confirm" })}>{busy ? "提交中…" : "确认并执行此版本"}</Button>
+  </div>;
+  const scope = task.kind === "modify" && canConfirm && <div className="scope-controls">
+    <label>作用范围<select disabled={busy} value={plan.scope} onChange={e => void run({ action: "scope", scope: e.target.value })}>
+      <option value="selected">{modificationScopes.selected}</option>
+      <option value="same_radius" disabled={plan.seedEdits.length !== 1 || plan.seedEdits[0].operation !== "radius"}>{modificationScopes.same_radius}</option>
+      <option value="current_block" disabled={plan.seedRows.length !== 1 || plan.seedRows[0].original.type !== "AcDbBlockReference"}>{modificationScopes.current_block}</option>
+    </select></label>
+    {plan.scope === "selected" && scopeOptions.length > 1 && <fieldset><legend>核对选中实体</legend>
+      {scopeOptions.map(handle => <label key={handle}><input type="checkbox" checked={selected.includes(handle)} disabled={busy}
+        onChange={e => { setAgreed(false); setSelected(old => e.target.checked ? [...old, handle] : old.filter(value => value !== handle)); }} />#{handle}</label>)}
+      <Button variant="secondary" size="sm" disabled={busy || !scopeChanged || !selected.length}
+        onClick={() => void run({ action: "scope", scope: "selected", handles: selected })}>更新范围并重新确认</Button>
+    </fieldset>}
+  </div>;
+  const parameterSnapshot = task.parameters?.length > 0 && <details><summary>本任务使用的工程参数快照</summary>
+    <ul>{task.parameters.map(row => <li key={row.name}>{row.name}：{row.value} {row.unit} · 来源：{row.source || "用户录入"}</li>)}</ul>
+  </details>;
+  const resources = <>
     {Object.values(task.activityRuns ?? {}).map(activity =>
       <ChatActivity key={activity.id} run={activity} model={activity.model} label={activity.model} />)}
-    {task.outdated && <p className="task-warning">工程参数已更新。此成果或计划使用旧参数；请重新规划，确认后生成新版本。</p>}
     {plan.template && <section className="task-resources" aria-label="模板来源">
       <h4>模板来源</h4>
       <p>{plan.template.name} · SHA-256 <code title={plan.template.digest}>{plan.template.digest.slice(0, 12)}</code></p>
-      {plan.template.profile && <p>档案：{[plan.template.profile.title, plan.template.profile.page_size,
-        plan.template.profile.unit].filter(Boolean).join(" · ") || "已固定"}
+      {plan.template.profile && <p>模板档案 {templateProfileSummary(plan.template.profile).map(([, value]) => value).join(" · ") || "已固定"}
         {plan.template.profileDigest && <> · 档案 SHA-256 <code title={plan.template.profileDigest}>{plan.template.profileDigest.slice(0, 12)}</code></>}
       </p>}
     </section>}
-    {plan.unit && task.kind !== "create" && <p>单位：{plan.unit}</p>}
     {plan.source && <section className="task-resources" aria-label="来源图纸">
       <h4>来源图纸</h4>
       <p>{plan.sourcePath || plan.source} · SHA-256 <code title={plan.sourceDigest}>{plan.sourceDigest?.slice(0, 12) || "—"}</code></p>
@@ -190,34 +276,32 @@ function Plan({ task, threadId, refresh }) {
       <ul>{plan.geometry.assumptions.map((value, index) => <li key={index}>{value}</li>)}</ul>
     </section>}
     <WebReferences sources={plan.webSources} />
-    {task.pendingWebRecommendation && <details>
-      <summary>先确认是否收录推荐文档</summary>
-      <DocumentRecommendation reference={plan.webRecommendation} threadId={threadId} />
-    </details>}
     {task.kind === "create" && <>{plan.planV2
       ? <CadPlanTable plan={plan.planV2} requirements={plan.requirements} />
       : <><GeometryTable entities={plan.geometry.entities} unit={plan.unit} /><AnnotationTable geometry={plan.geometry} /></>}
-      <DrawingCoverage checklist={plan.coverage} results={task.result?.requirements} />
-      {linetypes.length > 0 && <p>DWG 线型验收通过 · {linetypes.map(item => `${item.id} ${item.actual}`).join(" · ")}</p>}
+      <DrawingCoverage checklist={plan.coverage} />
     </>}
     {task.kind === "modify" && <>
-      <p>影响 {new Set(plan.rows.map(row => row.handle)).size} 个实体；新增 {plan.calls.length} 个实体。范围：{{ selected: "选中实体", same_radius: "模型空间内全部同半径圆", current_block: "仅当前图块参照整体属性" }[plan.scope]}</p>
-      {canConfirm && <div className="scope-controls"><label>作用范围<select disabled={busy} value={plan.scope} onChange={e => void run({ action: "scope", scope: e.target.value })}>
-        <option value="selected">仅选中实体</option>
-        <option value="same_radius" disabled={plan.seedEdits.length !== 1 || plan.seedEdits[0].operation !== "radius"}>全部同规格孔（同半径圆）</option>
-        <option value="current_block" disabled={plan.seedRows.length !== 1 || plan.seedRows[0].original.type !== "AcDbBlockReference"}>仅当前图块参照</option>
-      </select></label>
-      {plan.scope === "selected" && plan.seedRows.length > 1 && <fieldset><legend>核对选中实体</legend>{[...new Set(plan.seedRows.map(row => row.handle))].map(handle => <label key={handle}><input type="checkbox" checked={selected.includes(handle)} onChange={e => setSelected(old => e.target.checked ? [...old, handle] : old.filter(value => value !== handle))} />#{handle}</label>)}<Button variant="secondary" size="sm" disabled={busy || !selected.length} onClick={() => void run({ action: "scope", scope: "selected", handles: selected })}>更新范围并重新确认</Button></fieldset>}
-      </div>}
-      {plan.scope === "same_radius" && <p>按几何半径匹配模型空间圆，可能包含不同用途的孔，请逐项核对位置。块内部实体不包含在此范围。</p>}
       {plan.rows.some(row => row.original.type === "AcDbBlockReference") && <p>同名引用数：{Math.max(...plan.rows.map(row => row.original.reference_count || 0))}。此任务修改图块参照的整体属性，不修改共享块定义；其他引用保持原状。</p>}
       <div className="confirmation-scroll"><table><caption>目标与修改前后值</caption><thead><tr><th>句柄 / 图层 / 位置</th><th>原值</th><th>目标值</th></tr></thead><tbody>{plan.rows.map((row, index) => <tr key={index}><th>#{row.handle} · {row.original.layer}<small>{show(row.original.center || row.original.insertion_point || row.original.start)}</small></th><td>{properties(row.before)}{row.operation === "radius" && <small>原直径 {row.before.radius * 2}</small>}</td><td>{properties(row.after)}{row.operation === "radius" && <small>新直径 {row.after.radius * 2}</small>}</td></tr>)}</tbody></table></div>
       <Button variant="secondary" size="sm" icon="entity" onClick={() => setPreviewOpen(value => !value)}>{previewOpen ? "收起定位预览" : "在原图高亮修改目标"}</Button>
       {previewOpen && <div className="task-dwg-preview"><DwgPreview file={preview} highlights={plan.rows.map(row => row.original)} /></div>}
     </>}
     {task.kind === "wps" && <div className="confirmation-scroll"><table><caption>文档任务副本 · 正文替换计划</caption><thead><tr><th>原文</th><th>新文本</th><th>范围</th></tr></thead><tbody>{plan.replacements.map((row, index) => <tr key={index}><td>{row.old_text}</td><td>{row.new_text || "（清空）"}</td><td>{row.replace_all ? "全部匹配" : "首个匹配"}</td></tr>)}</tbody></table></div>}
-    {task.parameters.length > 0 && <details><summary>本任务使用的工程参数快照</summary><ul>{task.parameters.map(row => <li key={row.name}>{row.name}：{row.value} {row.unit} · 来源：{row.source || "用户录入"}</li>)}</ul></details>}
-    {canConfirm && <div className="task-confirm"><label><input type="checkbox" checked={agreed} disabled={busy} onChange={e => setAgreed(e.target.checked)} />我已核对本版本参数、目标及影响范围</label><Button variant="primary" icon="check" disabled={!agreed || busy} onClick={() => void run({ action: "confirm" })}>{busy ? "提交中…" : "确认并执行此版本"}</Button></div>}
+    {parameterSnapshot}
+  </>;
+  return <div className="engineering-plan">
+    {outdated && <p className="task-warning">工程参数已更新。请重新规划，再确认新版本。</p>}
+    {task.kind === "wps" ? resources : <TaskReviewSummary task={task} currentVersion={currentVersion}>
+      {scope}
+      {plan.scope === "same_radius" && <p className="task-warning">同半径匹配可能包含不同用途的孔，请逐项核对位置。匹配范围为模型空间。</p>}
+      {task.pendingWebRecommendation && <details open>
+        <summary>先确认是否收录推荐文档</summary>
+        <DocumentRecommendation reference={plan.webRecommendation} threadId={threadId} />
+      </details>}
+      <details className="task-plan-details"><summary>查看详细计划</summary>{resources}</details>
+    </TaskReviewSummary>}
+    {confirm}
     {task.nextAttempt === "automatic" && <p role="status">首次执行失败，已安排自动重试（1/1）。</p>}
     {task.attempt > 1 && <small>已启动 {task.attempt} 次执行</small>}
     {task.error && <p role="status" className="task-warning">{task.error}</p>}
@@ -240,6 +324,7 @@ export default function EngineeringPanel({ threadId, kind, refreshKey, onDeliver
   const [saving, setSaving] = useState(false);
   const [opened, setOpened] = useState(false);
   const [tab, setTab] = useState("tasks");
+  const [review, setReview] = useState(null);
   const panelId = useId();
   const [focusRequest, setFocusRequest] = useState(null);
   const [highlightedTask, setHighlightedTask] = useState(null);
@@ -253,6 +338,7 @@ export default function EngineeringPanel({ threadId, kind, refreshKey, onDeliver
   const parameters = provided?.parameters ?? localParameters;
   const loaded = provided ? true : localLoaded;
   const errorMessage = error || provided?.error || "";
+  const reviewTask = tasks.find(task => task.id === review?.taskId);
 
   const localRefresh = useCallback(async () => {
     const data = await readThreadTasks(threadId);
@@ -292,18 +378,24 @@ export default function EngineeringPanel({ threadId, kind, refreshKey, onDeliver
   const pending = visible.filter(task => ["awaiting_confirmation", "queued", "executing", "verifying"].includes(task.status)).length;
   const results = visible.filter(task => task.status === "completed");
   useEffect(() => { if (pending) setOpened(true); }, [Boolean(pending)]);
-  // 任务卡片上的"任务单"按钮：展开面板、切到任务单页并定位到对应任务。
   useEffect(() => {
     const handler = event => {
       const detail = event.detail;
       if (detail?.threadId !== threadId || !detail?.taskId) return;
+      const task = tasks.find(item => item.id === detail.taskId);
+      if (kind && task && kind !== task.kind) return;
+      if (task && task.kind !== "wps") {
+        setReview({ taskId: task.id, view: detail.view === "acceptance" ? "acceptance" : "plan" });
+        return;
+      }
+      if (!task && kind !== "wps") return;
       setOpened(true);
       setTab("tasks");
       setFocusRequest({ taskId: detail.taskId });
     };
     window.addEventListener("engineering-task-focus", handler);
     return () => window.removeEventListener("engineering-task-focus", handler);
-  }, [threadId]);
+  }, [threadId, kind, tasks]);
   useEffect(() => {
     if (!focusRequest || !opened || tab !== "tasks") return;
     const element = taskRefs.current.get(focusRequest.taskId);
@@ -343,7 +435,8 @@ export default function EngineeringPanel({ threadId, kind, refreshKey, onDeliver
   }, [provided, localRefresh, threadId, refreshKey, Boolean(pending)]);
   function edit(index, key, value) { setDraft(old => ({ ...old, rows: old.rows.map((row, i) => i === index ? { ...row, [key]: value } : row) })); }
   const region = id => ({ id: `${panelId}-${id}`, role: "tabpanel", "aria-labelledby": `${panelId}-tab-${id}`, hidden: tab !== id, tabIndex: 0 });
-  return <details className="engineering-panel" open={opened || Boolean(kind)} onToggle={e => setOpened(e.currentTarget.open)}>
+  return <>
+    <details className="engineering-panel" open={opened || Boolean(kind)} onToggle={e => setOpened(e.currentTarget.open)}>
     <summary><span className="task-panel-icon"><Icon name="task" /></span><strong>工程任务</strong>
       {pending > 0 && <span className="task-count">{pending} 待处理</span>}
       <Icon name="chevron" />
@@ -366,7 +459,13 @@ export default function EngineeringPanel({ threadId, kind, refreshKey, onDeliver
     <div className="engineering-content">
     <section {...region("tasks")}>
       {!visible.length && <EmptyState icon="task" title="暂无任务" description="在对话里描述工程需求，任务单会显示在这里。" />}
-      {visible.map(task => <details className={`engineering-task${highlightedTask?.taskId === task.id ? " task-focused" : ""}`} key={task.id}
+      {visible.map(task => task.kind !== "wps" ? <button type="button" className="engineering-task task-review-trigger"
+        aria-haspopup="dialog" key={task.id} onClick={() => setReview({ taskId: task.id, view: "plan" })}>
+        <Icon name="drawing" />
+        <strong title={task.plan.outputTitle || kinds[task.kind]}>{task.plan.outputTitle || kinds[task.kind]}</strong>
+        <span className={`task-status ${task.status}`}>{activeStatuses.includes(task.status) && <span className="progress-spinner" aria-hidden="true" />}{states[task.status]}</span>
+        <Icon name="chevron" />
+      </button> : <details className={`engineering-task${highlightedTask?.taskId === task.id ? " task-focused" : ""}`} key={task.id}
         ref={element => {
           if (element) taskRefs.current.set(task.id, element);
           else taskRefs.current.delete(task.id);
@@ -378,7 +477,7 @@ export default function EngineeringPanel({ threadId, kind, refreshKey, onDeliver
           <span className={`task-status ${task.status}`}>{activeStatuses.includes(task.status) && <span className="progress-spinner" aria-hidden="true" />}{states[task.status]}</span>
           <Icon name="chevron" />
         </summary>
-        <Plan key={`${task.id}:${task.revision}`} task={task} threadId={threadId} refresh={refresh} />
+        <Plan key={`${task.id}:${task.revision}`} task={task} threadId={threadId} refresh={refresh} currentVersion={parameters.version} />
       </details>)}
     </section>
     <section {...region("parameters")}>
@@ -388,10 +487,14 @@ export default function EngineeringPanel({ threadId, kind, refreshKey, onDeliver
       {draft ? <div className="scope-controls"><Button variant="secondary" size="sm" icon="plus" disabled={saving} onClick={() => setDraft(old => ({ ...old, rows: [...old.rows, { name: "", value: "", unit: "", source: "用户录入" }] }))}>添加参数</Button><Button variant="primary" size="sm" disabled={saving} onClick={async () => { setSaving(true); setError(""); try { await action(threadId, { action: "save_parameters", version: draft.version, rows: draft.rows }); setDraft(null); await refresh(); } catch (e) { setError(e.message); } finally { setSaving(false); } }}>保存为新版本</Button><Button variant="ghost" size="sm" disabled={saving} onClick={() => setDraft(null)}>取消</Button></div> : <Button variant="secondary" size="sm" icon="sliders" onClick={() => setDraft({ version: parameters.version, rows: parameters.rows.map(row => ({ ...row })) })}>编辑共享参数</Button>}
     </section>
     <section {...region("results")}>
-      {results.length ? <ul className="result-list">{results.map(task => <ResultRow task={task} threadId={threadId} key={task.id} />)}</ul>
+      {results.length ? <ul className="result-list">{results.map(task => <ResultRow task={task} threadId={threadId} key={task.id} currentVersion={parameters.version}
+        onAcceptance={taskId => setReview({ taskId, view: "acceptance" })} />)}</ul>
         : <EmptyState icon="folder" title="暂无成果" description="任务执行完成后，生成的图纸与文档会列在这里。" />}
     </section>
     {errorMessage && <p role="alert">{errorMessage}</p>}
     </div>
-  </details>;
+    </details>
+    {reviewTask && <TaskReviewDialog key={reviewTask.id} task={reviewTask} threadId={threadId} currentVersion={parameters.version}
+      view={review.view} setView={view => setReview(request => ({ ...request, view }))} refresh={refresh} onClose={() => setReview(null)} />}
+  </>;
 }

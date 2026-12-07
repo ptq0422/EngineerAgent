@@ -43,10 +43,19 @@ export function ScopeEditor({ editor, projects, save, close }) {
   const [binding, setBinding] = useState(item.binding);
   const [wpsTemplate, setWpsTemplate] = useState(item.wpsTemplate ?? "");
   const [wpsTemplates, setWpsTemplates] = useState([]);
-  useEffect(() => { if (!project) fetch("/api/wps-library").then(r => r.json()).then(data => setWpsTemplates(data.templates ?? [])).catch(() => {}); }, []);
   const [cadTemplate, setCadTemplate] = useState(item.cadTemplate ?? "");
   const [cadTemplates, setCadTemplates] = useState([]);
-  useEffect(() => { if (!project) fetch("/api/engineering?kind=cad-templates").then(r => r.json()).then(data => setCadTemplates(data.files ?? [])).catch(() => {}); }, []);
+  useEffect(() => { setWpsTemplate(item.wpsTemplate ?? ""); }, [item.wpsTemplate]);
+  useEffect(() => { setCadTemplate(item.cadTemplate ?? ""); }, [item.cadTemplate]);
+  useEffect(() => {
+    if (project) return;
+    let active = true;
+    fetch("/api/wps-library").then(response => response.json())
+      .then(data => { if (active) setWpsTemplates(data.templates ?? []); }).catch(() => {});
+    fetch("/api/engineering?kind=cad-templates").then(response => response.json())
+      .then(data => { if (active) setCadTemplates(data.files ?? []); }).catch(() => {});
+    return () => { active = false; };
+  }, [project, item.wpsTemplate, item.cadTemplate]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   useEffect(() => { dialog.current.showModal(); }, []);
@@ -76,7 +85,21 @@ export function ScopeEditor({ editor, projects, save, close }) {
       </> : <label>所属项目<select value={projectId} onChange={event => setProjectId(event.target.value)}>
         <option value="">独立对话</option>{projects.map(value => <option key={value.id} value={value.id}>{value.name}</option>)}
       </select></label>}
-      {!project && <><label>本对话 CAD 模板<select value={cadTemplate} onChange={e => setCadTemplate(e.target.value)}><option value="">AutoCAD 默认空白图纸</option>{cadTemplates.map(file => { const name = typeof file === "string" ? file : file.name; return <option key={name} value={name}>{name}</option>; })}</select></label><label>本对话 WPS 模板<select value={wpsTemplate} onChange={e => setWpsTemplate(e.target.value)}><option value="">尚未绑定</option>{wpsTemplates.map(template => <option key={template.id} value={template.id}>{template.title}</option>)}</select></label><p>每个对话最多绑定一个 CAD 和一个 WPS 模板。WPS 可从同一模板生成多份文档。</p><a href="/templates">管理 AutoCAD 和 WPS 模板 →</a></>}
+      {!project && <>
+        <label>本对话 CAD 模板<select value={cadTemplate} onChange={e => setCadTemplate(e.target.value)}>
+          <option value="">AutoCAD 默认空白图纸</option>
+          {cadTemplates.map(file => {
+            const name = typeof file === "string" ? file : file.name;
+            return <option key={name} value={name}>{name}</option>;
+          })}
+        </select></label>
+        <label>本对话 WPS 模板<select value={wpsTemplate} onChange={e => setWpsTemplate(e.target.value)}>
+          <option value="">尚未绑定</option>
+          {wpsTemplates.map(template => <option key={template.id} value={template.id}>{template.title}</option>)}
+        </select></label>
+        <p>每个对话最多绑定一个 CAD 和一个 WPS 模板。WPS 可从同一模板生成多份文档。</p>
+        <a href={`/templates?${new URLSearchParams({ thread: item.id })}`}>管理 AutoCAD 和 WPS 模板 →</a>
+      </>}
       <div className="scope-folder"><strong>{project ? "项目文件夹" : "对话工作区"}</strong>
         <p>{binding?.path ?? inherited?.path ?? (project ? "请选择项目文件夹" : "在保存位置下创建对话文件夹")}</p>
         <button type="button" disabled={busy} onClick={choose}>{busy ? "等待 Windows 选择…" : "选择文件夹"}</button>
@@ -84,7 +107,7 @@ export function ScopeEditor({ editor, projects, save, close }) {
       </div>
       {error && <p role="alert">{error}</p>}
       <div className="settings-actions"><button type="button" disabled={busy} onClick={close}>取消</button>
-        <Button variant="primary" disabled={busy || Boolean(project && (!name.trim() || !binding))}>保存</Button></div>
+        <Button type="submit" variant="primary" disabled={busy || Boolean(project && (!name.trim() || !binding))}>保存</Button></div>
     </form>
   </dialog>;
 }

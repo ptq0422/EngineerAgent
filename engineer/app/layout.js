@@ -1,4 +1,5 @@
 import "./style.css";
+import { layoutBootstrap } from "./lib/workbench-layout";
 
 export const metadata = { title: "工程成果工作台" };
 
@@ -7,7 +8,7 @@ const themeBootstrap = `try{if(localStorage.getItem("engineering-chat:theme")===
 
 export default function Layout({ children }) {
   return <html lang="zh-CN" suppressHydrationWarning>
-    <head><script dangerouslySetInnerHTML={{ __html: themeBootstrap }} /></head>
+    <head><script dangerouslySetInnerHTML={{ __html: themeBootstrap + ";" + layoutBootstrap }} /></head>
     <body>{children}</body>
   </html>;
 }

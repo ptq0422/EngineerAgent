@@ -18,16 +18,17 @@ import { WorkspaceBrowser, LocalFileContent } from "./workspace-browser";
 import { conversationScope, conversationsKey } from "../lib/local-workspace";
 import { ProjectSidebar, ScopeEditor } from "./project-sidebar";
 import ThemeToggle from "./theme-toggle";
+import { WorkbenchBrand, WorkspaceLinks } from "./workbench-navigation";
+import WorkbenchPanel from "./workbench-panel";
 import useCadAnalysis from "../hooks/use-cad-analysis";
 import useWorkspaceFiles from "../hooks/use-workspace-files";
 import useCadDocument from "../hooks/use-cad-document";
 import useAttachments from "../hooks/use-attachments";
 import useLayout from "../hooks/use-layout";
 import { createChatAdapter } from "../lib/chat-adapter";
-import { defaultSelection, modelChoices } from "../lib/model-choices";
+import useWorkbenchConnection from "../hooks/use-workbench-connection";
 
 const ModelPreview = dynamic(() => import("./model-preview"), { ssr: false });
-const selectionKey = "engineering-chat:last-connection";
 
 
 const defaultThreads = { current: "initial", list: [{ id: "initial", name: "对话 1" }], projects: [] };
@@ -61,7 +62,7 @@ function RememberHistory({ id, enabled, onTitle }) {
 }
 
 function Preview({ setActive, local, generatedCad, generatedName, onReference, onImport,
-  analysis, analysisBusy, analysisError, analyzeCurrentDwg, threadId, cadDisplay, setCadDisplay, hidden }) {
+  analysis, analysisBusy, analysisError, analyzeCurrentDwg, threadId, cadDisplay, setCadDisplay }) {
   const [entityResult, setEntityResult] = useState(null);
   const [selectedEntity, setSelectedEntity] = useState(null);
   const [visibleLayer, setVisibleLayer] = useState("");
@@ -113,7 +114,7 @@ function Preview({ setActive, local, generatedCad, generatedName, onReference, o
 
   const openDrawing = <Button size="sm" icon="folder" disabled={importing || busy}
     onClick={() => fileInput.current?.click()}>打开 DWG</Button>;
-  return <section id="workbench-preview" className={`preview workspace-panel${isDrawing && inspectorOpen ? " preview-inspector-open" : ""}`} aria-label="成果预览" hidden={hidden}>
+  return <section id="workbench-preview" className={`preview workspace-panel${isDrawing && inspectorOpen ? " preview-inspector-open" : ""}`} aria-label="成果预览">
     <div className="preview-body">
       <div className="preview-document">
         <div className="asset-title">
@@ -172,14 +173,6 @@ function Preview({ setActive, local, generatedCad, generatedName, onReference, o
   </section>;
 }
 
-function WorkspaceLinks() {
-  return <nav className="workspace-links" aria-label="工作台导航">
-    <a className="icon-label" href="/library"><Icon name="books" />知识库</a>
-    <a className="icon-label" href="/templates"><Icon name="file" />模板库</a>
-    <a className="icon-label" href="/settings"><Icon name="sliders" />设置</a>
-  </nav>;
-}
-
 function WorkspaceDrawer({ title, children, onClose, mobile, dialog }) {
   useEffect(() => { dialog.current.showModal(); }, []);
   return <dialog id="workspace-drawer" className="workspace-drawer" ref={dialog} aria-labelledby="workspace-drawer-title"
@@ -192,10 +185,9 @@ function WorkspaceDrawer({ title, children, onClose, mobile, dialog }) {
   </dialog>;
 }
 
-export default function Workspace({ initialSettings }) {
-  const [settings, setSettings] = useState(initialSettings);
+export default function Workspace({ initialSettings, loadPresets }) {
+  const { settings, selection, selectConnection, connectionSaved } = useWorkbenchConnection(initialSettings, loadPresets);
   const layout = useLayout();
-  const [selection, setSelection] = useState(() => defaultSelection(initialSettings));
   const [threads, setThreads] = useState(defaultThreads);
   const [restored, setRestored] = useState(false);
   const [editor, setEditor] = useState(null);
@@ -209,49 +201,67 @@ export default function Workspace({ initialSettings }) {
   const { project, binding } = conversationScope(threads);
   useEffect(() => {
     try {
-      const last = localStorage.getItem(selectionKey);
-      if (modelChoices(initialSettings).some(item => item.value === last)) setSelection(last);
-      else if (defaultSelection(initialSettings)) localStorage.setItem(selectionKey, defaultSelection(initialSettings));
       const stored = JSON.parse(localStorage.getItem(conversationsKey) ?? "null");
       if (Array.isArray(stored?.list) && stored.list.some(thread => thread.id === stored.current)) {
         setThreads({ ...stored, projects: Array.isArray(stored.projects) ? stored.projects : [] });
       }
     } catch {}
     setRestored(true);
-  }, [initialSettings]);
-
-  function selectConnection(value) {
-    setSelection(value);
-    try { localStorage.setItem(selectionKey, value); } catch {}
-  }
+  }, []);
 
   useEffect(() => {
     if (restored) try { localStorage.setItem(conversationsKey, JSON.stringify(threads)); } catch {}
   }, [threads, restored]);
   useEffect(() => {
+    function syncTemplateBindings() {
+      try {
+        const stored = JSON.parse(localStorage.getItem(conversationsKey) ?? "null");
+        if (!Array.isArray(stored?.list)) return;
+        const byId = new Map(stored.list.map(thread => [thread.id, thread]));
+        setThreads(current => {
+          let changed = false;
+          const list = current.list.map(thread => {
+            const saved = byId.get(thread.id);
+            if (!saved || ((saved.cadTemplate || "") === (thread.cadTemplate || "") &&
+                (saved.wpsTemplate || "") === (thread.wpsTemplate || ""))) return thread;
+            changed = true;
+            return { ...thread, cadTemplate: saved.cadTemplate, wpsTemplate: saved.wpsTemplate };
+          });
+          return changed ? { ...current, list } : current;
+        });
+      } catch {}
+    }
+    function onStorage(event) { if (event.key === conversationsKey) syncTemplateBindings(); }
+    function onPageShow(event) { if (event.persisted) syncTemplateBindings(); }
+    window.addEventListener("storage", onStorage);
+    window.addEventListener("pageshow", onPageShow);
+    return () => {
+      window.removeEventListener("storage", onStorage);
+      window.removeEventListener("pageshow", onPageShow);
+    };
+  }, []);
+  useEffect(() => {
     if ((drawer === "nav" && !layout.mobile) || (drawer === "files" && !layout.compact)) closeDrawer();
   }, [drawer, layout.mobile, layout.compact, closeDrawer]);
 
+  const editedThread = editor?.thread && conversationScope(threads, editor.thread.id).thread;
+
   return <div className="workbench-shell">
-    <header className="top workbench-top">
-      <div className="mark"><Icon name="drawing" /></div><h1>工程成果工作台</h1>
-      <WorkspaceLinks />
-      <div className="layout-switches" role="group" aria-label="面板显示">
-        <IconButton icon="panel" label="项目导航" aria-pressed={layout.nav} onClick={() => layout.toggle("nav")} />
-        <IconButton icon="folder" label="工程文件" aria-pressed={layout.compact ? drawer === "files" : layout.files}
-          aria-haspopup={layout.compact ? "dialog" : undefined} aria-controls={layout.compact ? (drawer === "files" ? "workspace-drawer" : undefined) : "workspace-files"}
-          onClick={() => layout.compact ? setDrawer("files") : layout.toggle("files")} />
-        <IconButton icon="chat" label="AI 助手" aria-pressed={layout.agent} onClick={() => layout.toggle("agent")} />
-        <IconButton icon="expand" label="画布最大化" aria-pressed={layout.maximized} onClick={layout.toggleMaximized} />
+    <header className="workbench-top">
+      <h1 className="workbench-heading"><WorkbenchBrand /></h1>
+      <div className="workbench-toolbar">
+        <WorkspaceLinks />
+        <div className="layout-switches" role="group" aria-label="面板显示">
+          <IconButton icon="panel" label="项目导航" aria-pressed={layout.nav} onClick={() => layout.toggle("nav")} />
+          <IconButton icon="folder" label="工程文件" aria-pressed={layout.compact ? drawer === "files" : layout.files}
+            aria-haspopup={layout.compact ? "dialog" : undefined} aria-controls={layout.compact ? (drawer === "files" ? "workspace-drawer" : undefined) : "workspace-files"}
+            onClick={() => layout.compact ? setDrawer("files") : layout.toggle("files")} />
+          <IconButton icon="chat" label="AI 助手" aria-pressed={layout.agent} onClick={() => layout.toggle("agent")} />
+          <IconButton icon="expand" label="画布最大化" aria-pressed={layout.maximized} onClick={layout.toggleMaximized} />
+        </div>
+        <ThemeToggle />
+        <ConnectionSettings settings={settings} onSaved={connectionSaved} />
       </div>
-      <ThemeToggle />
-      <ConnectionSettings settings={settings} onSaved={(next, savedMode, reset, profileId) => {
-        const updated = { ...next, presets: settings.presets, preferredPreset: settings.preferredPreset };
-        setSettings(updated);
-        const target = `model:${profileId}`;
-        if (!reset) selectConnection(target);
-        else if (selection === target) selectConnection(defaultSelection(updated));
-      }} />
     </header>
     <div className="workspace-mobile-bar">
       <IconButton icon="panel" label="项目导航" aria-haspopup="dialog" onClick={() => setDrawer("nav")} />
@@ -286,7 +296,8 @@ export default function Workspace({ initialSettings }) {
             current: previous.current === item.id ? (list[0]?.id ?? replacement.id) : previous.current };
         });
       }} />
-    {editor && <ScopeEditor editor={editor} projects={threads.projects} close={() => setEditor(null)} save={item => {
+    {(editor?.project || editedThread) && <ScopeEditor editor={editedThread ? { thread: editedThread } : editor}
+      projects={threads.projects} close={() => setEditor(null)} save={item => {
       if (editor.project) {
         const first = { id: crypto.randomUUID(), name: "新对话", projectId: item.id };
         setThreads(previous => editor.project.id
@@ -387,39 +398,6 @@ function Conversation({ threadId, restored, selection, setSelection, settings, s
     else layout.showAgent();
   }
 
-  // 拖动分隔条调整栏宽；AI 助手在右侧，位移方向取反。
-  function startResize(key, event) {
-    if (event.button !== 0) return;
-    event.preventDefault();
-    const startX = event.clientX;
-    const startWidth = event.currentTarget.parentElement.getBoundingClientRect().width;
-    const invert = key === "agent";
-    const move = next => layout.resize(key, startWidth + (invert ? -(next.clientX - startX) : next.clientX - startX));
-    const finish = () => {
-      window.removeEventListener("pointermove", move);
-      window.removeEventListener("pointerup", finish);
-      window.removeEventListener("pointercancel", finish);
-      document.body.style.removeProperty("cursor");
-      document.body.style.removeProperty("user-select");
-    };
-    window.addEventListener("pointermove", move);
-    window.addEventListener("pointerup", finish);
-    window.addEventListener("pointercancel", finish);
-    document.body.style.cursor = "col-resize";
-    document.body.style.userSelect = "none";
-  }
-
-  // 键盘调整：方向键移动分隔条，Shift 加大步长；语义与拖拽一致。
-  function nudge(key, event) {
-    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
-    event.preventDefault();
-    const current = event.currentTarget.parentElement.getBoundingClientRect().width;
-    const step = event.shiftKey ? 40 : 10;
-    const delta = (event.key === "ArrowRight" ? step : -step) * (key === "agent" ? -1 : 1);
-    layout.resize(key, current + delta);
-  }
-
-
   const projectSidebar = <ProjectSidebar state={state} restored={restored} remove={remove}
     edit={value => { closeDrawer(); edit(value); }}
     switchThread={id => { closeDrawer(); setMobileView("chat"); switchThread(id); }}
@@ -440,34 +418,24 @@ function Conversation({ threadId, restored, selection, setSelection, settings, s
     <RememberHistory id={threadId} enabled={restored} onTitle={onTitle} />
     <LiveActivity.Provider value={{ run, setRun }}>
     <OpenPreview.Provider value={openPreview}>
-      <main className={`cad-workspace${layout.mobile ? " cad-workspace--mobile" : ""}`}
-        style={layout.mobile ? undefined : { gridTemplateColumns: layout.columns }}>
-        {layout.nav && <div className="panel-slot">
+      <main className="cad-workspace" data-view={mobileView}>
+        {layout.nav && <WorkbenchPanel panel="nav" width={layout.navWidth} resize={layout.resize}>
           {projectSidebar}
-          <span className="panel-resizer" role="separator" aria-orientation="vertical" tabIndex={0} aria-label="调整项目导航宽度"
-            aria-valuenow={layout.navWidth} aria-valuemin={layout.limits.nav.min} aria-valuemax={layout.limits.nav.max}
-            onPointerDown={event => startResize("nav", event)} onKeyDown={event => nudge("nav", event)} />
-        </div>}
-        {layout.files && <div className="panel-slot">
+        </WorkbenchPanel>}
+        {layout.files && <WorkbenchPanel panel="files" width={layout.filesWidth} resize={layout.resize}>
           {filePanel}
-          <span className="panel-resizer" role="separator" aria-orientation="vertical" tabIndex={0} aria-label="调整工程文件宽度"
-            aria-valuenow={layout.filesWidth} aria-valuemin={layout.limits.files.min} aria-valuemax={layout.limits.files.max}
-            onPointerDown={event => startResize("files", event)} onKeyDown={event => nudge("files", event)} />
-        </div>}
-        <Preview hidden={layout.mobile && mobileView !== "preview"} setActive={openPreview} local={local} generatedCad={generatedCad} generatedName={generatedName} onReference={referenceInChat} onImport={importDwg}
+        </WorkbenchPanel>}
+        <Preview setActive={openPreview} local={local} generatedCad={generatedCad} generatedName={generatedName} onReference={referenceInChat} onImport={importDwg}
           analysis={cadAnalysis} analysisBusy={analysisBusy} analysisError={analysisError} analyzeCurrentDwg={analyzeCurrentDwg} threadId={threadId}
           cadDisplay={cadDisplay} setCadDisplay={setCadDisplay} />
-        {layout.agent && <div id="workbench-conversation" className="panel-slot" hidden={layout.mobile && mobileView !== "chat"}>
-          {!layout.mobile && <span className="panel-resizer panel-resizer--left" role="separator" aria-orientation="vertical" tabIndex={0} aria-label="调整 AI 助手宽度"
-            aria-valuenow={layout.agentWidth} aria-valuemin={layout.limits.agent.min} aria-valuemax={layout.limits.agent.max}
-            onPointerDown={event => startResize("agent", event)} onKeyDown={event => nudge("agent", event)} />}
+        {layout.agent && <WorkbenchPanel id="workbench-conversation" panel="agent" width={layout.agentWidth} resize={layout.resize} resizable={!layout.mobile}>
           <AgentPanel threadId={threadId} selection={selection} setSelection={setSelection} settings={settings}
             references={references} attachments={attachments}
             attachmentBusy={attachmentBusy} attachmentError={attachmentError} onAttach={attachFiles} removeReference={removeReference}
             onDelivered={loadFolder} webSearch={webSearch} setWebSearch={setWebSearch}
             folderBusy={folderBusy} project={project}
             openSettings={() => edit({ thread: currentThread })} />
-        </div>}
+        </WorkbenchPanel>}
       </main>
       {drawerOpen && <WorkspaceDrawer key={drawer} dialog={drawerDialog} title={drawer === "nav" ? "项目导航" : "工程文件"} onClose={closeDrawer} mobile={layout.mobile}>
         {drawer === "nav" ? projectSidebar : filePanel}
