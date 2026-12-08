@@ -18,7 +18,8 @@ def _output(path, extension):
 
 @mcp.tool()
 @cad.on_sta
-def block_create(name: str, base: Point, handles: list[str], drawing: str | None = None) -> dict:
+def block_create(name: str, base: Point, handles: list[str], drawing: str | None = None,
+                 unit_code: int | None = None) -> dict:
     """将指定实体复制到新块定义中，原实体保留。"""
     doc = _doc(drawing)
     origin = cad.point(base)
@@ -27,6 +28,8 @@ def block_create(name: str, base: Point, handles: list[str], drawing: str | None
     entities = [_entity(doc, handle) for handle in handles]
     block = doc.Blocks.Add(origin, name)
     try:
+        if unit_code is not None:
+            block.Units = unit_code
         doc.CopyObjects(_array(cad.pythoncom.VT_DISPATCH, [obj._oleobj_ for obj in entities]), block)
     except Exception:
         block.Delete()
@@ -66,7 +69,7 @@ def block_edit(operation: Literal["rename", "explode"], target: str, new_name: s
 @mcp.tool()
 @cad.on_sta
 def boundary_create(kind: Literal["hatch", "region"], handles: list[str], pattern: str = "ANSI31",
-                    drawing: str | None = None) -> dict:
+                    drawing: str | None = None, pattern_file: str | None = None) -> dict:
     """由共面的闭合曲线创建图案填充或面域。填充句柄按外环顺序给出。"""
     if not handles:
         raise CadError("请提供闭合边界的实体句柄。")
@@ -74,14 +77,48 @@ def boundary_create(kind: Literal["hatch", "region"], handles: list[str], patter
     objects = _array(cad.pythoncom.VT_DISPATCH, [_entity(doc, h)._oleobj_ for h in handles])
     if kind == "region":
         return {"entities": [_info(item) for item in doc.ModelSpace.AddRegion(objects)]}
-    hatch = doc.ModelSpace.AddHatch(0, pattern, True)
+    files = None
+    support_path = None
+    hatch = None
     try:
+        if pattern_file:
+            source = cad.file_path(pattern_file, ".pat")
+            if not source.is_file() or source.stem.casefold() != pattern.casefold() or ";" in str(source.parent):
+                raise CadError("自定义 PAT 必须存在且文件名与填充图案同名。")
+            files = cad.application().Preferences.Files
+            support_path = files.SupportPath
+            files.SupportPath = str(source.parent) + ";" + support_path
+        hatch = doc.ModelSpace.AddHatch(2 if files is not None else 0, pattern, True)
         hatch.AppendOuterLoop(objects)
         hatch.Evaluate()
         return {"entities": [_info(hatch)]}
     except Exception:
-        hatch.Delete()
+        if hatch is not None:
+            hatch.Delete()
         raise
+    finally:
+        if files is not None:
+            files.SupportPath = support_path
+
+
+@mcp.tool()
+@cad.on_sta
+def library_linetype_apply(handle: str, name: str, file_path: str, drawing: str | None = None) -> dict:
+    """从选定的 LIN 文件加载线型并应用到指定图元。"""
+    path = cad.file_path(file_path, ".lin")
+    if not path.is_file():
+        raise CadError("线型文件不存在。")
+    doc = _doc(drawing)
+    linetypes = cad.retry_busy(lambda: doc.Linetypes)
+    # Some AutoCAD COM proxies reject _NewEnum while supporting indexed access.
+    count = cad.retry_busy(lambda: int(linetypes.Count))
+    loaded = any(cad.retry_busy(lambda: str(linetypes.Item(index).Name)).casefold() == name.casefold()
+                 for index in range(count))
+    if not loaded:
+        cad.retry_busy(lambda: linetypes.Load(name, str(path)))
+    entity = _entity(doc, handle)
+    cad.retry_busy(cad.set_property, entity, "Linetype", name)
+    return _info(entity)
 
 
 @mcp.tool()

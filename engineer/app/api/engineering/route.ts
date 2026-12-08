@@ -2,7 +2,7 @@ import { lstat, readFile, readdir } from "node:fs/promises";
 import { resolve } from "node:path";
 import { createHash } from "node:crypto";
 import { NextRequest } from "next/server";
-import { callLocalAgent, localRequest, localUser } from "../../lib/local-agent";
+import { callLocalAgent, localRequest, localUser, requestFilePreview } from "../../lib/local-agent";
 import { listWorkspace, readWorkspaceFile } from "../../lib/workspace-catalog";
 import { resolveWorkspace } from "../../lib/workspace-binding";
 import { ACTIONS, handleUpload } from "./actions";
@@ -10,6 +10,22 @@ import { accepted, directory, listCadResources, maxBytes, respond } from "./shar
 
 export async function GET(request: NextRequest) {
   if (!localRequest(request)) return respond({ error: "请从本机工程工作台访问。" }, 403);
+  if (request.nextUrl.searchParams.get("action") === "project-components") {
+    const user = localUser(request);
+    const params = request.nextUrl.searchParams;
+    const project = await resolveWorkspace(user.id, params.get("binding"));
+    if (!project) return user.reply({ error: "请先绑定项目文件夹。" }, 404);
+    const result = await callLocalAgent("/components", {
+      user_id: user.id, project_path: project, library: "project", query: params.get("query") || "",
+      offset: Number(params.get("offset") || 0),
+    }, request.signal);
+    return user.reply(result.data, result.status);
+  }
+  if (request.nextUrl.searchParams.get("action") === "solidworks-tools") {
+    const user = localUser(request);
+    const result = await callLocalAgent("/solidworks-tools", {}, request.signal);
+    return user.reply(result.data, result.status);
+  }
   if (request.nextUrl.searchParams.get("action") === "workspace") {
     const user = localUser(request);
     const binding = request.nextUrl.searchParams.get("binding");
@@ -28,6 +44,13 @@ export async function GET(request: NextRequest) {
       }) });
       if (request.nextUrl.searchParams.get("workspaceId") !== workspaceId) return respond({ error: "工作区已更换，请刷新列表。" }, 409);
       const bytes = await readWorkspaceFile(outputFolder, file);
+      if (bytes && request.nextUrl.searchParams.get("preview") === "1") {
+        const kind = file.split(".").at(-1)?.toLowerCase();
+        if (kind && ["sldprt", "docx", "xlsx", "pdf"].includes(kind)) {
+          return requestFilePreview(bytes, kind, request.nextUrl.searchParams.get(kind === "pdf" ? "page" : "sheet"), request.signal);
+        }
+        return respond({ error: "此文件类型无需转换预览。" }, 415);
+      }
       if (bytes) return new Response(new Uint8Array(bytes), { headers: { "Content-Type": "application/octet-stream",
         "Content-Disposition": "attachment", "X-Content-Type-Options": "nosniff", "Cache-Control": "no-store" } });
     } catch {
@@ -39,6 +62,11 @@ export async function GET(request: NextRequest) {
   if (name === null && request.nextUrl.searchParams.get("action") === "preferences") {
     const user = localUser(request);
     const result = await callLocalAgent("/preferences", { user_id: user.id }, request.signal);
+    return user.reply(result.data, result.status);
+  }
+  if (request.nextUrl.searchParams.get("action") === "cad-resource-library") {
+    const user = localUser(request);
+    const result = await callLocalAgent("/cad-resource-library", { user_id: user.id }, request.signal);
     return user.reply(result.data, result.status);
   }
   if (request.nextUrl.searchParams.get("action") === "cad-resources") {

@@ -7,6 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 from starlette.exceptions import HTTPException
+from cad_resources import draw_with_resources
 from agent_activity import activity
 from cad_coverage import read_saved_geometry, verify_saved_coverage
 from cad_geometry_checks import check_geometry
@@ -14,14 +15,15 @@ from cad_geometry_checks import check_geometry
 logger = logging.getLogger(__name__)
 
 async def cad_workflow(service, tool, data_root, calls, unit, unit_code, template, artifact_id=None, phase=None,
-                       stages=None, call_outputs=None, call_views=None, runtime_operations=None, requirements=None):
+                       stages=None, call_outputs=None, call_views=None, runtime_operations=None, requirements=None,
+                       component_block=None):
     from agent_workflows import execute, prepare_components, prepare_call_layers, prepare_text_style, cad_source_copy, cad_value_matches
     drawing_id = artifact_id or uuid4()
     target = data_root / "cad" / f"{drawing_id}.dwg"
     target.parent.mkdir(parents=True, exist_ok=True)
     drawing = None
     line_layers = {args["layer"].upper(): args["layer"] for command, args in calls if command == "draw_line"
-                   and str(args.get("layer")).upper() in {"CENTER", "HIDDEN"}}
+                   and not args.get("_styling") and str(args.get("layer")).upper() in {"CENTER", "HIDDEN"}}
     line_styles = {}
     async with service("autocad") as client:
         with TemporaryDirectory(prefix="cad-", dir=data_root, ignore_cleanup_errors=True) as folder:
@@ -40,14 +42,9 @@ async def cad_workflow(service, tool, data_root, calls, unit, unit_code, templat
                     opened = await tool(client, "drawing_new", **({"template_path": str(template)} if template else {}))
                 drawing = opened["name"]
                 layers = await tool(client, "layer_list", drawing=drawing) if template else {"layers": []}
-                created_layers = await prepare_call_layers(client, tool, drawing, data["calls"])
-                existing_layers = {str(layer["name"]).casefold() for layer in layers.get("layers", [])} | {name.casefold() for name in created_layers}
-                for operation in runtime_operations or []:
-                    name = operation.get("layer")
-                    if name and name.casefold() not in existing_layers:
-                        await tool(client, "layer_create", name=name, drawing=drawing)
-                        created_layers.append(name)
-                        existing_layers.add(name.casefold())
+                operation_layers = [(operation["kind"], {"layer": operation.get("layer")})
+                                    for operation in runtime_operations or []]
+                created_layers = await prepare_call_layers(client, tool, drawing, [*data["calls"], *operation_layers])
                 await prepare_text_style(client, tool, drawing, data["calls"])
                 await tool(client, "system_variable", name="INSUNITS", value=unit_code, drawing=drawing)
                 for role, layer in sorted(line_layers.items()):
@@ -66,20 +63,21 @@ async def cad_workflow(service, tool, data_root, calls, unit, unit_code, templat
                     with activity("tool", title):
                         for index, (name, arguments) in enumerate(stage_calls):
                             role = str(arguments.get("layer")).upper() if name == "draw_line" else ""
-                            style = line_styles.get(role)
+                            style = None if arguments.get("_styling") else line_styles.get(role)
                             if style:
                                 cycle = sum(map(abs, style["pattern"])) * style["global_scale"]
                                 length = math.dist(arguments["start"], arguments["end"])
                                 arguments = {**arguments, "linetype_scale": min(1.0, length / (2 * cycle))}
-                            entity = await tool(client, name, drawing=drawing, **arguments)
-                            handle = entity["handle"]
-                            handles.append(handle)
+                            generated = await draw_with_resources(client, tool, drawing, name, arguments)
+                            handle = generated[0]
+                            handles.extend(generated)
                             if style:
                                 styled_lines.append([handle, role])
                             output_id = stage_outputs[index] if index < len(stage_outputs) else None
                             if output_id:
                                 view_id = stage_views[index] if index < len(stage_views) else None
                                 entity_refs.append([output_id, view_id, handle])
+                                entity_refs.extend([None, view_id, extra] for extra in generated[1:] if view_id)
                     return {**data, "handles": handles, "entity_refs": entity_refs, "styled_lines": styled_lines}
                 return draw
 
@@ -92,8 +90,10 @@ async def cad_workflow(service, tool, data_root, calls, unit, unit_code, templat
                         boundary_handles = [handles_by_id[ref] for ref in operation["boundary_refs"]]
                     except KeyError as exc:
                         raise HTTPException(422, f"填充操作引用了未生成的边界：{exc.args[0]}。") from None
+                    resource = operation.get("pattern_resource")
+                    options = {"pattern_file": resource["path"]} if resource else {}
                     result = await tool(client, "boundary_create", drawing=drawing, kind="hatch",
-                                        handles=boundary_handles, pattern=operation["pattern"])
+                                        handles=boundary_handles, pattern=operation["pattern"], **options)
                     for entity in result.get("entities", []):
                         handle = entity["handle"]
                         await tool(client, "entity_style", drawing=drawing, handle=handle,
@@ -110,6 +110,11 @@ async def cad_workflow(service, tool, data_root, calls, unit, unit_code, templat
 
             async def save(data):
                 nonlocal drawing
+                if component_block:
+                    block = await tool(client, "block_create", drawing=drawing, name=component_block["block_name"],
+                                       base=component_block["base_point"], handles=data["handles"], unit_code=unit_code)
+                    if block.get("count") != len(data["handles"]):
+                        raise HTTPException(502, "组件图块定义未包含全部计划几何。")
                 saved = await tool(client, "drawing_save", drawing=drawing, new_path=str(staged_dwg))
                 drawing = saved["name"]
                 return data

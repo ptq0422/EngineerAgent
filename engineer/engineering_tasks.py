@@ -58,22 +58,40 @@ class TaskStore:
 
     def create(self, owner, thread, request_key, kind, plan, status='awaiting_confirmation', parameters=None):
         params = parameters if parameters is not None else self.parameters(owner, thread)
+        with self.connect() as db:
+            return self._create(db, owner, thread, request_key, kind, plan, status, params)
+
+    def create_batch(self, owner, thread, plans, parameters):
+        """Publish a complete planning pass atomically, resolving dependencies on replay."""
+        created = {}
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            for key, kind, plan, preceding in plans:
+                if preceding:
+                    plan = {**plan, 'dependsOn': created[preceding]['id']}
+                created[key] = self._create(db, owner, thread, key, kind, plan, 'awaiting_confirmation', parameters)
+        return list(created.values())
+
+    def _create(self, db, owner, thread, request_key, kind, plan, status, params):
         task = dict(id=str(uuid4()), owner=str(owner), thread=thread, kind=kind, status=status,
                     revision=1, createdAt=now(), updatedAt=now(), parameterVersion=params['version'],
                     parameters=params['rows'], plan=plan, result=None, error=None, events=[])
         task['events'].append({'at': now(), 'status': status})
-        with self.connect() as db:
-            db.execute('INSERT OR IGNORE INTO tasks VALUES (?,?,?,?,?)', (task['id'], str(owner), thread, request_key, json.dumps(task, ensure_ascii=False)))
-            row = db.execute('SELECT document FROM tasks WHERE owner=? AND thread=? AND request_key=?', (str(owner), thread, request_key)).fetchone()
-            if kind != 'clarification' and json.loads(row['document'])['id'] == task['id']:
-                previous = db.execute('SELECT id,document FROM tasks WHERE owner=? AND thread=?', (str(owner), thread)).fetchall()
-                for item in previous:
-                    record = json.loads(item['document'])
-                    if record['status'] == 'awaiting_input':
-                        record.update(status='superseded', resolvedBy=task['id'], updatedAt=now())
-                        record['events'].append({'at': now(), 'status': 'superseded'})
-                        db.execute('UPDATE tasks SET document=? WHERE id=?', (json.dumps(record, ensure_ascii=False), item['id']))
-        return json.loads(row['document'])
+        inserted = db.execute('INSERT OR IGNORE INTO tasks VALUES (?,?,?,?,?)',
+                              (task['id'], str(owner), thread, request_key, json.dumps(task, ensure_ascii=False))).rowcount
+        if not inserted:
+            row = db.execute('SELECT document FROM tasks WHERE owner=? AND thread=? AND request_key=?',
+                             (str(owner), thread, request_key)).fetchone()
+            return json.loads(row['document'])
+        if kind != 'clarification':
+            previous = db.execute('SELECT id,document FROM tasks WHERE owner=? AND thread=?', (str(owner), thread)).fetchall()
+            for item in previous:
+                record = json.loads(item['document'])
+                if record['status'] == 'awaiting_input':
+                    record.update(status='superseded', resolvedBy=task['id'], updatedAt=now())
+                    record['events'].append({'at': now(), 'status': 'superseded'})
+                    db.execute('UPDATE tasks SET document=? WHERE id=?', (json.dumps(record, ensure_ascii=False), item['id']))
+        return task
 
     def get(self, owner, task_id):
         with self.connect() as db:
@@ -103,6 +121,18 @@ class TaskStore:
             db.execute('UPDATE tasks SET document=? WHERE id=?', (json.dumps(task, ensure_ascii=False), task_id))
         return task
 
+    def is_dependency_pending(self, task):
+        dependency = task["plan"].get("dependsOn")
+        if not dependency:
+            return False
+        try:
+            preceding = self.get(task["owner"], dependency)
+        except HTTPException as exc:
+            if exc.status_code != 404:
+                raise
+            return True
+        return preceding["thread"] != task["thread"] or preceding["status"] != "completed"
+
     def confirm(self, owner, task_id, revision):
         def apply(task):
             if task['revision'] != revision:
@@ -110,6 +140,8 @@ class TaskStore:
             if self.parameters(owner, task['thread'])['version'] != task['parameterVersion']:
                 raise HTTPException(409, '工程参数已变化，请重新规划并确认，旧任务不可执行。')
             if task['status'] == 'awaiting_confirmation':
+                if self.is_dependency_pending(task):
+                    raise HTTPException(409, '前置任务完成后才能确认当前任务。')
                 task['confirmedRevision'] = revision
                 task['confirmedAt'] = now()
                 task['status'] = 'queued'

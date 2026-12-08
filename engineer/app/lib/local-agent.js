@@ -57,3 +57,22 @@ export async function scopedAgentError(signal, { chat = false } = {}) {
     return "本地工程智能体未响应，请检查服务状态。";
   }
 }
+
+export async function requestFilePreview(bytes, kind, index, signal) {
+  const agent = process.env.ENGINEER_AGENT_URL;
+  if (!agent || !process.env.AGENT_API_KEY) return Response.json({ error: "请先启动本地工程智能体。" }, { status: 503 });
+  try {
+    const query = new URLSearchParams({ kind, ...(index && { index }) });
+    const response = await fetch(new URL("/file-preview?" + query, agent), {
+      method: "POST", redirect: "error", signal: AbortSignal.any([signal, AbortSignal.timeout(200_000)]),
+      headers: { "Content-Type": "application/octet-stream", Authorization: "Bearer " + process.env.AGENT_API_KEY },
+      body: new Uint8Array(bytes),
+    });
+    return new Response(response.body, { status: response.status, headers: {
+      "Content-Type": response.headers.get("Content-Type") || "application/octet-stream",
+      "X-Content-Type-Options": "nosniff", "Cache-Control": "no-store",
+    } });
+  } catch {
+    return Response.json({ error: "本地预览服务未响应，请稍后重试。" }, { status: 502 });
+  }
+}

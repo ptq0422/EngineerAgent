@@ -20,6 +20,7 @@ import { ProjectSidebar, ScopeEditor } from "./project-sidebar";
 import ThemeToggle from "./theme-toggle";
 import { WorkbenchBrand, WorkspaceLinks } from "./workbench-navigation";
 import WorkbenchPanel from "./workbench-panel";
+import { FilePreviewDialog } from "./file-preview";
 import useCadAnalysis from "../hooks/use-cad-analysis";
 import useWorkspaceFiles from "../hooks/use-workspace-files";
 import useCadDocument from "../hooks/use-cad-document";
@@ -143,6 +144,8 @@ function Preview({ setActive, local, generatedCad, generatedName, onReference, o
         {analysis && <section className="cad-analysis-summary" aria-label="图纸分析摘要">
           <strong>只读分析</strong>
           <span>{analysis.sourceName} · {analysis.unit} · {analysis.layerCount} 个图层 · {analysis.entityCount} 个实体{analysis.truncated ? `（共 ${analysis.matchedCount} 个，报告已截断）` : ""}{analysis.reused ? " · 已复用既有报告" : ""}</span>
+          <FilePreviewDialog name="CAD 分析报告.xlsx"
+            url={"/api/cad-analysis/" + encodeURIComponent(analysis.reportId) + "?" + new URLSearchParams({ thread: threadId, preview: "1" })} />
           <a href={`/api/cad-analysis/${encodeURIComponent(analysis.reportId)}?thread=${encodeURIComponent(threadId)}`}>下载 Excel 报告</a>
         </section>}
         <div className="viewer">
@@ -363,11 +366,11 @@ function Conversation({ threadId, restored, selection, setSelection, settings, s
 
   const adapter = useMemo(() => createChatAdapter({
     threadId, selection, settings, references, attachments, folder, picked, files,
-    bindingId: binding?.id, projectDescription: project?.description, cadTemplate: currentThread.cadTemplate,
+    bindingId: binding?.id, projectBindingId: project?.binding?.id, projectDescription: project?.description, cadTemplate: currentThread.cadTemplate,
     activeDwg, webSearch,
     setDraftReferences, setAttachments, setRun, setActive, setLocal,
     setGeneratedCad, setGeneratedName, rememberDwg, loadFolder,
-  }), [selection, folder, picked, files, attachments, binding?.id, project?.description, local, generatedCad, activeDwg, currentThread.cadTemplate, settings, references, webSearch, threadId]);
+  }), [selection, folder, picked, files, attachments, binding?.id, project?.binding?.id, project?.description, local, generatedCad, activeDwg, currentThread.cadTemplate, settings, references, webSearch, threadId]);
   const runtime = useLocalRuntime(adapter, { initialMessages: history });
 
   function openPreview(sample, localPath, drawingId = null, drawingName = null) {
@@ -405,6 +408,7 @@ function Conversation({ threadId, restored, selection, setSelection, settings, s
   const filePanel = <FilePanel folder={folder} defaultFolder={defaultFolder} hasWorkspace={Boolean(binding)}
     files={files} limited={limited} picked={picked} setPicked={setPicked} note={note} folderBusy={folderBusy}
     referenced={references.filter(reference => reference.path && reference.kind !== "entity").map(reference => reference.path)}
+    projectBindingId={project?.binding?.id ?? binding?.id}
     currentPath={local?.path} open={entry => openPreview(null, entry.path)}
     onReference={path => {
       referenceInChat(fileReference(path));

@@ -9,7 +9,9 @@ import { useLiveActivity, useOpenPreview, useThreadTasks } from "../../lib/chat-
 import ToolCallList from "../tool-call-card";
 import TaskTimeline, { openTaskReview } from "../task-timeline";
 import ArtifactCard from "../artifact-card";
-import CadClarification from "./cad-clarification";
+import { FilePreviewDialog } from "../file-preview";
+import WorkflowConfirmation from "./workflow-confirmation";
+import { markdownParts } from "./markdown-text";
 
 const unitNames = { mm: "毫米", cm: "厘米", m: "米", in: "英寸", ft: "英尺" };
 
@@ -23,14 +25,15 @@ export default function AgentMessage() {
     state.thread.messages.at(-1)?.id === id && state.thread.messages.at(-2)?.id === live?.run?.userMessageId);
 
   const { cadId, cadVerification, sources, drawingUnit, savedPath, saveError, outputReceipt,
-    savedOutputs, cadClarification, activity, webRecommendation, webSources, webWarning,
-    threadId, engineeringTaskId } = metadata?.custom ?? {};
+    savedOutputs, workflowClarification, cadClarification, activity, webRecommendation, webSources, webWarning,
+    threadId, engineeringTaskIds, engineeringTaskId } = metadata?.custom ?? {};
 
   // 任务优先按 id 关联；历史消息没有 id 时退回用产物 id 匹配。
-  const task = engineeringTaskId
-    ? tasks.find(item => item.id === engineeringTaskId)
-    : cadId ? tasks.find(item => item.result?.cadId === cadId) : undefined;
-
+  const ids = engineeringTaskIds?.length ? engineeringTaskIds : engineeringTaskId ? [engineeringTaskId] : [];
+  const messageTasks = ids.length ? ids.map(taskId => tasks.find(item => item.id === taskId)).filter(Boolean)
+    : cadId ? tasks.filter(item => item.result?.cadId === cadId) : [];
+  const task = messageTasks.find(item => item.kind === "create" || item.kind === "modify");
+  const documents = messageTasks.filter(item => item.kind === "wps" && item.status === "completed");
   const replyActivity = activity ?? (activeReply ? live.run : null);
   const drawingId = task?.kind !== "wps" && task?.status === "completed" ? task.result?.cadId || cadId : cadId;
   const artifactName = task?.result?.filename
@@ -51,15 +54,39 @@ export default function AgentMessage() {
 
     {replyActivity && <ToolCallList run={replyActivity} model={replyActivity.model} setRun={live.setRun} />}
 
-    {cadClarification
-      ? <CadClarification id={id} clarification={cadClarification} />
-      : <div className="agent-text"><MessagePrimitive.Parts /></div>}
+    {workflowClarification || cadClarification
+      ? <WorkflowConfirmation id={id} confirmation={workflowClarification} legacy={cadClarification} />
+      : <div className="agent-text"><MessagePrimitive.Parts components={markdownParts} /></div>}
 
     {drawingId && <ArtifactCard name={artifactName} kind="dwg" meta={artifactMeta}
       status={oldArtifact ? `旧参数版本 ${artifactVersion}` : undefined}
       onAcceptance={taskArtifact ? () => openTaskReview(task, threadId, "acceptance") : undefined}
       onOpen={() => open("cad", null, drawingId, artifactName)} downloadHref={`/api/cad/${encodeURIComponent(drawingId)}`} />}
-    {task && <TaskTimeline task={task} threadId={threadId} afterArtifact={Boolean(drawingId)} />}
+    {messageTasks.filter(item => item.kind === "solidworks" && item.status === "completed").map(part => {
+      const name = part.result?.filename || part.plan.outputTitle + ".sldprt";
+      const url = "/api/tasks?" + new URLSearchParams({ thread: threadId || part.thread, file: part.id });
+      return <ArtifactCard key={part.id} kind="sldprt" name={name} downloadHref={url}>
+        <div className="message-output-actions">
+          <FilePreviewDialog name={name} url={url + "&preview=1"} />
+          <OpenOutput receipt={part.result?.outputReceipt} />
+        </div>
+      </ArtifactCard>;
+    })}
+    {documents.map(document => {
+      const url = "/api/tasks?" + new URLSearchParams({ thread: threadId || document.thread, file: document.id });
+      return <ArtifactCard key={document.id} kind="docx" name={document.result?.filename || document.plan.outputTitle || "WPS 文档"}
+        meta="WPS 文档" downloadHref={url}>
+        <div className="message-output-actions">
+          <FilePreviewDialog name={document.result?.filename || document.plan.outputTitle || "WPS 文档"} url={url + "&preview=1"} />
+          <OpenOutput receipt={document.result?.outputReceipt} />
+        </div>
+      </ArtifactCard>;
+    })}
+    {messageTasks.filter(item => item.kind === "solidworks_mcp" && item.status === "completed").map(result => <ArtifactCard
+      key={result.id} kind="file" name={result.result?.filename || "SolidWorks 执行报告.json"}
+      meta={(result.result?.stepCount || 0) + " 个 SolidWorks MCP 步骤已完成"}
+      downloadHref={"/api/tasks?" + new URLSearchParams({ thread: threadId || result.thread, file: result.id })} />)}
+    {messageTasks.map(item => <TaskTimeline key={item.id} task={item} threadId={threadId} afterArtifact={item.id === task?.id && Boolean(drawingId)} />)}
 
     <WebReferences sources={webSources} />
     {webRecommendation && <DocumentRecommendation reference={webRecommendation} threadId={threadId} />}

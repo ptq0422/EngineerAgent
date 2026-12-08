@@ -3,16 +3,18 @@
 import { useEffect, useState } from "react";
 import { contextCount, isTextFile } from "../lib/workspace-files";
 import DwgPreview from "./dwg-preview";
+import { RemoteFilePreview } from "./file-preview";
 import Icon from "./ui-icon";
 import Button from "./ui/button";
 import EmptyState from "./ui/empty-state";
 import IconButton from "./ui/icon-button";
+import ProjectComponentLibrary from "./project-component-library";
 
 const imageTypes = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg",
   gif: "image/gif", webp: "image/webp", bmp: "image/bmp", avif: "image/avif" };
 
 export function WorkspaceBrowser({ folder, defaultFolder, hasWorkspace, files, limited, picked, setPicked,
-  referenced = picked, onReference, open, choose, reset, resetLabel, refresh, busy, folderBusy, note, currentPath }) {
+  referenced = picked, onReference, open, choose, reset, resetLabel, refresh, busy, folderBusy, note, currentPath, projectBindingId }) {
   const [filter, setFilter] = useState("");
   const query = filter.trim().toLocaleLowerCase();
   const visible = files.filter(file => file.path.toLocaleLowerCase().includes(query));
@@ -20,6 +22,7 @@ export function WorkspaceBrowser({ folder, defaultFolder, hasWorkspace, files, l
     <div className="file-tools">
       <strong title={folder ?? defaultFolder ?? undefined}>{folder?.split(/[/\\]/).filter(Boolean).at(-1) ?? "本地工作区"}</strong>
       <div className="file-actions">
+        {projectBindingId && <ProjectComponentLibrary key={projectBindingId} binding={projectBindingId} />}
         <Button size="sm" icon="folder" onClick={choose} disabled={busy || folderBusy} title={hasWorkspace ? "更换工作区" : "选择工作区"}>
           {hasWorkspace ? "更换" : "选择"}
         </Button>
@@ -67,46 +70,47 @@ export function WorkspaceBrowser({ folder, defaultFolder, hasWorkspace, files, l
   </section>;
 }
 
-export function LocalFileContent({ entry, ModelPreview, inspector, displayFilters }) {
+export function LocalFileContent(props) {
+  const { entry } = props;
+  if (/\.(?:sldprt|docx|xlsx|pdf)$/i.test(entry.name)) {
+    return <RemoteFilePreview key={entry.previewUrl} url={entry.previewUrl} name={entry.name} />;
+  }
+  return <BrowserFileContent {...props} />;
+}
+
+function BrowserFileContent({ entry, ModelPreview, inspector, displayFilters }) {
   const [preview, setPreview] = useState({ type: "loading" });
   const [retry, setRetry] = useState(0);
   useEffect(() => {
-    if (/\.sldprt$/i.test(entry.name)) {
-      setPreview({ type: "solidworks" });
-      return;
-    }
-    let current = true;
+    const controller = new AbortController();
     let objectUrl;
     (async () => {
-      const file = await entry.getFile();
-      if (!current) return;
+      const file = await entry.getFile(controller.signal);
+      if (controller.signal.aborted) return;
       const ext = entry.name.split(".").at(-1).toLowerCase();
       if (ext === "dwg") { setPreview({ type: "dwg", file }); return; }
       const mime = Object.hasOwn(imageTypes, ext) ? imageTypes[ext] :
-        ext === "pdf" ? "application/pdf" : ext === "glb" ? "model/gltf-binary" : "";
+        ext === "glb" ? "model/gltf-binary" : "";
       if (ext === "glb" && file.size > 100_000_000) {
         setPreview({ type: "large" });
         return;
       }
       if (mime) {
         objectUrl = URL.createObjectURL(file.slice(0, file.size, mime));
-        setPreview({ type: ext === "pdf" || ext === "glb" ? ext : "image", url: objectUrl });
+        setPreview({ type: ext === "glb" ? ext : "image", url: objectUrl });
       } else if (isTextFile(entry.name)) {
         const content = await file.slice(0, 160_000).text();
-        if (current) setPreview({ type: "text", content, shortened: file.size > 160_000 });
+        if (!controller.signal.aborted) setPreview({ type: "text", content, shortened: file.size > 160_000 });
       } else {
         setPreview({ type: "unsupported" });
       }
-    })().catch(() => { if (current) setPreview({ type: "error" }); });
+    })().catch(() => { if (!controller.signal.aborted) setPreview({ type: "error" }); });
     return () => {
-      current = false;
+      controller.abort();
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
   }, [entry, retry]);
 
-  if (preview.type === "solidworks") return <EmptyState icon="block" title="SolidWorks 零件"
-    description="工作台生成的零件可在「工程任务 → 成果」查看正视轮廓。原生零件可用桌面 SolidWorks 打开。" />;
-  if (preview.type === "pdf") return <iframe src={preview.url} title={entry.name} />;
   if (preview.type === "dwg") return <DwgPreview file={preview.file} inspector={inspector} displayFilters={displayFilters} />;
   if (preview.type === "glb") return <ModelPreview url={preview.url} format="glb" />;
   if (preview.type === "image") return <img className="local-image" src={preview.url} alt={entry.name} />;

@@ -10,7 +10,7 @@ const statusLabels = {
   failed: "失败", interrupted: "中断待核对",
 };
 
-const kindLabels = { create: "生成图纸", modify: "修改图纸", wps: "生成文档", solidworks: "生成 SolidWorks 零件" };
+const kindLabels = { create: "生成图纸", modify: "修改图纸", wps: "生成文档", solidworks: "生成 SolidWorks 零件", solidworks_mcp: "执行 SolidWorks MCP", cad_component: "创建项目组件" };
 
 const steps = [
   { key: "analyze", title: "需求分析" },
@@ -60,8 +60,11 @@ export function buildTaskSteps(task) {
   const stages = geometry.stages ?? [];
   const entities = geometry.entities ?? [];
   const solidworks = task.kind === "solidworks";
+  const nativeTools = task.kind === "solidworks_mcp";
+  const componentOnly = task.kind === "cad_component";
   const rows = plan.rows ?? [];
   const replacements = plan.replacements ?? [];
+  const documentSections = plan.documentSections ?? [];
   const stageEntities = stages.reduce((total, stage) => total + (stage.entity_count ?? 0), 0);
   const unit = plan.unit ? ` · ${plan.unit}` : "";
 
@@ -69,22 +72,25 @@ export function buildTaskSteps(task) {
   const exported = states[3] === "done";
   const details = {
     analyze: task.kind === "modify" ? `影响 ${new Set(rows.map(row => row.handle)).size} 个实体`
-      : task.kind === "wps" ? `${replacements.length} 处文本替换`
+      : task.kind === "wps" ? (documentSections.length ? `${documentSections.length} 个章节` : `${replacements.length} 处文本替换`)
       : entities.length ? `${entities.length} 个图元${unit}` : "已整理任务单",
-    generate: stages.length ? `${stages.length} 个阶段 · ${stageEntities} 个图元`
+    generate: componentOnly ? (plan.projectComponents?.length || 0) + " 个组件" : nativeTools ? (task.dependencyPending ? "等待前置任务完成" : (plan.operations?.length ?? 0) + " 个 MCP 步骤")
+      : stages.length ? `${stages.length} 个阶段 · ${stageEntities} 个图元`
       : task.kind === "modify" ? `修改 ${new Set(rows.map(row => row.handle)).size} 个实体`
+      : task.dependencyPending ? "等待前置任务完成"
       : task.kind === "wps" ? "写入文档副本" : solidworks ? "绘制草图并拉伸零件" : "创建几何实体",
-    verify: task.kind === "wps" ? "核对替换结果" : solidworks ? "重开零件并核对几何" : `图层与图纸结构检查${unit}`,
+    verify: componentOnly ? "核对 DWG 块定义和项目库登记" : nativeTools ? "核对工具执行结果与声明的输出" : task.kind === "wps" ? "核对保存后的文档" : solidworks ? "重开零件并核对几何" : `图层与图纸结构检查${unit}`,
     export: exported
       ? (task.result?.filename || (task.kind === "wps" ? "文档已就绪" : "输出文件已就绪"))
-      : (task.kind === "wps" ? "完成后导出文档" : solidworks ? "完成后保存 SLDPRT" : "完成后导出 DWG"),
+      : (componentOnly ? "保存至 compenent" : nativeTools ? "保存执行报告" : task.kind === "wps" ? "完成后导出文档" : solidworks ? "完成后保存 SLDPRT" : "完成后导出 DWG"),
   };
 
   return steps.map((step, index) => ({
     ...step,
     title: step.key === "generate" ? kindLabels[task.kind] || step.title
       : step.key === "verify" && task.kind === "wps" ? "文档检查"
-      : step.key === "verify" && solidworks ? "零件复验" : step.title,
+      : step.key === "verify" && solidworks ? "零件复验"
+      : step.key === "verify" && nativeTools ? "核对输出" : step.title,
     status: states[index],
     detail: details[step.key],
     time: stepTime(step.key === "analyze" ? events : attemptEvents, step.key),
@@ -101,7 +107,7 @@ function stepTime(events, key) {
 
 export function openTaskReview(task, threadId, view = "plan") {
   window.dispatchEvent(new CustomEvent("engineering-task-focus", {
-    detail: { threadId: threadId || task.thread, taskId: task.id, view },
+    detail: { threadId: threadId || task.thread, taskId: task.id, kind: task.kind, view },
   }));
 }
 
@@ -137,9 +143,9 @@ export default function TaskTimeline({ task, threadId, afterArtifact }) {
         </strong>
         <small>{done} / {items.length} 步完成</small>
       </div>
-      <button type="button" className="task-timeline-link" aria-haspopup={task.kind !== "wps" ? "dialog" : undefined}
+      <button type="button" className="task-timeline-link" aria-haspopup="dialog"
         onClick={() => openTaskReview(task, threadId)}>
-        <Icon name="task" />{task.status === "awaiting_confirmation" && task.kind !== "wps" ? "核对任务单" : "任务单"}
+        <Icon name="task" />{task.status === "awaiting_confirmation" ? "核对任务单" : "任务单"}
       </button>
       <span className={`task-timeline-state ${task.status}`}>
         {statusLabels[task.status] || task.status}

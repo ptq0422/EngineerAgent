@@ -4,11 +4,11 @@ import { lstat, mkdir, rename, unlink, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { NextRequest } from "next/server";
-import { validateCadTemplateProfile, validateComponentMetadata } from "../../lib/cad-library";
+import { validateCadTemplateProfile } from "../../lib/cad-library";
 import { callLocalAgent, localUser } from "../../lib/local-agent";
 import { registerWorkspace, resolveWorkspace } from "../../lib/workspace-binding";
 import { FolderPickerError, pickWindowsFolder } from "../../lib/windows-folder-picker";
-import { accepted, directory, maxBytes, respond, sidecarName, templateProfileName, units } from "./shared";
+import { accepted, directory, maxBytes, respond, templateProfileName, units } from "./shared";
 
 export type ActionContext = { body: Record<string, any>; request: NextRequest };
 export type ActionHandler = (context: ActionContext) => Promise<Response>;
@@ -111,8 +111,9 @@ const searchStandards: ActionHandler = async (context) => {
 const searchComponents: ActionHandler = async (context) => {
   const { body, request } = context;
   if (typeof body.query !== "string" || body.query.length > 100) return invalid();
-  const result = await callLocalAgent("/components", { query: body.query }, request.signal);
-  return respond(result.data, result.status);
+  const user = localUser(request);
+  const result = await callLocalAgent("/components", { user_id: user.id, query: body.query }, request.signal);
+  return user.reply(result.data, result.status);
 };
 
 const openOutput: ActionHandler = async (context) => {
@@ -120,6 +121,16 @@ const openOutput: ActionHandler = async (context) => {
   if (typeof body.receipt !== "string") return invalid();
   const result = await callLocalAgent("/open-output", { receipt: body.receipt }, request.signal);
   return respond(result.data, result.status);
+};
+
+const cadResourceLibrary: ActionHandler = async ({ body, request }) => {
+  if (!["components", "patterns", "styling"].includes(body.kind) ||
+      !["choose", "reset"].includes(body.operation)) return invalid();
+  const user = localUser(request);
+  const result = await callLocalAgent("/cad-resource-library", {
+    user_id: user.id, kind: body.kind, action: body.operation,
+  }, request.signal);
+  return user.reply(result.data, result.status);
 };
 
 export const ACTIONS: Record<string, ActionHandler> = {
@@ -134,36 +145,26 @@ export const ACTIONS: Record<string, ActionHandler> = {
   "open-output": openOutput,
   "standards": searchStandards,
   "components": searchComponents,
-  "validate-components": forward("/component-validation", () => ({})),
+  "validate-components": forward("/component-validation", (_body, userId) => ({ user_id: userId })),
+  "cad-resource-library": cadResourceLibrary,
 };
 
-// multipart 上传：组件需配套元数据，CAD 模板可选配套档案。
+// CAD 模板上传可配套档案。
 export async function handleUpload(request: NextRequest): Promise<Response> {
   const form = await request.formData();
   const kind = form.get("kind");
   const file = form.get("file");
-  const metadataFile = form.get("metadata");
+  if (kind === "components") return respond({ error: "请在设置中选择组件文件夹。" }, 400);
   const profileFile = form.get("profile");
   const root = typeof kind === "string" ? directory(kind) : undefined;
-  const componentUpload = String(kind) === "components";
   if (!root || !(file instanceof File) || !accepted(String(kind), file.name) || !file.size || file.size > maxBytes ||
-      (componentUpload && (!(metadataFile instanceof File) || metadataFile.name !== sidecarName(file.name) ||
-        !metadataFile.size || metadataFile.size > maxBytes)) ||
       (String(kind) === "cad-templates" && profileFile instanceof File &&
         (profileFile.name !== templateProfileName(file.name) || !profileFile.size || profileFile.size > 1_000_000))) {
     return respond({ error: "请选择类型正确且不超过 20 MB 的文件。" }, 400);
   }
   const bytes = Buffer.from(await file.arrayBuffer());
-  if (["components", "cad-templates"].includes(String(kind)) && !/^AC10\d{2}$/.test(bytes.toString("ascii", 0, 6))) {
+  if (String(kind) === "cad-templates" && !/^AC10\d{2}$/.test(bytes.toString("ascii", 0, 6))) {
     return respond({ error: "文件缺少有效的 AutoCAD 文件标记。" }, 400);
-  }
-  if (componentUpload) {
-    if (!(metadataFile instanceof File)) return respond({ error: "组件元数据文件缺失。" }, 400);
-    let metadata: unknown;
-    try { metadata = JSON.parse(await metadataFile.text()); }
-    catch { return respond({ error: "组件元数据必须是有效的 JSON。" }, 400); }
-    const errors = validateComponentMetadata(metadata);
-    if (errors.length) return respond({ error: "组件元数据校验失败。", details: errors }, 400);
   }
   let profileBytes: Buffer | undefined;
   if (String(kind) === "cad-templates" && profileFile instanceof File) {
@@ -176,13 +177,10 @@ export async function handleUpload(request: NextRequest): Promise<Response> {
   }
   await mkdir(root, { recursive: true });
   await writeFile(resolve(root, file.name), bytes, { flag: "wx" });
-  const sidecar = componentUpload ? sidecarName(file.name) : profileBytes ? templateProfileName(file.name) : undefined;
-  if (sidecar) {
+  if (profileBytes) {
     try {
-      const sidecarBytes = componentUpload && metadataFile instanceof File
-        ? Buffer.from(await metadataFile.arrayBuffer()) : profileBytes!;
-      await writeFile(resolve(root, sidecar), sidecarBytes, { flag: "wx" });
+      await writeFile(resolve(root, templateProfileName(file.name)), profileBytes, { flag: "wx" });
     } catch (error) { await unlink(resolve(root, file.name)).catch(() => undefined); throw error; }
   }
-  return respond({ name: file.name, metadataName: componentUpload ? sidecarName(file.name) : undefined }, 201);
+  return respond({ name: file.name }, 201);
 }

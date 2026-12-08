@@ -204,7 +204,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual('count_mismatch', result['coverage'][1]['status'])
                     self.assertEqual(2, result['coverage'][1]['planned'])
                 else:
-                    self.assertEqual('awaiting_confirmation', result['status'])
+                    self.assertEqual('planned', result['status'])
                 return '计划已生成。'
 
             body = self.app.ChatRequest(user_id=self.owner, thread_id='COVERAGE', request_id=request_id,
@@ -254,7 +254,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
 
         async def model(query, instructions, *tools, **kwargs):
             result = await tools[0](plan=plan)
-            self.assertEqual('awaiting_confirmation', result["status"])
+            self.assertEqual('planned', result["status"])
             return 'planned'
 
         body = self.app.ChatRequest(user_id=self.owner, thread_id='PATTERNS', request_id='compact',
@@ -675,6 +675,55 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(HTTPException):
             self.runtime.edit_rows(edits, {'A': {'type': 'AcDbCircle', 'radius': 10, 'editable_model_space': False}})
 
+    async def test_cad_delivery_leaves_the_editable_workspace_copy_open(self):
+        @asynccontextmanager
+        async def service(name):
+            services.append(name)
+            yield name
+
+        for kind, suffix, server in (("create", ".dwg", "autocad"),
+                                     ("modify", ".dwg", "autocad"),
+                                     ("solidworks", ".sldprt", "solidworks")):
+            with self.subTest(kind=kind):
+                services, calls = [], []
+                published = self.root / ("workspace-" + kind + suffix)
+                published.write_bytes(b"verified copy")
+                task = self.store.create(self.owner, "keep-open", kind, kind, {"outputTitle": "成果"})
+                archive = self.runtime.task_artifact(task, self.root)
+                archive.parent.mkdir(exist_ok=True)
+                archive.write_bytes(b"verified archive")
+
+                async def tool(_, name, **kwargs):
+                    calls.append((name, kwargs))
+                    return {"model": {"path": str(published)}} if server == "solidworks" else {"path": str(published), "read_only": False}
+
+                with patch.object(self.app, "service", service), patch.object(self.app, "tool", tool), \
+                     patch.object(self.app, "publish_output", AsyncMock(return_value={"savedPath": str(published)})):
+                    await self.runtime.deliver(task, {"verified": True})
+                result = self.store.get(self.owner, task["id"])["result"]
+                self.assertTrue(result["desktopOpened"])
+                self.assertEqual([server], services)
+                if server == "autocad":
+                    self.assertEqual(["acad_start", "drawing_open"], [name for name, _ in calls])
+                    self.assertEqual({"path": str(published), "read_only": False}, calls[-1][1])
+                else:
+                    self.assertEqual([("open_model", {"input_data": {"file_path": str(published)}})], calls)
+                self.assertEqual(b"verified archive", archive.read_bytes())
+
+    async def test_desktop_open_failure_retains_completed_delivery(self):
+        published = self.root / "workspace.sldprt"
+        published.write_bytes(b"verified copy")
+        task = self.store.create(self.owner, "keep-open", "opening-fails", "solidworks", {"outputTitle": "成果"})
+        open_failure = AsyncMock(side_effect=HTTPException(502, "workspace file could not be opened"))
+        with patch.object(self.runtime, "open_published_geometry", open_failure), \
+             patch.object(self.app, "publish_output", AsyncMock(return_value={"savedPath": str(published)})), \
+             self.assertLogs("engineering_runtime", level="WARNING"):
+            await self.runtime.deliver(task, {"verified": True})
+        saved = self.store.get(self.owner, task["id"])
+        self.assertEqual("completed", saved["status"])
+        self.assertEqual(str(published), saved["result"]["savedPath"])
+        self.assertIn("桌面软件自动打开失败", saved["result"]["desktopOpenWarning"])
+
     async def test_wps_plan_pins_template_and_records_version_without_desktop_writes(self):
         template_id, document_id = uuid4(), uuid4()
         templates = self.root / 'templates'
@@ -700,6 +749,228 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual('固定模板', plan['template']['name'])
         self.assertEqual(plan['template']['digest'], json.loads(metadata.read_text(encoding='utf-8'))['templateDigest'])
         self.assertEqual(b'original-template', document.read_bytes())
+
+    async def test_multi_workflow_fills_a_missing_cad_plan_and_allows_independent_confirmation(self):
+        from workflow_intent import workflow_intent
+
+        self.assertEqual(((), False), workflow_intent("请给我对比 AutoCAD 二维图纸和 SolidWorks 三维模型", False))
+        self.assertEqual(((), False), workflow_intent("根据已有 SolidWorks 三维模型生成二维图纸", False))
+        self.assertEqual((("solidworks", "cad"), True), workflow_intent(
+            "需要 AutoCAD 二维图纸和 SolidWorks 三维模型，先做 3D 再做 2D。", False))
+        template = self.root / "part.prtdot"
+        template.write_bytes(b"part template")
+        invocations = []
+
+        async def model(query, instructions, *tools, **_):
+            context = json.loads(query)
+            invocations.append(context.get("plan_only_workflow"))
+            if len(invocations) == 1:
+                await next(tool for tool in tools if tool.__name__ == "create_solidworks_part")(
+                    output_title="法兰模型", outer_diameter=150, thickness=20)
+            else:
+                self.assertNotIn("create_solidworks_part", {tool.__name__ for tool in tools})
+                await next(tool for tool in tools if tool.__name__ == "create_drawing")(
+                    entities=[{"kind": "circle", "points": [[0, 0]], "radius": 75}], output_title="法兰正视图")
+            return "planned"
+
+        body = self.app.ChatRequest(user_id=self.owner, thread_id="A", request_id="multi-independent",
+            workspace_path=str(self.root),
+            messages=[{"role": "user", "content": "请同时生成 AutoCAD 二维图纸和 SolidWorks 三维模型。"}])
+        with patch.object(self.app, "server_config", return_value=(template, [])), \
+             patch.object(self.app, "part_template", return_value=template), \
+             patch.object(self.app, "ability", lambda fn, *_: fn), patch.object(self.app, "run_react", model):
+            response = await self.app.chat(body)
+        drawing, part = response["engineeringTasks"]
+        self.assertEqual(["create", "solidworks"], [drawing["kind"], part["kind"]])
+        self.assertEqual([None, "AutoCAD 二维图纸"], invocations)
+        self.assertNotIn("dependsOn", drawing["plan"])
+        self.assertNotIn("dependsOn", part["plan"])
+        self.assertEqual("queued", self.store.confirm(self.owner, drawing["id"], drawing["revision"])["status"])
+        self.assertEqual("queued", self.store.confirm(self.owner, part["id"], part["revision"])["status"])
+
+    async def test_multi_workflow_waits_for_the_user_specified_predecessor(self):
+        template = self.root / "part.prtdot"
+        template.write_bytes(b"part template")
+        async def model(query, instructions, *tools, **_):
+            tools = {tool.__name__: tool for tool in tools}
+            kwargs = {"entities": [{"kind": "circle", "points": [[0, 0]], "radius": 75}], "output_title": "法兰二维图"}
+            self.assertEqual("planned", (await tools["create_drawing"](**kwargs))["status"])
+            await tools["create_solidworks_part"](output_title="三维法兰", outer_diameter=150, thickness=20)
+            return "planned"
+
+        body = self.app.ChatRequest(user_id=self.owner, thread_id="A", request_id="multi-sequential",
+            workspace_path=str(self.root),
+            messages=[{"role": "user", "content": "先生成 SolidWorks 三维模型，完成后再生成 AutoCAD 二维图纸。"}])
+        with patch.object(self.app, "server_config", return_value=(template, [])), \
+             patch.object(self.app, "part_template", return_value=template), \
+             patch.object(self.app, "ability", lambda fn, *_: fn), patch.object(self.app, "run_react", model):
+            response = await self.app.chat(body)
+        part, drawing = response["engineeringTasks"]
+        self.assertEqual(["solidworks", "create"], [part["kind"], drawing["kind"]])
+        self.assertEqual(part["id"], drawing["plan"]["dependsOn"])
+        with self.assertRaises(HTTPException) as error:
+            self.store.confirm(self.owner, drawing["id"], drawing["revision"])
+        self.assertEqual(409, error.exception.status_code)
+        self.store.state(part, "completed")
+        self.assertEqual("queued", self.store.confirm(self.owner, drawing["id"], drawing["revision"])["status"])
+
+    async def test_three_workflows_wait_for_one_confirmation_and_publish_once(self):
+        template = self.root / "part.prtdot"
+        template.write_bytes(b"part template")
+        initial = {"role": "user", "request_id": "original-request",
+                   "content": "先生成 AutoCAD 二维图纸，再生成 SolidWorks 三维模型，最后编写 WPS 文档。"}
+        cad_question = {"label": "外径", "prompt": "图纸外径是多少毫米？"}
+        wps_question = {"label": "名称", "prompt": "设计说明书使用哪个项目名称？"}
+
+        async def model(query, instructions, *tools, **_):
+            context = json.loads(query)
+            self.assertEqual(["AutoCAD 二维图纸", "SolidWorks 三维模型", "WPS 文档"], context["requested_workflows"])
+            self.assertEqual("sequential", context["workflow_order"])
+            tools = {tool.__name__: tool for tool in tools}
+            last = context["messages"][-1]["content"]
+            await tools["create_solidworks_part"](output_title="三维法兰", outer_diameter=150, thickness=20)
+            await tools["create_wps_document"](
+                output_title="法兰说明书", sections=[{"heading": "范围", "paragraphs": ["核对外径和板厚。"]}],
+            )
+            if "150 毫米" in last or "项目甲" in last:
+                await tools["create_drawing"](
+                    entities=[{"kind": "circle", "points": [[0, 0]], "radius": 75}], output_title="法兰正视图",
+                )
+            else:
+                await tools["clarify_cad"](workflow="create", questions=[cad_question])
+            if "项目甲" not in last:
+                await tools["clarify_workflows"](groups=[
+                    {"family": "wps", "questions": [wps_question, wps_question]},
+                ])
+            return "planned"
+
+        def body(request_id, *messages):
+            return self.app.ChatRequest(user_id=self.owner, thread_id="A", request_id=request_id,
+                                        workspace_path=str(self.root), messages=[initial, *messages])
+
+        with patch.object(self.app, "server_config", return_value=(template, [])), \
+             patch.object(self.app, "part_template", return_value=template), \
+             patch.object(self.app, "ability", lambda fn, *_: fn), patch.object(self.app, "run_react", model):
+            first = await self.app.chat(body("original-request"))
+            groups = first["workflowClarification"]["groups"]
+            self.assertEqual(["cad", "solidworks", "wps"], [group["family"] for group in groups])
+            self.assertEqual([1, 0, 1], [len(group["questions"]) for group in groups])
+            self.assertTrue(groups[1]["ready"])
+            self.assertNotIn("engineeringTasks", first)
+            self.assertEqual([], self.store.list(self.owner, "A"))
+
+            history = [{"role": "assistant", "content": first["text"]},
+                       {"role": "user", "content": "外径 150 毫米"}]
+            partial = await self.app.chat(body("partial", *history))
+            self.assertEqual([0, 0, 1], [len(group["questions"]) for group in partial["workflowClarification"]["groups"]])
+            self.assertNotIn("engineeringTasks", partial)
+            self.assertEqual([], self.store.list(self.owner, "A"))
+
+            history.extend([{"role": "assistant", "content": partial["text"]},
+                            {"role": "user", "content": "工程确认单答复\n项目甲"}])
+            result = await self.app.chat(body("confirmed", *history))
+            retry = await self.app.chat(body("confirmed-retry", *history))
+
+        tasks = result["engineeringTasks"]
+        self.assertEqual(["create", "solidworks", "wps"], [task["kind"] for task in tasks])
+        self.assertEqual([task["id"] for task in tasks], [task["id"] for task in retry["engineeringTasks"]])
+        self.assertEqual(3, len(self.store.list(self.owner, "A")))
+        self.assertEqual(tasks[0]["id"], tasks[1]["plan"]["dependsOn"])
+        self.assertEqual(tasks[1]["id"], tasks[2]["plan"]["dependsOn"])
+        self.assertEqual({"awaiting_confirmation"}, {task["status"] for task in tasks})
+
+    async def test_component_drafts_and_assembly_publish_one_reviewable_task(self):
+        async def model(query, instructions, *tools, **_):
+            tools = {tool.__name__: tool for tool in tools}
+            draft = await tools["define_project_component"](
+                name="测试阀体", unit="mm", ports={"out": [20, 0]}, use_in_drawing=True,
+                entities=[{"kind": "circle", "points": [[0, 0]], "radius": 20}],
+            )
+            self.assertNotIn("error", draft)
+            self.assertFalse((self.root / "compenent").exists())
+            result = await tools["create_drawing"](output_title="组件装配", entities=[
+                {"kind": "block", "points": [[0, 0]], "component_id": draft["component_id"]},
+                {"kind": "block", "points": [[80, 0]], "component_id": draft["component_id"], "scale": 2, "angle": 1.57},
+            ])
+            self.assertEqual("planned", result["status"])
+            return "planned"
+
+        body = self.app.ChatRequest(user_id=self.owner, thread_id="A", request_id="project-assembly",
+            workspace_path=str(self.root), project_path=str(self.root),
+            messages=[{"role": "user", "content": "用 AutoCAD 创建阀体组件并搭建总图"}])
+        with patch.object(self.app, "ability", lambda fn, *_: fn), patch.object(self.app, "run_react", model):
+            result = await self.app.chat(body)
+        tasks = result["engineeringTasks"]
+        self.assertEqual(1, len(tasks))
+        plan = tasks[0]["plan"]
+        self.assertEqual("create", tasks[0]["kind"])
+        self.assertEqual(str(self.root), plan["projectRoot"])
+        component, = plan["projectComponents"]
+        self.assertEqual("测试阀体.dwg", component["file"])
+        self.assertEqual([20, 0], list(component["ports"]["out"]))
+        calls = [arguments for name, arguments in plan["calls"] if name == "component_insert"]
+        self.assertEqual([component["component_id"]] * 2, [call["component_id"] for call in calls])
+        self.assertEqual((2, 1.57), (calls[1]["scale"], calls[1]["angle"]))
+        self.assertFalse((self.root / "compenent").exists())
+
+    async def test_word_design_request_uses_the_active_dwg_as_read_only_source(self):
+        drawing = self.root / "双筋支架.dwg"
+        drawing.write_bytes(b"test drawing")
+        observed = {"sourceName": drawing.name, "unitCode": 4, "layers": [],
+                    "entities": [{"handle": "A1", "type": "AcDbCircle", "radius": 8}],
+                    "entityCount": 1, "matchedCount": 1, "truncated": False}
+
+        async def model(query, instructions, *tools, **kwargs):
+            context = json.loads(query)
+            self.assertEqual(observed, context["design_dwg"])
+            self.assertNotIn("create_drawing", {tool.__name__ for tool in tools})
+            await next(tool for tool in tools if tool.__name__ == "create_wps_document")(
+                output_title="支架设计文档", sections=[{"heading": "图纸依据", "paragraphs": ["双筋支架.dwg，圆孔半径 8 mm。"]}],
+            )
+            return "planned"
+
+        reader = AsyncMock(return_value=observed)
+        body = self.app.ChatRequest(user_id=self.owner, thread_id="A", workspace_path=str(self.root),
+            active_dwg=drawing.name, messages=[{"role": "user", "content": "请你帮我撰写一份设计文档，要求给出word文档"}])
+        with patch.object(self.app, "WPS_ROOT", self.root), patch.object(self.app, "run_react", model), \
+             patch.object(self.app, "inspect_cad_workflow", reader), patch.object(self.app, "ability", lambda fn, *_: fn):
+            result = await self.app.chat(body)
+        reader.assert_awaited_once_with(self.app.service, self.app.tool, self.app.DATA, drawing, max_entities=160)
+        self.assertEqual("wps", result["engineeringTask"]["kind"])
+        self.assertEqual("支架设计文档", result["engineeringTask"]["plan"]["outputTitle"])
+        self.assertEqual(b"test drawing", drawing.read_bytes())
+
+    async def test_document_request_streams_status_instead_of_document_body(self):
+        from agent_react import TEXT_STREAM
+        from wps_document_workflow import requests_document
+
+        self.assertTrue(requests_document("请编制一份设备点检技术方案"))
+        self.assertFalse(requests_document("请问如何生成 WPS 报告？"))
+        self.assertFalse(requests_document("用代码生成 DOCX 文件"))
+        self.assertFalse(requests_document("请写一份说明，只在对话框里显示，不用生成文件"))
+
+        async def model(query, instructions, *tools, **kwargs):
+            self.assertIsNone(TEXT_STREAM.get())
+            self.assertNotIn("create_drawing", {tool.__name__ for tool in tools})
+            result = await next(tool for tool in tools if tool.__name__ == "create_wps_document")(
+                output_title="点检说明", sections=[{"heading": "范围", "paragraphs": ["正文放在文件内。"]}],
+            )
+            self.assertEqual("planned", result["status"])
+            return "正文放在文件内。"
+
+        body = self.app.ChatRequest(user_id=self.owner, thread_id="A", workspace_path=str(self.root), stream=True,
+            messages=[{"role": "user", "content": "请生成一份点检说明书并导出 WPS 文档。"}])
+        with patch.object(self.app, "WPS_ROOT", self.root), patch.object(self.app, "run_react", model), \
+             patch.object(self.app, "ability", lambda fn, *_: fn):
+            frames = [json.loads(chunk) async for chunk in self.app.stream_reply(body, self.app.chat)]
+
+        self.assertEqual(1, len(frames))
+        final = frames[0]["final"]
+        self.assertNotIn("正文放在文件内", final["text"])
+        task = final["engineeringTask"]
+        self.assertEqual("wps", task["kind"])
+        self.assertEqual("正文放在文件内。", task["plan"]["documentSections"][0]["paragraphs"][0])
+        self.assertFalse(Path(task["plan"]["documentPath"]).exists())
 
     async def test_document_report_uses_the_attachment_source_and_saves_only_after_confirmation(self):
         from docx import Document

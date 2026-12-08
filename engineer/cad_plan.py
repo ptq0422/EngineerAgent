@@ -29,6 +29,10 @@ def legacy_to_plan(geometry) -> CadPlanV2:
             geometry_data["radius"] = entity["radius"]
         if entity.get("component_id"):
             geometry_data["component_id"] = entity["component_id"]
+            geometry_data.update(scale=entity.get("scale", 1), angle=entity.get("angle", 0))
+        for key in ("hatch_pattern", "line_style"):
+            if entity.get(key):
+                geometry_data[key] = entity[key]
         features.append({"id": f"feature_{index + 1}", "kind": kind, "geometry": geometry_data})
     operations = []
     for index, dimension in enumerate(data.get("dimensions", []), 1):

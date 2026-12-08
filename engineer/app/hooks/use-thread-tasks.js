@@ -40,8 +40,10 @@ export default function useThreadTasks(threadId) {
       const detail = event.detail;
       const target = typeof detail === "string" ? detail : detail?.threadId;
       if (target !== threadId) return;
-      if (detail?.task?.id) {
-        setTasks(previous => [detail.task, ...previous.filter(task => task.id !== detail.task.id)]);
+      const incoming = detail?.tasks ?? (detail?.task?.id ? [detail.task] : []);
+      if (incoming.length) {
+        const ids = new Set(incoming.map(task => task.id));
+        setTasks(previous => [...incoming, ...previous.filter(task => !ids.has(task.id))]);
       }
       load();
     };

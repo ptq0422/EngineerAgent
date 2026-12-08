@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field
 from starlette.exceptions import HTTPException
 
 from agent_activity import activity
+from file_preview import PDFIUM_LOCK
 from agent_knowledge import file_chunks, validate_office_archive
 from agent_models import DEFAULT_MODEL, REQUEST_MODEL, model_configs
 
@@ -73,7 +74,7 @@ def document_images(path):
                 if max(page.width, page.height) <= 0:
                     raise ValueError("PDF 页尺寸无效")
                 resolution = min(200, 2100 * 72 / max(page.width, page.height))
-                with page.to_image(resolution=resolution).original as image:
+                with PDFIUM_LOCK, page.to_image(resolution=resolution).original as image:
                     images.append({"location": f"第 {page.page_number} 页", "image": jpeg_data(image)})
             return images, len(pdf.pages)
     if suffix == ".docx":

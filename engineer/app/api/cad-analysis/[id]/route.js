@@ -1,4 +1,4 @@
-import { localRequest, localUser } from "../../../lib/local-agent";
+import { localRequest, localUser, requestFilePreview } from "../../../lib/local-agent";
 import { isId } from "../../../lib/wps-library";
 
 export async function GET(request, { params }) {
@@ -13,6 +13,9 @@ export async function GET(request, { params }) {
     body: JSON.stringify({ user_id: user.id, thread_id: threadId, report_id: id, format: "xlsx" }),
     signal: request.signal,
   });
+  if (result.ok && request.nextUrl.searchParams.get("preview") === "1") {
+    return requestFilePreview(await result.arrayBuffer(), "xlsx", request.nextUrl.searchParams.get("sheet"), request.signal);
+  }
   return new Response(result.body, { status: result.status,
     headers: { "Content-Type": result.headers.get("Content-Type") || "application/octet-stream",
       "Content-Disposition": result.headers.get("Content-Disposition") || "attachment", "Cache-Control": "no-store" } });

@@ -47,7 +47,7 @@ uv sync --locked --no-dev --python 3.12
 
 在网页「自建智能体」里说「以后我的图纸默认用厘米」，新建对话后再问「我设置的默认图纸单位是什么」。工作台按当前浏览器身份持久化该偏好。也可进入「工程资料库」查看和更改单位。新图的坐标和 DWG 的 INSUNITS 使用图纸单位。
 
-- **CAD 组件库**随 AutoCADMCP 提供 304 个内置组件。工程资料库可同时检索内置件和上传到 `engineer/.data/cad-components` 的自定义 DWG，聊天中也可将命中的组件插入新图。启动前可用绝对路径环境变量 `CAD_COMPONENT_ROOT` 更换自定义库的位置。
+- **CAD 资源目录**在工作台的「设置 → CAD 资源」分别选择 DWG 组件、PAT 填充图案和 LIN 线型目录。列表递归读取子目录，显示资源数量及相对路径。自动搜索同时支持内置组件、已配置的组件目录和当前项目的 `compenent` 文件夹。DWG 可搭配同名 `.components.json` 保存元数据。自定义 PAT 的文件名需与图案名一致，一个 LIN 可以包含多个线型。未指定共享组件目录时，默认使用 `engineer/.data/cad-components`，也可以用 `CAD_COMPONENT_ROOT` 指定默认位置。
 - **WPS 模板库**使用 `engineer/.data/wps-shared/templates`。通过 WPS 模板库上传和选用 DOCX，成品保存在独立任务目录。启动前可用 `WPS_TEMPLATE_ROOT` 更换模板目录。
 - **规范资料**保存在 `engineer/.data/standards/cad` 和 `engineer/.data/standards/wps`，父目录可用 `ENGINEER_STANDARDS_ROOT` 配置。网页可上传、检索和下载来源。支持文本 PDF、DOCX、XLSX、Markdown 和 TXT。第一次检索或文件有变化时更新本地索引，内容片段和查询使用百炼 `text-embedding-v2`，共用 `DASHSCOPE_API_KEY`。
 

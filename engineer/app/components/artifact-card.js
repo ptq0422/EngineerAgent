@@ -3,7 +3,7 @@
 import Icon from "./ui-icon";
 import Button from "./ui/button";
 
-const kinds = { dwg: "DWG", pdf: "PDF", docx: "DOCX", xlsx: "XLSX", file: "文件" };
+const kinds = { sldprt: "SLDPRT", dwg: "DWG", pdf: "PDF", docx: "DOCX", xlsx: "XLSX", file: "文件" };
 
 // 工程产物卡片：图纸、文档等结果统一呈现，操作按钮按实际可用能力出现。
 export default function ArtifactCard({ name, kind = "dwg", meta, status, onOpen, onAcceptance, downloadHref, children }) {

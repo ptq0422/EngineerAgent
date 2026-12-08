@@ -137,7 +137,7 @@ class PlanFeature(BaseModel):
             if len(points) != 2 or not all(_finite_point(point) for point in points):
                 raise ValueError(f"特征 {self.id} 的直线必须提供两个有限坐标点。")
         elif kind in _CIRCLE_FEATURE_KINDS:
-            allowed = {"center", "radius", "points", "layer"}
+            allowed = {"center", "radius", "points", "layer", "hatch_pattern", "line_style"}
             unknown = self.geometry.keys() - allowed
             if unknown:
                 raise ValueError(f"二维圆形特征 {self.id} 不支持字段：{', '.join(sorted(unknown))}。")

@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+import { STLLoader } from "three/addons/loaders/STLLoader.js";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 
 export default function ModelPreview({ url, format = "sample" }) {
@@ -33,7 +34,7 @@ export default function ModelPreview({ url, format = "sample" }) {
     controls.addEventListener("change", draw);
     controls.update();
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
-    renderer.domElement.setAttribute("aria-label", "法兰三维模型，拖动旋转，滚轮缩放");
+    renderer.domElement.setAttribute("aria-label", "三维模型，拖动旋转，滚轮缩放");
     container.appendChild(renderer.domElement);
     const resize = new ResizeObserver(() => {
       const { clientWidth: width, clientHeight: height } = container;
@@ -47,13 +48,22 @@ export default function ModelPreview({ url, format = "sample" }) {
 
     const asset = fetch(url, { signal: controller.signal }).then(response => {
       if (!response.ok) throw new Error("文件无法读取");
-      return format === "glb" ? response.arrayBuffer() : response.json();
+      return format === "sample" ? response.json() : response.arrayBuffer();
     });
 
-    if (format === "glb") asset.then(async bytes => {
-      const manager = new THREE.LoadingManager();
-      manager.setURLModifier(resource => /^(?:blob:|data:)/i.test(resource) ? resource : "data:application/octet-stream,");
-      const { scene: model } = await new GLTFLoader(manager).parseAsync(bytes, "");
+    if (format !== "sample") asset.then(async bytes => {
+      let model;
+      if (format === "stl") {
+        const geometry = new STLLoader().parse(bytes);
+        const material = new THREE.MeshStandardMaterial({ color: "#677db8", roughness: 0.55 });
+        model = new THREE.Mesh(geometry, material);
+        model.rotation.x = -Math.PI / 2;
+        model.updateMatrixWorld();
+      } else {
+        const manager = new THREE.LoadingManager();
+        manager.setURLModifier(resource => /^(?:blob:|data:)/i.test(resource) ? resource : "data:application/octet-stream,");
+        ({ scene: model } = await new GLTFLoader(manager).parseAsync(bytes, ""));
+      }
       if (controller.signal.aborted) { dispose(model); return; }
       const bounds = new THREE.Box3().setFromObject(model);
       const center = bounds.getCenter(new THREE.Vector3());
@@ -70,7 +80,7 @@ export default function ModelPreview({ url, format = "sample" }) {
       controls.update();
       draw();
       setStatus("");
-    }).catch(() => { if (!controller.signal.aborted) setStatus("无法加载 GLB。请使用包含完整网格和材质的自包含文件。"); });
+    }).catch(() => { if (!controller.signal.aborted) setStatus(format === "stl" ? "无法显示 SolidWorks 导出的网格。" : "无法加载 GLB。请使用包含完整网格和材质的自包含文件。"); });
     else asset.then(({ radius, bore, boltCircle, boltRadius, boltCount, thickness, hubRadius, hubHeight }) => {
       if (controller.signal.aborted) return;
       const material = new THREE.MeshStandardMaterial({ color: "#677db8", roughness: 0.4, metalness: 0.2 });

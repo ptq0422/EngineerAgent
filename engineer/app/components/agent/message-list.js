@@ -5,6 +5,7 @@ import { ReferenceChip, referenceKey } from "../reference-chip";
 import Icon from "../ui-icon";
 import { useLiveActivity, useOpenPreview } from "../../lib/chat-context";
 import AgentMessage from "./agent-message";
+import { markdownParts } from "./markdown-text";
 
 // 用户消息：正文 + 本条消息实际携带的引用（来自下一条助手消息的回落记录）。
 function UserMessage() {
@@ -20,7 +21,7 @@ function UserMessage() {
       {inputReferences.map(reference => <ReferenceChip key={referenceKey(reference)} reference={reference}
         onOpen={reference.cadId ? () => open("cad", null, reference.cadId) : reference.path ? () => open(null, reference.path) : undefined} />)}
     </div>}
-    <div className="user-text"><MessagePrimitive.Parts /></div>
+    <div className="user-text"><MessagePrimitive.Parts components={markdownParts} /></div>
   </MessagePrimitive.Root>;
 }
 

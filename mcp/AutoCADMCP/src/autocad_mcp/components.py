@@ -58,11 +58,21 @@ def _libraries(library_type=None):
                                                  os.path.normcase(str(path))))
                 return files, []
         return [], ["未找到 AutoCAD 安装目录下的 DesignCenter 示例库。"]
+    project = os.environ.get("AUTOCAD_MCP_PROJECT_COMPONENT_DIR", "").strip()
+    project_root = Path(project).resolve() if project and Path(project).is_dir() else None
+    project_files = []
+    if project_root:
+        for entry in sorted(project_root.glob("*.dwg")):
+            path = entry.resolve()
+            if path.is_relative_to(project_root) and path.is_file():
+                project_files.append(LibraryFile(path, "project", path.parent.name, os.path.normcase(str(path))))
+    if library_type == "project":
+        return project_files, []
     root_value = os.environ.get("AUTOCAD_MCP_COMPONENTS_DIR", "").strip()
     root = Path(root_value) if root_value else _DEFAULT_ROOT
     configured = [Path(value.strip()) for value in os.environ.get("AUTOCAD_MCP_BLOCK_DIRS", "").split(os.pathsep)
                   if value.strip()]
-    files = {}
+    files = {item.path: item for item in project_files}
     warnings = []
     if not root.is_absolute():
         warnings.append(f"组件库路径必须是绝对路径：{root}")
@@ -335,8 +345,8 @@ def _relevance(row, query):
 
 
 def _validate_page(library, offset, limit):
-    if library not in (None, "components", "custom", "designcenter") or offset < 0 or not 1 <= limit <= 100:
-        raise CadError("图块库类型无效，或分页范围不正确。可用值为 components、custom、designcenter。")
+    if library not in (None, "components", "custom", "designcenter", "project") or offset < 0 or not 1 <= limit <= 100:
+        raise CadError("图块库类型无效，或分页范围不正确。可用值为 project、components、custom、designcenter。")
 
 
 def _page(rows, warnings, offset, limit, preserve=False):
@@ -355,7 +365,7 @@ def component_list(category: str = "", library: str | None = None,
     """浏览所有可插入组件，无需提前知道名称。按 next_offset 翻页，空值表示结束。
 
     categories 提供分类和数量，分类名即组件库下的子文件夹名。选择后将组件的 component_id
-    交给 component_insert。library 可选 components（项目组件库）、custom（外部配置目录）或 designcenter（安装示例）。
+    交给 component_insert。library 可选 project（当前项目）、components（内置组件库）、custom（外部配置目录）或 designcenter（安装示例）。
     """
     _validate_page(library, offset, limit)
     rows, warnings = _catalog(cad.application(), library)
@@ -388,7 +398,7 @@ def component_search(query: str = "", spec: str = "", category: str = "",
         if score is None:
             continue
         scored.append((score + (20 if spec.strip() else 0), row))
-    scored.sort(key=lambda item: (-item[0], len(item[1]["name"]), item[1]["name"]))
+    scored.sort(key=lambda item: (-item[0], item[1]["library"] != "project", len(item[1]["name"]), item[1]["name"]))
     ordered = [{**row, "score": score} for score, row in scored]
     return _page(ordered, warnings, offset, limit, preserve=True)
 

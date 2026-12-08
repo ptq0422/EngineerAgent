@@ -2,6 +2,7 @@
 
 import math
 
+from cad_resources import add_resource_options
 from cad_plan_contract import (
     MAX_STAGE_ENTITIES, CadPlanV2, PlanAnnotation, PlanFeature, PlanRequirement, _ANNOTATION_LAYER_BY_KIND,
     _CIRCLE_FEATURE_KINDS, _DIMENSION_KINDS, _HOLE_DIMENSION_KINDS,
@@ -104,8 +105,13 @@ def _feature_call(feature: PlanFeature, view=None):
         component_id = geometry.get("component_id") or feature.properties.get("component_id")
         if not _finite_point(position) or not component_id:
             raise ValueError(f"特征 {feature.id} 的图块引用无效。")
+        scale = geometry.get("scale", 1)
+        angle = geometry.get("angle", 0)
+        if (not isinstance(scale, (int, float)) or not math.isfinite(scale) or scale <= 0
+                or not isinstance(angle, (int, float)) or not math.isfinite(angle)):
+            raise ValueError(f"特征 {feature.id} 的组件比例或旋转角无效。")
         return "component_insert", {"component_id": component_id, "position": _transform_point(position, view),
-                                      "layer": layer}, feature.id
+                                      "scale": scale, "angle": angle, "layer": layer}, feature.id
     raise ValueError(f"暂不支持的 v2 特征类型：{feature.kind}。")
 
 
@@ -330,6 +336,8 @@ def compile_plan(plan: CadPlanV2):
         if feature.kind.casefold() in {"reference", "hole_projection", "feature_group"}:
             continue
         name, arguments, output = _feature_call(feature, views.get(feature.view))
+        add_resource_options(name, arguments, hatch=feature.geometry.get("hatch_pattern"),
+                             style=feature.geometry.get("line_style"))
         calls.append((name, arguments))
         call_outputs.append(output)
 

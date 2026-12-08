@@ -1,6 +1,7 @@
 """Confirmed plans execute without a second model interpretation."""
 import asyncio
 import json
+import logging
 from contextlib import contextmanager
 from uuid import uuid4
 from pathlib import Path
@@ -12,9 +13,14 @@ from starlette.responses import FileResponse
 from engineering_tasks import TaskStore, digest
 from agent_outputs import artifact_filename
 from agent_activity import activity, capture
-from wps_document_workflow import execute_source_report, execute_template_document
+from wps_document_workflow import execute_new_document, execute_source_report, execute_template_document
 from deepseek_search import reference_decided
 from solidworks_workflow import RadialPart, build_radial_part
+from solidworks_tools import execute_sequence
+from cad_resources import verify_resources
+from project_components import create_project_components, library_for
+
+logger = logging.getLogger(__name__)
 
 ROOT = Path(__file__).resolve().parent / '.data' / 'engineering'
 STORE = TaskStore(ROOT)
@@ -25,6 +31,10 @@ QUEUES = {name: asyncio.Lock() for name in ('cad', 'wps', 'solidworks')}
 def task_artifact(task, data):
     if task['kind'] == 'wps':
         return Path(task['plan']['documentPath'])
+    if task['kind'] == 'cad_component':
+        return data / 'cad' / (task['id'] + '.components.json')
+    if task['kind'] == 'solidworks_mcp':
+        return data / 'solidworks' / (task['id'] + '.json')
     if task['kind'] == 'solidworks':
         return data / 'solidworks' / (task['id'] + '.sldprt')
     return data / 'cad' / (task['id'] + '.dwg')
@@ -38,6 +48,7 @@ class Parameter(BaseModel):
 
 
 class TaskRequest(BaseModel):
+    preview_page: int | None = Field(default=None, ge=0)
     user_id: str
     thread_id: str = Field(default='initial', min_length=1, max_length=100)
     action: str = 'list'
@@ -100,8 +111,8 @@ async def run(task):
 async def execute_task(task):
     import agent_backend as app
     from agent_workflows import (cad_workflow, modify_cad_workflow, verify_component_resources,
-                                 wps_workflow)
-    category = task['kind'] if task['kind'] in ('wps', 'solidworks') else 'cad'
+                                 prepare_components, wps_workflow)
+    category = 'solidworks' if task['kind'] == 'solidworks_mcp' else task['kind'] if task['kind'] in ('wps', 'solidworks') else 'cad'
     async with QUEUES[category]:
         task = STORE.get(task['owner'], task['id'])
         if task['status'] != 'queued':
@@ -132,8 +143,35 @@ async def execute_task(task):
             async def phase(status):
                 STORE.state(task, status)
 
-            if task['kind'] == 'create':
-                result = await cad_workflow(app.service, app.tool, app.DATA, plan['calls'], plan['unit'], plan['unitCode'],
+            project_library = library_for(plan.get("projectRoot")) if category == "cad" else None
+
+            cad_options = {}
+            if category == "cad":
+                cad_options.update(app.component_scope(plan.get("componentFolder")))
+                if project_library:
+                    cad_options["component_library"] = project_library
+                verify_resources(plan.get("calls", []), plan.get("runtimeOperations", []))
+                for component in plan.get("projectComponents", []):
+                    verify_resources(component["calls"])
+
+            def scoped_cad_service(name):
+                return app.service(name, **cad_options)
+
+            components = []
+            if category == "cad":
+                components = await create_project_components(plan, app.DATA, cad_workflow, scoped_cad_service, app.tool)
+            if task["kind"] == "cad_component":
+                await phase("verifying")
+                async with scoped_cad_service("autocad") as client:
+                    await app.tool(client, "acad_start", wait_seconds=100)
+                    await prepare_components(client, app.tool, [
+                        ("component_insert", {"component_id": item["component_id"]}) for item in components
+                    ])
+                result = {"workflow": "cad_component", "projectComponents": components}
+                artifact_path.parent.mkdir(parents=True, exist_ok=True)
+                artifact_path.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
+            elif task['kind'] == 'create':
+                result = await cad_workflow(scoped_cad_service, app.tool, app.DATA, plan['calls'], plan['unit'], plan['unitCode'],
                                             Path(template['snapshot']) if template else None, artifact_id=task['id'], phase=phase,
                                             stages=plan['geometry'].get('stages'), call_outputs=plan.get('callOutputs'),
                                             call_views=plan.get('callViews'),
@@ -142,19 +180,25 @@ async def execute_task(task):
                 result['workflow'] = 'create'
             elif task['kind'] == 'modify':
                 edits = app.CadModification.model_validate({'source': plan['source'], 'edits': plan['edits']}).edits
-                result = await modify_cad_workflow(app.service, app.tool, app.DATA, Path(plan['sourcePath']), plan['sourceDigest'],
+                result = await modify_cad_workflow(scoped_cad_service, app.tool, app.DATA, Path(plan['sourcePath']), plan['sourceDigest'],
                                                    edits, plan['calls'], app.UNITS, artifact_id=task['id'], phase=phase)
+            elif task['kind'] == 'solidworks_mcp':
+                result = await execute_sequence(plan, artifact_path, app.service, app.tool, phase)
             elif task['kind'] == 'solidworks':
                 result = await build_radial_part(app.service, app.tool, artifact_path,
                                                  RadialPart.model_validate(plan['radialPart']), Path(template['snapshot']), phase)
             else:
                 if "reportRows" in plan:
                     result = await execute_source_report(plan, artifact_path, app.service, app.tool, phase)
+                elif "documentSections" in plan:
+                    result = await execute_new_document(plan, artifact_path, app.service, app.tool, phase)
                 else:
                     result = await execute_template_document(
                         task, artifact_path, app.service, app.tool, wps_workflow, phase,
                     )
                 result.update(documentId=plan['documentId'], workflow='wps')
+            if components:
+                result["projectComponents"] = components
             result['templateVersion'] = template['digest'] if template else None
             result['parameterVersion'] = task['parameterVersion']
             STORE.checkpoint(task, result, artifact_path)
@@ -176,7 +220,7 @@ async def execute_task(task):
 
 
 def wps_input_unchanged(plan, path):
-    if "reportRows" in plan:
+    if "reportRows" in plan or "documentSections" in plan:
         return not path.exists()
     return path.is_file() and digest(path) == plan["documentDigest"]
 
@@ -193,30 +237,64 @@ def handle_failure(task, exc, artifact_path, started):
     except (OSError, HTTPException, ValueError, KeyError):
         artifact_unchanged = False
     error = exc.detail if isinstance(exc, HTTPException) else '执行失败，请检查桌面程序及日志。'
-    retryable = started and artifact_unchanged and (not isinstance(exc, HTTPException) or exc.status_code >= 500)
+    retryable = (task['kind'] != 'solidworks_mcp' and not task["plan"].get("projectComponents")
+                 and started and artifact_unchanged) and (not isinstance(exc, HTTPException) or exc.status_code >= 500)
     if retryable and not task.get('autoRetried') and task.get('nextAttempt') != 'manual':
         STORE.state(task, 'queued', error=error, autoRetried=True, nextAttempt='automatic')
     else:
         STORE.state(task, 'failed', error=error, retryable=retryable)
 
 
+async def open_published_geometry(kind, saved_path, service, tool):
+    """Leave the editable workspace copy open and keep the verified archive separate."""
+    path = Path(saved_path).resolve(strict=True)
+    solidworks = kind == "solidworks"
+    async with service("solidworks" if solidworks else "autocad") as client:
+        if solidworks:
+            result = await tool(client, "open_model", input_data={"file_path": str(path)})
+            opened_path = (result.get("model") or {}).get("path")
+        else:
+            await tool(client, "acad_start", wait_seconds=100)
+            result = await tool(client, "drawing_open", path=str(path), read_only=False)
+            opened_path = result.get("path")
+        if (result.get("status") == "error" or result.get("success") is False or result.get("error")
+                or result.get("read_only") is True or not opened_path or Path(opened_path).resolve() != path):
+            raise HTTPException(502, "桌面软件未确认已打开交付文件。")
+
+
 async def deliver(task, result):
     import agent_backend as app
     plan = task['plan']
     path = task_artifact(task, app.DATA)
+    if task["kind"] == "cad_component":
+        STORE.state(task, "completed", result={**result, "filename": "项目组件创建记录.json",
+                                               "savedPath": result["projectComponents"][0]["path"]}, error=None)
+        return
     if task['kind'] == 'wps':
         filename = artifact_filename(plan.get("outputTitle"), f"文档-{plan['documentId']}", ".docx")
         # Keep the existing download/preview API compatible with background tasks.
         metadata = {'completedAt': __import__('datetime').datetime.now(__import__('datetime').timezone.utc).isoformat(), **result}
         marker = path.with_name('completed')
-        if "reportRows" not in plan and not marker.exists():
+        if "replacements" in plan and not marker.exists():
             marker.write_text(json.dumps(metadata, ensure_ascii=False), encoding='utf-8')
+    elif task['kind'] == 'solidworks_mcp':
+        filename = artifact_filename(plan.get('outputTitle'), 'SolidWorks-' + task['id'], '.json')
     elif task['kind'] == 'solidworks':
         filename = artifact_filename(plan.get('outputTitle'), '零件-' + task['id'], '.sldprt')
     else:
         filename = artifact_filename(plan.get('outputTitle'), ('修改图纸-' if task['kind'] == 'modify' else '图纸-') + task['id'], '.dwg')
     delivery = await app.publish_output(path, plan.get('outputFolder'), filename)
-    STORE.state(task, 'completed', result={**result, **delivery, 'filename': Path(delivery['savedPath']).name if delivery.get('savedPath') else filename}, error=None)
+    saved_path = delivery.get('savedPath')
+    if task["kind"] in ("create", "modify", "solidworks") and saved_path and Path(saved_path).is_file():
+        try:
+            with activity("step", "open_output"):
+                await open_published_geometry(task["kind"], saved_path, app.service, app.tool)
+        except Exception:
+            logger.warning("Could not open published CAD artifact for task %s", task["id"], exc_info=True)
+            delivery["desktopOpenWarning"] = "文件已保存到工作区。桌面软件自动打开失败，可手动打开该文件。"
+        else:
+            delivery["desktopOpened"] = True
+    STORE.state(task, 'completed', result={**result, **delivery, 'filename': Path(saved_path).name if saved_path else filename}, error=None)
 
 
 async def recover():
@@ -245,6 +323,7 @@ async def request(body: TaskRequest):
     if body.action == 'list':
         tasks = STORE.list(body.user_id, body.thread_id)
         for task in tasks:
+            task['dependencyPending'] = STORE.is_dependency_pending(task)
             recommendation = task['plan'].get('webRecommendation')
             task['pendingWebRecommendation'] = bool(recommendation and not reference_decided(body.user_id, recommendation['id']))
         return {'tasks': tasks, 'parameters': STORE.parameters(body.user_id, body.thread_id)}
@@ -338,11 +417,15 @@ async def file_request(request):
         if STORE.recovered_result(task) is None:
             raise HTTPException(409, '成果缺少完整校验记录，请先核对。')
         path = task_artifact(task, app.DATA)
-        if preview and task['kind'] == 'wps':
-            path = path.with_name('preview.pdf')
-            if not result.get('preview') or not path.is_file():
-                raise HTTPException(404, "尚无文档预览。")
-            return FileResponse(path, filename=path.name, content_disposition_type="inline")
+        if preview and task['kind'] in ('wps', 'solidworks'):
+            if task['kind'] == 'wps':
+                pdf = path.with_name('preview.pdf')
+                if result.get('preview') and pdf.is_file():
+                    if body.preview_page is None:
+                        return FileResponse(pdf, filename=pdf.name, content_disposition_type="inline")
+                    path = pdf
+            from file_preview import render_preview
+            return await render_preview(path, app.service, app.tool, body.preview_page or 0)
     else:
         raise HTTPException(409, '尚无可下载的完整成果。')
     media_type = "application/octet-stream" if task["kind"] == "solidworks" else None

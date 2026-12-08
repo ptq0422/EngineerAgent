@@ -23,15 +23,19 @@ export async function workspaceRequest(action, binding, thread) {
 }
 
 export function workspaceEntries({ files, workspaceId }, binding, thread) {
-  return files.map(entry => ({
-    ...entry,
-    async getFile() {
-      const query = new URLSearchParams({ action: "workspace", file: entry.path, workspaceId, ...(binding && { binding }), ...(thread && { thread }) });
-      const response = await fetch(`/api/engineering?${query}`);
-      if (!response.ok) throw new Error("无法读取工作区文件，请刷新列表后重试。");
-      return new File([await response.blob()], entry.name);
-    },
-  }));
+  return files.map(entry => {
+    const query = new URLSearchParams({ action: "workspace", file: entry.path, workspaceId, ...(binding && { binding }), ...(thread && { thread }) });
+    const url = `/api/engineering?${query}`;
+    return {
+      ...entry,
+      previewUrl: url + "&preview=1",
+      async getFile(signal) {
+        const response = await fetch(url, { signal });
+        if (!response.ok) throw new Error("无法读取工作区文件，请刷新列表后重试。");
+        return new File([await response.blob()], entry.name);
+      },
+    };
+  });
 }
 
 export async function readContext(entries) {

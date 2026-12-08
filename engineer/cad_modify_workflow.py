@@ -7,6 +7,8 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 from starlette.exceptions import HTTPException
 
+from cad_resources import draw_with_resources
+
 logger = logging.getLogger(__name__)
 
 async def modify_cad_workflow(service, tool, data_root, source, digest, edits, additions, units, artifact_id=None, phase=None):
@@ -39,8 +41,7 @@ async def modify_cad_workflow(service, tool, data_root, source, digest, edits, a
                 expected.setdefault(handle, {}).update(properties)
             added = []
             for name, arguments in additions:
-                entity = await tool(client, name, drawing=path, **arguments)
-                added.append(entity["handle"])
+                added.extend(await draw_with_resources(client, tool, path, name, arguments))
             return {"expected": expected, "added": added, "unit_code": data["unit_code"],
                     "created_layers": data["created_layers"]}
 

@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import re
 import shutil
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -97,7 +98,75 @@ class ReportPlan(BaseModel):
         return ReportRow.single_line(value)
 
 
-async def plan_source_report(body, report, sources, parameters, *, root, store):
+class DocumentSection(BaseModel):
+    heading: str = Field(min_length=1, max_length=120)
+    paragraphs: list[str] = Field(min_length=1, max_length=15)
+
+    @field_validator("heading")
+    @classmethod
+    def heading_line(cls, value):
+        return ReportRow.single_line(value)
+
+    @field_validator("paragraphs")
+    @classmethod
+    def body_paragraphs(cls, values):
+        lines = [line.strip() for value in values for line in value.splitlines() if line.strip()]
+        if not lines or len(lines) > 30 or any(len(line) > 3000 or any(ord(c) < 32 and c != "\t" for c in line) for line in lines):
+            raise ValueError("请将正文分成长度适中的非空段落。")
+        return lines
+
+
+class DocumentPlan(BaseModel):
+    output_title: str = Field(min_length=1, max_length=100)
+    sections: list[DocumentSection] = Field(min_length=1, max_length=12)
+
+    @field_validator("output_title")
+    @classmethod
+    def single_line_title(cls, value):
+        return ReportRow.single_line(value)
+
+
+def requests_document(text):
+    """Recognize explicit requests to produce a document, without routing Q&A by topic alone."""
+    chat_only = r"(?:不用|不要|无需|不必)(?:额外)?(?:生成|导出|创建|给我|提供|出)?(?:文档|文件|Word|WPS|DOCX)|只(?:要|需)在(?:聊天|对话)(?:框)?(?:中|里)|chat only|no file"
+    code_request = r"(?:写|给我|生成|用|使用)(?:一段|一个|一份)?[^。！？!?]{0,12}(?:代码|脚本).*(?:生成|导出|创建|保存)"
+    if re.search(chat_only, text, re.I) or re.search(code_request, text, re.I):
+        return False
+    if re.search(r"^\s*(?:请问)?(?:如何|怎么|怎样|能否介绍|什么是)\s*.*", text, re.I):
+        return False
+    action = r"写|撰写|编写|起草|整理|编制|制作|创建|新建|生成|输出|导出|发|给|提供|另存|保存|(?:想要|需要)一(?:份|篇|个)|prepare|draft|create|write|export|save"
+    deliverable = (
+        r"DOCX|Word|WPS\s*(?:文档|文件)|说明书|报告|总结|纪要|手册|计划书|方案书|技术方案|设计方案|施工方案|"
+        r"技术规格书|检验记录|验收记录|核对表|文档|\breport\b|\bminutes\b"
+    )
+    return bool(re.search(
+        rf"(?:{action})[^。！？!?]{{0,60}}(?:{deliverable})"
+        rf"|(?:转换|转成|做成|生成|导出|保存|另存)(?:为|成)?\s*(?:WPS|Word|DOCX)"
+        rf"|(?:{deliverable})[^。！？!?]{{0,18}}(?:格式|文件)交付", text, re.I,
+    ))
+
+
+async def plan_new_document(body, document, parameters, *, root):
+    document_id = str(uuid4())
+    sections = [
+        {"heading": bind_text(section.heading, parameters),
+         "paragraphs": [bind_text(paragraph, parameters) for paragraph in section.paragraphs]}
+        for section in document.sections
+    ]
+    document = DocumentPlan.model_validate({
+        "output_title": bind_text(document.output_title, parameters), "sections": sections,
+    })
+    payload = {
+        "documentId": document_id,
+        "documentPath": str((root / "tasks" / document_id / "document.docx").resolve()),
+        "outputTitle": document.output_title,
+        "documentSections": [section.model_dump() for section in document.sections],
+        "outputFolder": body.workspace_path or conversation_directory(await output_folder(body.user_id), body.user_id, body.thread_id),
+    }
+    return payload
+
+
+async def plan_source_report(body, report, sources, parameters, *, root):
     rows = []
     for row in report.rows:
         if row.source_id is not None and row.source_id > len(sources):
@@ -111,8 +180,7 @@ async def plan_source_report(body, report, sources, parameters, *, root, store):
         "outputTitle": report.output_title, "reportRows": rows,
         "outputFolder": body.workspace_path or conversation_directory(await output_folder(body.user_id), body.user_id, body.thread_id),
     }
-    return store.create(body.user_id, body.thread_id, body.request_id or document_id,
-                        "wps", payload, parameters=parameters)
+    return payload
 
 
 async def plan_template_document(body, *, root, store, run_react):
@@ -223,27 +291,78 @@ def verify_source_report(path, title, table):
         raise HTTPException(502, "保存后的 DOCX 正文或核对表与任务单不一致。") from exc
 
 
+async def execute_new_document(plan, artifact_path, service, tool, phase):
+    document_plan = DocumentPlan.model_validate({
+        "output_title": plan["outputTitle"], "sections": plan["documentSections"],
+    })
+    paragraphs = [document_plan.output_title]
+    headings = {0}
+    for section in document_plan.sections:
+        headings.add(len(paragraphs))
+        paragraphs.extend([section.heading, *section.paragraphs])
+
+    async def write(client, name):
+        await tool(client, "wps_writer_text", params={
+            "operation": "insert", "document": name, "position": 0, "text": "\r".join(paragraphs) + "\r",
+        })
+        offset = 0
+        for index, paragraph in enumerate(paragraphs):
+            end = offset + len(paragraph.encode("utf-16-le")) // 2
+            if index in headings:
+                await tool(client, "wps_writer_text", params={
+                    "operation": "format", "document": name, "start": offset, "end": end,
+                    "character": {"bold": True, "font_size": 20 if index == 0 else 14},
+                    "paragraph": {"space_before": 0 if index == 0 else 10, "space_after": 6},
+                })
+            offset = end + 1
+
+    def verify(path):
+        try:
+            actual = [paragraph.text for paragraph in Document(path).paragraphs]
+            while actual and not actual[-1]:
+                actual.pop()
+            if actual != paragraphs:
+                raise ValueError("document paragraphs changed")
+        except Exception as exc:
+            raise HTTPException(502, "保存后的 DOCX 正文与任务单不一致。") from exc
+
+    has_preview = await write_new_document(artifact_path, service, tool, phase, write, verify)
+    return {"verified": True, "preview": has_preview, "sectionCount": len(document_plan.sections)}
+
+
 async def execute_source_report(plan, artifact_path, service, tool, phase):
     title = plan["outputTitle"]
     table = [["核对项", "识读结果", "来源", "状态"]]
     table.extend([row["item"], row["finding"], row["source"], row["status"]] for row in plan["reportRows"])
+    async def write(client, name):
+        heading = title + "\r"
+        await tool(client, "wps_writer_text", params={
+            "operation": "insert", "document": name, "position": 0, "text": heading,
+        })
+        await tool(client, "wps_writer_tables", params={
+            "operation": "add", "document": name, "position": len(heading.encode("utf-16-le")) // 2, "data": table,
+        })
+
+    has_preview = await write_new_document(
+        artifact_path, service, tool, phase, write, lambda path: verify_source_report(path, title, table),
+    )
+    return {"verified": True, "preview": has_preview, "rowCount": len(plan["reportRows"])}
+
+
+async def write_new_document(artifact_path, service, tool, phase, write, verify):
     artifact_path.parent.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(prefix="wps-report-", dir=artifact_path.parent) as folder:
+    with TemporaryDirectory(prefix="wps-document-", dir=artifact_path.parent) as folder:
         path = Path(folder) / artifact_path.name
         preview = path.with_name("preview.pdf")
         async with writer_session(service, tool) as (client, document):
             opened = await document("create", activate=False)
             name = opened["full_name"]
             try:
-                heading = title + "\r"
-                await tool(client, "wps_writer_text", params={
-                    "operation": "insert", "document": name, "position": 0, "text": heading,
-                })
-                await tool(client, "wps_writer_tables", params={
-                    "operation": "add", "document": name, "position": len(heading.encode("utf-16-le")) // 2, "data": table,
-                })
-                saved = await document("save", document=name, file_path=str(path))
-                name = saved["full_name"]
+                with activity("step", "replace"):
+                    await write(client, name)
+                with activity("step", "save"):
+                    saved = await document("save", document=name, file_path=str(path))
+                    name = saved["full_name"]
                 try:
                     await document("export_pdf", document=name, file_path=str(preview))
                 except HTTPException:
@@ -251,9 +370,10 @@ async def execute_source_report(plan, artifact_path, service, tool, phase):
             finally:
                 await document("close", document=name, discard_changes=True)
         await phase("verifying")
-        await asyncio.to_thread(verify_source_report, path, title, table)
+        with activity("step", "validate"):
+            await asyncio.to_thread(verify, path)
         has_preview = preview.is_file()
         if has_preview:
             preview.replace(artifact_path.with_name("preview.pdf"))
         path.rename(artifact_path)
-    return {"verified": True, "preview": has_preview, "rowCount": len(plan["reportRows"])}
+    return has_preview

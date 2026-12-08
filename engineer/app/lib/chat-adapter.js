@@ -10,7 +10,7 @@ import { modelChoices } from "./model-choices";
 
 export function createChatAdapter({
   threadId, selection, settings, references, attachments, folder, picked, files,
-  bindingId, projectDescription, cadTemplate, activeDwg, webSearch,
+  bindingId, projectBindingId, projectDescription, cadTemplate, activeDwg, webSearch,
   setDraftReferences, setAttachments, setRun, setActive, setLocal,
   setGeneratedCad, setGeneratedName, rememberDwg, loadFolder,
 }) {
@@ -71,10 +71,11 @@ export function createChatAdapter({
               return refs?.length ? `${text}\n\n引用（文件路径与图元句柄）：${JSON.stringify(refs)}` : text;
             })(),
             cadId: message.metadata?.custom?.cadId,
+            ...(message.role === "user" && { requestId: message.id }),
           })), ...((folder || context.length) && { workspace: { enabled: true, files: context } }),
           attachmentIds: attachments.map(file => file.attachmentId).filter(Boolean),
           activeDwg: activeDwg?.kind === "workspace" ? activeDwg.path : activeDwg?.id,
-          threadId, requestId: userMessageId, cadTemplate: cadTemplate || null, workspaceId: bindingId,
+          threadId, requestId: userMessageId, cadTemplate: cadTemplate || null, workspaceId: bindingId, projectWorkspaceId: projectBindingId,
           projectDescription,
           webSearch, recommendDocuments: localStorage.getItem(recommendationPreference) !== "off" }),
         });
@@ -101,8 +102,9 @@ export function createChatAdapter({
           setGeneratedName(data.savedPath ? fileReference(data.savedPath).label : null);
           rememberDwg({ kind: "artifact", id: data.cadId });
         }
-        if (ok && data.engineeringTask) window.dispatchEvent(new CustomEvent("engineering-task-updated", {
-          detail: { threadId, task: data.engineeringTask },
+        const planned = ok ? data.engineeringTasks ?? (data.engineeringTask ? [data.engineeringTask] : []) : [];
+        if (planned.length) window.dispatchEvent(new CustomEvent("engineering-task-updated", {
+          detail: { threadId, tasks: planned, task: planned[0] },
         }));
         const text = ok ? data.text : data.error;
         if (ok && folder && data.savedPath) {
@@ -110,9 +112,11 @@ export function createChatAdapter({
         }
         yield { content: [{ type: "text", text }],
           metadata: { custom: { inputReferences, activity: await finish(ok ? "done" : "failed"), fileId: ok ? data.fileId ?? null : null,
-            engineeringTaskId: ok ? data.engineeringTask?.id ?? null : null,
+            engineeringTaskIds: planned.map(task => task.id),
+            engineeringTaskId: planned[0]?.id ?? null,
             cadId: ok ? data.cadId : undefined,
             cadVerification: ok ? data.cadVerification : undefined,
+            workflowClarification: ok ? data.workflowClarification : undefined,
             cadClarification: ok ? data.cadClarification : undefined,
             savedPath: ok ? data.savedPath : undefined, saveError: ok ? data.saveError : undefined,
             outputReceipt: ok ? data.outputReceipt : undefined,

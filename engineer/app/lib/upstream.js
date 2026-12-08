@@ -19,7 +19,7 @@ export async function requestUpstream(connection, mode, messages, signal, timeou
       headers: { "Content-Type": "application/json", ...(key ? { Authorization: `Bearer ${key}` } : {}) },
       body: JSON.stringify(model ? { model: name, messages, ...(context.onDelta && { stream: true }) } : {
         messages, thread_id: context.threadId || "initial", request_id: context.requestId || "", cad_template: context.cadTemplate || null, model_config_override: context.modelConfig, ...(workspace && { workspace }), ...(context.projectDescription && { project_description: context.projectDescription }),
-        ...(localUserId && { user_id: localUserId, model_profile: context.modelProfile, stream: Boolean(context.onDelta), activity_id: context.activityId, workspace_path: context.workspacePath, active_dwg: context.activeDwg,
+        ...(localUserId && { user_id: localUserId, model_profile: context.modelProfile, stream: Boolean(context.onDelta), activity_id: context.activityId, workspace_path: context.workspacePath, project_path: context.projectPath, active_dwg: context.activeDwg,
           web_search: context.webSearch, recommend_documents: context.recommendDocuments, attachment_ids: context.attachmentIds }),
       }),
     });
@@ -70,7 +70,7 @@ export async function requestUpstream(connection, mode, messages, signal, timeou
       return { error: `接口已响应，但 ${model ? "choices[0].message.content" : "text"} 缺失或为空。` };
     }
     return { text, fileId: data.fileId,
-      ...(localUserId && { cadId: data.cadId, cadVerification: data.cadVerification, cadClarification: data.cadClarification, engineeringTask: data.engineeringTask,
+      ...(localUserId && { cadId: data.cadId, cadVerification: data.cadVerification, workflowClarification: data.workflowClarification, cadClarification: data.cadClarification, engineeringTasks: data.engineeringTasks, engineeringTask: data.engineeringTask,
         sources: data.sources, drawingUnit: data.drawingUnit, savedPath: data.savedPath, saveError: data.saveError,
         outputReceipt: data.outputReceipt, webSources: data.webSources,
         webRecommendation: data.webRecommendation, webWarning: data.webWarning }) };

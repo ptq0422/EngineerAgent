@@ -69,7 +69,12 @@ def drawing_open(path: str, read_only: bool = True) -> dict:
                 raise CadError("该图档已使用不同的访问模式打开。")
             doc.Activate()
             return cad.document_info(doc)
-    return cad.document_info(app.Documents.Open(str(source), read_only))
+    # Open may return a transitional proxy while the drawing is still opening.
+    app.Documents.Open(str(source), read_only)
+    _, doc = cad.ready_document(str(source))
+    if bool(doc.ReadOnly) != read_only:
+        raise CadError("打开后的图档访问模式与请求不一致。")
+    return cad.document_info(doc)
 
 
 @mcp.tool()

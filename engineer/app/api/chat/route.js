@@ -60,6 +60,8 @@ async function chat(request, user, onDelta, signal = request.signal) {
   const respond = user?.reply ?? ((data, status = 200) => Response.json(data, { status }));
   const workspacePath = user && body.workspaceId ? await resolveWorkspace(user.id, body.workspaceId) : null;
   if (body.workspaceId && !workspacePath) return respond({ error: "工作区绑定不可用，请重新选择文件夹。" }, 404);
+  const projectPath = user && body.projectWorkspaceId ? await resolveWorkspace(user.id, body.projectWorkspaceId) : workspacePath;
+  if (body.projectWorkspaceId && !projectPath) return respond({ error: "项目文件夹绑定不可用，请在项目设置中重新选择。" }, 404);
   const projectDescription = typeof body.projectDescription === "string" ? body.projectDescription.slice(0, 4000) : "";
   const workspace = workspacePath || body.workspace?.enabled === true ? { files: usableContext(body.workspace?.files) } : undefined;
   let workspaceRoot = workspacePath;
@@ -92,8 +94,14 @@ async function chat(request, user, onDelta, signal = request.signal) {
     return respond({ error: "请切换到工程工作台的本地智能体入口后识读 PDF 页面或图片。" }, 422);
   }
   const modelMessages = model && !local ? [{ role: "system", content: `${rules}\n${fileRules}` }, ...messages] :
-    local ? messages.map((message, index) => message.role === "assistant" && isId(history[index].cadId)
-      ? { ...message, cad_id: history[index].cadId } : message) : messages;
+    local ? messages.map((message, index) => {
+      const entry = history[index];
+      if (message.role === "assistant" && isId(entry.cadId)) return { ...message, cad_id: entry.cadId };
+      if (message.role === "user" && typeof entry.requestId === "string" && entry.requestId.length <= 150) {
+        return { ...message, request_id: entry.requestId };
+      }
+      return message;
+    }) : messages;
   if (!local && (workspace?.files.length || workspace?.filenames?.length || projectDescription)) {
     const index = userIndex + (model ? 1 : 0);
     const prompt = modelMessages[index];
@@ -110,7 +118,7 @@ async function chat(request, user, onDelta, signal = request.signal) {
     local ? "agent" : body.mode, modelMessages, signal, local ? 510_000 : model ? 120_000 : 45_000, workspace, local ? user?.id : undefined,
     { onDelta, attachmentIds, activityId: local && isId(body.activityId) ? body.activityId : undefined,
       webSearch: local && body.webSearch === true, recommendDocuments: local && body.recommendDocuments === true,
-      modelProfile: preset, threadId: body.threadId, requestId: body.requestId, cadTemplate: body.cadTemplate, modelConfig: local && model ? connection || undefined : undefined, projectDescription, workspacePath: workspacePath || workspaceRoot, activeDwg: typeof body.activeDwg === "string" && body.activeDwg.length <= 1500
+      modelProfile: preset, threadId: body.threadId, requestId: body.requestId, cadTemplate: body.cadTemplate, modelConfig: local && model ? connection || undefined : undefined, projectDescription, projectPath, workspacePath: workspacePath || workspaceRoot, activeDwg: typeof body.activeDwg === "string" && body.activeDwg.length <= 1500
       ? body.activeDwg : undefined });
   if (result.error) return respond({ error: result.error }, 502);
   const marker = /\[\[file:(cad|wps|solidworks)\]\]/g;
@@ -120,7 +128,7 @@ async function chat(request, user, onDelta, signal = request.signal) {
     ...(hasSample(fileId) ? { fileId } : {}),
     ...(isId(result.cadId) ? { cadId: result.cadId, cadVerification: result.cadVerification } : {}),
     ...(local ? { sources: result.sources, drawingUnit: result.drawingUnit, savedPath: result.savedPath,
-      cadClarification: result.cadClarification, engineeringTask: result.engineeringTask,
+      workflowClarification: result.workflowClarification, cadClarification: result.cadClarification, engineeringTasks: result.engineeringTasks, engineeringTask: result.engineeringTask,
       saveError: result.saveError, outputReceipt: result.outputReceipt, webSources: result.webSources,
       webRecommendation: result.webRecommendation, webWarning: result.webWarning } : {}) });
 }
