@@ -8,6 +8,10 @@
 
 ## 启动
 
+在 Windows 上从仓库根目录运行 `.\start-local.ps1`，可在后台启动工作台和本地智能体。脚本输出访问地址和已配置的模型。运行 `.\start-local.ps1 -Restart` 可重启该实例。
+
+链接工作树优先读取自己的 `.env.agent.local` 和已保存的连接档案。缺少本地配置时，启动器会读取主工作区中的原文件，也可以用 `-ConfigDirectory` 指定配置所在的 `engineer` 目录。启动状态和前后端日志位于当前工作树的 `engineer/.data`。
+
 使用 Node.js 22 或更新的受支持 LTS 版本。在项目目录运行：
 
 ```powershell

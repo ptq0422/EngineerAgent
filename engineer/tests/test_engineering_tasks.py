@@ -750,6 +750,52 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(plan['template']['digest'], json.loads(metadata.read_text(encoding='utf-8'))['templateDigest'])
         self.assertEqual(b'original-template', document.read_bytes())
 
+    async def test_solidworks_focused_retry_reuses_tool_schemas_and_repairs_plan(self):
+        catalog = {
+            name: {"name": name, "description": name, "schema": {
+                "type": "object", "properties": {"value": {"type": "string"}} if name == "add_rectangle" else {},
+                "required": ["value"] if name == "add_rectangle" else [],
+            }}
+            for name in ("create_part", "add_rectangle", "verify_model")
+        }
+        catalog_for = AsyncMock(return_value=catalog)
+        workflow_passes = []
+
+        async def model(query, instructions, *tools, **_):
+            context = json.loads(query)
+            tools = {tool.__name__: tool for tool in tools}
+            schemas = {item["name"] for item in context["solidworks_tool_schemas"]}
+            workflow_passes.append(context.get("plan_only_workflow"))
+            if len(workflow_passes) == 1:
+                self.assertEqual({"create_part", "add_rectangle"}, schemas)
+                found = await tools["find_solidworks_tools"](names=["verify_model", "add_rectangle"])
+                self.assertEqual(["verify_model"], [item["name"] for item in found["tools"]])
+                self.assertEqual(["add_rectangle"], found["already_provided"])
+                return "planning"
+            self.assertEqual(set(catalog), schemas)
+            operations = [
+                {"id": "part", "tool": "create_part", "arguments": {}},
+                {"id": "sketch", "tool": "add_rectangle", "arguments": {"value": 12}},
+                {"id": "check", "tool": "verify_model", "arguments": {}},
+            ]
+            rejected = await tools["plan_solidworks_operations"]("安装板", operations)
+            self.assertIn("sketch", rejected["error"])
+            self.assertEqual("add_rectangle", rejected["tool"]["name"])
+            operations[1]["arguments"]["value"] = "12"
+            self.assertEqual("planned", (await tools["plan_solidworks_operations"]("安装板", operations))["status"])
+            return "planned"
+
+        body = self.app.ChatRequest(user_id=self.owner, thread_id="A", request_id="solidworks-catalog",
+            workspace_path=str(self.root),
+            messages=[{"role": "user", "content": "请用 SolidWorks 创建矩形安装板"}])
+        with patch.object(self.app, "catalog_for", catalog_for), patch.object(self.app, "ability", lambda fn, *_: fn), \
+             patch.object(self.app, "run_react", model):
+            response = await self.app.chat(body)
+        catalog_for.assert_awaited_once()
+        self.assertEqual([None, "SolidWorks 三维模型"], workflow_passes)
+        self.assertEqual("solidworks_mcp", response["engineeringTask"]["kind"])
+        self.assertEqual("awaiting_confirmation", response["engineeringTask"]["status"])
+
     async def test_multi_workflow_fills_a_missing_cad_plan_and_allows_independent_confirmation(self):
         from workflow_intent import workflow_intent
 

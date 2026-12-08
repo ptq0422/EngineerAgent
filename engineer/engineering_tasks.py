@@ -106,6 +106,14 @@ class TaskStore:
         version = self.parameters(owner, thread)['version']
         return [{**json.loads(row['document']), 'outdated': json.loads(row['document'])['parameterVersion'] != version} for row in rows]
 
+    def for_request(self, owner, thread, request_key):
+        with self.connect() as db:
+            rows = db.execute(
+                "SELECT document FROM tasks WHERE owner=? AND thread=? AND request_key IN (?,?,?,?) ORDER BY rowid",
+                (str(owner), thread, *(f"{family}:{request_key}" for family in ("solidworks", "cad", "wps", "cad_component"))),
+            ).fetchall()
+        return [json.loads(row["document"]) for row in rows]
+
     def change(self, owner, task_id, mutate):
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')

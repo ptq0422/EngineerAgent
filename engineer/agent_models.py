@@ -8,7 +8,7 @@ from dotenv import load_dotenv
 
 from openjiuwen.core.foundation.llm import ModelClientConfig, ModelRequestConfig
 
-load_dotenv(Path(__file__).with_name(".env.agent.local"))
+load_dotenv(os.getenv("ENGINEER_AGENT_ENV_FILE") or Path(__file__).with_name(".env.agent.local"))
 
 REQUEST_MODEL = ContextVar("request_model", default=None)
 

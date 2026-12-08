@@ -27,11 +27,11 @@ export async function requestUpstream(connection, mode, messages, signal, timeou
       const status = response.status;
       if (localUserId) {
         const data = await response.json().catch(() => null);
-        if (typeof data?.error === "string") return { error: data.error };
+          if (typeof data?.error === "string") return { error: data.error, retryable: [408, 429, 502, 503, 504].includes(status) };
       }
       const hint = statusDetails[status] || (status >= 500 ? "上游服务发生错误。" :
         status >= 300 && status < 400 ? "接口返回重定向，请填写最终地址。" : "接口拒绝了请求。");
-      return { error: `HTTP ${status}：${hint}` };
+      return { error: `HTTP ${status}：${hint}`, retryable: [408, 429, 502, 503, 504].includes(status) };
     }
     const type = response.headers.get("content-type") || "";
     if (context.onDelta && type.includes("application/x-ndjson")) {
@@ -40,7 +40,7 @@ export async function requestUpstream(connection, mode, messages, signal, timeou
         if (frame.delta) await context.onDelta(frame.delta);
         if (frame.final) return frame.final;
       }
-      return { error: "模型输出流提前结束。" };
+      return { error: "模型输出流提前结束。", retryable: true };
     }
     if (model && context.onDelta && type.includes("text/event-stream")) {
       let text = "";
@@ -59,7 +59,7 @@ export async function requestUpstream(connection, mode, messages, signal, timeou
           await context.onDelta(delta);
         }
       }
-      return finished && text.trim() ? { text } : { error: "模型输出流提前结束或未返回正文。" };
+      return finished && text.trim() ? { text } : { error: "模型输出流提前结束或未返回正文。", retryable: !finished };
     }
     const raw = await response.text();
     let data;
@@ -75,14 +75,14 @@ export async function requestUpstream(connection, mode, messages, signal, timeou
         outputReceipt: data.outputReceipt, webSources: data.webSources,
         webRecommendation: data.webRecommendation, webWarning: data.webWarning }) };
   } catch (error) {
-    if (deadline.aborted) return { error: `连接超时（${timeout / 1000} 秒）。` };
+    if (deadline.aborted) return { error: `连接超时（${timeout / 1000} 秒）。`, retryable: true };
     const code = error.cause?.code;
-    if (["ENOTFOUND", "EAI_AGAIN"].includes(code)) return { error: `无法解析主机名（${code}）。` };
-    if (code === "ECONNREFUSED") return { error: "目标拒绝连接（ECONNREFUSED），请检查端口和服务状态。" };
+    if (["ENOTFOUND", "EAI_AGAIN"].includes(code)) return { error: `无法解析主机名（${code}）。`, retryable: code === "EAI_AGAIN" };
+    if (code === "ECONNREFUSED") return { error: "目标拒绝连接（ECONNREFUSED），请检查端口和服务状态。", retryable: true };
     if (["CERT_HAS_EXPIRED", "DEPTH_ZERO_SELF_SIGNED_CERT", "UNABLE_TO_VERIFY_LEAF_SIGNATURE", "ERR_TLS_CERT_ALTNAME_INVALID"].includes(code)) {
       return { error: `TLS 证书验证失败（${code}）。` };
     }
-    return { error: "网络连接中断，请检查接口地址及服务状态。" };
+    return { error: "网络连接中断，请检查接口地址及服务状态。", retryable: !signal.aborted };
   }
 }
 import { streamLines } from "./stream-lines";

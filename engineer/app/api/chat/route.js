@@ -112,7 +112,7 @@ async function chat(request, user, onDelta, signal = request.signal) {
   if (local) {
     if (!user) return respond({ error: "请从本机工作台调用工程智能体。" }, 403);
     const error = await scopedAgentError(signal, { chat: true });
-    if (error) return respond({ error }, 503);
+    if (error) return respond({ error, retryable: true }, 503);
   }
   const result = await requestUpstream(local ? { url: process.env.ENGINEER_AGENT_URL, key: process.env.AGENT_API_KEY } : connection,
     local ? "agent" : body.mode, modelMessages, signal, local ? 510_000 : model ? 120_000 : 45_000, workspace, local ? user?.id : undefined,
@@ -120,7 +120,7 @@ async function chat(request, user, onDelta, signal = request.signal) {
       webSearch: local && body.webSearch === true, recommendDocuments: local && body.recommendDocuments === true,
       modelProfile: preset, threadId: body.threadId, requestId: body.requestId, cadTemplate: body.cadTemplate, modelConfig: local && model ? connection || undefined : undefined, projectDescription, projectPath, workspacePath: workspacePath || workspaceRoot, activeDwg: typeof body.activeDwg === "string" && body.activeDwg.length <= 1500
       ? body.activeDwg : undefined });
-  if (result.error) return respond({ error: result.error }, 502);
+  if (result.error) return respond({ error: result.error, retryable: result.retryable === true }, 502);
   const marker = /\[\[file:(cad|wps|solidworks)\]\]/g;
   const fileId = model ? Array.from(result.text.matchAll(marker)).at(-1)?.[1] : result.fileId;
   const text = model ? result.text.replace(marker, "").trim() || "已处理请求。" : result.text;

@@ -43,8 +43,8 @@ from document_sources import ChatAttachment, load_visuals, prepare_attachment, r
 from wps_document_workflow import (DocumentPlan, ReportPlan, plan_new_document, plan_source_report,
                                    plan_template_document, requests_document)
 from solidworks_workflow import RadialPart, part_template, server_config
-from solidworks_tools import (EXPLICIT_DOCUMENT_START, SolidWorksSequence, SolidWorksToolQuery, active_document, catalog_for,
-                              search_catalog, validate_sequence)
+from solidworks_tools import (EXPLICIT_DOCUMENT_START, SolidWorksSequence, SolidWorksToolQuery, active_document, catalog_for, is_transport_error,
+                              SolidWorksPlanError, planning_tool_names, search_catalog, tool_definition, validate_sequence)
 from file_preview import uploaded_preview
 from workflow_intent import WORKFLOW_NAMES, workflow_intent
 from agent_outputs import conversation_directory, open_location, output_directory, pick_folder, publish_output
@@ -653,6 +653,20 @@ async def chat(body: ChatRequest):
     completed_artifacts = [task["result"] for task in previous_tasks if task["status"] == "completed" and task.get("result", {}).get("cadId")]
     artifact_ids.update(UUID(result["cadId"]) for result in completed_artifacts)
     context = {"messages": history, "active_dwg": body.active_dwg, "engineering_artifacts": completed_artifacts[:20]}
+    solidworks_stages = [
+        {"task_id": task["id"], "status": task["status"], "title": task["plan"]["outputTitle"],
+         **task["plan"]["modelingStage"], "error": task.get("error"),
+         "checkpoint_ready": bool((task.get("result") or {}).get("checkpoint"))}
+        for task in previous_tasks if task["kind"] == "solidworks_mcp" and task["plan"].get("modelingStage")
+    ][:12]
+    if solidworks_stages:
+        context["solidworks_stages"] = solidworks_stages
+    solidworks_failures = [
+        {"task_id": task["id"], "title": task["plan"]["outputTitle"], "error": task.get("error")}
+        for task in previous_tasks if task["kind"] == "solidworks_mcp" and task["status"] in {"failed", "interrupted"}
+    ][:5]
+    if solidworks_failures:
+        context["solidworks_recent_failures"] = solidworks_failures
     if acceptance:
         context["drawing_acceptance"] = [item.source for item in acceptance]
     if body.project_description:
@@ -774,33 +788,109 @@ async def chat(body: ChatRequest):
                        await output_folder(body.user_id), body.user_id, body.thread_id)}
         return save_task("solidworks", "solidworks", payload)
 
-    async def find_solidworks_tools(query="", names=None):
+    solidworks_catalog = None
+    solidworks_catalog_error = None
+    solidworks_definitions = {}
+
+    async def solidworks_catalog_for_turn():
+        nonlocal solidworks_catalog, solidworks_catalog_error
+        if solidworks_catalog_error is not None:
+            raise solidworks_catalog_error
+        if solidworks_catalog is None:
+            try:
+                solidworks_catalog = await catalog_for(service)
+            except HTTPException as exc:
+                solidworks_catalog_error = exc
+                raise
+        return solidworks_catalog
+
+    async def find_solidworks_tools(query="", names=None, queries=None):
+        if guard := plan_guard("solidworks"):
+            return guard
         try:
-            return search_catalog(await catalog_for(service), query, names)
+            catalog = await solidworks_catalog_for_turn()
         except HTTPException as exc:
             return {"error": exc.detail}
+        result = search_catalog(catalog, query, names, queries, delivered=set(solidworks_definitions))
+        solidworks_definitions.update((row["name"], row) for row in result["tools"])
+        return result
 
-    async def plan_solidworks_operations(output_title, operations, expected_document=None):
+    async def plan_solidworks_operations(output_title, operations, expected_document=None, milestones=None,
+                                         previous_task_id=None, checkpoint_file=None, next_questions=None):
         if guard := plan_guard("solidworks"):
             return guard
         try:
             sequence = SolidWorksSequence.model_validate({"output_title": output_title,
-                "operations": operations, "expected_document": expected_document})
+                "operations": operations, "expected_document": expected_document, "milestones": milestones or [],
+                "previous_task_id": previous_task_id, "checkpoint_file": checkpoint_file,
+                "next_questions": next_questions or []})
             operations = [operation.model_dump() for operation in sequence.operations]
-            output_names = validate_sequence(operations, await catalog_for(service))
+            catalog = await solidworks_catalog_for_turn()
+            output_names = validate_sequence(operations, catalog)
+            stage = None
+            checkpoint = None
+            if sequence.milestones or sequence.previous_task_id or sequence.checkpoint_file or sequence.next_questions:
+                if sequence.previous_task_id:
+                    parent = STORE.get(body.user_id, sequence.previous_task_id)
+                    previous_stage = parent["plan"].get("modelingStage")
+                    checkpoint = (parent.get("result") or {}).get("checkpoint")
+                    if parent["thread"] != body.thread_id or not previous_stage or parent["status"] != "completed" or not checkpoint:
+                        raise HTTPException(409, "请选择当前对话中已完成并保存模型的上一阶段。")
+                    if any(row.get("previousTaskId") == parent["id"] and row["status"] in
+                           {"awaiting_confirmation", "queued", "executing", "verifying", "completed"}
+                           for row in solidworks_stages):
+                        raise HTTPException(409, "上一阶段已有接续任务，请查看现有任务单。")
+                    if any(row["tool"] in EXPLICIT_DOCUMENT_START or row["tool"] in {"close_model", "execute_macro"}
+                           for row in operations):
+                        raise HTTPException(422, "接续阶段会自动打开上一阶段的工作副本，请移除文档切换及宏步骤。")
+                    titles = previous_stage["milestones"]
+                    index = previous_stage["index"] + 1
+                else:
+                    titles = [title.strip() for title in sequence.milestones]
+                    index = 0
+                    if (len(titles) < 2 or len(titles) != len(set(titles))
+                            or any(not title or len(title) > 100 for title in titles)):
+                        raise HTTPException(422, "分阶段建模需提供 2 至 12 个不同的里程碑标题。")
+                    if operations[0]["tool"] not in EXPLICIT_DOCUMENT_START:
+                        raise HTTPException(422, "首个阶段需显式创建或打开建模文档。")
+                if index >= len(titles):
+                    raise HTTPException(422, "该计划的所有阶段已完成。")
+                if sequence.checkpoint_file not in output_names or Path(sequence.checkpoint_file).suffix.lower() != ".sldprt":
+                    raise HTTPException(422, "每个阶段须使用 $output 保存一个新 .sldprt，并在 checkpoint_file 填写同名文件。")
+                def saves_checkpoint(row):
+                    inputs = row["arguments"].get("input_data", row["arguments"])
+                    return (row["tool"] in {"save_file", "save_part", "save_as"} and isinstance(inputs, dict)
+                            and inputs.get("file_path") == {"$output": sequence.checkpoint_file})
+
+                if not any(map(saves_checkpoint, operations)):
+                    raise HTTPException(422, "请在保存零件步骤的 file_path 中引用 checkpoint_file 对应的 $output。")
+                stage = {"milestones": titles, "index": index, "previousTaskId": sequence.previous_task_id,
+                         "nextQuestions": [q.strip() for q in sequence.next_questions if q.strip()][:5]}
             explicit_target = operations[0]["tool"] in EXPLICIT_DOCUMENT_START
             if explicit_target:
                 expected_document = None
-            pins_active = not expected_document and not explicit_target
+            pins_active = not checkpoint and not expected_document and not explicit_target
             if pins_active:
                 async with service("solidworks") as client:
                     expected_document = await active_document(client, tool)
-        except (ValidationError, HTTPException) as exc:
-            return {"error": exc.detail if isinstance(exc, HTTPException) else "请输入可验证的 SolidWorks MCP 工具步骤。"}
+        except SolidWorksPlanError as exc:
+            if row := catalog.get(exc.tool_name):
+                definition = tool_definition(row)
+                solidworks_definitions[row["name"]] = definition
+                return {"error": exc.detail, "tool": definition, "next_step": "修正此步骤后直接重新提交完整序列。"}
+            return {"error": exc.detail, "next_step": "一次补查仍缺少的工具。"}
+        except ValidationError as exc:
+            first = exc.errors(include_input=False)[0]
+            field = "/".join(map(str, first["loc"]))
+            return {"error": f"SolidWorks 任务单 {field}：{first['msg']}"}
+        except HTTPException as exc:
+            return {"error": exc.detail}
         folder = body.workspace_path or conversation_directory(await output_folder(body.user_id), body.user_id, body.thread_id)
         return save_task("solidworks", "solidworks_mcp", {
             "outputTitle": sequence.output_title, "operations": operations, "expectedDocument": expected_document,
             "pinActive": pins_active, "outputNames": output_names, "outputFolder": folder,
+            **({"modelingStage": stage, "checkpointFile": sequence.checkpoint_file,
+                "inputCheckpoint": checkpoint} if stage else {}),
         })
 
     async def clarify_workflows(groups):
@@ -1036,8 +1126,8 @@ async def chat(body: ChatRequest):
     solidworks_tool = ability(create_solidworks_part, "规划 SolidWorks 圆盘、轮毂或法兰零件，单位毫米。", RadialPart)
     solidworks_tools = (
         solidworks_tool,
-        ability(find_solidworks_tools, "搜索已安装 SolidWorks MCP 的完整工具目录。用英文关键词搜索，然后以 names 获取精确 JSON 参数结构。仅查询工具定义。", SolidWorksToolQuery),
-        ability(plan_solidworks_operations, "按原生 MCP schema 提交 SolidWorks 工具序列。任务单确认后执行。", SolidWorksSequence),
+        ability(find_solidworks_tools, "仅补查本轮尚缺的 SolidWorks 工具。一次提交多个 names 和 queries，匹配结果直接带 MCP 参数结构。already_provided 表示本轮已有定义，可直接复用。", SolidWorksToolQuery),
+        ability(plan_solidworks_operations, "按原生 MCP schema 提交本阶段 SolidWorks 工具序列。分阶段使用 milestones、previous_task_id、checkpoint_file、next_questions。任务单确认后执行。", SolidWorksSequence),
     )
     family_tools = {"cad": cad_tools, "solidworks": solidworks_tools, "wps": document_tools}
     uses_active_dwg = (
@@ -1079,8 +1169,22 @@ async def chat(body: ChatRequest):
         "有明确先后顺序时按给出的顺序提交。"
         "二维图纸与三维模型各自建模，不能声称已从三维文件自动投影。"
         "SolidWorks 的圆盘、圆环和均布通孔轮毂优先走 create_solidworks_part 复验流程。"
-        "其他 SolidWorks 建模、装配、工程图、钣金、出图、文件操作、分析或宏工作，必须查询 find_solidworks_tools 并读取所选工具 schema，"
-        "再用 plan_solidworks_operations 提交按顺序排列的原生工具与参数，禁止编造工具。"
+        "圆形零件还要求 STEP 等额外输出或其他专用操作时，使用能覆盖完整交付的原生工具序列。"
+        "SolidWorks 原生规划先使用上下文 solidworks_tool_schemas 和本轮已查到的定义。"
+        "缺少工具时，列出整条流水线还缺的工具，一次用 find_solidworks_tools 的 names 或 queries 补齐；匹配已带完整 schema，不再逐个按名称查。"
+        "拿到所需定义后直接用 plan_solidworks_operations 提交完整顺序，校验回包已提供的 schema 直接用于修正。"
+        "定义已提供后不重复检索；不要编造工具。"
+        "create_reference_plane 返回 plane.name。草图、镜像或下一基准面引用本任务新建的基准面时，"
+        "在对应参数里写 {\"$result\":\"创建基准面步骤ID#/plane/name\"}。不要猜测 Plane1、Plane2 或本地化编号。"
+        "现有自定义基准面用 list_features 核对真实名称，标准基准面可用 Front、Top、Right。"
+        "复杂 SolidWorks 零件（多个子结构、特征依赖或需要逐轮确认）先拆成 2 至 12 个可验收里程碑，"
+        "用 plan_solidworks_operations 的 milestones 给出总计划，operations 只提交当前阶段，checkpoint_file 指定本阶段通过 $output 保存的新 .sldprt。"
+        "关键尺寸或接口未明确时先用 clarify_workflows 的 solidworks 组提问；next_questions 只列下一阶段需要用户回答的具体问题。"
+        "后续轮次依据上下文 solidworks_stages，在用户补充参数或要求继续之后，仅接续已完成且 checkpoint_ready 的阶段，"
+        "通过 previous_task_id 引用上阶段，程序会打开模型工作副本，无需 open_model。各阶段需输出独立文件名，不重复已完成的特征。"
+        "用户要求修复失败任务时，先参考 solidworks_recent_failures 的错误和已完成步数；如果写入结果不确定，"
+        "请引导用户核对活动模型，或从最近已完成且 checkpoint_ready 的阶段生成一张修正任务单。"
+
         "已有模型用明确的来源路径 open_model 或已有窗口 activate_document；工作区内的已有文件使用 {\"$workspace\":\"相对路径.sldprt\"}。仅对用户授权的目标执行，使用任务输出副本，"
         "未经要求不覆盖原文件、不关闭已有文档。输入原样遵循各工具 schema，通常需要 input_data 包装。"
         "工作区生成文件用 {\"$output\":\"文件名.sldprt\"} 放入原生路径参数；可再引用前序结果 {\"$result\":\"step#/model/path\"}。"
@@ -1090,6 +1194,20 @@ async def chat(body: ChatRequest):
     if requested_families:
         context["requested_workflows"] = [WORKFLOW_NAMES[family] for family in requested_families]
         context["workflow_order"] = "sequential" if ordered else "independent"
+
+    native_solidworks = planning_tool_names(latest_request) if not document_requested or "solidworks" in requested_families else ()
+    if native_solidworks:
+        try:
+            catalog = await solidworks_catalog_for_turn()
+        except HTTPException:
+            pass
+        else:
+            solidworks_definitions.update(
+                (name, tool_definition(catalog[name])) for name in native_solidworks[:16] if name in catalog
+            )
+            if solidworks_definitions:
+                context["solidworks_tool_schemas"] = list(solidworks_definitions.values())
+    required_plans = requested_families or (("solidworks",) if native_solidworks else ())
 
     try:
         if document_requested and not requested_families:
@@ -1105,7 +1223,7 @@ async def chat(body: ChatRequest):
                 max_iterations=10 if web_tools or requested_families else 7,
             )
     except HTTPException as exc:
-        can_plan_missing = bool(requested_families) and isinstance(exc, ReActIterationLimit)
+        can_plan_missing = bool(required_plans) and isinstance(exc, ReActIterationLimit)
         if artifact is None and not questions_by_family and not planned_tasks and not can_plan_missing:
             if write_error:
                 raise write_error
@@ -1116,7 +1234,7 @@ async def chat(body: ChatRequest):
         reply = f"AutoCAD 已保存 DWG，并核对 {artifact['entities']} 个实体。" if artifact else ""
     if write_error:
         raise write_error
-    for family in requested_families:
+    for family in required_plans:
         if plan_guard(family):
             continue
         # A model can end a tool round after its first task. Give the missing
@@ -1134,6 +1252,10 @@ async def chat(body: ChatRequest):
                 planned_inputs.append(summary)
         remaining_context = {**context, "plan_only_workflow": WORKFLOW_NAMES[family],
                              "already_planned": planned_inputs}
+        if family == "solidworks" and solidworks_definitions:
+            remaining_context["solidworks_tool_schemas"] = list(solidworks_definitions.values())
+        elif family != "solidworks":
+            remaining_context.pop("solidworks_tool_schemas", None)
         token = TEXT_STREAM.set(None)
         try:
             await run_react(json.dumps(remaining_context, ensure_ascii=False),
@@ -1181,7 +1303,7 @@ async def chat(body: ChatRequest):
         response["text"] = "项目组件已规划，但总图未提交，本轮尚未创建任务单。"
     visible_order = [*requested_families, *(family for family in planned_tasks if family not in requested_families)]
     batch = []
-    missing = [WORKFLOW_NAMES[family] for family in requested_families if family not in planned_tasks]
+    missing = [WORKFLOW_NAMES[family] for family in required_plans if family not in planned_tasks]
     if not missing:
         preceding = None
         for family in visible_order:
@@ -1201,6 +1323,14 @@ async def chat(body: ChatRequest):
             response["text"] = ("已准备 WPS 文档任务单。核对后点击确认执行，完成后可在对话中下载 DOCX。"
                                 if tasks[0]["kind"] == "wps"
                                 else "已生成工程任务单，请核对参数、目标和影响范围后点击确认执行。")
+        if any(task["plan"].get("modelingStage") for task in tasks):
+            stage = next(task["plan"]["modelingStage"] for task in tasks if task["plan"].get("modelingStage"))
+            milestones = "\n".join(f"{i + 1}. {name}" for i, name in enumerate(stage["milestones"]))
+            response["text"] += f"\n\nSolidWorks 建模计划（当前第 {stage['index'] + 1} 阶段）\n{milestones}"
+            if stage["index"] + 1 < len(stage["milestones"]):
+                questions = stage["nextQuestions"]
+                response["text"] += ("\n\n本阶段完成后，请在对话中补充：\n" + "\n".join(f"- {q}" for q in questions)
+                                     if questions else "\n\n本阶段完成后，可在对话中发送「继续下一阶段」。")
     if missing:
         response["text"] = "\n\n".join(filter(None, [
             "本轮任务单尚未创建。请补充信息或重试，仍需规划：" + "、".join(missing) + "。",
@@ -1250,6 +1380,11 @@ async def invoke_request(body, workflow):
     token = REQUEST_MODEL.set(model.model_dump() if model else profile)
     try:
         if isinstance(body, (ChatRequest, WordRequest)):
+            if isinstance(body, ChatRequest) and body.request_id:
+                tasks = STORE.for_request(body.user_id, body.thread_id, body.request_id)
+                if tasks:
+                    return {"text": "已找回本轮工程任务单。请查看任务状态并继续。",
+                            "engineeringTasks": tasks, "engineeringTask": tasks[0]}
             with track(body.user_id, body.activity_id) as events:
                 result = await workflow(body)
             tasks = result.get("engineeringTasks") or ([result["engineeringTask"]] if result.get("engineeringTask") else [])
@@ -1273,7 +1408,9 @@ async def stream_reply(body, workflow):
         try:
             await queue.put({"final": await invoke_request(body, workflow)})
         except HTTPException as exc:
-            await queue.put({"final": {"error": exc.detail}})
+            cause = exc.__cause__
+            retryable = is_transport_error(exc) or (cause is not None and is_transport_error(cause))
+            await queue.put({"final": {"error": exc.detail, "retryable": retryable}})
         except Exception:
             await queue.put({"final": {"error": "智能体请求失败，请检查服务端日志。"}})
         finally:

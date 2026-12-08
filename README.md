@@ -32,14 +32,14 @@ uv sync --locked --no-dev --python 3.12
 安装前端、agent-core 和 [两个 MCP 服务](mcp/README.md)的依赖后，从项目根目录运行：
 
 ```powershell
-.\engineer\start-local.ps1
+.\start-local.ps1
 ```
 
-启动脚本在 Windows 主机运行网页和本地智能体。打开 [工程工作台](http://127.0.0.1:3047)，在聊天中选择「自建智能体」，发送「绘制 100×60 毫米矩形，中心画半径 10 毫米的圆」。成功后可下载 DWG。
+启动脚本在 Windows 后台运行网页和本地智能体。打开 [工程工作台](http://127.0.0.1:32621)，在聊天中选择「自建智能体」，发送「绘制 100×60 毫米矩形，中心画半径 10 毫米的圆」。成功后可下载 DWG。
 
-如果默认端口已占用，可例如运行 `.\engineer\start-local.ps1 -WebPort 3147 -AgentPort 3148`，并在浏览器打开脚本输出的网址。
+重新启动可运行 `.\start-local.ps1 -Restart`。如果默认端口已占用，可例如运行 `.\start-local.ps1 -WebPort 3147 -AgentPort 3148`，并在浏览器打开脚本输出的网址。
 
-在 [WPS 模板库](http://127.0.0.1:3047/templates) 上传并选择包含「项目名称」的 DOCX 模板，填写 `将「项目名称」替换为「工程验收」`，再点击「生成 Word 文档」。生成任务使用模板副本，成功后页面提供下载链接。
+在 [WPS 模板库](http://127.0.0.1:32621/templates) 上传并选择包含「项目名称」的 DOCX 模板，填写 `将「项目名称」替换为「工程验收」`，再点击「生成 Word 文档」。生成任务使用模板副本，成功后页面提供下载链接。
 
 本地智能体使用 agent-core 的 ReActAgent 理解自然语言，支持新建由直线、圆和折线组成的二维图纸，以及阅读模板副本和替换正文。参照 `engineer/.env.agent.example` 配置 Python 专用的 `engineer/.env.agent.local`，用 `ENGINEER_AGENT_MODEL` 在 `gpt-6.1-sol`、`gpt-6.2-sol`、`deepseek-flash` 和 `qwen3.8-flash` 之间切换。更改后重启 Python 服务。网页中的模型和自建智能体配置仍可通过接入设置使用。启动日志和生成的文件保存在 `engineer/.data`。
 

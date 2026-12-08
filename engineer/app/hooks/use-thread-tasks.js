@@ -32,9 +32,24 @@ export default function useThreadTasks(threadId) {
 
   useEffect(() => {
     let alive = true;
-    const load = () => { if (alive) refresh().catch(e => { if (alive) setError(e.message); }); };
+    let recovering = false;
+    let loading = false;
+    const load = async () => {
+      if (!alive || loading) return;
+      loading = true;
+      try {
+        await refresh();
+        recovering = false;
+        if (alive) setError("");
+      } catch (error) {
+        recovering = true;
+        if (alive) setError(error.message + " 正在尝试重新连接。");
+      } finally {
+        loading = false;
+      }
+    };
     load();
-    const timer = pending ? setInterval(load, 1200) : null;
+    const timer = setInterval(() => { if (pending || recovering) load(); }, 1200);
     // detail 既可能是线程 id（旧格式），也可能是 { threadId, task }（新版由适配器带出任务快照）。
     const updated = event => {
       const detail = event.detail;
@@ -48,7 +63,13 @@ export default function useThreadTasks(threadId) {
       load();
     };
     window.addEventListener("engineering-task-updated", updated);
-    return () => { alive = false; if (timer) clearInterval(timer); window.removeEventListener("engineering-task-updated", updated); };
+    window.addEventListener("online", load);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+      window.removeEventListener("engineering-task-updated", updated);
+      window.removeEventListener("online", load);
+    };
   }, [refresh, threadId, pending]);
 
   return { tasks, parameters, loaded, error, refresh, pending };

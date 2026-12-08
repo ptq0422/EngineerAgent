@@ -31,6 +31,8 @@ const activeStatuses = ["queued", "executing", "verifying"];
 
 function WorkflowSteps({ task }) {
   const stages = task.plan.geometry?.stages || [];
+  const recoveryEvents = Object.values(task.activityRuns ?? {}).at(-1)?.events ?? [];
+  const hasStep = name => recoveryEvents.some(event => event.kind === "step" && event.name === name);
   const operation = {
     create: [["prepare", "准备图纸"], ...(stages.length ? stages.map((stage, index) =>
       [`draw_${index + 1}`, stage.title, `${stage.entity_count} 个图元`]) : [["draw_1", "绘制图元"]])],
@@ -40,7 +42,12 @@ function WorkflowSteps({ task }) {
       ["prepare", "创建零件"], ["sketch", "批量绘制草图"], ["extrude", "拉伸实体"],
     ],
     cad_component: [],
-    solidworks_mcp: task.plan.operations?.map(step => [step.id, step.tool]) ?? [],
+    solidworks_mcp: [
+      ...(task.plan.inputCheckpoint ? [["_open_checkpoint", "打开上一阶段模型副本"]] : []),
+      ...(hasStep("reconnect") ? [["reconnect", "重新连接 SolidWorks"]] : []),
+      ...(hasStep("repair_plane") ? [["repair_plane", "核对并修复草图基准面"]] : []),
+      ...(task.plan.operations?.map(step => [step.id, step.tool]) ?? []),
+    ],
     wps: [["replace", "写入设计章节"]],
   }[task.kind];
   const planned = task.kind === "wps" && !task.plan.documentSections ? [
@@ -370,8 +377,19 @@ function Plan({ task, threadId, refresh, currentVersion }) {
     </section>}
     {task.kind === "solidworks_mcp" && <section className="task-resources" aria-label="SolidWorks 任务目标">
       <h4>SolidWorks 任务目标</h4>
+      {plan.modelingStage && <>
+        <p>第 {plan.modelingStage.index + 1} / {plan.modelingStage.milestones.length} 阶段</p>
+        <ol>{plan.modelingStage.milestones.map((name, index) =>
+          <li key={name} aria-current={index === plan.modelingStage.index ? "step" : undefined}>{name}</li>)}</ol>
+        {plan.modelingStage.nextQuestions.length > 0 && <>
+          <p>本阶段完成后，请在对话中回答</p>
+          <ul>{plan.modelingStage.nextQuestions.map(question => <li key={question}>{question}</li>)}</ul>
+        </>}
+      </>}
       {plan.expectedDocument && <p>目标文档 <code>{plan.expectedDocument}</code></p>}
       {plan.outputNames?.length > 0 && <p>工作区输出 {plan.outputNames.join("、")}</p>}
+      {task.result?.repairs?.length > 0 && <ul>{task.result.repairs.map(repair =>
+        <li key={repair.step}>{repair.step} 已改用基准面 {repair.plane}，重试成功。</li>)}</ul>}
 
     </section>}
     {task.kind === "solidworks" && <section aria-label="SolidWorks 建模参数">

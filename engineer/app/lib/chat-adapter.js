@@ -8,6 +8,19 @@ import { readContext } from "./local-workspace";
 import { streamLines } from "./stream-lines";
 import { modelChoices } from "./model-choices";
 
+function waitForRetry(delay, signal) {
+  return new Promise(resolve => {
+    const finish = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, delay);
+    signal.addEventListener("abort", finish, { once: true });
+    if (signal.aborted) finish();
+  });
+}
+
 export function createChatAdapter({
   threadId, selection, settings, references, attachments, folder, picked, files,
   bindingId, projectBindingId, projectDescription, cadTemplate, activeDwg, webSearch,
@@ -56,11 +69,11 @@ export function createChatAdapter({
         context = usableContext([...context, ...attachmentContext]);
         if (mode !== "demo") {
           // Establish the local user cookie before the chat and its activity reads race.
-          const session = await fetch("/api/chat", { cache: "no-store", signal: abortSignal });
-          traceStarted = session.ok;
+          const session = await fetch("/api/chat", { cache: "no-store", signal: abortSignal }).catch(() => null);
+          traceStarted = Boolean(session?.ok);
           setRun(current => current?.id === id ? { ...current, poll: traceStarted } : current);
         }
-        const response = await fetch("/api/chat", {
+        const request = {
           method: "POST", headers: { "Content-Type": "application/json", Accept: "application/x-ndjson" }, signal: abortSignal,
           body: JSON.stringify({ mode, profileId, activityId: id, messages: messages.map((message, index) => ({
             role: message.role,
@@ -78,23 +91,42 @@ export function createChatAdapter({
           threadId, requestId: userMessageId, cadTemplate: cadTemplate || null, workspaceId: bindingId, projectWorkspaceId: projectBindingId,
           projectDescription,
           webSearch, recommendDocuments: localStorage.getItem(recommendationPreference) !== "off" }),
-        });
-        let data;
-        if (response.headers.get("content-type")?.includes("application/x-ndjson")) {
-          let partial = "";
-          for await (const line of streamLines(response.body)) {
-            const frame = JSON.parse(line);
-            if (frame.delta) {
-              partial += frame.delta;
-              yield { content: [{ type: "text", text: partial }] };
-            }
-            if (frame.final) data = frame.final;
+        };
+        let data, response;
+        for (const delay of [0, 1000, 3000, 7000]) {
+          if (delay) {
+            yield { content: [{ type: "text", text: "连接中断，正在重新连接并恢复本轮对话。" }] };
+            await waitForRetry(delay, abortSignal);
           }
-          data ??= { error: "模型输出流提前结束。" };
-        } else {
-          data = await response.json();
+          if (abortSignal.aborted) return;
+          data = undefined;
+          response = undefined;
+          try {
+            response = await fetch("/api/chat", request);
+            if (response.headers.get("content-type")?.includes("application/x-ndjson")) {
+              let partial = "";
+              for await (const line of streamLines(response.body)) {
+                const frame = JSON.parse(line);
+                if (frame.delta) {
+                  partial += frame.delta;
+                  yield { content: [{ type: "text", text: partial }] };
+                }
+                if (frame.final) {
+                  data = frame.final;
+                  break;
+                }
+              }
+              data ??= { error: "模型输出流提前结束。", retryable: true };
+            } else {
+              data = await response.json();
+            }
+          } catch (error) {
+            if (abortSignal.aborted) return;
+            data ??= { error: "连接中断，无法读取对话结果。", retryable: error.name !== "SyntaxError" };
+          }
+          if (!data.retryable) break;
         }
-        const ok = response.ok && !data.error;
+        const ok = response?.ok && !data.error;
         if (ok && data.cadId) {
           setActive("cad");
           setLocal(null);
