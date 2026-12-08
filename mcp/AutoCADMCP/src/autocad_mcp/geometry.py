@@ -44,6 +44,24 @@ def _doc(drawing):
     return cad.ready_document(drawing)[1]
 
 
+@mcp.tool()
+@cad.on_sta
+def sheet_title_attributes(handle: str, values: dict[str, str] | None = None, drawing: str | None = None) -> dict:
+    """Read or update editable attributes on the title-block reference identified by its handle."""
+    doc = _doc(drawing)
+    block = cad.retry_busy(doc.HandleToObject, handle)
+    if str(block.ObjectName) != "AcDbBlockReference" or not block.HasAttributes:
+        raise CadError("标题栏句柄没有指向可填写的属性块。")
+    items = {str(item.TagString).upper(): item for item in block.GetAttributes()}
+    updates = {tag.upper(): text for tag, text in (values or {}).items()}
+    unknown = updates.keys() - items.keys()
+    if unknown:
+        raise CadError("找不到标题栏属性：" + "、".join(sorted(unknown)))
+    for tag, text in updates.items():
+        cad.retry_busy(cad.set_property, items[tag], "TextString", text)
+    return {"values": cad.retry_busy(lambda: {tag: str(item.TextString) for tag, item in items.items()})}
+
+
 def _positive(*values):
     if any(not isfinite(value) or value <= 0 for value in values):
         raise CadError("尺寸必须为有限正数。")

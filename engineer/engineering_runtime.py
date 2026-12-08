@@ -171,11 +171,17 @@ async def execute_task(task):
                 artifact_path.parent.mkdir(parents=True, exist_ok=True)
                 artifact_path.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
             elif task['kind'] == 'create':
+                from cad_create_workflow import sheet_metadata
+                profile = (template or {}).get("profile", {})
+                if profile.get("dwg_sha256") and profile["dwg_sha256"] != template["digest"]:
+                    raise HTTPException(409, "CAD 图框档案与已固定的模板版本不一致。")
+                sheet = sheet_metadata(profile, plan["geometry"].get("title_fields", {}))
                 result = await cad_workflow(scoped_cad_service, app.tool, app.DATA, plan['calls'], plan['unit'], plan['unitCode'],
                                             Path(template['snapshot']) if template else None, artifact_id=task['id'], phase=phase,
                                             stages=plan['geometry'].get('stages'), call_outputs=plan.get('callOutputs'),
                                             call_views=plan.get('callViews'),
-                                            runtime_operations=plan.get('runtimeOperations'), requirements=plan.get('requirements'))
+                                             runtime_operations=plan.get('runtimeOperations'), requirements=plan.get('requirements'),
+                                             sheet=sheet)
                 result['template'] = template['name'] if template else None
                 result['workflow'] = 'create'
             elif task['kind'] == 'modify':

@@ -33,6 +33,8 @@ from deepseek_search import decide_reference, recommend_document, search_web
 from agent_cad import CadClarification, CadInspection, CadQuestion, Edit, cad_source_path
 from agent_workflows import component_resource_digest, inspect_cad, inspect_cad_workflow
 from cad_resources import LibraryRequest, add_resource_options, configured_folders, save_folders, scan_resources, select_resources
+from cad_create_workflow import sheet_metadata
+from desktop_apps import desktop_apps, executable as desktop_executable
 from project_components import component_draft, library_for
 from cad_analysis import export_excel, file_digest, find_report, load_report, save_report, source_history
 from engineering_parameters import bind_geometry
@@ -252,6 +254,8 @@ class Geometry(BaseModel):
     texts: list[DrawingText] = Field(default_factory=list, max_length=60)
     unit: Unit | None = Field(default=None, description="只有用户明确指定本张图纸单位时填写。")
     plan: dict[str, Any] | CadPlanV2 | None = Field(default=None, description="可选的 v2 通用 CAD 计划。使用时在 plan.features 提交几何，在 plan.annotations 或 plan.operations 提交尺寸与文字。")
+    title_fields: dict[str, str] = Field(default_factory=dict, max_length=16,
+        description="填写模板 title_block.fields 或 title_block.text_slots 中登记的图名、图号等。")
 
 
 class CadModification(BaseModel):
@@ -266,6 +270,10 @@ class CadModification(BaseModel):
 
 class DrawingUnit(BaseModel):
     unit: Unit
+
+
+class DesktopRequest(BaseModel):
+    app: Literal["cad", "wps", "solidworks"] | None = None
 
 
 class Preferences(BaseModel):
@@ -344,6 +352,8 @@ async def service(name: str, *, component_library=None, component_root=None):
         env["AUTOCAD_MCP_BLOCK_DIRS"] = os.pathsep.join(filter(None, (str(component_root or COMPONENT_ROOT), configured)))
         if os.environ.get("AUTOCAD_EXE"):
             env["AUTOCAD_EXE"] = os.environ["AUTOCAD_EXE"]
+        elif located := desktop_executable("cad"):
+            env["AUTOCAD_EXE"] = str(located)
     if name == "solidworks":
         env.update(SOLIDWORKS_MCP_TOOLSETS="all", SOLIDWORKS_MCP_TOOL_MODE="list")
     client = StdioClient(McpServerConfig(
@@ -958,7 +968,7 @@ async def chat(body: ChatRequest):
         return save_task("cad", "modify", payload)
 
     async def create_drawing(entities=None, dimensions=None, texts=None, unit=None, parameter_bindings=None,
-                             stages=None, output_title=None, assumptions=None, plan=None):
+                             stages=None, output_title=None, assumptions=None, plan=None, title_fields=None):
         nonlocal plan_error, coverage_error
         if guard := plan_guard("cad"):
             return guard
@@ -966,7 +976,7 @@ async def chat(body: ChatRequest):
             bound = bind_geometry({"entities": entities or [], "unit": unit}, parameter_bindings, parameter_snapshot, unit or preferred or "mm")
             geometry = Geometry.model_validate({**bound, "parameter_bindings": parameter_bindings or {}, "stages": stages or [],
                                                 "assumptions": assumptions or [], "dimensions": dimensions or [], "texts": texts or [],
-                                                "plan": plan})
+                                                "plan": plan, "title_fields": title_fields or {}})
             plan_v2, compiled = normalize_plan(geometry, plan, include_title_block=not body.cad_template)
             calls = compiled["calls"]
             coverage, coverage_rules = check_drawing_coverage(acceptance, plan_v2, compiled) if acceptance else ([], [])
@@ -981,7 +991,7 @@ async def chat(body: ChatRequest):
                 plan_v2.stages = [dict(title=f"绘制第 {offset + 1}–{min(offset + 8, len(calls))} 项",
                                        entity_count=min(8, len(calls) - offset))
                                   for offset in range(0, len(calls), 8)]
-                compiled = normalize_plan(geometry, plan_v2)[1]
+                compiled = normalize_plan(geometry, plan_v2, include_title_block=not body.cad_template)[1]
             calls = compiled["calls"]
             await pin_cad_resources(calls, compiled["runtime_operations"])
             geometry = geometry.model_copy(update={"stages": [DrawingStage.model_validate(stage) for stage in compiled["stages"]],
@@ -994,13 +1004,23 @@ async def chat(body: ChatRequest):
         selected_unit = plan_v2.unit if plan_v2.unit in UNITS else (geometry.unit or preferred or "mm")
         unit, unit_code = UNITS[selected_unit]
         template = STORE.bind_template(body.user_id, body.thread_id, "cad", selected, template_file(selected)) if selected else None
-        if template:
-            template_path = template_file(selected)
-            profile_path = template_path.with_name(f"{template_path.stem}.cad-template.json")
-            if profile_path.is_file() and not profile_path.is_symlink():
-                profile_bytes = profile_path.read_bytes()
-                template["profile"] = json.loads(profile_bytes.decode("utf-8-sig"))
-                template["profileDigest"] = __import__("hashlib").sha256(profile_bytes).hexdigest()
+        try:
+            if template:
+                template_path = template_file(selected)
+                profile_path = template_path.with_name(f"{template_path.stem}.cad-template.json")
+                if profile_path.is_file() and not profile_path.is_symlink():
+                    profile_bytes = profile_path.read_bytes()
+                    profile = json.loads(profile_bytes.decode("utf-8-sig"))
+                    if not isinstance(profile, dict):
+                        raise ValueError("CAD 模板档案必须是 JSON 对象。")
+                    template["profile"] = profile
+                    template["profileDigest"] = __import__("hashlib").sha256(profile_bytes).hexdigest()
+                    if profile.get("dwg_sha256") and profile["dwg_sha256"] != template["digest"]:
+                        raise ValueError("CAD 图框档案与已固定的模板版本不一致。")
+            sheet_metadata((template or {}).get("profile", {}), geometry.title_fields)
+        except (ValueError, OSError) as exc:
+            plan_error = str(exc)
+            return {"error": plan_error}
         payload = {"calls": calls, "callOutputs": compiled["call_outputs"], "callViews": compiled["call_views"],
                    "runtimeOperations": compiled["runtime_operations"], "requirements": [*compiled["requirements"], *coverage_rules],
                    "viewOutputs": compiled["view_outputs"],
@@ -1565,6 +1585,7 @@ app = Starlette(
         Route("/components", endpoint(BoundComponentQuery, bound_components), methods=["POST"]),
         Route("/component-validation", endpoint(ResourceUser, validate_components), methods=["POST"]),
         Route("/cad-resource-library", endpoint(LibraryRequest, cad_library), methods=["POST"]),
+        Route("/desktop-apps", endpoint(DesktopRequest, desktop_apps), methods=["POST"]),
     ],
     exception_handlers={HTTPException: http_error},
 )

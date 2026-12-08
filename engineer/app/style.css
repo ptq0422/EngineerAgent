@@ -1662,3 +1662,21 @@ body { background: var(--surface-page); color: var(--text-primary); }
 @media (max-width: 640px) {
   .cad-folder-row { grid-template-columns: minmax(0, 1fr); }
 }
+
+.desktop-apps { position: relative; font-size: .8rem; }
+.desktop-apps > summary { cursor: pointer; white-space: nowrap; padding: 6px 8px; border-radius: 8px; color: #43556a; list-style: none; }
+.desktop-apps > summary::-webkit-details-marker { display: none; }
+.desktop-apps[open] > summary, .desktop-apps > summary:hover { background: #f1f6f6; }
+.desktop-count { color: #326974; background: #edf6f5; padding: 1px 5px; border-radius: 6px; font-variant-numeric: tabular-nums; }
+.desktop-apps-panel { position: absolute; z-index: 20; inset-inline-end: 0; top: calc(100% + 8px); width: min(300px, 88vw); padding: 10px; border: 1px solid #dce5ed; background: #fff; border-radius: 12px; box-shadow: 0 8px 24px #20334614; }
+.desktop-panel-heading { display: flex; justify-content: space-between; align-items: center; padding: 1px 2px 6px; }
+.desktop-panel-heading button { padding: 4px; border-color: transparent; }
+.desktop-apps-panel ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
+.desktop-apps-panel li { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 8px; padding: 7px 4px; border-top: 1px solid #edf0f3; }
+.desktop-apps-panel li button { padding: 4px 8px; }
+.desktop-app-icon { display: grid; place-items: center; width: 27px; height: 27px; border-radius: 7px; color: #31616d; background: #eff6f6; }
+.desktop-status { display: flex; align-items: center; gap: 5px; color: #5d6977; }
+.desktop-status > span { width: 6px; height: 6px; border-radius: 50%; background: #8795a4; }
+.desktop-status.connected > span { background: #348477; }
+.desktop-status.running > span, .desktop-status.starting > span { background: #b47c32; }
+@media (max-width: 560px) { .desktop-apps-panel { inset-inline-end: auto; inset-inline-start: 0; } }

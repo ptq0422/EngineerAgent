@@ -19,6 +19,7 @@ import { conversationScope, conversationsKey } from "../lib/local-workspace";
 import { ProjectSidebar, ScopeEditor } from "./project-sidebar";
 import ThemeToggle from "./theme-toggle";
 import { WorkbenchBrand, WorkspaceLinks } from "./workbench-navigation";
+import DesktopApps from "./desktop-apps";
 import WorkbenchPanel from "./workbench-panel";
 import { FilePreviewDialog } from "./file-preview";
 import useCadAnalysis from "../hooks/use-cad-analysis";
@@ -254,6 +255,7 @@ export default function Workspace({ initialSettings, loadPresets }) {
       <h1 className="workbench-heading"><WorkbenchBrand /></h1>
       <div className="workbench-toolbar">
         <WorkspaceLinks />
+        <DesktopApps />
         <div className="layout-switches" role="group" aria-label="面板显示">
           <IconButton icon="panel" label="项目导航" aria-pressed={layout.nav} onClick={() => layout.toggle("nav")} />
           <IconButton icon="folder" label="工程文件" aria-pressed={layout.compact ? drawer === "files" : layout.files}

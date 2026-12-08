@@ -35,7 +35,8 @@ function WorkflowSteps({ task }) {
   const hasStep = name => recoveryEvents.some(event => event.kind === "step" && event.name === name);
   const operation = {
     create: [["prepare", "准备图纸"], ...(stages.length ? stages.map((stage, index) =>
-      [`draw_${index + 1}`, stage.title, `${stage.entity_count} 个图元`]) : [["draw_1", "绘制图元"]])],
+      [`draw_${index + 1}`, stage.title, `${stage.entity_count} 个图元`]) : [["draw_1", "绘制图元"]]),
+      ...(Object.keys(task.plan.geometry?.title_fields ?? {}).length ? [["fill_title", "填写标题栏"]] : [])],
     modify: [["prepare", "核对原图副本"], ["apply", "修改图元"]],
     solidworks: [
       ...(task.status === "completed" && !task.result?.measuredProfile ? [] : [["connect", "连接 SolidWorks MCP"]]),

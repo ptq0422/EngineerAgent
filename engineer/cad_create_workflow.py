@@ -14,14 +14,52 @@ from cad_geometry_checks import check_geometry
 
 logger = logging.getLogger(__name__)
 
+def sheet_metadata(profile, fields):
+    area = profile.get("model_area")
+    if area is not None and (not isinstance(area, list) or len(area) != 4
+            or not all(type(value) in (int, float) and math.isfinite(value) for value in area)
+            or area[0] >= area[2] or area[1] >= area[3]):
+        raise ValueError("模板 model_area 需要有效的模型空间矩形。")
+    if not fields:
+        return area, None, {}, {}
+    title = profile.get("title_block")
+    if not isinstance(title, dict):
+        raise ValueError("模板未登记可编辑标题栏。")
+    handle, mapping = title.get("handle"), title.get("fields")
+    slots = title.get("text_slots", {})
+    if not isinstance(slots, dict) or not all(text.strip() and len(text) <= 120 for text in fields.values()):
+        raise ValueError("标题栏字段与模板档案不匹配。")
+    tags, text_slots = {}, {}
+    for key, text in fields.items():
+        slot = slots.get(key)
+        if isinstance(slot, list) and len(slot) == 5 and all(type(v) in (int, float) and math.isfinite(v) for v in slot):
+            x, y, right, top, height = slot
+            if x < right and 0 < height <= top - y:
+                text_slots[key] = (text, slot)
+                continue
+        tag = mapping.get(key) if isinstance(mapping, dict) else None
+        if not isinstance(handle, str) or not isinstance(tag, str) or not tag.strip() or tag.upper() in tags:
+            raise ValueError(f"模板没有为「{key}」登记可编辑属性或文字格。")
+        tags[tag.upper()] = text
+    return area, handle if tags else None, tags, text_slots
+
+
+def inside_sheet(area, bounds):
+    if not bounds or len(bounds) != 2 or any(len(point) < 2 for point in bounds):
+        return False
+    return all(area[axis] - 1e-7 <= point[axis] <= area[axis + 2] + 1e-7
+               for point in bounds for axis in range(2))
+
+
 async def cad_workflow(service, tool, data_root, calls, unit, unit_code, template, artifact_id=None, phase=None,
                        stages=None, call_outputs=None, call_views=None, runtime_operations=None, requirements=None,
-                       component_block=None):
+                       component_block=None, sheet=None):
     from agent_workflows import execute, prepare_components, prepare_call_layers, prepare_text_style, cad_source_copy, cad_value_matches
     drawing_id = artifact_id or uuid4()
     target = data_root / "cad" / f"{drawing_id}.dwg"
     target.parent.mkdir(parents=True, exist_ok=True)
     drawing = None
+    area, title_handle, title_values, text_slots = sheet or (None, None, {}, {})
     line_layers = {args["layer"].upper(): args["layer"] for command, args in calls if command == "draw_line"
                    and not args.get("_styling") and str(args.get("layer")).upper() in {"CENTER", "HIDDEN"}}
     line_styles = {}
@@ -108,6 +146,20 @@ async def cad_workflow(service, tool, data_root, calls, unit, unit_code, templat
                             data["entity_refs"].append([output_id, operation.get("view"), handle])
                 return data
 
+            async def fill_title(data):
+                if title_handle:
+                    await tool(client, "sheet_title_attributes", drawing=drawing, handle=title_handle, values=title_values)
+                inserted = []
+                for text, slot in text_slots.values():
+                    x, y, _, _, height = slot
+                    item = await tool(client, "text_create", drawing=drawing, content=text, insertion_point=[x, y], height=height)
+                    actual = await tool(client, "entity_inspect", drawing=drawing, handle=item["handle"])
+                    cell = (x - 0.2, y - height * 0.3, slot[2], slot[3])
+                    if not inside_sheet(cell, actual.get("bounds")):
+                        raise HTTPException(422, "标题栏文字超出已登记的单元格。")
+                    inserted.append({"handle": item["handle"], "text": text, "bounds": cell})
+                return {**data, "titleTexts": inserted}
+
             async def save(data):
                 nonlocal drawing
                 if component_block:
@@ -127,7 +179,17 @@ async def cad_workflow(service, tool, data_root, calls, unit, unit_code, templat
                 if unit_result["value"] != unit_code:
                     raise HTTPException(502, "保存后的 CAD 图纸单位校验失败。")
                 for handle in data["handles"]:
-                    await tool(client, "entity_inspect", drawing=drawing, handle=handle)
+                    actual = await tool(client, "entity_inspect", drawing=drawing, handle=handle)
+                    if area and not inside_sheet(area, actual.get("bounds")):
+                        raise HTTPException(502, "保存后图元未通过图框区域核验。")
+                if title_handle:
+                    actual = await tool(client, "sheet_title_attributes", drawing=drawing, handle=title_handle)
+                    if any(actual["values"].get(tag) != text for tag, text in title_values.items()):
+                        raise HTTPException(502, "保存后标题栏属性与任务单不符。")
+                for item in data.get("titleTexts", []):
+                    actual = await tool(client, "entity_inspect", drawing=drawing, handle=item["handle"])
+                    if actual.get("text") != item["text"] or not inside_sheet(item["bounds"], actual.get("bounds")):
+                        raise HTTPException(502, "保存后标题栏文字未通过内容和位置校验。")
                 if data["layers"]:
                     layers = await tool(client, "layer_list", drawing=drawing)
                     if not set(data["layers"]).issubset(layer["name"] for layer in layers["layers"]):
@@ -258,6 +320,8 @@ async def cad_workflow(service, tool, data_root, calls, unit, unit_code, templat
                                                 "actual": style["linetype"]})
                 return {"cadId": str(drawing_id), "entities": len(data["handles"]), "unit": unit,
                         "verified": True, "template": template.name if template else None,
+                        **({"sheetAreaVerified": bool(area), "sheetTitleVerified": bool(title_handle or text_slots)}
+                           if area or title_handle or text_slots else {}),
                         "requirements": requirement_results}
 
             try:
@@ -272,6 +336,8 @@ async def cad_workflow(service, tool, data_root, calls, unit, unit_code, templat
                 if offset != len(calls):
                     raise HTTPException(422, "绘制计划没有覆盖全部图元，请重新规划。")
                 runtime_step = [("operations", apply_runtime_operations)] if runtime_operations else []
+                if title_handle or text_slots:
+                    runtime_step.append(("fill_title", fill_title))
                 artifact = await execute("engineering_cad_create", {"calls": calls},
                                          ("prepare", prepare), *steps, *runtime_step, ("save", save), ("validate", validate))
                 staged_dwg.replace(target)

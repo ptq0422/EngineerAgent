@@ -59,6 +59,26 @@ export function validateCadTemplateProfile(value: unknown) {
   }
   if ("title_block" in profile && (!profile.title_block || typeof profile.title_block !== "object" || Array.isArray(profile.title_block))) {
     errors.push("title_block 必须是对象。");
+  } else if (profile.title_block) {
+    const title = profile.title_block as Record<string, unknown>;
+    if ("handle" in title && (typeof title.handle !== "string" || !/^[a-f0-9]+$/i.test(title.handle))) {
+      errors.push("title_block.handle 必须是块参照的十六进制句柄。");
+    }
+    if ("fields" in title && (!title.fields || typeof title.fields !== "object" || Array.isArray(title.fields) ||
+        !Object.entries(title.fields).every(([label, tag]) => label.trim() && typeof tag === "string" && tag.trim()))) {
+      errors.push("title_block.fields 必须是字段名到属性标签的映射。");
+    }
+    if ("text_slots" in title && (!title.text_slots || typeof title.text_slots !== "object" || Array.isArray(title.text_slots) ||
+        !Object.entries(title.text_slots).every(([label, slot]) => label.trim() && Array.isArray(slot) && slot.length === 5 &&
+          slot.every(value => typeof value === "number" && Number.isFinite(value)) && slot[0] < slot[2] &&
+          slot[4] > 0 && slot[4] <= slot[3] - slot[1]))) {
+      errors.push("title_block.text_slots 需要有效的插入坐标、格线边界和字高。");
+    }
+  }
+  const area = profile.model_area;
+  if ("model_area" in profile && (!Array.isArray(area) || area.length !== 4 ||
+      !area.every(value => typeof value === "number" && Number.isFinite(value)) || area[0] >= area[2] || area[1] >= area[3])) {
+    errors.push("model_area 必须是 [最小 X, 最小 Y, 最大 X, 最大 Y]。");
   }
   if ("plot" in profile && (!profile.plot || typeof profile.plot !== "object" || Array.isArray(profile.plot))) {
     errors.push("plot 必须是对象。");
