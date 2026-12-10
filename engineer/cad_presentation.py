@@ -2,6 +2,7 @@
 
 import math
 from textwrap import wrap
+from unicodedata import east_asian_width
 
 from cad_geometry_checks import arc_candidates, profile_extrema, profile_segments
 
@@ -167,11 +168,62 @@ def validate_geometry_relationships(plan, compiled):
                     raise ValueError(f"可见边界 {boundary.id} 穿入圆 {clearance.id}。请修剪可见段或调整轮廓后再提交。")
 
 
+def _label_size(text, height):
+    lines = text.splitlines() or [""]
+    width = max(sum(1 if east_asian_width(char) in {"W", "F"} else 0.7 for char in line) for line in lines)
+    return max(width, 0.7) * height, len(lines) * height
+
+
+def _text_box(args):
+    x, y = args["insertion_point"][:2]
+    height = args["height"]
+    width, text_height = _label_size(args["content"], height)
+    if "width" in args:
+        width = args["width"]
+        return x, y - 1.95 * text_height, x + width, y
+    if args.get("alignment") == "center":
+        x -= width / 2
+    return x, y - height * 0.25, x + width, y + height
+
+
+def _boxes_intersect(first, second, clearance=0):
+    return all(first[i] < second[i + 2] + clearance - 1e-7 and second[i] < first[i + 2] + clearance - 1e-7
+               for i in (0, 1))
+
+
+def _extension_boxes(first, second, axis, level):
+    for point in (first, second):
+        endpoint = list(point[:2])
+        endpoint[axis] = level
+        yield (*[min(a, b) for a, b in zip(point, endpoint)], *[max(a, b) for a, b in zip(point, endpoint)])
+
+
+def _dimension_footprint(args, axis, size):
+    first, second, point = args["points"]
+    start, end = sorted((first[1 - axis], second[1 - axis]))
+    width, height = _label_size(f"{end - start:.8g}", size)
+    width *= 1.2
+    level = point[axis]
+    if anchor := args.get("text_position"):
+        center, baseline = anchor[1 - axis], anchor[axis]
+    else:
+        center, baseline = (start + end) / 2, level + (0.75 if axis else -0.75) * size
+        if end - start < width + 2 * size:
+            center = end + 2.25 * size + width / 2
+    limits = (center - width / 2, baseline - height / 2, center + width / 2, baseline + height / 2)
+    label = limits if axis else (limits[1], limits[0], limits[3], limits[2])
+    # Dimension arrows may extend out of a short span, leaving room for the displaced label.
+    arrows = (start - size, end + size) if end - start < width + 2 * size else (start, end)
+    return label, arrows
+
+
 def _arrange_dimensions(calls, indexes, bounds, size, gap, *, move):
     left, bottom, right, top = bounds
     edges = {"left": left, "right": right, "bottom": bottom, "top": top}
     levels = edges.copy()
-    lanes = {side: [] for side in edges}
+    placed = []
+    labels = [_text_box(args) for index in indexes for name, args in [calls[index]]
+              if name == "text_create" and _text_layer((name, args)) not in LAYOUT_TEXT_LAYERS]
     dimensions = [index for index in indexes if calls[index][0] == "dimension_create"]
     if move:
         # Keep shorter measurements inside the overall dimensions on each side.
@@ -190,17 +242,33 @@ def _arrange_dimensions(calls, indexes, bounds, size, gap, *, move):
                 low, high = (("bottom", "top") if axis else ("left", "right"))
                 point = list(locations[0])
                 side = low if abs(point[axis] - edges[low]) <= abs(point[axis] - edges[high]) else high
-                begin, end = sorted((first[1 - axis], second[1 - axis]))
-                side_lanes = lanes[side]
-                for lane, spans in enumerate(side_lanes):
-                    if not any(begin < last - 1e-7 and start < end - 1e-7 for start, last in spans):
+                other = high if side == low else low
+                sign = -1 if side == low else 1
+                levels_to_try = [edges[side] + sign * gap * i for i in range(1, len(placed) + 2)]
+                levels_to_try.extend((min(first[axis], second[axis]) - gap,
+                                      max(first[axis], second[axis]) + gap) if sign > 0 else
+                                     (max(first[axis], second[axis]) + gap,
+                                      min(first[axis], second[axis]) - gap))
+                levels_to_try.extend(edges[other] - sign * gap * i for i in range(1, len(placed) + 2))
+                candidates = []
+                for level in dict.fromkeys(levels_to_try):
+                    position = list(point)
+                    position[axis] = level
+                    candidate = {**args, "points": [first, second, position]}
+                    label, arrows = _dimension_footprint(candidate, axis, size)
+                    extensions = list(_extension_boxes(first, second, axis, level))
+                    hits = sum(_boxes_intersect(segment, box, size * 0.12) for segment in [label, *extensions] for box in labels)
+                    for saved_axis, saved_level, saved_label, saved_arrows, saved_extensions in placed:
+                        hits += _boxes_intersect(label, saved_label, size * 0.12)
+                        hits += sum(_boxes_intersect(segment, saved_label, size * 0.12) for segment in extensions)
+                        hits += sum(_boxes_intersect(segment, label, size * 0.12) for segment in saved_extensions)
+                        if axis == saved_axis and abs(level - saved_level) < size:
+                            hits += min(arrows[1], saved_arrows[1]) - max(arrows[0], saved_arrows[0]) > 1e-7
+                    candidates.append((hits, candidate, (axis, level, label, arrows, extensions)))
+                    if hits == 0:
                         break
-                else:
-                    lane = len(side_lanes)
-                    side_lanes.append([])
-                side_lanes[lane].append((begin, end))
-                point[axis] = edges[side] + (-gap if side == low else gap) * (lane + 1)
-                args["points"] = [first, second, point]
+                _, args, footprint = min(candidates, key=lambda item: item[0])
+                placed.append(footprint)
         for x, y in [*args["points"][2:], *([args["text_position"]] if "text_position" in args else [])]:
             levels["left"], levels["right"] = min(levels["left"], x), max(levels["right"], x)
             levels["bottom"], levels["top"] = min(levels["bottom"], y), max(levels["top"], y)
@@ -354,14 +422,39 @@ def _add_layout_requirement(compiled):
     })
 
 
-def check_saved_annotations(calls, outputs, inspected_by_output):
+def _line_crosses_label(line, box):
+    first, second = line
+    lo, hi = 0, 1
+    for axis in (0, 1):
+        delta = second[axis] - first[axis]
+        if abs(delta) < 1e-9:
+            if not box[axis] < first[axis] < box[axis + 2]:
+                return False
+        else:
+            a, b = sorted((edge - first[axis]) / delta for edge in (box[axis], box[axis + 2]))
+            lo, hi = max(lo, a), min(hi, b)
+    return hi - lo > 1e-7
+
+
+def check_saved_annotations(calls, outputs, inspected_by_output, geometry_by_output):
     checked = []
     notes = []
+    labels = []
+    dimension_lines = []
     for output, (name, args) in zip(outputs, calls):
-        entity = inspected_by_output.get(output)
+        entity = inspected_by_output.get(output, {})
         if name == "dimension_create" and "annotation_scale" in args:
-            if not entity or not entity.get("measurement") or not entity.get("dimension_scale"):
+            if not entity.get("measurement") or not entity.get("dimension_scale"):
                 notes.append(f"{output} 无法确认尺寸数值或标注比例")
+            graphics = geometry_by_output.get(output, {})
+            if not graphics.get("label_boxes"):
+                notes.append(f"{output} 无法读取保存后的尺寸文字范围")
+            for box in graphics.get("label_boxes", []):
+                labels.append((output, box))
+            dimension_lines.append((output, graphics.get("annotation_lines", [])))
+        if name == "text_create" and _text_layer((name, args)) not in LAYOUT_TEXT_LAYERS and entity.get("bounds"):
+            lower, upper = entity["bounds"]
+            labels.append((output, (*lower[:2], *upper[:2])))
         if _text_layer((name, args)) in LAYOUT_TEXT_LAYERS:
             if not entity or not entity.get("bounds"):
                 notes.append(f"{output} 无法读取文字范围")
@@ -377,4 +470,11 @@ def check_saved_annotations(calls, outputs, inspected_by_output):
             a, b = entity["bounds"]
             if all(min(upper[i], b[i]) - max(lower[i], a[i]) > 1e-7 for i in (0, 1)):
                 notes.append(f"{output} 与 {other} 的范围重叠")
-    return not notes, notes or "已核对标注数值、比例及图面文字范围"
+    for index, (output, box) in enumerate(labels):
+        for other, area in labels[index + 1:]:
+            if other != output and _boxes_intersect(box, area):
+                notes.append(f"{output} 与 {other} 的文字重叠")
+        for other, lines in dimension_lines:
+            if other != output and any(_line_crosses_label(line, box) for line in lines):
+                notes.append(f"{other} 的标注线穿过 {output} 的文字")
+    return not notes, notes or "已核对标注数值、比例、文字范围及原生标注线"

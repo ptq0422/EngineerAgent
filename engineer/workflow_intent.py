@@ -34,12 +34,28 @@ _EXPLICIT_CAD_EDIT = re.compile(
     r"|(?:原图|现有图纸|已有图纸|当前图纸|当前.?DWG).{0,8}(?:上|中)(?:补|加|改|调整|删除)",
     re.I,
 )
+_ASSEMBLY_DRAWING = r"(?:装配图|装配示意(?:图)?|安装示意(?:图)?)"
+_ASSEMBLY_OUTPUT = re.compile(rf"(?:给(?:我)?|出|画|绘制|生成|新建|另做)\s*(?:一张|一份|一版|一幅)?[^。！？；\r\n]{{0,50}}{_ASSEMBLY_DRAWING}")
+
+
+def catalog_assembly_request(text):
+    """Identify installed views for which the requester wants a catalog component."""
+    if re.search(r"(?:不用|不需要|无需|不要)\s*(?:使用|用|查|插入)?\s*(?:组件库|图块库)", text):
+        return False
+    return bool(re.search(_ASSEMBLY_DRAWING, text) and re.search(r"组件库|图块库", text))
+
+
+def separate_catalog_assembly(text):
+    return bool(catalog_assembly_request(text) and _ASSEMBLY_OUTPUT.search(text)
+                and not _EXPLICIT_CAD_EDIT.search(text))
 
 
 def standalone_cad_creation(text, document_requested):
     """Require a fresh CAD plan for direct requests to draw a new object."""
     if document_requested or _NON_CAD_DRAWING.search(text) or re.search(_OUTPUTS["solidworks"], text, re.I):
         return False
+    if separate_catalog_assembly(text):
+        return True
     if (_EXPLICIT_CAD_OUTPUT.search(text) or _NAMED_CAD_DRAFT.search(text)) and not _EXPLICIT_CAD_EDIT.search(text):
         return True
     return bool(_NEW_DRAWING.search(text) and not _DRAWING_REFERENCE.search(text))

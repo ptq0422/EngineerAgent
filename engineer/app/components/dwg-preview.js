@@ -31,7 +31,7 @@ function technicalNotesViewBox(notes) {
   return `${left} ${top} ${Math.max(right - left, 1)} ${Math.max(bottom - top, 1)}`;
 }
 
-export default function DwgPreview({ file, highlights = noHighlights, inspector, displayFilters }) {
+export default function DwgPreview({ file, highlights = noHighlights, inspector, displayFilters, componentResources }) {
   const [result, setResult] = useState({});
   const [zoom, setZoom] = useState(100);
   const [inspect, setInspect] = useState(false);
@@ -39,6 +39,7 @@ export default function DwgPreview({ file, highlights = noHighlights, inspector,
   const [retry, setRetry] = useState(0);
   const [internalSelection, setInternalSelection] = useState(null);
   const [internalLayer, setInternalLayer] = useState("");
+  const [internalLocateVersion, setInternalLocateVersion] = useState(0);
   const canvasRef = useRef(null);
   const paperRef = useRef(null);
   const zoomAnchor = useRef(null);
@@ -48,6 +49,11 @@ export default function DwgPreview({ file, highlights = noHighlights, inspector,
   const onSelect = inspector ? inspector.onSelect : setInternalSelection;
   const onResult = inspector?.onResult;
   const layer = inspector ? inspector.layer : internalLayer;
+  const locateVersion = inspector?.componentLocateVersion ?? internalLocateVersion;
+  const locateInternal = useCallback(index => {
+    setInternalSelection(index);
+    setInternalLocateVersion(version => version + 1);
+  }, []);
   const filters = displayFilters || defaultCadDisplay;
   const visibleEntities = useMemo(() => (result.entities || []).filter(entity => cadEntityVisible(entity, filters, layer)),
     [result.entities, filters, layer]);
@@ -67,6 +73,7 @@ export default function DwgPreview({ file, highlights = noHighlights, inspector,
     return <Shape key={index} {...props} data-entity={index} className="dwg-hit-shape" vectorEffect="non-scaling-stroke" />;
   }), [visibleEntities]);
   const { tag: SelectedShape, ...selectedShapeProps } = visibleEntities[selected] && entityShape(visibleEntities[selected]) || {};
+  const selectedInsert = visibleEntities[selected]?.type === "INSERT" ? visibleEntities[selected].handle : null;
 
   useEffect(() => {
     onResult?.(displayResult);
@@ -145,6 +152,32 @@ export default function DwgPreview({ file, highlights = noHighlights, inspector,
     zoomAnchor.current = null;
   }, [zoom]);
 
+  useLayoutEffect(() => {
+    const canvas = canvasRef.current;
+    if (!selectedInsert || !canvas || !result.svgDisplay) return;
+    const group = Array.from(paperRef.current?.querySelectorAll(".dwg-vector-preview g[id]") ?? [])
+      .find(node => node.id === String(selectedInsert));
+    if (!group) return;
+    let box;
+    try { box = group.getBBox(); }
+    catch { return; }
+    const { x, y, width, height } = box;
+    if (![x, y, width, height].every(Number.isFinite) || (!width && !height)) return;
+    const padding = Math.max(width, height) * 0.12;
+    const outline = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+    for (const [key, value] of Object.entries({ x: x - padding, y: y - padding,
+      width: width + 2 * padding, height: height + 2 * padding })) outline.setAttribute(key, String(value));
+    outline.setAttribute("class", "dwg-component-highlight");
+    outline.setAttribute("vector-effect", "non-scaling-stroke");
+    group.append(outline);
+    const bounds = outline.getBoundingClientRect(), viewport = canvas.getBoundingClientRect();
+    if (bounds.left < viewport.left || bounds.right > viewport.right || bounds.top < viewport.top || bounds.bottom > viewport.bottom) {
+      canvas.scrollBy({ left: (bounds.left + bounds.right - viewport.left - viewport.right) / 2,
+        top: (bounds.top + bounds.bottom - viewport.top - viewport.bottom) / 2 });
+    }
+    return () => outline.remove();
+  }, [result.svgDisplay, selectedInsert, locateVersion]);
+
   const zoomAt = useCallback((next, x, y) => {
     const canvas = canvasRef.current;
     const paper = paperRef.current?.getBoundingClientRect();
@@ -214,7 +247,7 @@ export default function DwgPreview({ file, highlights = noHighlights, inspector,
     {!inspector && <div className="dwg-inspector-tools"><Button size="sm" icon="entity" aria-expanded={inspect}
       onClick={() => setInspect(!inspect)}>图元信息（{result.total}）</Button></div>}
     {inspect && <EntityInspector result={displayResult} selected={selected} onSelect={onSelect}
-      layer={internalLayer} onLayerChange={setInternalLayer} />}
+      layer={internalLayer} onLayerChange={setInternalLayer} componentResources={componentResources} onLocate={locateInternal} />}
     <div className="dwg-viewport">
       <div className="dwg-canvas" ref={canvasRef} onPointerDown={event => {
         if (event.button !== 0 || !result.svgDisplay) return;

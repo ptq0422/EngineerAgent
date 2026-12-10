@@ -521,6 +521,28 @@ button:focus-visible, a:focus-visible { outline: 2px solid var(--info); outline-
 .entity-list li button small { flex: 0 1 auto; max-width: 45%; color: var(--text-secondary); }
 .entity-filters { display: flex; align-items: center; gap: 5px; }
 .entity-panel > :not(.entity-list) { flex: none; }
+.drawing-inspector-switch { display: grid; grid-template-columns: 1fr 1fr; gap: 3px; padding: 3px; border: 1px solid var(--border-subtle); border-radius: var(--radius-md); background: var(--surface-hover); }
+.drawing-inspector-switch button { min-height: 31px; padding: 4px 6px; border: 1px solid transparent; border-radius: var(--radius-sm); color: var(--text-secondary); background: transparent; }
+.drawing-inspector-switch button[aria-pressed="true"] { border-color: var(--border-default); background: var(--surface-panel); color: var(--brand-strong); font-weight: 600; }
+.drawing-component-inventory { display: grid; align-content: start; gap: 8px; }
+.drawing-component-groups, .drawing-component-instances { display: grid; gap: 7px; padding: 0; margin: 0; list-style: none; }
+.drawing-component-groups details { border: 1px solid var(--border-default); border-radius: var(--radius-md); background: var(--surface-panel); }
+.drawing-component-groups summary { display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto; align-items: center; gap: 8px; padding: 9px; list-style: none; cursor: pointer; }
+.drawing-component-groups summary::-webkit-details-marker { display: none; }
+.drawing-component-groups summary > .ui-icon { width: 12px; color: var(--text-tertiary); }
+.drawing-component-groups details[open] summary > .ui-icon { transform: rotate(90deg); }
+.drawing-component-symbol { display: grid; place-items: center; width: 30px; height: 30px; border-radius: var(--radius-sm); color: var(--brand-strong); background: var(--brand-soft); }
+.drawing-component-heading { display: grid; gap: 2px; }
+.drawing-component-heading strong { color: var(--text-primary); line-height: 1.35; overflow-wrap: anywhere; }
+.drawing-component-heading small { color: var(--text-tertiary); font-size: var(--font-size-xs); }
+.drawing-component-count { min-width: 19px; padding: 1px 5px; border-radius: var(--radius-pill); text-align: center; background: var(--brand-soft); color: var(--brand-strong); font-size: var(--font-size-xs); font-variant-numeric: tabular-nums; }
+.drawing-component-instances { gap: 2px; padding: 6px; border-top: 1px solid var(--border-subtle); }
+.drawing-component-instances button { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; align-items: center; gap: 6px; width: 100%; min-height: 31px; padding: 4px 6px; border: 1px solid transparent; border-radius: var(--radius-sm); background: transparent; text-align: left; }
+.drawing-component-instances button:hover { background: var(--surface-hover); }
+.drawing-component-instances button[aria-pressed="true"] { color: var(--brand-strong); border-color: var(--brand-border); background: var(--brand-soft); }
+.drawing-component-instances small { color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+.drawing-component-instances .ui-icon { width: 14px; }
+.dwg-component-highlight { fill: none; stroke: var(--brand, #007e87); stroke-width: 2; stroke-dasharray: 4 3; pointer-events: none; }
 .entity-selection { display: grid; gap: var(--space-2); padding: 10px; border: 1px solid var(--brand-border); border-radius: var(--radius-md); background: var(--surface-panel); }
 .entity-selection-title { display: flex; align-items: center; gap: var(--space-2); color: var(--text-primary); }
 .entity-selection-title .ui-icon { color: var(--brand); }
@@ -1282,15 +1304,20 @@ body { background: var(--surface-page); color: var(--text-primary); }
 .dwg-readable-notes summary span { margin-left: 3px; color: var(--text-tertiary); font-variant-numeric: tabular-nums; }
 .dwg-readable-notes ol { max-height: 150px; overflow: auto; }
 .dwg-readable-notes > small { display: block; color: var(--text-tertiary); }
-.preview-inspector-open .preview-body > .entity-panel { position: absolute; z-index: 5; inset: 0 0 0 auto; display: flex; width: min(var(--inspector-width), 86%); flex: none; box-shadow: var(--shadow-2); }
+.preview-inspector-open .preview-body > .entity-panel { display: flex; flex: 0 0 min(var(--inspector-width), 38%); }
 .preview-body > .entity-panel { display: none; }
+.preview-body > .entity-panel:has(.drawing-component-inventory) { overflow: hidden; }
+.preview-body > .entity-panel > .drawing-component-inventory { min-height: 0; flex: 1 1 auto; overflow: auto; }
 .entity-panel { border-left: 1px solid var(--border-default); background: var(--surface-subtle); }
 .entity-heading { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); }
 .entity-panel h2 { font-size: var(--font-size-base); }
 .entity-panel input { color: var(--text-primary); border: 1px solid var(--border-default); border-radius: var(--radius-sm); background: var(--surface-panel); }
 .preview { container-type: inline-size; }
-@container (min-width: 820px) {
-  .preview-inspector-open .preview-body > .entity-panel { position: static; width: min(var(--inspector-width), 32%); flex: 0 0 min(var(--inspector-width), 32%); box-shadow: none; }
+@container (max-width: 619px) {
+  .preview-inspector-open .preview-body { flex-direction: column; }
+  .preview-inspector-open .preview-body > .entity-panel {
+    flex-basis: min(42%, 305px); border-left: 0; border-top: 1px solid var(--border-default);
+  }
 }
 
 /* Assistant hierarchy */
@@ -1445,7 +1472,6 @@ body { background: var(--surface-page); color: var(--text-primary); }
   .cad-workspace[data-view="chat"] > .preview,
   .cad-workspace[data-view="preview"] > .workbench-panel--agent { display: none; }
 
-  .preview-inspector-open .preview-body > .entity-panel { position: absolute; width: min(var(--inspector-width), 86%); flex: none; box-shadow: var(--shadow-2); }
 }
 @media (max-width: 620px) {
   .workbench-heading { padding-right: 6px; }
@@ -1460,7 +1486,6 @@ body { background: var(--surface-page); color: var(--text-primary); }
   .dwg-toolbar { right: 8px; bottom: 8px; }
   .dwg-readable-notes { left: 8px; bottom: 8px; width: max-content; max-width: calc(100% - 164px); }
   .dwg-readable-notes[open] { bottom: 52px; width: min(340px, calc(100% - 16px)); max-width: none; }
-  .preview-inspector-open .preview-body > .entity-panel { border: 0; border-top: 1px solid var(--border-default); top: auto; left: 0; right: 0; bottom: 0; width: 100%; height: min(46%, 300px); max-height: 300px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .workbench-top, .cad-workspace, .workspace-drawer { transition: none; }

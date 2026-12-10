@@ -1,5 +1,6 @@
 from math import isfinite
 from collections.abc import Sequence
+import re
 from typing import Literal
 
 from win32com.client import gencache
@@ -117,6 +118,8 @@ def _inspect_info(doc, entity, reference_counts=None):
     }
     if "Dimension" in result["type"]:
         properties["dimension_scale"] = "ScaleFactor"
+    if result["type"] == "AcDbPolyline" or "Dimension" in result["type"]:
+        properties["normal"] = "Normal"
     required = {
         "AcDbCircle": ("center", "radius"),
         "AcDbArc": ("center", "radius", "start", "end"),
@@ -138,6 +141,14 @@ def _inspect_info(doc, entity, reference_counts=None):
         if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
             value = list(value)
         result[key] = value
+    if result["type"] == "AcDbPolyline" and "coordinates" in result and "closed" in result:
+        raw = result["coordinates"]
+        result["vertices"] = [raw[i:i + 2] for i in range(0, len(raw), 2)]
+        try:
+            result["bulges"] = [float(typed_entity.GetBulge(i))
+                               for i in range(len(result["vertices"]) - (not result["closed"]))]
+        except (AttributeError, cad.pywintypes.com_error):
+            unavailable.append("bulges")
     if result["type"] == "AcDbBlockReference":
         try:
             if bool(typed_entity.HasAttributes):
@@ -315,6 +326,90 @@ def circle_set_radius(handle: str, radius: float, drawing: str | None = None) ->
     if str(entity.ObjectName) != "AcDbCircle":
         raise CadError("此句柄未指向圆实体。")
     cad.set_property(entity, "Radius", radius)
+    return _info(entity)
+
+
+def _editable_entity(doc, handle, types):
+    entity = _entity(doc, handle)
+    if (str(entity.ObjectName) not in types or int(entity.OwnerID) != int(doc.ModelSpace.ObjectID)):
+        raise CadError(f"实体 #{handle} 的类型或所属空间不支持此几何修改。")
+    if doc.Layers.Item(entity.Layer).Lock:
+        raise CadError(f"实体 #{handle} 所在图层已锁定。")
+    return _typed_entity(entity)
+
+
+@mcp.tool()
+@cad.on_sta
+def line_set_endpoints(handle: str, start: Point, end: Point, drawing: str | None = None) -> dict:
+    """修改模型空间原生直线端点，保留句柄和样式。"""
+    entity = _editable_entity(_doc(drawing), handle, {"AcDbLine"})
+    first, last = cad.coordinates(start), cad.coordinates(end)
+    if first == last:
+        raise CadError("直线端点不能重合。")
+    cad.retry_busy(cad.set_property, entity, "StartPoint", cad.point(first))
+    cad.retry_busy(cad.set_property, entity, "EndPoint", cad.point(last))
+    cad.retry_busy(entity.Update)
+    return _info(entity)
+
+
+@mcp.tool()
+@cad.on_sta
+def polyline_set_vertices(handle: str, vertices: PolylineVertices, bulges: list[float], drawing: str | None = None) -> dict:
+    """修改二维轻量多段线的已有顶点和凸度，保留拓扑、句柄和图层。"""
+    entity = _editable_entity(_doc(drawing), handle, {"AcDbPolyline"})
+    if tuple(entity.Normal) != (0, 0, 1):
+        raise CadError("轻量多段线的顶点必须位于标准二维平面。")
+    ends = vertices[1:] + (vertices[:1] if entity.Closed else [])
+    if (len(vertices) * 2 != len(entity.Coordinates) or len(bulges) != len(ends)
+            or not all(isfinite(value) for point in vertices for value in point)
+            or not all(map(isfinite, bulges)) or any(a == b for a, b in zip(vertices, ends))):
+        raise CadError("顶点数量或相邻顶点无效。凸度须按每段提供。")
+    points = _array(cad.pythoncom.VT_R8, (value for vertex in vertices for value in vertex))
+    cad.retry_busy(cad.set_property, entity, "Coordinates", points)
+    for i, bulge in enumerate(bulges):
+        cad.retry_busy(entity.SetBulge, i, bulge)
+    cad.retry_busy(entity.Update)
+    return _info(entity)
+
+
+@mcp.tool()
+@cad.on_sta
+def dimension_set_witnesses(handle: str, first: Point, second: Point, dimension_point: Point | None = None,
+                            text_override: str | None = None, drawing: str | None = None) -> dict:
+    """更新标准平面无外部关联的原生线性尺寸测量点，保留句柄和原尺寸样式。"""
+    if not re.fullmatch(r"[A-Fa-f0-9]{1,16}", handle):
+        raise CadError("尺寸句柄无效。")
+    doc = _doc(drawing)
+    entity = _editable_entity(doc, handle, {"AcDbRotatedDimension", "AcDbAlignedDimension"})
+    if tuple(entity.Normal) != (0, 0, 1):
+        raise CadError("当前尺寸的测量点未处于标准 XY 平面。")
+    points = {13: cad.coordinates(first), 14: cad.coordinates(second)}
+    if dimension_point is not None:
+        points[10] = cad.coordinates(dimension_point)
+    if points[13] == points[14] or any(point[2] != 0 for point in points.values()):
+        raise CadError("尺寸需要标准 XY 平面中两个不同的测量点。")
+    # The rotated ActiveX type has no witness setters. Send only a fixed DXF edit with validated numbers.
+    substitutions = " ".join(f'(setq ed (subst (list {code} {" ".join(format(n, ".17f") for n in point)}) (assoc {code} ed) ed))'
+                             for code, point in points.items())
+    status = "USERI5"
+    original = int(doc.GetVariable(status))
+    command = (f'((lambda (/ en ed dn) (setq en (handent "{handle}")) '
+               f'(setvar "{status}" -1) '
+               '(if (and en (setq ed (entget en)) (assoc 10 ed) (assoc 13 ed) (assoc 14 ed) '
+               '(equal 0.0 (caddr (cdr (assoc 13 ed))) 1e-8) (equal 0.0 (caddr (cdr (assoc 14 ed))) 1e-8) '
+               '(not (member (cons 102 "{ACAD_REACTORS") ed)) '
+               '(not (and (setq dn (cdr (assoc 360 ed))) (dictsearch dn "ACAD_DIMASSOC")))) '
+               f'(progn {substitutions} (if (entmod ed) (progn (entupd en) (setvar "{status}" -2))))) (princ)))\n')
+    try:
+        doc.SetVariable(status, cad.VARIANT(cad.pythoncom.VT_I2, 0))
+        doc.SendCommand(command)
+        if doc.GetVariable(status) != -2:
+            raise CadError(f"尺寸 #{handle} 有外部关联，或 AutoCAD 未确认测量点更新。")
+        if text_override is not None:
+            cad.retry_busy(cad.set_property, entity, "TextOverride", text_override)
+        cad.retry_busy(doc.Regen, 0)
+    finally:
+        cad.retry_busy(doc.SetVariable, status, cad.VARIANT(cad.pythoncom.VT_I2, original))
     return _info(entity)
 
 

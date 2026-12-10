@@ -32,7 +32,7 @@ from agent_memory import (
 )
 from agent_knowledge import search as search_knowledge
 from deepseek_search import decide_reference, recommend_document, search_web
-from agent_cad import CadClarification, CadInspection, CadQuestion, Edit, cad_source_path
+from agent_cad import CadClarification, CadInspection, CadQuestion, Edit, NATIVE_GEOMETRY_EDITS, cad_source_path
 from agent_workflows import component_resource_digest, inspect_cad, inspect_cad_workflow
 from cad_resources import LibraryRequest, add_resource_options, configured_folders, save_folders, scan_resources, select_resources
 from cad_create_workflow import sheet_metadata
@@ -53,9 +53,10 @@ from solidworks_workflow import RadialPart, part_template, server_config
 from solidworks_tools import (EXPLICIT_DOCUMENT_START, SolidWorksSequence, SolidWorksToolQuery, active_document, catalog_for, is_transport_error,
                               SolidWorksPlanError, planning_tool_names, search_catalog, tool_definition, validate_sequence)
 from file_preview import uploaded_preview
-from workflow_intent import WORKFLOW_NAMES, standalone_cad_creation, workflow_intent
-from agent_outputs import conversation_directory, open_location, output_directory, pick_folder, publish_output
-from cad_plan_revision import plan_slot_revision, revision_slots
+from workflow_intent import WORKFLOW_NAMES, catalog_assembly_request, separate_catalog_assembly, standalone_cad_creation, workflow_intent
+from agent_outputs import conversation_directory, drawing_title_for_delivery, open_location, output_directory, pick_folder, publish_output
+from cad_plan_revision import active_create_task, plan_opening_revision, plan_slot_revision, revision_openings, revision_slots
+from cad_assembly_plan import installed_face_plan, mounting_patterns
 
 
 ENGINEER = Path(__file__).resolve().parent
@@ -76,9 +77,15 @@ CAD_PROMPT = (
     "处理最新用户请求，参考历史中的尺寸和澄清。按用户意图自动选择工作流："
     "新建二维图纸使用 create_drawing；对已有 DWG 改尺寸、改属性、移动或增加实体使用 modify_drawing。"
     "使用 modify_drawing 修改实体前，必须先调用 inspect_drawing 读取来源、原图单位及目标实体，并以返回的真实句柄提交修改。"
+    "历史或外部 DWG 可以在同一 modify_drawing 任务中提交 line_endpoints（start 或 end）、polyline_vertices"
+    "（changes 按从 0 开始的 index 给 point 或 bulge）及 dimension_witnesses（first、second 或 dimension_point）。"
+    "图元坐标使用当前图纸单位，未给出的点保持原位。先合并核对所有受影响图元，再把轮廓、弧和原生尺寸放进同一 edits。"
+    "修改过的原生线性尺寸会回读文字与引线并自动避让。用户要求整理既有图的标注重叠时，调用 modify_drawing 并设置 repair_dimension_layout=true。可提交纯排版任务。"
+    "已确定多个句柄时，一次 inspect_drawing 传 handles，连同原生尺寸的 witnesses 一起读取。"
     "请求中的 active_dwg 是用户界面当前显示的图纸。用户说继续绘制、在此基础上增加内容或修改时，默认把 active_dwg 作为唯一来源，任务单必须显示该来源。"
     "上下文若提供 active_slot_revision，用户要求对称延长或缩短其中的圆头槽时，直接调用 revise_obround_slots。"
     "使用当前图纸的特征或槽组 ID，给出有符号的毫米改变量；由系统重算槽、尺寸和投影。"
+    "上下文若提供 active_opening_revision，调整已有门窗洞口宽度时调用 resize_hosted_opening。引用开口 ID 及新的毫米宽度，默认固定门铰链、窗中心。"
     "用户说「画一个」「帮我画一张」且未指定沿用现有图纸时，按新建任务处理。当前预览与历史成果不会代替本轮任务。"
     "context 中的 cad_creation_requested 为 true 时，调用 create_drawing 提交本轮的新图任务单。"
     "只有用户明确要求新建图纸时才使用 create_drawing，并使用当前对话绑定的 CAD 模板；用户明确指定另一来源时按其指定处理。没有当前图纸而请求依赖已有图纸时，先 clarify_cad，不得从历史成果中自行挑选。"
@@ -122,6 +129,11 @@ CAD_PROMPT = (
     "组件需对准已有孔心或基准时，操作 kind=component_insert，inputs.anchors 给同视图的测量锚点，如 mount_1:center；parameters 给搜索返回的 component_id。"
     "若只需要组件，不调用 create_drawing；确认后将组件 DWG 与元数据保存到项目的 compenent 文件夹。"
     "直线用两点，圆用圆心及半径。矩形可用 rectangle，geometry 给 origin、width、height，也可用四顶点闭合折线。"
+    "平面中的带开口直墙用 wall，geometry 提供中心线的 points（有序两点）和 thickness。门用 door_opening，窗用 window_opening，"
+    "同视图 geometry 给 wall（墙段 ID）、offset（从中心线起点量至第一侧洞边）和 width，properties.name 填可识别的门窗名称。"
+    "门另给 hinge=start/end 和 swing=left/right（面向墙段终点的左右）。编译器从开口计算断墙、门扇与开启弧或双线窗符号。"
+    "门默认生成关联宽度标注，窗可设 dimension=true。尺寸、断墙和符号由同一个开口定义派生。房间名称 text 可用 ROOM_LABEL 层。"
+    "总尺寸和定位尺寸可使用 anchored_dimension 引用 <墙段ID>.start_cap:start、<墙段ID>.end_cap:start 或 <开口ID>.start_jamb:start、<开口ID>.end_jamb:start。"
     "复杂新图可以在 create_drawing 的 plan 字段提交 plan_version=2 的通用计划，使用 features、views、operations、annotations、presentation 和 requirements。"
     "按资料复绘时，使用 visual_observations 逐视图核对轮廓与部件。未标尺寸的形状可按资料作定性示意，"
     "并说明待核对项。使用已给尺寸约束几何，尺寸通过后还要核对形状和相对位置。"
@@ -331,10 +343,17 @@ class ObroundSlotRevision(BaseModel):
     delta_mm: float = Field(ge=-1e6, le=1e6, description="每条槽的总长改变量，单位 mm，延长为正，缩短为负")
 
 
+class HostedOpeningRevision(BaseModel):
+    opening_id: str = Field(min_length=1, max_length=100, description="当前二维计划中的门窗开口 ID")
+    width_mm: float = Field(gt=0, le=1e8, description="新开口总宽度，单位 mm")
+    preserve: Literal["default", "start", "center", "end"] = Field(default="default", description="固定边。default 固定门铰链或窗中心。")
+
+
 class CadModification(BaseModel):
     output_title: str | None = Field(default=None, max_length=120, description="拟定简明成果文件名，包含对象和用途，无需扩展名。")
     parameter_bindings: dict[str, str] = Field(default_factory=dict, max_length=120, description="共享参数绑定，路径如 edits.0.radius 或 additions.0.radius，值为参数名称。")
     source: str = Field(min_length=1, max_length=1500)
+    repair_dimension_layout: bool = Field(default=False, description="核对并修复全图的线性尺寸碰撞，保留原测量点和尺寸。")
     edits: list[Edit] = Field(default_factory=list, max_length=60)
     additions: list[Shape] = Field(default_factory=list, max_length=60)
     dimensions: list[DimensionAnnotation] = Field(default_factory=list, max_length=60)
@@ -380,6 +399,12 @@ class ComponentQuery(BaseModel):
     spec: str = Field(default="", max_length=100)
     offset: int = Field(default=0, ge=0, le=100000)
     library: Literal["project", "components", "custom", "designcenter"] | None = None
+
+
+class CatalogAssemblyMount(BaseModel):
+    hole_pattern: str = Field(description="装配依据中的安装孔组 ID。", max_length=100)
+    component_id: str = Field(description="组件目录返回的匹配规格图块 ID。", pattern=r"^[a-f0-9]{24}$")
+    hole_diameter: float = Field(description="与选定紧固件配套的安装通孔直径，使用来源图纸单位。", gt=0, le=1e8)
 
 
 class CadResourceQuery(BaseModel):
@@ -729,6 +754,24 @@ class WorkflowClarification(BaseModel):
     groups: list[WorkflowQuestions] = Field(min_length=1, max_length=3)
 
 
+def assembly_reference(tasks, active_dwg):
+    completed = {str(task["result"]["cadId"]): task for task in tasks
+                 if task["status"] == "completed" and task["kind"] in {"create", "modify"}
+                 and (task.get("result") or {}).get("cadId")}
+    cad_id = active_dwg if active_dwg else next(iter(completed), None)
+    visited = set()
+    while cad_id in completed and cad_id not in visited:
+        visited.add(cad_id)
+        task = completed[cad_id]
+        payload = task["plan"]
+        if task["kind"] == "create" and (plan := payload.get("planV2")):
+            return {"cadId": cad_id, "title": payload.get("outputTitle") or "来源图纸",
+                    "plan": {field: plan[field] for field in ("unit", "views", "features", "operations", "hole_patterns")
+                             if field in plan}}
+        cad_id = payload.get("source") if task["kind"] == "modify" else None
+    return None
+
+
 def current_request(messages):
     """Keep the original deliverables and order through consecutive clarification replies."""
     for index in range(len(messages) - 1, -1, -1):
@@ -752,6 +795,8 @@ async def chat(body: ChatRequest):
     document_requested = requests_document(latest_request)
     requested_families, ordered = workflow_intent(latest_request, document_requested)
     fresh_drawing = not requested_families and standalone_cad_creation(latest_request, document_requested)
+    catalog_assembly = catalog_assembly_request(latest_request)
+    assembly_sheet = fresh_drawing and separate_catalog_assembly(latest_request)
     request_key = (origin.request_id if origin else None) or body.request_id or __import__("uuid").uuid4().hex
     artifact_ids = {m.cad_id for m in body.messages if m.role == "assistant" and m.cad_id}
     if body.active_dwg:
@@ -766,16 +811,29 @@ async def chat(body: ChatRequest):
     completed_artifacts = [task["result"] for task in previous_tasks if task["status"] == "completed" and task.get("result", {}).get("cadId")]
     artifact_ids.update(UUID(result["cadId"]) for result in completed_artifacts)
     context = {"messages": history}
+    assembly_base = assembly_reference(previous_tasks, body.active_dwg) if assembly_sheet else None
+    assembly_patterns = mounting_patterns(assembly_base["plan"]) if assembly_base else {}
+    if assembly_base:
+        context["assembly_reference"] = {"cadId": assembly_base["cadId"], "title": assembly_base["title"],
+                                         "unit": assembly_base["plan"].get("unit", "mm"),
+                                         "mounting_patterns": [{"id": key, "count": len(holes)}
+                                                               for key, (_, _, holes) in assembly_patterns.items()]}
+    elif assembly_sheet and body.active_dwg:
+        context["active_dwg"] = body.active_dwg
     if fresh_drawing:
         context["cad_creation_requested"] = True
     else:
         context.update(active_dwg=body.active_dwg, engineering_artifacts=completed_artifacts[:20])
-    active_base = next((task for task in previous_tasks if not fresh_drawing and body.active_dwg and task["kind"] == "create"
-                        and task["status"] == "completed" and (task.get("result") or {}).get("cadId") == body.active_dwg), None)
+    active_base = None if fresh_drawing else active_create_task(previous_tasks, body.active_dwg,
+                                                                workspace_path=body.workspace_path)
     slot_options = revision_slots(active_base["plan"]) if active_base else []
     if slot_options:
         context["active_slot_revision"] = {"title": active_base["plan"].get("outputTitle"),
                                            "unit": active_base["plan"]["planV2"]["unit"], "slots": slot_options}
+    opening_options = revision_openings(active_base["plan"]) if active_base else []
+    if opening_options:
+        context["active_opening_revision"] = {"title": active_base["plan"].get("outputTitle"),
+            "unit": active_base["plan"]["planV2"]["unit"], "openings": opening_options}
     solidworks_stages = [
         {"task_id": task["id"], "status": task["status"], "title": task["plan"]["outputTitle"],
          **task["plan"]["modelingStage"], "error": task.get("error"),
@@ -916,6 +974,11 @@ async def chat(body: ChatRequest):
             raise HTTPException(422, "请先查找或定义图纸中使用的每一个组件：" + "、".join(sorted(missing)))
         return [searched_components[component_id] for component_id in sorted(component_ids) if component_id in searched_components]
 
+    def require_catalog_components(resources):
+        if catalog_assembly and not resources:
+            raise ValueError("安装示意缺少从组件库检索并插入的真实图块。请选取适用规格并同步孔径；"
+                             "确实没有匹配件时，请先确认替代规格或图示方式。")
+
     async def create_solidworks_part(output_title, outer_diameter, thickness, bore_diameter=0, bolt_pattern=None):
         if guard := plan_guard("solidworks"):
             return guard
@@ -1049,9 +1112,11 @@ async def chat(body: ChatRequest):
     async def clarify_cad(workflow, questions):
         return await clarify_workflows([{"family": "cad", "questions": questions}])
 
-    async def inspect_drawing(source, handle=None, layer=None, object_type=None, offset=0):
+    async def inspect_drawing(source, handle=None, layer=None, object_type=None, offset=0, handles=None):
         try:
-            query = CadInspection(source=source, handle=handle, layer=layer, object_type=object_type, offset=offset)
+            query = CadInspection(source=source, handle=handle, handles=handles or [], layer=layer, object_type=object_type, offset=offset)
+            if query.handle and query.handles:
+                return {"error": "请选择单个 handle 或多个 handles。"}
             path = cad_source_path(source, artifact_ids, DATA / "cad", body.workspace_path)
             result, digest = await inspect_cad(service, tool, DATA, path, query)
         except (HTTPException, ValueError) as exc:
@@ -1064,22 +1129,31 @@ async def chat(body: ChatRequest):
         inspection_units[path] = result["unit_code"]
         return {"source": source, **result}
 
-    async def modify_drawing(source, edits=None, additions=None, dimensions=None, texts=None, parameter_bindings=None, output_title=None):
+    async def modify_drawing(source, edits=None, additions=None, dimensions=None, texts=None, parameter_bindings=None, output_title=None,
+                             repair_dimension_layout=False):
         if fresh_drawing:
             return {"error": "本轮是新建设计。请调用 create_drawing 生成新的 DWG 任务单。"}
         if guard := plan_guard("cad"):
             return guard
         try:
             plan = CadModification(source=source, edits=edits or [], additions=additions or [],
-                                   dimensions=dimensions or [], texts=texts or [])
+                                   dimensions=dimensions or [], texts=texts or [], repair_dimension_layout=repair_dimension_layout)
             path = cad_source_path(source, artifact_ids, DATA / "cad", body.workspace_path)
-            if path not in inspections:
+            if path not in inspections and (plan.edits or not plan.repair_dimension_layout):
                 return {"error": "请先在本轮调用 inspect_drawing 核对来源和实体。"}
+            if path not in inspections:
+                checked, checksum = await inspect_cad(service, tool, DATA, path,
+                    CadInspection(source=source, object_type="AcDbRotatedDimension"))
+                inspections[path] = checksum, {}
+                inspection_units[path] = checked["unit_code"]
             digest, entities = inspections[path]
-            if not (plan.edits or plan.additions or plan.dimensions or plan.texts):
+            if not (plan.edits or plan.additions or plan.dimensions or plan.texts or plan.repair_dimension_layout):
                 return {"error": "请提供明确的修改或新增实体。"}
             if len({(edit.handle, edit.operation) for edit in plan.edits}) != len(plan.edits):
                 return {"error": "同一实体的同一属性只能修改一次。"}
+            native = {edit.handle for edit in plan.edits if edit.operation in NATIVE_GEOMETRY_EDITS}
+            if any(edit.handle in native and edit.operation == "move" for edit in plan.edits):
+                return {"error": "同一实体的位移应计入目标端点或测量点。请提交一组最终几何。"}
             for edit in plan.edits:
                 if edit.handle not in entities:
                     return {"error": f"请先核对实体 {edit.handle}。"}
@@ -1091,6 +1165,7 @@ async def chat(body: ChatRequest):
             calls = cad_calls(Geometry(entities=plan.additions, dimensions=plan.dimensions, texts=plan.texts))
             await pin_cad_resources(calls)
             component_resources = pin_components(calls)
+            require_catalog_components(component_resources)
         except (HTTPException, ValueError) as exc:
             return {"error": exc.detail if isinstance(exc, HTTPException) else str(exc)}
         template = None
@@ -1101,6 +1176,10 @@ async def chat(body: ChatRequest):
                    "rows": rows, "seedRows": rows, "scope": "selected", "calls": calls, "componentResources": component_resources,
                    "parameterBindings": parameter_bindings or {},
                    "outputFolder": body.workspace_path or conversation_directory(await output_folder(body.user_id), body.user_id, body.thread_id)}
+        if native:
+            payload["geometryEditGroup"] = True
+        if plan.repair_dimension_layout:
+            payload.update(repairDimensionLayout=True, geometryEditGroup=True)
         payload["outputTitle"] = output_title if isinstance(output_title, str) else None
         return save_task("cad", "modify", payload)
 
@@ -1111,14 +1190,31 @@ async def chat(body: ChatRequest):
             return {"error": "请先打开本对话已完成、且带槽和投影关联的二维图纸。"}
         try:
             request = ObroundSlotRevision(slot_ids=slot_ids, delta_mm=delta_mm)
-            source = DATA / "cad" / f"{UUID(body.active_dwg)}.dwg"
+        except ValueError as exc:
+            return {"error": str(exc)}
+        return await save_linked_revision(plan_slot_revision, request.slot_ids, request.delta_mm)
+
+    async def resize_hosted_opening(opening_id, width_mm, preserve="default"):
+        if guard := plan_guard("cad"):
+            return guard
+        if not active_base or not opening_options:
+            return {"error": "请先在本对话打开已完成且含墙段关联开口的二维图纸。"}
+        try:
+            request = HostedOpeningRevision(opening_id=opening_id, width_mm=width_mm, preserve=preserve)
+        except ValueError as exc:
+            return {"error": str(exc)}
+        return await save_linked_revision(plan_opening_revision, request.opening_id, request.width_mm, request.preserve)
+
+    async def save_linked_revision(revise, *arguments):
+        try:
+            source = DATA / "cad" / f"{UUID(active_base['result']['cadId'])}.dwg"
             checkpoint = await asyncio.to_thread(STORE.recovered_record, active_base)
             if not checkpoint or Path(checkpoint["file"]) != source or not checkpoint["result"].get("verified"):
                 raise HTTPException(409, "当前图纸缺少与原参数计划一致的已校验 DWG 记录。")
             base = {"taskId": active_base["id"], "archive": str(source),
                     "published": active_base["result"].get("savedPath"),
                     "sha256": checkpoint["digest"]}
-            payload = await asyncio.to_thread(plan_slot_revision, active_base, base, request.slot_ids, request.delta_mm)
+            payload = await asyncio.to_thread(revise, active_base, base, *arguments)
             await pin_cad_resources(payload["calls"], payload["runtimeOperations"])
             payload["outputFolder"] = body.workspace_path or conversation_directory(
                 await output_folder(body.user_id), body.user_id, body.thread_id,
@@ -1183,6 +1279,7 @@ async def chat(body: ChatRequest):
             geometry = geometry.model_copy(update={"stages": [DrawingStage.model_validate(stage) for stage in compiled["stages"]],
                                                  "plan": plan_v2, "title_fields": resolved_fields})
             component_resources = pin_components(calls)
+            require_catalog_components(component_resources)
         except ValidationError as exc:
             issues = exc.errors(include_input=False, include_context=False, include_url=False)
             lines = []
@@ -1209,6 +1306,8 @@ async def chat(body: ChatRequest):
                    "outputFolder": body.workspace_path or conversation_directory(await output_folder(body.user_id), body.user_id, body.thread_id)}
         if coverage:
             payload["coverage"] = coverage
+        if assembly_base:
+            payload["assemblySource"] = {key: assembly_base[key] for key in ("cadId", "title")}
         if visual_observations:
             payload["visualObservations"] = visual_observations
         if resolved_parameters:
@@ -1240,6 +1339,25 @@ async def chat(body: ChatRequest):
     async def search_components(query="", library=None, offset=0, spec=""):
         return await components(ComponentQuery(query=query, spec=spec, library=library, offset=offset), searched_components, project_root=body.project_path,
                                 component_root=resource_folders["components"])
+
+    async def create_catalog_assembly(hole_pattern, component_id, hole_diameter):
+        if not assembly_base or not assembly_patterns:
+            return {"error": "来源任务没有已登记的安装孔组。"}
+        component = searched_components.get(component_id)
+        if not component:
+            return {"error": "请先检索组件库，再填写匹配视向和规格的图块 ID。"}
+        try:
+            source = assembly_base["plan"]
+            plan = installed_face_plan(source, hole_pattern, component_id, hole_diameter)
+        except (ValidationError, ValueError) as exc:
+            return {"error": str(exc)}
+        name = f"{drawing_title_for_delivery(assembly_base['title'])} - 安装示意"
+        unit = source.get("unit", "mm")
+        count = len(assembly_patterns[hole_pattern][2])
+        return await create_drawing(plan=plan, output_title=name, sheet={"title": name, "notes": [
+            f"{count} 个安装通孔 Ø{hole_diameter:g} {unit}；使用目录中的 {component['name']}。",
+            "独立安装示意。定型前核对紧固件长度、配合和实际安装空间。",
+        ]})
 
     async def define_project_component(name, entities, unit="mm", base_point=(0, 0), ports=None,
                                        category="项目组件", spec="", use_in_drawing=False):
@@ -1324,11 +1442,15 @@ async def chat(body: ChatRequest):
         ability(search_components, "按名称、规格或工作台复制的组件 ID 查找图块。省略 library 会搜索内置、用户和当前项目组件；可指定 components、custom 或 project。返回 ID、单位、基点和接口。", ComponentQuery),
         ability(define_project_component, "规划可复用 AutoCAD 组件，确认后保存为项目 compenent 下的 DWG。返回可在本轮总图使用的组件 ID。", ProjectComponentInput),
     )
+    read_cad_tool = ability(inspect_drawing, "只读查看已有 DWG 的单位、实体几何及线性尺寸测量点。已知多个句柄时传 handles。", CadInspection)
+    assembly_tools = ((ability(create_catalog_assembly, "从本地来源孔组重新生成独立安装示意，统一更新孔径并在孔心插入所选组件。",
+                               CatalogAssemblyMount),) if assembly_patterns else ((read_cad_tool,) if assembly_sheet and not assembly_base else ()))
     cad_tools = (
         *cad_creation_tools,
         *((ability(revise_obround_slots, "基于当前已完成的二维参数计划，对称改圆头槽长度，联动重算尺寸和投影，提交待确认任务单。", ObroundSlotRevision),) if slot_options else ()),
-        ability(inspect_drawing, "只读查看已有 DWG 的单位和目标实体。", CadInspection),
-        ability(modify_drawing, "规划已核对 DWG 的修改任务单。", CadModification),
+        *((ability(resize_hosted_opening, "调整当前二维图纸中指定门窗开口的宽度，联动重算墙洞、符号和原生尺寸，提交待确认任务单。", HostedOpeningRevision),) if opening_options else ()),
+        read_cad_tool,
+        ability(modify_drawing, "在已核对的 DWG 上规划成组修改，支持线段端点、轻量多段线顶点和凸度、原生线性尺寸测量点。", CadModification),
     )
     solidworks_tool = ability(create_solidworks_part, "规划 SolidWorks 圆盘、轮毂或法兰零件，单位毫米。", RadialPart)
     solidworks_tools = (
@@ -1379,6 +1501,11 @@ async def chat(body: ChatRequest):
         "默认不手填阶段实体数，后端按照编译后的图元拆组。"
         "按上传资料复绘时直接核对这些资料。用户需要另查制图规范或必须补充外部依据时再检索。"
     )
+    if assembly_sheet:
+        fresh_cad_prompt += ("用户要独立的安装示意。assembly_reference 提供来源和安装孔组，几何留在本地。"
+                             "先查询视向和规格匹配的组件，按获准自定的规格选择孔径，再调用 create_catalog_assembly。"
+                             "没有可复用孔组时，依据用户给出的设计信息提交独立安装计划；只有 active_dwg 时可只读检查来源。"
+                             "同一位置只画当前方案的安装孔，螺栓图块通过孔心定位。")
     planning_prompt = (
         planning_defaults + "同一轮可能需要多份工程成果。二维图纸、三维模型、WPS 文档分别创建任务单。"
         "有明确先后顺序时按给出的顺序提交。"
@@ -1433,7 +1560,7 @@ async def chat(body: ChatRequest):
         elif fresh_drawing:
             reply = await run_react(
                 json.dumps(context, ensure_ascii=False), fresh_cad_prompt,
-                *cad_creation_tools, clarification_tool, standards_tool, *web_tools,
+                *cad_creation_tools, *assembly_tools, clarification_tool, standards_tool, *web_tools,
                 ability(save_drawing_unit, "记住用户指定的默认图纸单位。", DrawingUnit),
                 max_iterations=10 if web_tools else 7,
             )
@@ -1490,7 +1617,7 @@ async def chat(body: ChatRequest):
         token = TEXT_STREAM.set(None)
         try:
             instructions = fresh_cad_prompt if fresh_drawing else CAD_PROMPT + planning_prompt
-            tools = cad_creation_tools if fresh_drawing else family_tools[family]
+            tools = (*cad_creation_tools, *assembly_tools) if fresh_drawing else family_tools[family]
             await run_react(json.dumps(remaining_context, ensure_ascii=False),
                             instructions + "此轮只补齐 plan_only_workflow 对应的任务。",
                             *tools, clarification_tool, standards_tool, max_iterations=4)

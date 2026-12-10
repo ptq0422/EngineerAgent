@@ -42,6 +42,9 @@ _SECTION_DIRECTIONS = {"left": (-1, 0), "right": (1, 0), "up": (0, 1), "down": (
 _SECTION_TOLERANCE = 1e-9
 MAX_STAGE_ENTITIES = 60
 MAX_PLAN_FEATURES = 200
+HOSTED_OPENING_KINDS = frozenset({"door_opening", "window_opening"})
+HOSTED_MEASUREMENT_EDGES = {"wall": ("start_cap", "end_cap"),
+    **dict.fromkeys(HOSTED_OPENING_KINDS, ("start_jamb", "end_jamb"))}
 OPERATION_CONTRACTS = {
     **{kind: OperationContract(frozenset({"view"}), frozenset({"kind", "points", "leader_length", "layer", "rotation", "text_position"}))
        for kind in _DIMENSION_KINDS},
@@ -493,7 +496,10 @@ class CadPlanV2(BaseModel):
                 raise ValueError(f"剖视图 {view.id} 必须指定 parent_view。")
         _validate_view_graph(view_by_id)
         _validate_operation_graph(operation_by_id, output_owner)
-        resolved_operations = _resolve_operation_views(operations, feature_by_id, output_owner)
+        measurement_features = {**feature_by_id,
+            **{f"{feature.id}.{edge}": feature for feature in self.features
+               for edge in HOSTED_MEASUREMENT_EDGES.get(feature.kind.casefold(), ())}}
+        resolved_operations = _resolve_operation_views(operations, measurement_features, output_owner)
         self.views = list(view_by_id.values())
         self.operations = [resolved_operations[op.id] for op in self.operations]
         self.annotations = [resolved_operations[op.id] for op in self.annotations]

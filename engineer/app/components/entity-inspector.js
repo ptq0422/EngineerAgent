@@ -5,6 +5,8 @@ import Icon from "./ui-icon";
 import Button from "./ui/button";
 import EmptyState from "./ui/empty-state";
 import IconButton from "./ui/icon-button";
+import DrawingComponentList from "./drawing-component-list";
+import { drawingComponentGroups } from "../lib/drawing-components.mjs";
 
 const labels = {
   colorIndex: "颜色索引", colorName: "颜色",
@@ -13,7 +15,7 @@ const labels = {
   vertices: "顶点（最多显示 200 个）", numberOfVertices: "顶点数", position: "位置",
   insertionPoint: "插入点", text: "文字", textHeight: "字高", styleName: "文字样式", measurement: "测量值",
   fontName: "字体", bigFontName: "大字体", name: "名称", patternName: "填充图案",
-  rotation: "旋转角（弧度）", elevation: "高程", thickness: "厚度", extrusionDirection: "挤出方向",
+  rotation: "旋转角（弧度）", elevation: "高程", thickness: "厚度", extrusionDirection: "挤出方向", blockName: "块名称",
 };
 const types = { CIRCLE: "圆", LINE: "直线", ARC: "圆弧", INSERT: "图块", TEXT: "文字",
   MTEXT: "多行文字", LWPOLYLINE: "轻量多段线", POLYLINE: "多段线", DIMENSION: "标注", HATCH: "图案填充" };
@@ -85,14 +87,21 @@ export function entityShape(entity) {
   return null;
 }
 
-export default function EntityInspector({ id, result, selected, onSelect, openInChat, onClose, layer = "", onLayerChange }) {
+export default function EntityInspector({ id, result, selected, onSelect, openInChat, onClose, layer = "", onLayerChange,
+  componentGroups, componentResources, view, onViewChange, onLocate = onSelect }) {
   const [query, setQuery] = useState("");
   const [type, setType] = useState("");
   const [page, setPage] = useState(0);
   const [locateRequest, setLocateRequest] = useState(0);
+  const [internalView, setInternalView] = useState("entities");
+  const [pendingComponent, setPendingComponent] = useState(null);
   const list = useRef(null);
   const entities = result?.entities;
   const allEntities = result?.allEntities ?? entities;
+  const currentView = view ?? internalView;
+  const changeView = onViewChange ?? setInternalView;
+  const groups = useMemo(() => componentGroups ?? drawingComponentGroups(allEntities, componentResources),
+    [componentGroups, allEntities, componentResources]);
   const options = useMemo(() => ({
     layers: [...new Set((allEntities ?? []).map(entity => entity.layer).filter(Boolean))].sort(),
     types: [...new Set((entities ?? []).map(entity => entity.type).filter(Boolean))].sort(),
@@ -120,6 +129,16 @@ export default function EntityInspector({ id, result, selected, onSelect, openIn
     button?.focus({ preventScroll: true });
     button?.scrollIntoView({ block: "nearest", inline: "nearest" });
   }, [locateRequest]);
+  useEffect(() => {
+    if (!pendingComponent) return;
+    const index = entities?.indexOf(pendingComponent) ?? -1;
+    if (index < 0) return;
+    const frame = requestAnimationFrame(() => {
+      onLocate(index);
+      setPendingComponent(null);
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [entities, onLocate, pendingComponent]);
 
   function clearListFilters() {
     setQuery("");
@@ -138,12 +157,26 @@ export default function EntityInspector({ id, result, selected, onSelect, openIn
     setLocateRequest(request => request + 1);
   }
 
-  return <aside id={id} className="entity-panel" aria-label="图元信息">
+  function locateComponent(entity) {
+    const index = entities.indexOf(entity);
+    if (index >= 0) onLocate(index);
+    else if (layer) {
+      setPendingComponent(entity);
+      selectLayer("");
+    }
+  }
+
+  return <aside id={id} className="entity-panel" aria-label="图纸检查">
     <header className="entity-heading">
-      <h2>图元信息</h2>
-      {onClose && <IconButton size="sm" icon="close" label="关闭图元信息" onClick={onClose} />}
+      <h2>图纸检查</h2>
+      {onClose && <IconButton size="sm" icon="close" label="关闭图纸检查" onClick={onClose} />}
     </header>
-    {!entities ? <p role="status">{result?.error || "正在读取图元…"}</p> : <>
+    <div className="drawing-inspector-switch" role="group" aria-label="检查内容">
+      <button type="button" aria-pressed={currentView === "entities"} onClick={() => changeView("entities")}>图元信息</button>
+      <button type="button" aria-pressed={currentView === "components"} onClick={() => changeView("components")}>图中组件</button>
+    </div>
+    {!entities ? <p role="status">{result?.error || "正在读取图元…"}</p> : currentView === "components" ?
+      <DrawingComponentList groups={groups} current={current} locate={locateComponent} /> : <>
       <input type="search" aria-label="搜索图元" placeholder="句柄、图层、文字或图块名" value={query}
         onChange={e => { setQuery(e.target.value); setPage(0); }} />
       <div className="entity-filters">

@@ -1,10 +1,49 @@
 import math
 import unittest
 
+from cad_dimension_layout import choose_positions, conflicts
 from cad_plan import normalize_plan
+from cad_presentation import _arrange_dimensions, check_saved_annotations
 
 
 class DrawingPresentationTests(unittest.TestCase):
+    def test_saved_dimension_can_move_to_the_other_side_of_its_witnesses(self):
+        edited = {"axis": "x", "plane_z": 0, "dimension_point": [1000, 450], "measurement": 1000,
+                  "witnesses": [[0, 100], [1000, 100]], "label_boxes": [[470, 455, 530, 475]],
+                  "annotation_lines": [[[0, 100], [0, 450]], [[1000, 100], [1000, 450]]]}
+        other = {"label_boxes": [[490, 455, 560, 475]], "annotation_lines": []}
+        dimensions = {"A": edited, "B": other}
+        labels = {"C": [[980, 250, 1050, 300]]}
+        self.assertEqual(len(conflicts(dimensions, labels, {"A"})), 2)
+        moved = choose_positions(dimensions, labels, {"A"})
+        self.assertEqual(set(moved), {"A"})
+        self.assertLess(moved["A"][1], 100)
+        self.assertEqual(edited["witnesses"], [[0, 100], [1000, 100]])
+    def test_short_dimension_text_gets_a_separate_lane_and_avoids_room_label(self):
+        def dimension(start, end, y, level):
+            return ("dimension_create", {"kind": "rotated", "rotation": 0,
+                                         "points": [[start, y], [end, y], [end, level]]})
+
+        calls = [dimension(0, 120, 0, -200), dimension(360, 1260, 0, -200),
+                 dimension(3400, 4300, 2400, 6600), ("text_create", {
+                     "content": "室内标注", "insertion_point": [3320, 4750], "height": 220,
+                 })]
+        _arrange_dimensions(calls, range(len(calls)), (0, 0, 7600, 6200), 144, 432, move=True)
+        self.assertNotEqual(calls[0][1]["points"][2][1], calls[1][1]["points"][2][1])
+        self.assertLess(calls[2][1]["points"][2][1], 4750)
+        self.assertEqual(calls[2][1]["points"][:2], [[3400, 2400], [4300, 2400]])
+
+    def test_readback_reports_actual_dimension_text_and_extension_collisions(self):
+        calls = [("dimension_create", {"annotation_scale": 3})] * 2 + [("text_create", {"layer": "ROOM_LABEL"})]
+        ids = ["short", "long", "room"]
+        inspected = {"short": {"measurement": 120, "dimension_scale": 3}, "long": {"measurement": 900, "dimension_scale": 3},
+                     "room": {"bounds": [[4, 2], [10, 5]]}}
+        graphics = {"short": {"label_boxes": [[3, 10, 6, 12]], "annotation_lines": [[[5, 1], [5, 9]]]},
+                    "long": {"label_boxes": [[5, 10, 10, 12]], "annotation_lines": []}}
+        self.assertEqual(check_saved_annotations(calls, ids, inspected, graphics), (False, [
+            "short 与 long 的文字重叠", "short 的标注线穿过 room 的文字",
+        ]))
+
     def setUp(self):
         self.plan = {
             "features": [

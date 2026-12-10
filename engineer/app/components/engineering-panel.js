@@ -18,8 +18,10 @@ import { templateProfileSummary } from "../lib/cad-template-profile";
 
 const states = { superseded: "已由新任务接续", awaiting_input: "待补充", awaiting_confirmation: "待确认", queued: "排队中", executing: "执行中", verifying: "校验中", completed: "已完成", failed: "失败", interrupted: "中断待核对" };
 const kinds = { create: "生成图纸", modify: "修改图纸", wps: "生成文档", solidworks: "SolidWorks 零件", solidworks_mcp: "SolidWorks MCP", cad_component: "创建项目组件" };
-const propertyNames = { radius: "半径", center: "圆心", start: "起点", insertion_point: "插入点", layer: "图层", color_index: "颜色索引", text: "文字" };
-const properties = value => Object.entries(value || {}).map(([key, item]) => `${propertyNames[key] || key}：${Array.isArray(item) ? item.join(", ") : item}`).join("；");
+const propertyNames = { radius: "半径", center: "圆心", start: "起点", end: "终点", insertion_point: "插入点",
+  layer: "图层", color_index: "颜色索引", text: "文字", vertices: "顶点", bulges: "凸度", closed: "闭合",
+  witnesses: "测量点", dimension_point: "尺寸线位置", measurement: "实测尺寸", text_override: "尺寸文字覆盖", rotation_angle: "方向角" };
+const properties = value => Object.entries(value || {}).map(([key, item]) => `${propertyNames[key] || key} ${taskValue(item)}`).join(" · ");
 const show = value => typeof value === "object" ? JSON.stringify(value) : String(value ?? "—");
 const shapeNames = { circle: "圆", line: "直线", polyline: "多段线", block: "图块" };
 const tabs = [
@@ -293,7 +295,7 @@ function Plan({ task, threadId, refresh, currentVersion, onConfirmed }) {
   const originalTargets = [...new Set((plan.rows ?? []).map(row => row.handle))];
   const scopeOptions = [...new Set((plan.seedRows ?? []).map(row => row.handle))];
   const [selected, setSelected] = useState(originalTargets);
-  const scopeChanged = task.kind === "modify" && plan.scope === "selected" &&
+  const scopeChanged = task.kind === "modify" && !plan.geometryEditGroup && plan.scope === "selected" &&
     (originalTargets.length !== selected.length || originalTargets.some(handle => !selected.includes(handle)));
   const hatchCount = plan.runtimeOperations?.filter(operation => operation.kind === "hatch").length ?? 0;
   const fileUrl = `/api/tasks?${new URLSearchParams({ thread: threadId, file: task.id })}`;
@@ -328,7 +330,7 @@ function Plan({ task, threadId, refresh, currentVersion, onConfirmed }) {
     <Button variant="primary" icon="check" disabled={!agreed || busy || scopeChanged}
       onClick={() => void run({ action: "confirm" })}>{busy ? "提交中…" : "确认并执行此版本"}</Button>
   </div>;
-  const scope = task.kind === "modify" && canConfirm && <div className="scope-controls">
+  const scope = task.kind === "modify" && canConfirm && !plan.geometryEditGroup && <div className="scope-controls">
     <label>作用范围<select disabled={busy} value={plan.scope} onChange={e => void run({ action: "scope", scope: e.target.value })}>
       <option value="selected">{modificationScopes.selected}</option>
       <option value="same_radius" disabled={plan.seedEdits.length !== 1 || plan.seedEdits[0].operation !== "radius"}>{modificationScopes.same_radius}</option>
@@ -434,7 +436,8 @@ function Plan({ task, threadId, refresh, currentVersion, onConfirmed }) {
       {plan.rows.some(row => row.original.type === "AcDbBlockReference") && <p>同名引用数：{Math.max(...plan.rows.map(row => row.original.reference_count || 0))}。此任务修改图块参照的整体属性，不修改共享块定义；其他引用保持原状。</p>}
       <div className="confirmation-scroll"><table><caption>目标与修改前后值</caption><thead><tr><th>句柄 / 图层 / 位置</th><th>原值</th><th>目标值</th></tr></thead><tbody>{plan.rows.map((row, index) => <tr key={index}><th>#{row.handle} · {row.original.layer}<small>{show(row.original.center || row.original.insertion_point || row.original.start)}</small></th><td>{properties(row.before)}{row.operation === "radius" && <small>原直径 {row.before.radius * 2}</small>}</td><td>{properties(row.after)}{row.operation === "radius" && <small>新直径 {row.after.radius * 2}</small>}</td></tr>)}</tbody></table></div>
       <Button variant="secondary" size="sm" icon="entity" onClick={() => setPreviewOpen(value => !value)}>{previewOpen ? "收起定位预览" : "在原图高亮修改目标"}</Button>
-      {previewOpen && <div className="task-dwg-preview"><DwgPreview file={preview} highlights={plan.rows.map(row => row.original)} /></div>}
+      {previewOpen && <div className="task-dwg-preview"><DwgPreview file={preview} highlights={plan.rows.map(row => row.original)}
+        componentResources={plan.componentResources} /></div>}
     </>}
     {task.kind === "wps" && (plan.documentSections
       ? <section aria-label="文档大纲">

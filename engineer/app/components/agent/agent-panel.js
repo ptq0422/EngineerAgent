@@ -3,7 +3,6 @@
 import { ThreadPrimitive, useAuiState } from "@assistant-ui/react";
 import EngineeringPanel from "../engineering-panel";
 import { ThreadTasks } from "../../lib/chat-context";
-import useThreadTasks from "../../hooks/use-thread-tasks";
 import ThreadHeader from "./thread-header";
 import MessageList from "./message-list";
 import Composer from "./composer";
@@ -14,12 +13,11 @@ const prompts = [
   "查找项目制图规范",
 ];
 
-// 右侧智能体面板：头部、消息列表、工程任务、输入区，任务数据在此拉取一次向下共享。
-export default function AgentPanel({ threadId, selection, setSelection, settings, folderBusy, project,
+// 右侧智能体面板与图纸检查器共用当前对话的任务数据。
+export default function AgentPanel({ threadId, threadTasks, selection, setSelection, settings, folderBusy, project,
   openSettings, references, attachments, attachmentBusy, attachmentError, onAttach, removeReference,
   onDelivered, webSearch, setWebSearch }) {
   const running = useAuiState(state => state.thread.isRunning);
-  const threadTasks = useThreadTasks(threadId);
   const pending = threadTasks.tasks.filter(task => ["awaiting_confirmation", "queued", "executing", "verifying"].includes(task.status)).length;
 
   return <ThreadPrimitive.Root className="chat workspace-panel agent-panel">

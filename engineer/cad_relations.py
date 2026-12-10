@@ -77,6 +77,26 @@ def _pitch_values(circles, axis):
 
 def evaluate_relation(rule, facts):
     expected = rule["expected"]
+    if rule["kind"] == "generated_geometry":
+        different = []
+        for item in expected["entities"]:
+            key, shape = item["id"], item["geometry"]
+            actual = facts.get(key, {})
+            layer_matches = str(actual.get("layer")).casefold() == str(shape.get("layer")).casefold()
+            if "vertices" in shape:
+                vertices = actual.get("vertices", [])
+                bulges = actual.get("bulges", [])[:len(shape["bulges"])]
+                matches = (len(vertices) == len(shape["vertices"]) and actual.get("closed") == shape["closed"]
+                           and all(math.dist(a, b) <= TOLERANCE for a, b in zip(vertices, shape["vertices"]))
+                           and len(bulges) == len(shape["bulges"])
+                           and all(abs(a - b) <= TOLERANCE for a, b in zip(bulges, shape["bulges"])))
+            else:
+                matches = all(field in actual and math.dist(actual[field], shape[field]) <= TOLERANCE
+                              for field in ("start", "end"))
+            if not matches or not layer_matches:
+                different.append(key)
+        return not different, (f"图元不符合几何定义：{', '.join(different)}" if different
+                               else f"已核对 {len(expected['entities'])} 个关联图元")
     if rule["kind"] == "obround_revision":
         actual = obround_profile(facts.get(rule["target"], {}))
         if actual is None:
@@ -174,7 +194,7 @@ def evaluate_relation(rule, facts):
     return True, f"已核对 {len(circles)} 个孔的围合及已声明的孔距"
 
 
-RELATION_KINDS = {"diameter_relation", "hole_pattern_relation", "obround_revision"} | DECLARED_RELATIONS
+RELATION_KINDS = {"diameter_relation", "hole_pattern_relation", "obround_revision", "generated_geometry"} | DECLARED_RELATIONS
 
 
 def _plan_length(value, source, unit, *, allow_zero=False):
@@ -341,6 +361,8 @@ def compile_relations(plan, compiled):
 
 def relation_outputs(rule):
     expected = rule["expected"]
+    if rule["kind"] == "generated_geometry":
+        return [item["id"] for item in expected["entities"]]
     if rule["kind"] in {"obround_revision", "feature_diameter", "feature_dimension"}:
         return [rule["target"]]
     if rule["kind"] == "diameter_relation":

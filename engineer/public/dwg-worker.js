@@ -106,7 +106,7 @@ self.onmessage = async ({ data }) => {
     const fields = ["type", "handle", "layer", "colorIndex", "colorName", "lineType", "lineweight",
       "center", "radius", "startPoint", "endPoint", "startAngle", "endAngle",
       "vertices", "numberOfVertices", "position", "insertionPoint", "text", "textHeight", "styleName", "fontName", "bigFontName",
-      "name", "rotation", "elevation", "thickness", "extrusionDirection", "flag", "patternName", "measurement"];
+      "name", "blockName", "rotation", "elevation", "thickness", "extrusionDirection", "flag", "patternName", "measurement"];
     const hatchGraphics = new Map();
     const lineTypes = new Map();
     const resolveLineType = resolveDwgLineType(database);

@@ -190,7 +190,8 @@ async def execute_task(task):
             elif task['kind'] == 'modify':
                 edits = app.CadModification.model_validate({'source': plan['source'], 'edits': plan['edits']}).edits
                 result = await modify_cad_workflow(scoped_cad_service, app.tool, app.DATA, Path(plan['sourcePath']), plan['sourceDigest'],
-                                                   edits, plan['calls'], app.UNITS, artifact_id=task['id'], phase=phase)
+                                                   edits, plan['calls'], app.UNITS, artifact_id=task['id'], phase=phase,
+                                                   repair_dimension_layout=plan.get('repairDimensionLayout', False))
             elif task['kind'] == 'solidworks_mcp':
                 result = await execute_sequence(plan, artifact_path, app.service, app.tool, phase)
             elif task['kind'] == 'solidworks':
@@ -363,11 +364,14 @@ async def request(body: TaskRequest):
 
 async def change_scope(task, body):
     import agent_backend as app
+    from agent_cad import NATIVE_GEOMETRY_EDITS
     from agent_workflows import cad_source_copy
     if task['kind'] != 'modify' or task['status'] != 'awaiting_confirmation':
         raise HTTPException(409, '仅待确认的修改任务可调整范围。')
     plan = task['plan']
     seed = plan['seedEdits']
+    if plan.get('repairDimensionLayout') or any(edit['operation'] in NATIVE_GEOMETRY_EDITS for edit in seed):
+        raise HTTPException(422, '成组几何及尺寸修改须整体复核。请重新规划所需的修改范围。')
     if body.scope not in ('selected', 'same_radius', 'current_block'):
         raise HTTPException(422, '无效作用范围。')
     originals = {row['handle']: row['original'] for row in plan['seedRows']}

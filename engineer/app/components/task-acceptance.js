@@ -8,7 +8,8 @@ const labels = {
   feature_geometry: "特征几何", layer_exists: "图层", view_exists: "视图",
   drawing_linetype: "图层线型", projection_alignment: "投影对齐",
   linear_dimension_relation: "尺寸测量点", feature_presence_relation: "必画图元",
-  geometry_check: "几何检查", annotation_check: "标注检查",
+  geometry_check: "几何检查", annotation_check: "标注检查", generated_geometry: "墙体与开口几何",
+  line_endpoints: "直线端点", polyline_vertices: "多段线几何", dimension_witnesses: "线性尺寸测量点",
   section_check: "剖视检查", linework_check: "线条检查", hatch: "图案填充",
   centerline: "中心线", hidden_line: "隐藏线", deferred: "待检查项",
 };
@@ -72,7 +73,8 @@ function reportRows(task) {
     return {
       title: criterion?.source || rule.source || labels[deferredCheck] || labels[rule.kind] || rule.kind,
       subject: criterion || rule.source ? "" : [rule.view, rule.target || expected.name, rule.id].filter(Boolean).join(" · "),
-      expected: criterion ? `${criterion.minimum ? "至少 " : ""}${criterion.expected}` : taskValue(expected),
+      expected: criterion ? `${criterion.minimum ? "至少 " : ""}${criterion.expected}`
+        : rule.kind === "generated_geometry" ? `核对 ${expected.entities?.length ?? 0} 个图元的位置和形状` : taskValue(expected),
       actual: result?.actual,
       status: checkStatus(rule.kind, result),
     };

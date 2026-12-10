@@ -2,15 +2,17 @@
 
 from copy import deepcopy
 import math
+import os
 from pathlib import Path
 import re
 
 from starlette.exceptions import HTTPException
 
+from agent_cad import cad_source_path
 from agent_outputs import drawing_title_for_delivery
 from cad_geometry_checks import obround_profile
 from cad_plan import CadPlanV2, normalize_plan
-from cad_plan_contract import _reference_list
+from cad_plan_contract import HOSTED_OPENING_KINDS, _reference_list
 from engineering_parameters import FACTORS
 from engineering_tasks import digest
 
@@ -23,6 +25,26 @@ def verify_revision_base(base):
         path = Path(path_text)
         if not path.is_file() or path.is_symlink() or digest(path) != base["sha256"]:
             raise HTTPException(409, "来源 DWG 已移动或修改。请基于当前文件重新核对，避免丢失手工改动。")
+
+
+def active_create_task(tasks, drawing, *, workspace_path=None):
+    if not drawing:
+        return None
+    key = os.path.normcase(os.path.normpath(drawing))
+    if workspace_path and not os.path.isabs(drawing) and drawing.lower().endswith(".dwg"):
+        try:
+            path = cad_source_path(drawing, set(), Path(workspace_path), workspace_path)
+        except HTTPException:
+            return None
+        key = os.path.normcase(os.path.normpath(path))
+    for task in tasks:
+        if task["status"] != "completed" or task["kind"] != "create":
+            continue
+        result = task.get("result") or {}
+        path = result.get("savedPath")
+        if result.get("cadId") and (result["cadId"] == drawing or (path and key == os.path.normcase(os.path.normpath(path)))):
+            return task
+    return None
 
 
 def revision_slots(plan):
@@ -43,6 +65,56 @@ def revision_slots(plan):
         if facts := obround_profile(profile):
             slots.append({"id": feature["id"], "view": feature.get("view"), "group": properties.get("pattern"), **facts})
     return slots
+
+
+def revision_openings(plan):
+    if (not plan.get("planV2") or plan.get("coverage") or plan.get("drawingParameters")
+            or any(rule.get("id", "").startswith("source_acceptance:") for rule in plan.get("requirements", []))):
+        return []
+    return [{"id": feature["id"], "name": feature.get("properties", {}).get("name") or feature["id"],
+             "kind": feature["kind"], "width": feature["geometry"]["width"], "wall": feature["geometry"]["wall"],
+             "hinge": feature["geometry"].get("hinge")}
+            for feature in plan["planV2"]["features"] if feature["kind"].casefold() in HOSTED_OPENING_KINDS]
+
+
+def plan_opening_revision(base_task, base, opening_id, width_mm, preserve):
+    verify_revision_base(base)
+    original = base_task["plan"]
+    opening = next((item for item in revision_openings(original) if item["id"] == opening_id), None)
+    if opening is None:
+        raise ValueError("请指定当前计划中关联到墙段的门窗开口。")
+    plan = deepcopy(original["planV2"])
+    opened = next(item for item in plan["features"] if item["id"] == opening_id)
+    shape = opened["geometry"]
+    width = width_mm / FACTORS[plan["unit"]]
+    before = shape["width"]
+    if not math.isfinite(width) or width <= 0 or math.isclose(before, width, rel_tol=0, abs_tol=1e-7):
+        raise ValueError("新开口宽度须为正数，且与当前宽度不同。")
+    fixed = (opening["hinge"] or "center") if preserve == "default" else preserve
+    if fixed not in {"start", "center", "end"}:
+        raise ValueError("请指定保持开口起侧、中心或终侧的位置。")
+    shape["offset"] -= (width - before) * {"start": 0, "center": 0.5, "end": 1}[fixed]
+    shape["width"] = width
+    title = drawing_title_for_delivery(original.get("outputTitle")) or "二维图纸"
+    if not title.endswith(" - 开口修订"):
+        title += " - 开口修订"
+    plan.update(output_title=title, stages=[])
+    geometry = deepcopy(original["geometry"])
+    template = original.get("template") or {}
+    v2, compiled = normalize_plan(None, CadPlanV2.model_validate(plan),
+                                  layout_annotations=not template or geometry.get("sheet") is not None,
+                                  sheet_layout=geometry.get("sheet") is not None,
+                                  sheet_area=template.get("profile", {}).get("model_area"))
+    v2 = v2.model_copy(update={"stages": compiled["stages"]})
+    geometry.update(plan=v2.model_dump(mode="json"), stages=compiled["stages"], output_title=title)
+    payload = {key: value for key, value in original.items()
+               if key not in {"dependsOn", "projectComponents", "openingChanges", "slotChanges"}}
+    payload.update(calls=compiled["calls"], callOutputs=compiled["call_outputs"], callViews=compiled["call_views"],
+                   runtimeOperations=compiled["runtime_operations"], requirements=compiled["requirements"],
+                   viewOutputs=compiled["view_outputs"], planV2=v2.model_dump(mode="json"), geometry=geometry,
+                   outputTitle=title, revisionBase=base,
+                   openingChanges=[{**opening, "before": before, "after": width, "fixed": fixed}])
+    return payload
 
 
 def _revise_note(note, slots):

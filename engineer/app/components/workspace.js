@@ -29,6 +29,9 @@ import useAttachments from "../hooks/use-attachments";
 import useLayout from "../hooks/use-layout";
 import { createChatAdapter } from "../lib/chat-adapter";
 import useWorkbenchConnection from "../hooks/use-workbench-connection";
+import useThreadTasks from "../hooks/use-thread-tasks";
+import useDrawingComponentGroups from "../hooks/use-drawing-component-groups";
+import { drawingSourceTask } from "../lib/drawing-components.mjs";
 
 const ModelPreview = dynamic(() => import("./model-preview"), { ssr: false });
 
@@ -64,11 +67,17 @@ function RememberHistory({ id, enabled, onTitle }) {
 }
 
 function Preview({ setActive, local, generatedCad, generatedName, onReference, onImport,
-  analysis, analysisBusy, analysisError, analyzeCurrentDwg, threadId, cadDisplay, setCadDisplay }) {
+  analysis, analysisBusy, analysisError, analyzeCurrentDwg, threadId, cadDisplay, setCadDisplay, tasks, componentBinding }) {
   const [entityResult, setEntityResult] = useState(null);
   const [selectedEntity, setSelectedEntity] = useState(null);
   const [visibleLayer, setVisibleLayer] = useState("");
-  const inspector = { selected: selectedEntity, onSelect: setSelectedEntity, onResult: setEntityResult, layer: visibleLayer };
+  const [componentLocateVersion, setComponentLocateVersion] = useState(0);
+  const locateComponent = useCallback(index => {
+    setSelectedEntity(index);
+    setComponentLocateVersion(version => version + 1);
+  }, []);
+  const inspector = { selected: selectedEntity, onSelect: setSelectedEntity, onResult: setEntityResult,
+    layer: visibleLayer, componentLocateVersion };
   const busy = useAuiState(state => state.thread.isRunning);
   const [cadFile, setCadFile] = useState(null);
   const [generated, setGenerated] = useState(null);
@@ -76,8 +85,9 @@ function Preview({ setActive, local, generatedCad, generatedName, onReference, o
   const [sourceError, setSourceError] = useState("");
   const [importing, setImporting] = useState(false);
   const [inspectorOpen, setInspectorOpen] = useState(false);
+  const [inspectorView, setInspectorView] = useState("entities");
   const [retry, setRetry] = useState(0);
-  const inspectorButton = useRef(null);
+  const inspectorTrigger = useRef(null);
   const fileInput = useRef(null);
   useEffect(() => {
     if (!generatedCad) return;
@@ -95,10 +105,20 @@ function Preview({ setActive, local, generatedCad, generatedName, onReference, o
   const isDrawing = cad || /\.dwg$/i.test(local?.path || "");
   const name = local?.name ?? (generatedCad ? generatedName || generated?.name : cadFile?.name);
   const sourceKey = local?.path || generatedCad || cadFile?.name;
+  const drawingTask = drawingSourceTask(tasks, generatedCad, local?.path);
+  const inventory = useDrawingComponentGroups(entityResult?.allEntities, drawingTask?.plan?.componentResources,
+    { open: isDrawing && inspectorOpen && inspectorView === "components", sourceKey, binding: componentBinding });
+  const componentCount = inventory.reduce((count, group) => count + group.instances.length, 0);
   useEffect(() => {
     setSelectedEntity(null);
     setVisibleLayer("");
   }, [local?.path, generatedCad, cadFile]);
+
+  function toggleInspector(view, event) {
+    inspectorTrigger.current = event.currentTarget;
+    setInspectorOpen(!inspectorOpen || inspectorView !== view);
+    setInspectorView(view);
+  }
 
   async function importFile(event) {
     const input = event.currentTarget;
@@ -132,9 +152,12 @@ function Preview({ setActive, local, generatedCad, generatedName, onReference, o
               disabled={busy || analysisBusy} onClick={analyzeCurrentDwg} title="只读分析当前图纸">
               {analysisBusy ? "分析中" : "分析图纸"}
             </Button>}
-            {isDrawing && <Button ref={inspectorButton} size="sm" icon="entity" className="inspector-toggle"
-              aria-expanded={inspectorOpen} aria-controls="workbench-inspector"
-              onClick={() => setInspectorOpen(value => !value)}>图元信息</Button>}
+            {isDrawing && <Button size="sm" icon="entity" className="inspector-toggle"
+              aria-expanded={inspectorOpen && inspectorView === "entities"} aria-controls="workbench-inspector"
+              onClick={event => toggleInspector("entities", event)}>图元信息</Button>}
+            {isDrawing && componentCount > 0 && <Button size="sm" icon="component" className="inspector-toggle"
+              aria-expanded={inspectorOpen && inspectorView === "components"} aria-controls="workbench-inspector"
+              onClick={event => toggleInspector("components", event)}>图中组件 <span className="drawing-component-count">{componentCount}</span></Button>}
             {!local && cad && openDrawing}
             <input ref={fileInput} type="file" accept=".dwg" hidden aria-label="选择 DWG 文件" onChange={importFile} />
           </div>
@@ -161,10 +184,11 @@ function Preview({ setActive, local, generatedCad, generatedName, onReference, o
         </div>
       </div>
       <EntityInspector id="workbench-inspector" key={sourceKey || "empty"} result={entityResult} selected={selectedEntity} onSelect={setSelectedEntity}
-        layer={visibleLayer} onLayerChange={setVisibleLayer}
+        layer={visibleLayer} onLayerChange={setVisibleLayer} componentGroups={inventory} view={inspectorView}
+        onViewChange={setInspectorView} onLocate={locateComponent}
         onClose={() => {
           setInspectorOpen(false);
-          inspectorButton.current?.focus();
+          inspectorTrigger.current?.focus();
         }}
         openInChat={!busy && (local || generatedCad) ? entity => {
           onReference({
@@ -323,6 +347,7 @@ function FilePanel(props) {
 function Conversation({ threadId, restored, selection, setSelection, settings, state, switchThread, newThread, remove, edit, onTitle,
   project, binding, changeBinding, layout, mobileView, setMobileView, drawer, closeDrawer, drawerDialog }) {
   const currentThread = state.list.find(item => item.id === threadId);
+  const threadTasks = useThreadTasks(threadId);
   const [run, setRun] = useState(null);
   const [webSearch, setWebSearch] = useState(false);
   const [cadDisplay, setCadDisplay] = useState(defaultCadDisplay);
@@ -433,9 +458,10 @@ function Conversation({ threadId, restored, selection, setSelection, settings, s
         </WorkbenchPanel>}
         <Preview setActive={openPreview} local={local} generatedCad={generatedCad} generatedName={generatedName} onReference={referenceInChat} onImport={importDwg}
           analysis={cadAnalysis} analysisBusy={analysisBusy} analysisError={analysisError} analyzeCurrentDwg={analyzeCurrentDwg} threadId={threadId}
-          cadDisplay={cadDisplay} setCadDisplay={setCadDisplay} />
+          cadDisplay={cadDisplay} setCadDisplay={setCadDisplay} tasks={threadTasks.tasks}
+          componentBinding={project?.binding?.id ?? binding?.id} />
         {layout.agent && <WorkbenchPanel id="workbench-conversation" panel="agent" width={layout.agentWidth} resize={layout.resize} resizable={!layout.mobile}>
-          <AgentPanel threadId={threadId} selection={selection} setSelection={setSelection} settings={settings}
+          <AgentPanel threadId={threadId} threadTasks={threadTasks} selection={selection} setSelection={setSelection} settings={settings}
             references={references} attachments={attachments}
             attachmentBusy={attachmentBusy} attachmentError={attachmentError} onAttach={attachFiles} removeReference={removeReference}
             onDelivered={loadFolder} webSearch={webSearch} setWebSearch={setWebSearch}

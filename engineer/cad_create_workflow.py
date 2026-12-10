@@ -237,6 +237,7 @@ async def cad_workflow(service, tool, data_root, calls, unit, unit_code, templat
                                                 "passed": True, "actual": component["name"]})
                 coverage_requirements = []
                 relations = []
+                check_annotations = False
                 for requirement in data["requirements"]:
                     kind = requirement["kind"]
                     if kind in RELATION_KINDS:
@@ -248,9 +249,7 @@ async def cad_workflow(service, tool, data_root, calls, unit, unit_code, templat
                     expected = requirement.get("expected", {})
                     target_handle = handles_by_id.get(requirement.get("target"))
                     if kind == "annotation_check" and requirement["id"] == "__auto_layout":
-                        by_output = {output: inspected[handle] for output, handle in handles_by_id.items()}
-                        passed, actual = check_saved_annotations(calls, call_outputs or [], by_output)
-                        requirement_results.append({"id": requirement["id"], "kind": kind, "passed": passed, "actual": actual})
+                        check_annotations = True
                         continue
                     if kind == "entity_exists":
                         entity_type = str(expected.get("entity_type", "")).casefold()
@@ -325,6 +324,9 @@ async def cad_workflow(service, tool, data_root, calls, unit, unit_code, templat
                     for output in item["expected"].get("geometry", {}).get("outputs", {}).values() if output
                 )
                 geometry_outputs.update(output for rule in relations for output in relation_outputs(rule))
+                if check_annotations:
+                    geometry_outputs.update(output for output, (name, args) in zip(call_outputs or [], calls)
+                                            if name == "dimension_create" and "annotation_scale" in args)
                 geometry_handles = {handles_by_id[output] for output in geometry_outputs if output in handles_by_id}
                 geometry_handles.update(handle for handle, _ in data["styled_lines"])
                 try:
@@ -334,6 +336,10 @@ async def cad_workflow(service, tool, data_root, calls, unit, unit_code, templat
                     raise HTTPException(502, "DWG 已保存到临时位置，但无法读取验收所需的几何图元。") from exc
                 geometry_by_output = {output: saved_geometry.get(handle.upper(), {}) for output, handle in handles_by_id.items()
                                       if output in geometry_outputs}
+                if check_annotations:
+                    by_output = {output: inspected[handle] for output, handle in handles_by_id.items()}
+                    passed, actual = check_saved_annotations(calls, call_outputs or [], by_output, geometry_by_output)
+                    requirement_results.append({"id": "__auto_layout", "kind": "annotation_check", "passed": passed, "actual": actual})
                 for rule in relations:
                     passed, actual = evaluate_relation(rule, geometry_by_output)
                     requirement_results.append({"id": rule["id"], "kind": rule["kind"], "passed": passed, "actual": actual})

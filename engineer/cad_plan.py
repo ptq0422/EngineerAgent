@@ -7,6 +7,8 @@ from cad_plan_contract import (
     PlanFeature, PlanOperation, PlanRequirement, PlanSection, PlanView, _TEXT_KIND_BY_ROLE,
 )
 from cad_plan_normalize import normalize_plan_payload
+from cad_hosted_openings import expand_hosted_openings
+from cad_geometry_checks import compiled_geometry
 from cad_presentation import arrange_annotations, validate_geometry_relationships
 from cad_relations import compile_relations
 from cad_sheet import add_sheet_annotations
@@ -50,7 +52,7 @@ def legacy_to_plan(geometry) -> CadPlanV2:
 
 
 def normalize_plan(geometry, plan=None, *, include_title_block=True, layout_annotations=False,
-                   sheet=None, template_profile=None, sheet_area=None):
+                   sheet=None, template_profile=None, sheet_area=None, sheet_layout=False):
     if plan is None:
         plan = legacy_to_plan(geometry)
     elif not isinstance(plan, CadPlanV2):
@@ -58,11 +60,19 @@ def normalize_plan(geometry, plan=None, *, include_title_block=True, layout_anno
         plan = complete_plate_annotations(plan, include_title_block and sheet is None)
     previous_annotations = len(plan.annotations)
     plan, fields = add_sheet_annotations(plan, sheet, template_profile, getattr(geometry, "output_title", None))
-    plan = resolve_view_layout(plan, sheet_area)
-    compiled = compile_plan(plan)
+    execution_plan, hosted_outputs = expand_hosted_openings(plan)
+    execution_plan = resolve_view_layout(execution_plan, sheet_area)
+    plan = plan.model_copy(update={"views": execution_plan.views})
+    compiled = compile_plan(execution_plan)
     compiled["title_fields"] = fields
-    validate_geometry_relationships(plan, compiled)
-    compiled["requirements"].extend(compile_relations(plan, compiled))
+    validate_geometry_relationships(execution_plan, compiled)
+    compiled["requirements"].extend(compile_relations(execution_plan, compiled))
+    if hosted_outputs:
+        facts = compiled_geometry(compiled["calls"], compiled["call_outputs"])
+        compiled["requirements"].extend({"id": f"hosted:{group}", "kind": "generated_geometry",
+            "view": view, "expected": {"entities": [{"id": key, "geometry": facts[key]} for key in outputs]},
+            "severity": "error"}
+            for group, (view, outputs) in hosted_outputs.items())
     require_executable_checks(compiled["requirements"])
     layout = plan.presentation.get("layout")
     if layout_annotations:
@@ -74,6 +84,6 @@ def normalize_plan(geometry, plan=None, *, include_title_block=True, layout_anno
                                     generated_only=generated)
         elif len(views) > 1:
             arrange_annotations(compiled, multiple_views=True, sheet_area=sheet_area)
-        elif not plan.views or layout == "auto" or sheet is not None:
-            arrange_annotations(compiled, sheet_area=sheet_area, sheet_layout=sheet is not None)
+        elif not plan.views or layout == "auto" or sheet is not None or sheet_layout or hosted_outputs:
+            arrange_annotations(compiled, sheet_area=sheet_area, sheet_layout=sheet is not None or sheet_layout)
     return plan, compiled

@@ -290,7 +290,7 @@ def compiled_geometry(calls, outputs):
             facts[output] = {"center": args["center"], "radius": args["radius"]}
         elif kind == "draw_polyline":
             facts[output] = {"vertices": args["vertices"], "bulges": args.get("bulges", []),
-                             "closed": bool(args.get("closed"))}
+                             "closed": bool(args.get("closed")), "layer": args.get("layer")}
         elif kind == "draw_line":
             facts[output] = {"start": args["start"], "end": args["end"], "layer": args.get("layer")}
         elif kind == "dimension_create" and args["kind"] != "angular":
