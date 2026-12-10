@@ -11,6 +11,9 @@ from cad_resources import draw_with_resources
 from agent_activity import activity
 from cad_coverage import read_saved_geometry, verify_saved_coverage
 from cad_geometry_checks import check_geometry
+from cad_plan_contract import PENDING_REQUIREMENT_KINDS, require_executable_checks
+from cad_presentation import check_saved_annotations
+from cad_relations import RELATION_KINDS, evaluate_relation, relation_outputs
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +57,10 @@ def inside_sheet(area, bounds):
 async def cad_workflow(service, tool, data_root, calls, unit, unit_code, template, artifact_id=None, phase=None,
                        stages=None, call_outputs=None, call_views=None, runtime_operations=None, requirements=None,
                        component_block=None, sheet=None):
+    try:
+        require_executable_checks(requirements or [])
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
     from agent_workflows import execute, prepare_components, prepare_call_layers, prepare_text_style, cad_source_copy, cad_value_matches
     drawing_id = artifact_id or uuid4()
     target = data_root / "cad" / f"{drawing_id}.dwg"
@@ -82,6 +89,8 @@ async def cad_workflow(service, tool, data_root, calls, unit, unit_code, templat
                 layers = await tool(client, "layer_list", drawing=drawing) if template else {"layers": []}
                 operation_layers = [(operation["kind"], {"layer": operation.get("layer")})
                                     for operation in runtime_operations or []]
+                if text_slots:
+                    operation_layers.append(("text_create", {"layer": "TITLE_BLOCK"}))
                 created_layers = await prepare_call_layers(client, tool, drawing, [*data["calls"], *operation_layers])
                 await prepare_text_style(client, tool, drawing, data["calls"])
                 await tool(client, "system_variable", name="INSUNITS", value=unit_code, drawing=drawing)
@@ -89,7 +98,7 @@ async def cad_workflow(service, tool, data_root, calls, unit, unit_code, templat
                     line_styles[role] = await tool(client, "layer_apply_drawing_linetype", drawing=drawing,
                                                    name=layer, role=role)
                 # Workflow state treats dots in map keys as paths. Keep logical IDs as values.
-                return {"handles": [], "entity_refs": [], "styled_lines": [],
+                return {"handles": [], "entity_refs": [], "styled_lines": [], "components": [],
                         "layers": [layer["name"] for layer in layers["layers"]] + created_layers,
                         "runtime_operations": runtime_operations or [], "requirements": requirements or []}
 
@@ -98,6 +107,7 @@ async def cad_workflow(service, tool, data_root, calls, unit, unit_code, templat
                     handles = list(data["handles"])
                     entity_refs = list(data["entity_refs"])
                     styled_lines = list(data["styled_lines"])
+                    components = list(data["components"])
                     with activity("tool", title):
                         for index, (name, arguments) in enumerate(stage_calls):
                             role = str(arguments.get("layer")).upper() if name == "draw_line" else ""
@@ -106,17 +116,26 @@ async def cad_workflow(service, tool, data_root, calls, unit, unit_code, templat
                                 cycle = sum(map(abs, style["pattern"])) * style["global_scale"]
                                 length = math.dist(arguments["start"], arguments["end"])
                                 arguments = {**arguments, "linetype_scale": min(1.0, length / (2 * cycle))}
-                            generated = await draw_with_resources(client, tool, drawing, name, arguments)
+                            output_id = stage_outputs[index] if index < len(stage_outputs) else None
+                            if name == "component_insert":
+                                inserted = await tool(client, name, drawing=drawing, **arguments)
+                                generated = [inserted["handle"]]
+                                components.append({"handle": inserted["handle"], "id": output_id or inserted["handle"],
+                                                   "block": inserted["destination_block_name"],
+                                                   "name": inserted["source_block_name"],
+                                                   "position": [float(n) for n in arguments["position"]]})
+                            else:
+                                generated = await draw_with_resources(client, tool, drawing, name, arguments)
                             handle = generated[0]
                             handles.extend(generated)
                             if style:
                                 styled_lines.append([handle, role])
-                            output_id = stage_outputs[index] if index < len(stage_outputs) else None
                             if output_id:
                                 view_id = stage_views[index] if index < len(stage_views) else None
                                 entity_refs.append([output_id, view_id, handle])
                                 entity_refs.extend([None, view_id, extra] for extra in generated[1:] if view_id)
-                    return {**data, "handles": handles, "entity_refs": entity_refs, "styled_lines": styled_lines}
+                    return {**data, "handles": handles, "entity_refs": entity_refs, "styled_lines": styled_lines,
+                            "components": components}
                 return draw
 
             async def apply_runtime_operations(data):
@@ -152,7 +171,8 @@ async def cad_workflow(service, tool, data_root, calls, unit, unit_code, templat
                 inserted = []
                 for text, slot in text_slots.values():
                     x, y, _, _, height = slot
-                    item = await tool(client, "text_create", drawing=drawing, content=text, insertion_point=[x, y], height=height)
+                    item = await tool(client, "text_create", drawing=drawing, content=text, insertion_point=[x, y],
+                                      height=height, layer="TITLE_BLOCK")
                     actual = await tool(client, "entity_inspect", drawing=drawing, handle=item["handle"])
                     cell = (x - 0.2, y - height * 0.3, slot[2], slot[3])
                     if not inside_sheet(cell, actual.get("bounds")):
@@ -178,8 +198,10 @@ async def cad_workflow(service, tool, data_root, calls, unit, unit_code, templat
                 unit_result = await tool(client, "system_variable", name="INSUNITS", drawing=drawing)
                 if unit_result["value"] != unit_code:
                     raise HTTPException(502, "保存后的 CAD 图纸单位校验失败。")
+                inspected = {}
                 for handle in data["handles"]:
                     actual = await tool(client, "entity_inspect", drawing=drawing, handle=handle)
+                    inspected[handle] = actual
                     if area and not inside_sheet(area, actual.get("bounds")):
                         raise HTTPException(502, "保存后图元未通过图框区域核验。")
                 if title_handle:
@@ -203,14 +225,33 @@ async def cad_workflow(service, tool, data_root, calls, unit, unit_code, templat
                     if view_id:
                         handles_by_view.setdefault(view_id, set()).add(handle)
                 requirement_results = []
+                for component in data["components"]:
+                    actual = inspected[component["handle"]]
+                    position = actual.get("insertion_point") or []
+                    expected = component["position"]
+                    if (actual.get("type") != "AcDbBlockReference"
+                            or str(actual.get("block_name", "")).casefold() != component["block"].casefold()
+                            or not cad_value_matches(position[:len(expected)], expected)):
+                        raise HTTPException(502, f"保存后的组件 {component['id']} 未通过图块或位置核验。")
+                    requirement_results.append({"id": f"component:{component['id']}", "kind": "component_placement",
+                                                "passed": True, "actual": component["name"]})
                 coverage_requirements = []
+                relations = []
                 for requirement in data["requirements"]:
                     kind = requirement["kind"]
+                    if kind in RELATION_KINDS:
+                        relations.append(requirement)
+                        continue
                     if kind == "request_coverage":
                         coverage_requirements.append(requirement)
                         continue
                     expected = requirement.get("expected", {})
                     target_handle = handles_by_id.get(requirement.get("target"))
+                    if kind == "annotation_check" and requirement["id"] == "__auto_layout":
+                        by_output = {output: inspected[handle] for output, handle in handles_by_id.items()}
+                        passed, actual = check_saved_annotations(calls, call_outputs or [], by_output)
+                        requirement_results.append({"id": requirement["id"], "kind": kind, "passed": passed, "actual": actual})
+                        continue
                     if kind == "entity_exists":
                         entity_type = str(expected.get("entity_type", "")).casefold()
                         candidate_handles = (handles_by_view.get(requirement["view"], set())
@@ -241,17 +282,17 @@ async def cad_workflow(service, tool, data_root, calls, unit, unit_code, templat
                             candidates = [row for row in candidates if row["handle"] in view_handles]
                         for row in candidates:
                             if target_handle and "diameter" in expected:
-                                inspected = await tool(client, "entity_inspect", drawing=drawing, handle=row["handle"])
-                                actual = inspected.get("diameter")
-                                if actual is None and inspected.get("radius") is not None:
-                                    actual = float(inspected["radius"]) * 2
+                                entity = inspected.get(row["handle"]) or await tool(client, "entity_inspect", drawing=drawing, handle=row["handle"])
+                                actual = entity.get("diameter")
+                                if actual is None and entity.get("radius") is not None:
+                                    actual = float(entity["radius"]) * 2
                                 if actual is not None and abs(float(actual) - expected_value) <= float(expected.get("tolerance", 1e-7)):
                                     matches.append(row)
                                 continue
                             if not str(row.get("type", "")).casefold().endswith("dimension"):
                                 continue
-                            inspected = await tool(client, "entity_inspect", drawing=drawing, handle=row["handle"])
-                            if inspected.get("measurement") is not None and abs(float(inspected["measurement"]) - expected_value) <= float(expected.get("tolerance", 1e-7)):
+                            entity = inspected.get(row["handle"]) or await tool(client, "entity_inspect", drawing=drawing, handle=row["handle"])
+                            if entity.get("measurement") is not None and abs(float(entity["measurement"]) - expected_value) <= float(expected.get("tolerance", 1e-7)):
                                 matches.append(row)
                         passed = len(matches) >= int(expected.get("minimum", 1))
                     elif kind == "layer_exists":
@@ -260,8 +301,9 @@ async def cad_workflow(service, tool, data_root, calls, unit, unit_code, templat
                     elif kind == "view_exists":
                         view_id = requirement.get("view") or requirement.get("target")
                         passed = bool(handles_by_view.get(view_id))
-                    elif kind in {"projection_alignment", "deferred"}:
-                        passed = False
+                    elif kind in PENDING_REQUIREMENT_KINDS:
+                        requirement_results.append({"id": requirement.get("id", ""), "kind": kind, "passed": None})
+                        continue
                     else:
                         raise HTTPException(422, f"暂不支持的验收规则：{kind}。")
                     requirement_results.append({"id": requirement.get("id", ""), "kind": kind, "passed": passed})
@@ -282,6 +324,7 @@ async def cad_workflow(service, tool, data_root, calls, unit, unit_code, templat
                     output for item in coverage_requirements
                     for output in item["expected"].get("geometry", {}).get("outputs", {}).values() if output
                 )
+                geometry_outputs.update(output for rule in relations for output in relation_outputs(rule))
                 geometry_handles = {handles_by_id[output] for output in geometry_outputs if output in handles_by_id}
                 geometry_handles.update(handle for handle, _ in data["styled_lines"])
                 try:
@@ -291,6 +334,12 @@ async def cad_workflow(service, tool, data_root, calls, unit, unit_code, templat
                     raise HTTPException(502, "DWG 已保存到临时位置，但无法读取验收所需的几何图元。") from exc
                 geometry_by_output = {output: saved_geometry.get(handle.upper(), {}) for output, handle in handles_by_id.items()
                                       if output in geometry_outputs}
+                for rule in relations:
+                    passed, actual = evaluate_relation(rule, geometry_by_output)
+                    requirement_results.append({"id": rule["id"], "kind": rule["kind"], "passed": passed, "actual": actual})
+                    if not passed and rule.get("severity", "error") == "error":
+                        label = rule.get("source") or rule["id"]
+                        raise HTTPException(502, f"DWG 几何关系验收未通过：{rule.get('view') or '全图'} · {label} · {actual}。")
                 for handle, role in data["styled_lines"]:
                     entity = saved_geometry.get(handle.upper(), {})
                     actual = entity.get("linetype", {})

@@ -10,13 +10,16 @@ import { accepted, directory, listCadResources, maxBytes, respond } from "./shar
 
 export async function GET(request: NextRequest) {
   if (!localRequest(request)) return respond({ error: "请从本机工程工作台访问。" }, 403);
-  if (request.nextUrl.searchParams.get("action") === "project-components") {
+  const action = request.nextUrl.searchParams.get("action");
+  if (action === "components" || action === "project-components") {
     const user = localUser(request);
     const params = request.nextUrl.searchParams;
-    const project = await resolveWorkspace(user.id, params.get("binding"));
-    if (!project) return user.reply({ error: "请先绑定项目文件夹。" }, 404);
+    const binding = params.get("binding");
+    const project = binding ? await resolveWorkspace(user.id, binding) : null;
+    const library = action === "project-components" ? "project" : params.get("library");
+    if ((binding || library === "project") && !project) return user.reply({ error: "请先绑定项目文件夹。" }, 404);
     const result = await callLocalAgent("/components", {
-      user_id: user.id, project_path: project, library: "project", query: params.get("query") || "",
+      user_id: user.id, project_path: project, library, query: params.get("query") || "",
       offset: Number(params.get("offset") || 0),
     }, request.signal);
     return user.reply(result.data, result.status);

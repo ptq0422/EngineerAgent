@@ -90,7 +90,8 @@ async function chat(request, user, onDelta, signal = request.signal) {
   }
   const local = Boolean(process.env.ENGINEER_AGENT_URL) && (model || connection.url === process.env.ENGINEER_AGENT_URL);
   const attachmentIds = Array.isArray(body.attachmentIds) ? body.attachmentIds.filter(isId).slice(0, 8) : [];
-  if (attachmentIds.length && !local) {
+  const hasVisualAttachments = Array.isArray(body.visualAttachmentIds) ? body.visualAttachmentIds.some(isId) : attachmentIds.length > 0;
+  if (hasVisualAttachments && !local) {
     return respond({ error: "请切换到工程工作台的本地智能体入口后识读 PDF 页面或图片。" }, 422);
   }
   const modelMessages = model && !local ? [{ role: "system", content: `${rules}\n${fileRules}` }, ...messages] :

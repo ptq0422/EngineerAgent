@@ -11,13 +11,14 @@ from starlette.exceptions import HTTPException
 from starlette.responses import FileResponse
 
 from engineering_tasks import TaskStore, digest
-from agent_outputs import artifact_filename
+from agent_outputs import artifact_filename, drawing_title_for_delivery
 from agent_activity import activity, capture
 from wps_document_workflow import execute_new_document, execute_source_report, execute_template_document
 from deepseek_search import reference_decided
 from solidworks_workflow import RadialPart, build_radial_part
 from solidworks_tools import execute_sequence
 from cad_resources import verify_resources
+from cad_plan_revision import verify_revision_base
 from project_components import create_project_components, library_for
 
 logger = logging.getLogger(__name__)
@@ -132,6 +133,8 @@ async def execute_task(task):
                 raise HTTPException(409, '模板快照内容已变化，任务终止。')
             if category == 'cad':
                 verify_component_resources(plan.get('componentResources'))
+                if plan.get("revisionBase"):
+                    await asyncio.to_thread(verify_revision_base, plan["revisionBase"])
             if category != 'wps' and artifact_path.exists():
                 raise HTTPException(409, '已有未经完整校验的成果，请先核对。')
             if category == 'wps' and not wps_input_unchanged(plan, artifact_path):
@@ -288,7 +291,8 @@ async def deliver(task, result):
     elif task['kind'] == 'solidworks':
         filename = artifact_filename(plan.get('outputTitle'), '零件-' + task['id'], '.sldprt')
     else:
-        filename = artifact_filename(plan.get('outputTitle'), ('修改图纸-' if task['kind'] == 'modify' else '图纸-') + task['id'], '.dwg')
+        filename = artifact_filename(drawing_title_for_delivery(plan.get('outputTitle')),
+                                     ('修改图纸-' if task['kind'] == 'modify' else '图纸-') + task['id'], '.dwg')
     delivery = await app.publish_output(path, plan.get('outputFolder'), filename)
     saved_path = delivery.get('savedPath')
     if task["kind"] in ("create", "modify", "solidworks") and saved_path and Path(saved_path).is_file():

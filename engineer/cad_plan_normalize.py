@@ -3,9 +3,9 @@
 import math
 from copy import deepcopy
 
-from cad_geometry_checks import rounded_rectangle_geometry
+from cad_geometry_checks import DECLARED_RELATIONS, rounded_rectangle_geometry
 from cad_plan_contract import (
-    MAX_PLAN_FEATURES, CadPlanV2, _CENTERLINE_KINDS, _DIMENSION_KINDS,
+    MAX_PLAN_FEATURES, CadPlanV2, _CENTERLINE_KINDS, _CIRCLE_FEATURE_KINDS, _DIMENSION_KINDS, _POLYLINE_FEATURE_KINDS,
     _TEXT_KIND_BY_ROLE, _as_list, _finite_point, _reference_list,
 )
 
@@ -89,10 +89,28 @@ def _normalize_features(data, warnings):
         item = dict(raw)
         feature_kind = str(item.get("kind", "")).casefold()
         geometry = dict(item.get("geometry") or {})
+        if feature_kind in _CENTERLINE_KINDS:
+            properties = item.get("properties") or {}
+            if properties.get("layer"):
+                geometry.setdefault("layer", properties["layer"])
+            data.setdefault("operations", []).append({
+                "id": item["id"], "kind": "centerline", "inputs": {"view": item.get("view")}, "parameters": geometry,
+            })
+            warnings.append(f"特征 {item['id']} 的中心线已改用同一视图和端点的中心线操作。")
+            continue
         if feature_kind == "notched_plate":
             geometry = _notched_plate_geometry(geometry, item["id"])
             item["kind"] = "plate"
-        elif feature_kind == "rectangular_plate":
+        elif feature_kind in {"rectangle", "rectangular_plate"}:
+            if feature_kind == "rectangle":
+                unknown = geometry.keys() - {"origin", "width", "height", "layer"}
+                if unknown:
+                    raise ValueError(f"矩形 {item['id']} 不支持字段：{', '.join(sorted(unknown))}。")
+                sizes = [geometry.get(key) for key in ("width", "height")]
+                if not _finite_point(geometry.get("origin", [0, 0])) or not all(
+                    _finite_point([value, 0]) and value > 0 for value in sizes
+                ):
+                    raise ValueError(f"矩形 {item['id']} 需要有效的原点和正的宽、高。")
             vertices = geometry.pop("face_vertices", None)
             if vertices is not None:
                 geometry["points"] = vertices
@@ -104,8 +122,8 @@ def _normalize_features(data, warnings):
                     x, y = origin
                     geometry["points"] = [[x, y], [x + width, y], [x + width, y + height], [x, y + height]]
                     geometry["closed"] = True
-            item["kind"] = "plate"
-            warnings.append(f"特征 {item.get('id', '')} 的 rectangular_plate 已映射为二维闭合多段线。")
+            item["kind"] = "polyline" if feature_kind == "rectangle" else "plate"
+            warnings.append(f"特征 {item.get('id', '')} 的 {feature_kind} 已映射为二维闭合多段线。")
         elif feature_kind == "rounded_rectangle":
             origin = geometry.get("origin", [0, 0])
             width, height, radius = (geometry.get(key) for key in ("width", "height", "radius"))
@@ -120,11 +138,16 @@ def _normalize_features(data, warnings):
         elif feature_kind == "through_hole":
             item["kind"] = "hole"
             warnings.append(f"特征 {item.get('id', '')} 的 through_hole 已映射为二维圆。")
-        elif feature_kind in {"hole_pattern", "slot_pattern"}:
+        elif feature_kind in {"hole_pattern", "slot_pattern", "obround_slot_pattern"}:
             original_id = item["id"]
             is_hole = feature_kind == "hole_pattern"
             points = _pattern_locations(geometry, original_id, "centers" if is_hole else "origins")
             properties = {**(item.get("properties") or {}), "pattern": original_id}
+            obround = feature_kind == "obround_slot_pattern" or properties.get("role") == "obround_slot"
+            if (feature_kind == "slot_pattern" and properties.get("role") == "original_slot"
+                    and str(properties.get("note", "")).startswith("原图长圆槽")):
+                obround = True
+                warnings.append(f"阵列 {original_id} 声明为原图长圆槽，使用两端相切半圆。")
             layer = geometry.get("layer") or properties.get("layer")
             if is_hole:
                 diameter = geometry.get("diameter")
@@ -133,13 +156,16 @@ def _normalize_features(data, warnings):
             else:
                 width, height = geometry.get("width"), geometry.get("height")
                 if not _finite_point([width, height]) or min(width, height) <= 0:
-                    raise ValueError(f"矩形槽阵列 {original_id} 的 width 和 height 必须为正数。")
+                    raise ValueError(f"槽阵列 {original_id} 的 width 和 height 必须为正数。")
             item["kind"] = "feature_group"
             item["geometry"] = {}
             features.append(item)
             for index, (x, y) in enumerate(points, 1):
                 if is_hole:
                     member_geometry = {"center": [x, y], "radius": diameter / 2, "layer": layer}
+                elif obround:
+                    vertices, bulges = rounded_rectangle_geometry([x, y], width, height, min(width, height) / 2)
+                    member_geometry = {"points": vertices, "bulges": bulges, "closed": True, "layer": layer}
                 else:
                     member_geometry = {"points": [[x, y], [x + width, y], [x + width, y + height], [x, y + height]],
                                        "closed": True, "layer": layer}
@@ -148,7 +174,7 @@ def _normalize_features(data, warnings):
                     "kind": "hole" if is_hole else "polyline",
                     "view": item.get("view"),
                     "geometry": member_geometry,
-                    "properties": properties if is_hole else {**properties, "role": "rectangular_slot"},
+                    "properties": properties if is_hole else {**properties, "role": "obround_slot" if obround else "rectangular_slot"},
                 })
             warnings.append(f"阵列特征 {original_id} 已展开为 {len(points)} 个二维实体。")
             continue
@@ -168,6 +194,18 @@ def _normalize_features(data, warnings):
             item["kind"] = "reference"
             item.setdefault("properties", {}).setdefault("layer", "HIDDEN")
             warnings.append(f"特征 {item.get('id', '')} 的 hole_projection 已按 hidden_segments 编译为二维线段。")
+        if item.get("kind", "").casefold() in _POLYLINE_FEATURE_KINDS:
+            key = "points" if "points" in geometry else "vertices"
+            points, bulges = geometry.get(key), geometry.get("bulges")
+            closed = geometry.get("closed", item["kind"].casefold() != "polyline")
+            if isinstance(points, list) and len(points) >= 2:
+                repeated = closed and points[0] == points[-1]
+                redundant_bulge = isinstance(bulges, list) and len(bulges) == len(points) and bulges[-1] == 0
+                if repeated and (bulges is None or (isinstance(bulges, list) and len(bulges) == len(points) - 1) or redundant_bulge):
+                    geometry[key] = points[:-1]
+                    warnings.append(f"闭合特征 {item['id']} 的重复末点已去除，保留实际闭合边。")
+                if redundant_bulge and (not closed or repeated):
+                    geometry["bulges"] = bulges[:-1]
         item["geometry"] = geometry
         features.append(item)
     return features
@@ -175,6 +213,7 @@ def _normalize_features(data, warnings):
 
 def _normalize_operations(data, features, feature_ids, warnings):
     operations = []
+    features_by_id = {feature["id"]: feature for feature in features}
     for raw in [*data.get("operations", []), *data.get("annotations", [])]:
         item = dict(raw)
         kind = str(item.get("kind", "")).casefold()
@@ -192,6 +231,7 @@ def _normalize_operations(data, features, feature_ids, warnings):
         kind_aliases = {
             "aligned": "aligned_dimension", "rotated": "rotated_dimension", "angular": "angular_dimension",
             "radial": "radial_dimension", "diametric": "diametric_dimension",
+            "sheet_title": "title_block", "sheet_note": "technical_note",
         }
         if kind in kind_aliases:
             item["kind"] = kind_aliases[kind]
@@ -220,6 +260,17 @@ def _normalize_operations(data, features, feature_ids, warnings):
             inputs.pop("source_view", None)
             inputs.pop("outline", None)
         if kind in {"text", "view_label", "technical_note", "title_block"}:
+            moved = []
+            for key in ("content", "height", "insertion_point", "layer", "style"):
+                if key not in item:
+                    continue
+                value = item.pop(key)
+                if key in parameters and parameters[key] != value:
+                    raise ValueError(f"文字操作 {item.get('id', '')} 的 {key} 在操作顶层与 parameters 中不一致。")
+                parameters[key] = value
+                moved.append(key)
+            if moved:
+                warnings.append(f"操作 {item.get('id', '')} 的文字字段 {', '.join(moved)} 已移到 parameters。")
             inputs.pop("arrow", None)
             coordinate_space = inputs.pop("coordinate_space", None)
             if coordinate_space == "sheet":
@@ -322,6 +373,73 @@ def _normalize_operations(data, features, feature_ids, warnings):
         if kind in _DIMENSION_KINDS:
             inputs = {key: value for key, value in inputs.items() if key == "view"}
             points = parameters.get("points")
+            default_kind = "aligned" if kind == "dimension" else kind.removesuffix("_dimension")
+            if "type" in parameters:
+                alias = parameters.pop("type")
+                if alias not in ("aligned", "rotated", "angular", "radial", "diametric"):
+                    raise ValueError(f"尺寸操作 {item.get('id', '')} 的 type 无效。")
+                if (("kind" in parameters and parameters["kind"] != alias)
+                        or (kind != "dimension" and default_kind != alias)):
+                    raise ValueError(f"尺寸操作 {item.get('id', '')} 的 type 与 kind 不一致。")
+                parameters["kind"] = alias
+                warnings.append(f"操作 {item.get('id', '')} 的尺寸 type 已归一化为 kind。")
+            dimension_kind = parameters.get("kind", default_kind)
+            if "axis" in parameters and dimension_kind in ("aligned", "rotated"):
+                axis = parameters.pop("axis")
+                if axis not in ("x", "y", "horizontal", "vertical"):
+                    raise ValueError(f"尺寸操作 {item.get('id', '')} 的 axis 必须是 x、y、horizontal 或 vertical。")
+                expected_rotation = 0 if axis in ("x", "horizontal") else math.pi / 2
+                rotation = parameters.get("rotation", expected_rotation)
+                if (not _finite_point([rotation, 0])
+                        or not math.isclose(math.remainder(rotation - expected_rotation, math.pi), 0, abs_tol=1e-9)):
+                    raise ValueError(f"尺寸操作 {item.get('id', '')} 的 axis 与 rotation 不一致。")
+                parameters.update(kind="rotated", rotation=rotation)
+                dimension_kind = "rotated"
+                warnings.append(f"操作 {item.get('id', '')} 的 axis 已归一化为旋转尺寸的 rotation。")
+            if "position" in parameters and dimension_kind in ("aligned", "rotated"):
+                position = parameters.pop("position")
+                if (not isinstance(points, list) or len(points) not in (2, 3)
+                        or not all(_finite_point(point) for point in points) or not _finite_point(position)):
+                    raise ValueError(f"尺寸操作 {item.get('id', '')} 需要两个有效测量点和尺寸线位置。")
+                if len(points) == 3 and points[2] != position:
+                    raise ValueError(f"尺寸操作 {item.get('id', '')} 的第三点与 position 不一致。")
+                points = parameters["points"] = [*points[:2], position]
+                warnings.append(f"操作 {item.get('id', '')} 的 position 已归一化为 points 的第三个点。")
+        if kind == "hole_diameter_dimension" or (
+                kind in _DIMENSION_KINDS and dimension_kind in ("diametric", "radial")):
+            positions = []
+            if "position" in parameters:
+                positions.append(parameters.pop("position"))
+            if kind != "hole_diameter_dimension" and isinstance(points, list) and len(points) == 3:
+                positions.append(points[2])
+                points = parameters["points"] = points[:2]
+            if positions:
+                position = positions[0]
+                if not _finite_point(position) or any(candidate != position for candidate in positions[1:]) or (
+                        "text_position" in parameters and parameters["text_position"] != position):
+                    raise ValueError(f"尺寸操作 {item.get('id', '')} 的文字位置不一致或坐标无效。")
+                parameters["text_position"] = position
+                warnings.append(f"操作 {item.get('id', '')} 的尺寸文字位置已保留，测量点保持不变。")
+        if kind in _DIMENSION_KINDS:
+            # Prefer the explicitly referenced circle when the witnesses are rounded.
+            target = features_by_id.get(refs[0]) if len(refs) == 1 else None
+            if dimension_kind == "diametric" and target and target["kind"].casefold() in _CIRCLE_FEATURE_KINDS:
+                circle = target["geometry"]
+                center = circle.get("center") or (circle.get("points") or [None])[0]
+                radius = circle.get("radius")
+                if points is not None and _finite_point(center) and _finite_point([radius, 0]):
+                    if (not isinstance(points, list) or len(points) != 2 or not all(_finite_point(point) for point in points)):
+                        raise ValueError(f"尺寸操作 {item['id']} 的直径测量点必须是两个二维点。")
+                    first, second = points
+                    midpoint = [(a + b) / 2 for a, b in zip(first, second)]
+                    if math.dist(center, midpoint) > 0.01 or abs(math.dist(first, second) / 2 - radius) > 0.01:
+                        raise ValueError(f"尺寸操作 {item['id']} 的测量点与引用圆 {target['id']} 不一致。")
+                item["kind"] = kind = "hole_diameter_dimension"
+                inputs["feature_refs"] = [target["id"]]
+                parameters.pop("points", None)
+                parameters.pop("kind", None)
+                warnings.append(f"操作 {item['id']} 的直径按引用圆 {target['id']} 的几何测量。")
+        if kind in _DIMENSION_KINDS:
             if not isinstance(points, list) or any(not _finite_point(point) for point in points):
                 item["kind"] = "feature_group"
                 kind = "feature_group"
@@ -334,6 +452,12 @@ def _normalize_operations(data, features, feature_ids, warnings):
                     parameters.pop(key)
                     warnings.append(f"操作 {item.get('id', '')} 的 {key} 不属于尺寸创建参数，验收信息保留在 requirements。")
         if kind in {"text", "view_label", "technical_note", "title_block"}:
+            if "insertion_point" in inputs:
+                point = inputs.pop("insertion_point")
+                if any(key in parameters and parameters[key] != point for key in ("insertion_point", "point")):
+                    raise ValueError(f"操作 {item.get('id', '')} 的文字插入点在 inputs 与 parameters 中不一致。")
+                parameters.setdefault("insertion_point", point)
+                warnings.append(f"操作 {item.get('id', '')} 的 inputs.insertion_point 已移到 parameters。")
             if "point" in parameters and "insertion_point" not in parameters:
                 parameters["insertion_point"] = parameters.pop("point")
                 warnings.append(f"操作 {item.get('id', '')} 的 point 已映射为 insertion_point。")
@@ -344,6 +468,14 @@ def _normalize_operations(data, features, feature_ids, warnings):
                 item["kind"] = _TEXT_KIND_BY_ROLE.get(role, kind)
                 kind = item["kind"]
                 warnings.append(f"操作 {item.get('id', '')} 的文字 role={role} 已映射到 {kind}。")
+            if kind == "text":
+                layer = str(parameters.get("layer", "")).strip().upper()
+                if layer in {"TITLE", "TITLE_BLOCK"}:
+                    item["kind"] = "title_block"
+                elif layer in {"NOTE", "TECHNICAL_NOTE"}:
+                    item["kind"] = "technical_note"
+                elif layer == "VIEW_LABEL":
+                    item["kind"] = "view_label"
             if parameters.pop("alignment", None) is not None:
                 warnings.append(f"操作 {item.get('id', '')} 的 alignment 暂无 AutoCAD 文字对齐编译，按 insertion_point 创建。")
         if kind in {"centerline", "center_line"}:
@@ -390,7 +522,7 @@ def _normalize_requirements(data, warnings):
         item = dict(raw)
         kind = str(item.get("kind", "")).casefold()
         expected = dict(item.get("expected") or {})
-        for key in ("entity_type", "layer", "minimum", "value", "diameter", "tolerance", "content", "name"):
+        for key in ("entity_type", "layer", "minimum", "value", "diameter", "tolerance", "content", "name", "axis", "count", "unit"):
             if key in item:
                 expected.setdefault(key, item.pop(key))
         if kind == "circle":
@@ -405,18 +537,26 @@ def _normalize_requirements(data, warnings):
                       "geometry_check", "confirmation_gate"}:
             original_kind = kind
             item["kind"] = "deferred"
-            item["severity"] = "warning"
+            item.setdefault("severity", "warning")
             expected = {"deferred_check": original_kind, **expected}
             warnings.append(f"验收规则 {item.get('id', '')} 的 {original_kind} 尚未执行验证，已保留为待处理项。")
         elif kind == "text":
             expected.setdefault("content", expected.get("value", ""))
             item["kind"] = "text"
+        elif kind in DECLARED_RELATIONS:
+            item["kind"] = kind
+            if kind == "linear_dimension_relation" and "anchors" not in expected and {"start", "end"} <= expected.keys():
+                expected["anchors"] = [expected.pop("start"), expected.pop("end")]
+            if kind == "feature_presence_relation" and "entity_type" not in expected and "type" in expected:
+                expected["entity_type"] = expected.pop("type")
         elif kind not in {"entity_exists", "text", "dimension", "feature_geometry", "layer_exists", "view_exists", "projection_alignment", "deferred"}:
             original_kind = item["kind"]
             item["kind"] = "deferred"
             expected = {"deferred_check": original_kind, **expected}
-            item["severity"] = "warning"
+            item.setdefault("severity", "warning")
             warnings.append(f"验收规则 {item.get('id', '')} 的 {original_kind} 尚未实现，已标记为 deferred。")
+        if item["kind"] == "deferred":
+            item.setdefault("severity", "warning")
         if item["kind"] == "dimension" and "value" not in expected:
             if "diameter" in expected:
                 expected["value"] = expected["diameter"]
@@ -449,6 +589,12 @@ def normalize_plan_payload(value, warnings=None):
         data["coordinate_system"] = coordinates
         warnings.append("坐标系标签已保留，单位轴已归一化为默认二维图纸坐标。")
     source_operations = [*data.get("operations", []), *data.get("annotations", [])]
+    for view in data.get("views", []):
+        if isinstance(view, dict) and view.get("coordinate_space") == "sheet":
+            if view.get("origin") == [0, 0]:
+                view.pop("origin")
+            if type(view.get("scale")) in (int, float) and view["scale"] == 1:
+                view.pop("scale")
     if any((raw.get("inputs") or {}).get("coordinate_space") == "sheet"
             or (raw.get("parameters") or {}).get("coordinate_space") == "sheet"
             for raw in source_operations):

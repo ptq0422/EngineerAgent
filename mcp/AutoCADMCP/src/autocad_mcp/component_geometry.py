@@ -5,7 +5,7 @@ from math import isfinite
 from pathlib import Path
 
 from . import activex as cad
-from .component_validation import _load_sidecar
+from .component_validation import library_files, load_sidecar
 from .components import _DEFAULT_ROOT, _db, _unit_name
 from .protocol import CadError, mcp
 
@@ -111,7 +111,7 @@ def audit_file(app, path):
     """审计一个 DWG，返回块级结果和问题。"""
     path = Path(path).resolve()
     sidecar = path.with_suffix(".components.json")
-    metadata, issues = _load_sidecar(sidecar) if sidecar.is_file() else ({}, [])
+    metadata, issues = load_sidecar(sidecar) if sidecar.is_file() else ({}, [])
     report_issues = [issue.as_dict() for issue in issues]
     source = _db(app, path)
     blocks = []
@@ -170,7 +170,7 @@ def component_geometry_audit(library: str | None = None, include_clean: bool = F
             raise CadError("单文件审计路径必须是 DWG 文件。")
         paths = [root.resolve()]
     else:
-        paths = sorted(path for path in root.resolve().rglob("*.dwg") if path.is_file())
+        paths = library_files(root.resolve(), "*.dwg")
     report = audit_library(cad.application(), paths)
     if not include_clean:
         for file_report in report["files"]:

@@ -27,7 +27,9 @@ export async function requestUpstream(connection, mode, messages, signal, timeou
       const status = response.status;
       if (localUserId) {
         const data = await response.json().catch(() => null);
-          if (typeof data?.error === "string") return { error: data.error, retryable: [408, 429, 502, 503, 504].includes(status) };
+        if (typeof data?.error === "string") return {
+          error: data.error, retryable: data.retryable ?? [408, 429, 502, 503, 504].includes(status),
+        };
       }
       const hint = statusDetails[status] || (status >= 500 ? "上游服务发生错误。" :
         status >= 300 && status < 400 ? "接口返回重定向，请填写最终地址。" : "接口拒绝了请求。");

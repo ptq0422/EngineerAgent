@@ -1,7 +1,7 @@
 // engineering 接口的共享常量与工具，供 route.ts 与 actions.ts 复用。
 import { readFile, readdir } from "node:fs/promises";
 import { extname, resolve } from "node:path";
-import { templateTechnicalMetadata, validateCadTemplateProfile, validateComponentMetadata } from "../../lib/cad-library";
+import { templateTechnicalMetadata, validateCadTemplateProfile } from "../../lib/cad-library";
 
 export const maxBytes = 20_000_000;
 export const formats = new Set([".md", ".txt", ".docx", ".pdf", ".xlsx"]);
@@ -43,7 +43,6 @@ export async function readJson(path: string) {
 }
 
 export async function listCadResources() {
-  const componentRoot = directory("components")!;
   const templateRoot = directory("cad-templates")!;
   async function filesUnder(root: string) {
     const result: string[] = [];
@@ -58,16 +57,7 @@ export async function listCadResources() {
     await visit(root);
     return result;
   }
-  const [componentEntries, templateEntries] = await Promise.all([filesUnder(componentRoot), filesUnder(templateRoot)]);
-  const components = [];
-  for (const entry of componentEntries) {
-    if (extname(entry).toLowerCase() !== ".dwg") continue;
-    const metadataName = sidecarName(entry);
-    const metadata = await readJson(resolve(componentRoot, metadataName));
-    const metadataErrors = metadata === null ? [] : metadata?.__error ? [metadata.__error] : validateComponentMetadata(metadata);
-    components.push({ name: entry, metadataName, metadataPresent: metadata !== null,
-      metadataValid: metadata !== null && metadataErrors.length === 0, metadataErrors });
-  }
+  const templateEntries = await filesUnder(templateRoot);
   const templates = [];
   for (const entry of templateEntries) {
     if (![".dwt", ".dwg"].includes(extname(entry).toLowerCase())) continue;
@@ -78,5 +68,5 @@ export async function listCadResources() {
       profileName: templateProfileName(entry), profilePresent: profile !== null,
       profileErrors });
   }
-  return { components, templates };
+  return { templates };
 }

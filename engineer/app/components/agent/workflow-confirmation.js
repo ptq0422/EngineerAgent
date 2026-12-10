@@ -46,6 +46,7 @@ export default function WorkflowConfirmation({ id, confirmation, legacy }) {
       <span>{editable ? `${questionCount} 项待确认` : "查看历史"}</span>
       <Icon name="chevron" />
     </button>
+    {confirmation?.notices?.map(notice => <p key={notice} role="status" className="agent-note">{notice}</p>)}
     <dialog className="task-review-dialog" ref={dialog} aria-labelledby={titleId}>
       <form className="task-review-frame" onSubmit={submit}>
         <header className="task-review-header">

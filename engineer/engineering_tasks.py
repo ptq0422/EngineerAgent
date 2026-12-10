@@ -237,11 +237,15 @@ class TaskStore:
         pending.replace(destination)
         return record
 
-    def recovered_result(self, task):
+    def recovered_record(self, task):
         path = self.root / (task['id'] + '.result.json')
         if not path.exists():
             return None
         record = json.loads(path.read_text(encoding='utf-8'))
         if not Path(record['file']).is_file() or digest(record['file']) != record['digest']:
             raise HTTPException(409, '已有成果校验失败，不能自动重试。')
-        return record['result']
+        return record
+
+    def recovered_result(self, task):
+        record = self.recovered_record(task)
+        return record['result'] if record else None

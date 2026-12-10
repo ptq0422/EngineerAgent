@@ -1,0 +1,207 @@
+import math
+import unittest
+
+from cad_plan import normalize_plan
+
+
+class DrawingPresentationTests(unittest.TestCase):
+    def setUp(self):
+        self.plan = {
+            "features": [
+                {"id": "body", "kind": "polyline", "geometry": {
+                    "points": [[200, 300], [4100, 300], [4100, 1100], [200, 1100]], "closed": True,
+                }},
+                {"id": "wheel", "kind": "circle", "geometry": {"center": [1050, 500], "radius": 350}},
+            ],
+            "operations": [
+                {"id": "width", "kind": "dimension", "parameters": {
+                    "kind": "aligned", "points": [[200, 200], [4100, 200], [2150, 200]],
+                }},
+                {"id": "caption", "kind": "view_label", "parameters": {
+                    "content": "侧视图", "insertion_point": [200, 1250], "height": 70,
+                }},
+                {"id": "notes", "kind": "technical_note", "parameters": {
+                    "content": "外观示意", "insertion_point": [200, 50], "height": 60,
+                }},
+            ],
+        }
+
+    def test_layout_centres_label_and_moves_dimension_without_changing_measurement(self):
+        _, result = normalize_plan(None, self.plan, layout_annotations=True)
+        calls = dict(zip(result["call_outputs"], (args for _, args in result["calls"])))
+        self.assertEqual([[200, 200], [4100, 200]], calls["width"]["points"][:2])
+        self.assertLess(calls["width"]["points"][2][1], 150)
+        self.assertGreater(calls["width"]["annotation_scale"], 1)
+        self.assertEqual("center", calls["caption"]["alignment"])
+        self.assertEqual(2150, calls["caption"]["insertion_point"][0])
+        self.assertLess(calls["notes"]["insertion_point"][1], calls["caption"]["insertion_point"][1])
+        self.assertEqual("annotation_check", result["requirements"][-1]["kind"])
+
+    def test_rejects_inconsistent_envelope_and_visible_edges_crossing_wheel(self):
+        self.plan["presentation"] = {"nominal_envelope": {"width": 4200}}
+        with self.assertRaisesRegex(ValueError, "实际为 3900"):
+            normalize_plan(None, self.plan)
+        self.plan["presentation"]["nominal_envelope"]["width"] = 3900
+        self.plan["features"][0]["properties"] = {"role": "visible_boundary"}
+        self.plan["features"][1]["properties"] = {"role": "clearance_circle"}
+        with self.assertRaisesRegex(ValueError, "body 穿入圆 wheel"):
+            normalize_plan(None, self.plan)
+
+    def test_closed_profile_can_compute_inward_relief_and_view_envelope(self):
+        from cad_geometry_checks import arc_candidates
+
+        body, wheel = self.plan["features"]
+        body["geometry"]["points"].append(body["geometry"]["points"][0])
+        body["geometry"]["bulges"] = [0, 0, 0, 0, 0]
+        body["geometry"]["circular_reliefs"] = [{"segment": 0, "circle": "wheel", "clearance": 50}]
+        body["properties"] = {"role": "visible_boundary"}
+        wheel["properties"] = {"role": "clearance_circle"}
+        for item in self.plan["features"]:
+            item["view"] = "profile"
+        for item in self.plan["operations"]:
+            item["inputs"] = {"view": "profile"}
+        self.plan["views"] = [{"id": "profile", "kind": "front", "origin": [0, 0]},
+                              {"id": "other", "kind": "rear", "origin": [5000, 0]}]
+        self.plan["features"].append({"id": "edge", "view": "other", "kind": "line",
+            "geometry": {"points": [[0, 0], [100, 0]]}})
+        self.plan["presentation"] = {"nominal_envelope": {"view": "profile", "width": 3900}}
+        _, result = normalize_plan(None, self.plan)
+        _, profile = result["calls"][0]
+        self.assertEqual(len(profile["vertices"]), len(profile["bulges"]))
+        segment, = [i for i, value in enumerate(profile["bulges"]) if value]
+        extrema = arc_candidates(profile["vertices"][segment], profile["vertices"][segment + 1],
+                                 profile["bulges"][segment], (math.pi / 2,))
+        self.assertAlmostEqual(900, extrema[0][1])
+        self.plan["presentation"] = {"nominal_envelope": "auto"}
+        self.assertTrue(normalize_plan(None, self.plan)[1]["calls"])
+
+    def test_adjacent_projected_dimensions_share_a_lane(self):
+        self.plan["operations"] = [
+            {"id": key, "kind": "dimension", "parameters": {"kind": "rotated",
+                "points": [[first, 300], [second, 300], [first, 0]], "rotation": 0}}
+            for key, first, second in [("left", 200, 1050), ("middle", 1050, 3600), ("right", 3600, 4100),
+                                       ("overall", 200, 4100)]
+        ]
+        self.plan["operations"].append({"id": "caption", "kind": "view_label", "parameters": {
+            "content": "侧视图", "insertion_point": [200, 1250], "height": 70,
+        }})
+        _, result = normalize_plan(None, self.plan, layout_annotations=True)
+        levels = {output: args["points"][2][1] for output, (name, args) in zip(result["call_outputs"], result["calls"])
+                  if name == "dimension_create"}
+        self.assertEqual(levels["left"], levels["middle"])
+        self.assertEqual(levels["right"], levels["middle"])
+        self.assertLess(levels["overall"], levels["left"])
+
+    def test_anchored_dimension_accepts_an_explicit_side_without_changing_witnesses(self):
+        self.plan["operations"][0] = {"id": "width", "kind": "anchored_dimension", "inputs": {
+            "anchors": ["body:vertex.0", "body:vertex.1"]}, "parameters": {"position": "top"}}
+        dimension = self.plan["operations"][0]
+        for side, sign in (("top", 1), ("bottom", -1)):
+            with self.subTest(side=side):
+                dimension["parameters"]["position"] = side
+                _, result = normalize_plan(None, self.plan, layout_annotations=True)
+                calls = dict(zip(result["call_outputs"], (args for _, args in result["calls"])))
+                first, second, placed = calls["width"]["points"]
+                self.assertEqual([[200, 300], [4100, 300]], [first, second])
+                self.assertGreater(sign * (placed[1] - (1100 if sign > 0 else 300)), 0)
+        dimension["parameters"]["position"] = "left"
+        with self.assertRaisesRegex(ValueError, "与测量方向 x 不匹配"):
+            normalize_plan(None, self.plan)
+        dimension["parameters"]["position"] = "auto"
+        _, automatic = normalize_plan(None, self.plan)
+        dimension["parameters"].pop("position")
+        self.assertEqual(automatic, normalize_plan(None, self.plan)[1])
+
+    def test_sheet_text_reserves_plain_geometry_annotations_before_positioning_titles(self):
+        self.plan["views"] = [{"id": "front", "kind": "front", "origin": [0, 0]},
+                              {"id": "top", "kind": "top", "origin": [0, 1800]}]
+        for feature in self.plan["features"]:
+            feature["view"] = "front"
+        for operation in self.plan["operations"]:
+            operation["inputs"] = {"view": "front"}
+        self.plan["features"].append({"id": "edge", "kind": "line", "view": "top", "geometry": {
+            "points": [[200, 100], [4100, 100]]}})
+        self.plan["operations"].extend([
+            {"id": "title", "kind": "title_block", "parameters": {
+                "content": "总图标题", "insertion_point": [0, 0], "height": 60}},
+            {"id": "local_note", "kind": "text", "inputs": {"view": "top"}, "parameters": {
+                "content": "保留原位置", "insertion_point": [200, 230], "height": 70}},
+        ])
+        _, result = normalize_plan(None, self.plan, layout_annotations=True)
+        calls = dict(zip(result["call_outputs"], (args for _, args in result["calls"])))
+        self.assertEqual([200, 2030], calls["local_note"]["insertion_point"])
+        title = calls["title"]
+        self.assertGreater(title["insertion_point"][1] - 1.95 * title["height"], 2030 + 70)
+
+    def test_view_origins_are_derived_from_geometry_and_projection_axes(self):
+        draft = {
+            "views": [{"id": "side", "kind": "orthographic", "direction": "right"},
+                      {"id": "top", "kind": "orthographic", "direction": "top"},
+                      {"id": "face", "kind": "front"}],
+            "features": [{"id": "plate", "kind": "rectangle", "view": "face", "geometry": {
+                "origin": [-40, -3], "width": 80, "height": 38}},
+                {"id": "edge", "kind": "line", "view": "side", "geometry": {"points": [[-100, -3], [-80, 35]]}}],
+            "operations": [{"id": "thin", "kind": "plate_edge_view", "inputs": {"view": "top", "outline": "plate"},
+                            "parameters": {"thickness": 6}},
+                {"id": "thickness", "kind": "anchored_dimension", "inputs": {
+                    "anchors": ["thin.outline:vertex.1", "thin.outline:vertex.2"]}}],
+        }
+        for pinned in (None, [120, 180]):
+            with self.subTest(pinned=pinned):
+                draft["views"][1]["origin"] = pinned
+                plan, compiled = normalize_plan(None, draft)
+                view = {x.id: x for x in plan.views}
+                self.assertEqual(view["face"].origin_point[0], view["top"].origin_point[0])
+                self.assertEqual(view["face"].origin_point[1], view["side"].origin_point[1])
+                self.assertEqual(view["top"].origin, pinned)
+                if pinned:
+                    self.assertEqual(view["top"].origin_point, pinned)
+                self.assertIsNone(view["face"].model_dump()["origin"])
+                from cad_presentation import geometry_bounds
+                regions = {name: geometry_bounds(call for call, owner in zip(compiled["calls"], compiled["call_views"])
+                                                 if owner == name) for name in view}
+                self.assertLess(regions["face"][3], regions["top"][1])
+                self.assertLess(regions["face"][2], regions["side"][0])
+                from cad_relations import evaluate_relation
+                from cad_geometry_checks import compiled_geometry
+                rule, = compiled["requirements"]
+                facts = compiled_geometry(compiled["calls"], compiled["call_outputs"])
+                self.assertTrue(evaluate_relation(rule, facts)[0])
+
+    def test_misplaced_view_label_point_retains_exact_coordinates(self):
+        label = self.plan["operations"][1]
+        point = label["parameters"].pop("insertion_point")
+        label["inputs"] = {"insertion_point": point}
+        _, result = normalize_plan(None, self.plan)
+        calls = dict(zip(result["call_outputs"], (args for _, args in result["calls"])))
+        self.assertEqual(point, calls["caption"]["insertion_point"])
+        label["parameters"]["insertion_point"] = [1, 0]
+        with self.assertRaisesRegex(ValueError, "插入点在 inputs 与 parameters 中不一致"):
+            normalize_plan(None, self.plan)
+
+    def test_separate_linear_dimension_position_normalizes_to_third_point(self):
+        dimension = self.plan["operations"][0]["parameters"]
+        position = dimension["points"].pop()
+        dimension["position"] = position
+        _, result = normalize_plan(None, self.plan)
+        calls = dict(zip(result["call_outputs"], (args for _, args in result["calls"])))
+        self.assertEqual([[200, 200], [4100, 200], position], calls["width"]["points"])
+        dimension["points"].append([0, 0])
+        with self.assertRaisesRegex(ValueError, "第三点与 position 不一致"):
+            normalize_plan(None, self.plan)
+
+    def test_linear_dimension_axis_preserves_points_and_projection(self):
+        parameters = self.plan["operations"][0]["parameters"]
+        parameters.pop("kind")
+        parameters["points"] = [[200, 200], [4100, 300], [2150, 110]]
+        for axis, rotation in (("x", 0), ("y", math.pi / 2)):
+            with self.subTest(axis=axis):
+                parameters["axis"] = axis
+                _, result = normalize_plan(None, self.plan)
+                calls = dict(zip(result["call_outputs"], (args for _, args in result["calls"])))
+                self.assertEqual("rotated", calls["width"]["kind"])
+                self.assertEqual(parameters["points"], calls["width"]["points"])
+                self.assertEqual(rotation, calls["width"]["rotation"])
+        parameters["rotation"] = 0
+        with self.assertRaisesRegex(ValueError, "axis 与 rotation 不一致"):
+            normalize_plan(None, self.plan)

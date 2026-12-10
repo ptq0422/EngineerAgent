@@ -1,5 +1,6 @@
 import { Dwg_File_Type, LibreDwg } from "/dwg-runtime/dist/libredwg-web.js";
 import { resolveDwgLineType, withLineTypeDashes } from "./dwg-line-types.mjs";
+import { fitDwgText, modelGeometryViewBox } from "./dwg-text-bounds.mjs";
 
 function prepareDimensionGraphics(database) {
   const blocks = database.tables.BLOCK_RECORD.entries;
@@ -30,7 +31,7 @@ function prepareDimensionGraphics(database) {
   return { dimensionHandles, arrows, labels, padding };
 }
 
-function finishDimensionGraphics(svg, { dimensionHandles, arrows, labels, padding }) {
+function finishDimensionGraphics(svg, { dimensionHandles, arrows, labels }) {
   return svg.replace(/<g id="([^"]+)"([^>]*)>/g, (group, handle, attributes) => {
     if (arrows.has(handle)) {
       const color = attributes.match(/\bstroke="([^"]+)"/)?.[1] || "var(--dwg-dimension-color, var(--dwg-default-stroke, #242c38))";
@@ -52,13 +53,6 @@ function finishDimensionGraphics(svg, { dimensionHandles, arrows, labels, paddin
       ? ` transform="rotate(${angle * 180 / Math.PI} ${point.x} ${point.y})"` : "";
     const baseline = [4, 5, 6].includes(label.attachmentPoint) ? ' dominant-baseline="central"' : "";
     return `<g id="${handle}"${attributes}${rotation}${baseline}>`;
-  }).replace(/viewBox="([^"]+)"/, (viewBox, value) => {
-    const [x, y, width, height] = value.split(/\s+/).map(Number);
-    if (![x, y, width, height].every(Number.isFinite)) return viewBox;
-    const edgePadding = Math.max(width, height) * 0.005;
-    const totalPadding = Math.max(padding, edgePadding);
-    if (!totalPadding) return viewBox;
-    return `viewBox="${x - totalPadding} ${y - totalPadding} ${width + 2 * totalPadding} ${height + 2 * totalPadding}"`;
   });
 }
 
@@ -112,7 +106,7 @@ self.onmessage = async ({ data }) => {
     const fields = ["type", "handle", "layer", "colorIndex", "colorName", "lineType", "lineweight",
       "center", "radius", "startPoint", "endPoint", "startAngle", "endAngle",
       "vertices", "numberOfVertices", "position", "insertionPoint", "text", "textHeight", "styleName", "fontName", "bigFontName",
-      "name", "rotation", "elevation", "thickness", "extrusionDirection", "flag", "patternName"];
+      "name", "rotation", "elevation", "thickness", "extrusionDirection", "flag", "patternName", "measurement"];
     const hatchGraphics = new Map();
     const lineTypes = new Map();
     const resolveLineType = resolveDwgLineType(database);
@@ -147,7 +141,8 @@ self.onmessage = async ({ data }) => {
         const cleaned = style.replace(/(?:^|;)\s*fill\s*:\s*(?:rgb\(0,\s*0,\s*0\)|#000(?:000)?|black)\s*;?/i, "");
         return `${prefix}style="${cleaned}"`;
       });
-    svg = finishDimensionGraphics(svg, dimensionGraphics);
+    const geometryViewBox = modelGeometryViewBox(database, geometry => reader.dwg_to_svg(geometry));
+    svg = fitDwgText(finishDimensionGraphics(svg, dimensionGraphics), database.entities, dimensionGraphics.padding, geometryViewBox);
     svg = withLineTypeDashes(svg, lineTypes);
     if (hatchGraphics.size) {
       const hatches = [...hatchGraphics.values()];

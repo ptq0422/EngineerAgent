@@ -17,6 +17,9 @@ export default function TaskReviewSummary({ task, currentVersion, children }) {
   const parameters = task.parameters ?? [];
   const primaryValues = parameters.slice(0, 4).map(row => [row.name, [row.value, row.unit].filter(Boolean).join(" ")]);
   const keyValues = [...primaryValues];
+  for (const slot of plan.slotChanges ?? []) {
+    keyValues.push([`${slot.id} 槽长`, `${slot.before} → ${slot.after} ${plan.unit || ""}`]);
+  }
   for (const item of dimensionsFromCoverage.slice(0, 3)) {
     if (primaryValues.some(([name, value]) => item.source === `${name} ${value}` && item.expected === value)) continue;
     keyValues.push([item.source === item.expected ? "尺寸要求" : item.source, item.expected]);
@@ -49,6 +52,7 @@ export default function TaskReviewSummary({ task, currentVersion, children }) {
         {entityCount > 0 && <div><dt>计划图元</dt><dd>{entityCount} 个</dd></div>}
       </>}
       {task.kind === "create" && <div><dt>图纸模板</dt><dd>{template?.name || "AutoCAD 默认空白图纸"}</dd></div>}
+      {plan.revisionBase && <div><dt>来源图纸</dt><dd>{(plan.revisionBase.published || plan.revisionBase.archive).split(/[\\/]/).at(-1)}</dd></div>}
       {templateProfileSummary(template?.profile).map(([label, value]) =>
         <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}
     </dl>

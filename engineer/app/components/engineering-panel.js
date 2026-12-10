@@ -127,7 +127,11 @@ function CadPlanTable({ plan, requirements = plan?.requirements ?? [] }) {
     ...plan.views.map(item => ({ id: item.id, group: "视图", kind: item.name ? `${item.kind} · ${item.name}` : item.kind, inputs: { parent_view: item.parent_view, origin: item.origin, direction: item.direction, scale: item.scale, coordinate_space: item.coordinate_space, section: item.section }, outputs: {} })),
     ...plan.operations.map(item => ({ id: item.id, group: "操作", kind: item.kind, inputs: item.inputs, outputs: { outputs: item.outputs, parameters: item.parameters, depends_on: item.depends_on } })),
     ...plan.annotations.map(item => ({ id: item.id, group: "标注", kind: item.kind, inputs: item.inputs, outputs: { outputs: item.outputs, parameters: item.parameters, depends_on: item.depends_on } })),
-    ...requirements.filter(item => item.kind !== "request_coverage").map(item => ({ id: item.id || item.kind, group: `验收 · ${item.severity}`, kind: item.kind, inputs: { target: item.target, view: item.view }, outputs: item.expected })),
+    ...requirements.filter(item => item.kind !== "request_coverage").map(item => ({
+      id: item.id || item.kind, group: item.source_sha256 ? "资料验收" : `验收 · ${item.severity}`, kind: item.kind,
+      inputs: { target: item.target, view: item.view, ...(item.source && { source: item.source }) },
+      outputs: item.source_expected ?? item.expected,
+    })),
   ];
   return <section className="confirmation-scroll" aria-label="v2 工程图计划">
     <table className="geometry-table">
@@ -181,7 +185,7 @@ function TaskReviewDialog({ task, threadId, currentVersion, view, setView, refre
     dialog.current?.querySelector(".task-review-content")?.scrollTo(0, 0);
   }, [view]);
 
-  return <dialog className="task-review-dialog" ref={dialog} aria-labelledby={titleId}
+  return <dialog className="task-review-dialog engineering-review-dialog" ref={dialog} aria-labelledby={titleId}
     onClose={event => { if (!event.currentTarget.open) onClose(); }}>
     <div className="task-review-frame">
       <header className="task-review-header">
@@ -196,7 +200,8 @@ function TaskReviewDialog({ task, threadId, currentVersion, view, setView, refre
         {acceptance ? <>
           <TaskVersion task={task} currentVersion={currentVersion} result={completed} />
           <TaskAcceptance task={task} />
-        </> : <Plan key={task.revision} task={task} threadId={threadId} currentVersion={currentVersion} refresh={refresh} />}
+        </> : <Plan key={task.revision} task={task} threadId={threadId} currentVersion={currentVersion} refresh={refresh}
+          onConfirmed={() => dialog.current?.close()} />}
       </div>
       {(hasTaskAcceptance(task) || acceptance) && <footer className="task-review-footer">
         <Button size="sm" onClick={() => setView(acceptance ? "plan" : "acceptance")}>
@@ -278,7 +283,7 @@ async function action(threadId, body) {
   return data;
 }
 
-function Plan({ task, threadId, refresh, currentVersion }) {
+function Plan({ task, threadId, refresh, currentVersion, onConfirmed }) {
   const [agreed, setAgreed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -300,12 +305,14 @@ function Plan({ task, threadId, refresh, currentVersion }) {
     task.confirmedRevision === task.revision && !outdated;
   async function run(body) {
     setBusy(true); setError(""); setAgreed(false);
-    try { await action(threadId, { task_id: task.id, revision: task.revision, ...body }); await refresh(); }
+    try {
+      await action(threadId, { task_id: task.id, revision: task.revision, ...body });
+      if (body.action === "confirm") onConfirmed();
+    }
     catch (e) {
       setError(e.message);
-      await refresh().catch(() => {});
     }
-    finally { setBusy(false); }
+    finally { await refresh().catch(() => {}); setBusy(false); }
   }
   useEffect(() => {
     if (!previewOpen || task.kind !== "modify") return;
@@ -400,6 +407,28 @@ function Plan({ task, threadId, refresh, currentVersion }) {
       ? <CadPlanTable plan={plan.planV2} requirements={plan.requirements} />
       : <><GeometryTable entities={plan.geometry.entities} unit={plan.unit} /><AnnotationTable geometry={plan.geometry} /></>}
       <DrawingCoverage checklist={plan.coverage} />
+      {plan.visualObservations?.length > 0 && <details>
+        <summary>原图识读记录 · {plan.visualObservations.length} 项</summary>
+        <div className="confirmation-scroll"><table>
+          <thead><tr><th>识读结果</th><th>来源位置</th><th>识读状态</th></tr></thead>
+          <tbody>{plan.visualObservations.map((row, index) => <tr key={index}>
+            <td>{row.detail}</td><td>{row.path} · {row.location} · {row.evidence}</td>
+            <td>{row.status === "uncertain" ? "待核对" : "已识读"}</td>
+          </tr>)}</tbody>
+        </table></div>
+      </details>}
+      {plan.drawingParameters?.length > 0 && <div className="confirmation-scroll">
+        <table><caption>图纸资料参数</caption><thead><tr><th>参数</th><th>采用值</th><th>来源</th><th>绑定</th></tr></thead>
+          <tbody>{plan.drawingParameters.map(row => <tr key={row.id}><th>{row.label}</th>
+            <td>{row.status === "resolved" ? `${row.value} ${row.unit === "count" ? "个" : row.unit}` : row.status === "conflict" ? "来源冲突" : "待确认"}</td>
+            <td>{row.evidence.map((source, index) => <div key={index}>
+              {source.path} · {source.location}{source.cell ? `!${source.cell}` : ` · ${source.locator}`}
+              {source.qualifier !== "unread" && ` · ${source.qualifier === "maximum" ? "上限 " : source.qualifier === "minimum" ? "下限 " : ""}${source.value} ${(source.unit || row.unit) === "count" ? "个" : source.unit || row.unit}`}
+            </div>)}</td>
+            <td>{row.bindings.map(binding => <div key={binding.path}><code>{binding.path}</code></div>)}</td>
+          </tr>)}</tbody>
+        </table>
+      </div>}
     </>}
     {task.kind === "modify" && <>
       {plan.rows.some(row => row.original.type === "AcDbBlockReference") && <p>同名引用数：{Math.max(...plan.rows.map(row => row.original.reference_count || 0))}。此任务修改图块参照的整体属性，不修改共享块定义；其他引用保持原状。</p>}
@@ -446,7 +475,6 @@ function Plan({ task, threadId, refresh, currentVersion }) {
       </details>}
       <details className="task-plan-details"><summary>查看详细计划</summary>{resources}</details>
     </TaskReviewSummary>}
-    {confirm}
     {task.nextAttempt === "automatic" && <p role="status">首次执行失败，已安排自动重试（1/1）。</p>}
     {task.attempt > 1 && <small>已启动 {task.attempt} 次执行</small>}
     {task.error && <p role="status" className="task-warning">{task.error}</p>}
@@ -457,6 +485,7 @@ function Plan({ task, threadId, refresh, currentVersion }) {
       <ol>{task.events.map((event, i) => <li key={i}>{states[event.status]} · {new Date(event.at).toLocaleString()}</li>)}</ol>
     </details>
     {error && <p role="alert">{error}</p>}
+    {confirm}
   </div>;
 }
 

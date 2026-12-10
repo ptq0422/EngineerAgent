@@ -115,6 +115,8 @@ def _inspect_info(doc, entity, reference_counts=None):
         "text_height": "TextHeight", "rotation": "Rotation", "x_scale_factor": "XScaleFactor",
         "y_scale_factor": "YScaleFactor", "z_scale_factor": "ZScaleFactor",
     }
+    if "Dimension" in result["type"]:
+        properties["dimension_scale"] = "ScaleFactor"
     required = {
         "AcDbCircle": ("center", "radius"),
         "AcDbArc": ("center", "radius", "start", "end"),
@@ -397,17 +399,35 @@ def layer_delete(name: str, drawing: str | None = None) -> dict:
 @cad.on_sta
 def text_create(content: str, insertion_point: Point, height: float,
                 layer: str | None = None, drawing: str | None = None,
-                style: str | None = None) -> dict:
-    """在模型空间创建单行文字。"""
+                style: str | None = None, alignment: Literal["center"] | None = None,
+                width: float | None = None) -> dict:
+    """创建单行文字，或在指定 width 时以左上角为锚点创建自动换行文字。"""
     _positive(height)
     doc = _doc(drawing)
     style_name = doc.TextStyles.Item(style).Name if style else None
-    result = cad.add_entity(doc, layer, "AddText", content, cad.point(insertion_point), height)
-    if style_name:
-        entity = _entity(doc, result["handle"])
-        entity.StyleName = style_name
-        result = _info(entity)
-    return result
+    point = cad.point(insertion_point)
+
+    def configure(entity):
+        if style_name:
+            cad.retry_busy(cad.set_property, entity, "StyleName", style_name)
+        if width is not None:
+            cad.retry_busy(cad.set_property, entity, "AttachmentPoint", 1)
+            cad.retry_busy(cad.set_property, entity, "InsertionPoint", point)
+            cad.retry_busy(cad.set_property, entity, "Height", height)
+            cad.retry_busy(lambda: entity.Update())
+        elif alignment == "center":
+            cad.retry_busy(cad.set_property, entity, "Alignment", 1)
+            cad.retry_busy(cad.set_property, entity, "TextAlignmentPoint", point)
+            cad.retry_busy(lambda: entity.Update())
+
+    if width is not None:
+        _positive(width)
+        content = (content.replace("\\", "\\\\").replace("{", "\\{").replace("}", "\\}")
+                   .replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\\P"))
+        result = cad.add_entity(doc, layer, "AddMText", point, width, content, configure=configure)
+    else:
+        result = cad.add_entity(doc, layer, "AddText", content, point, height, configure=configure)
+    return _info(_entity(doc, result["handle"])) if style_name else result
 
 
 @mcp.tool()
@@ -450,8 +470,9 @@ def text_style_create(name: str, font_file: str, drawing: str | None = None,
 @cad.on_sta
 def dimension_create(kind: Literal["aligned", "rotated", "angular", "radial", "diametric"],
                      points: DimensionPoints, leader_length: float = 0,
-                     layer: str | None = None, drawing: str | None = None, rotation: float = 0) -> dict:
-    """创建尺寸。aligned 和 rotated 使用两个测量点及尺寸线位置；rotated 的 rotation 为弧度。angular 使用顶点、两边点和文字位置，radial 使用圆心和圆周点，diametric 使用直径两个端点。"""
+                     layer: str | None = None, drawing: str | None = None, rotation: float = 0,
+                     annotation_scale: float | None = None, text_position: Point | None = None) -> dict:
+    """创建尺寸。annotation_scale 调整文字和箭头的大小，测量点和测量值保持原尺度。"""
     method, count = {"aligned": ("AddDimAligned", 3), "rotated": ("AddDimRotated", 3), "angular": ("AddDimAngular", 4),
                      "radial": ("AddDimRadial", 2), "diametric": ("AddDimDiametric", 2)}[kind]
     if len(points) != count:
@@ -465,5 +486,18 @@ def dimension_create(kind: Literal["aligned", "rotated", "angular", "radial", "d
         if not isfinite(leader_length) or leader_length < 0:
             raise CadError("引线长度必须是非负有限数。")
         args.append(leader_length)
-    return cad.add_entity(_doc(drawing), layer, method, *args)
+    if annotation_scale is not None:
+        _positive(annotation_scale)
+
+    def configure_dimension(entity):
+        if annotation_scale is not None:
+            factor = cad.retry_busy(lambda: float(entity.ScaleFactor))
+            if factor > 0:
+                cad.retry_busy(cad.set_property, entity, "ScaleFactor", factor * annotation_scale)
+        if text_position is not None:
+            cad.retry_busy(cad.set_property, entity, "TextPosition", cad.point(text_position))
+        cad.retry_busy(lambda: entity.Update())
+
+    return cad.add_entity(_doc(drawing), layer, method, *args,
+                          configure=configure_dimension if annotation_scale is not None or text_position is not None else None)
 

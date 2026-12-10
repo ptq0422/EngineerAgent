@@ -7,6 +7,7 @@ const labels = {
   entity_exists: "图元数量", text: "图纸文字", dimension: "尺寸标注",
   feature_geometry: "特征几何", layer_exists: "图层", view_exists: "视图",
   drawing_linetype: "图层线型", projection_alignment: "投影对齐",
+  linear_dimension_relation: "尺寸测量点", feature_presence_relation: "必画图元",
   geometry_check: "几何检查", annotation_check: "标注检查",
   section_check: "剖视检查", linework_check: "线条检查", hatch: "图案填充",
   centerline: "中心线", hidden_line: "隐藏线", deferred: "待检查项",
@@ -17,6 +18,7 @@ const fields = {
   length: "长度", width: "宽度", height: "高度", depth: "深度", thickness: "厚度",
   radius: "半径", quantity: "数量", spacing: "间距", target: "目标", view: "视图",
   length_mm: "长度（mm）", width_mm: "宽度（mm）", diameter_mm: "直径（mm）",
+  anchors: "测量点", axis: "方向", unit: "单位", source: "来源",
 };
 const statuses = {
   passed: ["通过", "success"], failed: ["未通过", "danger"], pending: ["未检查", "neutral"],
@@ -66,7 +68,7 @@ function reportRows(task) {
     remaining.delete(result);
     const criterion = rule.kind === "request_coverage" ? coverage.get(rule.id) : undefined;
     if (criterion) coverage.delete(rule.id);
-    const { deferred_check: deferredCheck, ...expected } = rule.expected ?? {};
+    const { deferred_check: deferredCheck, ...expected } = rule.source_expected ?? rule.expected ?? {};
     return {
       title: criterion?.source || rule.source || labels[deferredCheck] || labels[rule.kind] || rule.kind,
       subject: criterion || rule.source ? "" : [rule.view, rule.target || expected.name, rule.id].filter(Boolean).join(" · "),
@@ -107,6 +109,9 @@ export default function TaskAcceptance({ task }) {
   const counts = { passed: 0, failed: 0, pending: 0 };
   for (const row of rows) counts[row.status]++;
   return <div className="task-acceptance">
+    {task.status === "completed" && task.result?.verified && <p role="status">
+      {counts.failed ? `DWG 已保存并回读，${counts.failed} 项验收未通过。` : "DWG 已保存并回读。逐项验收见下方。"}
+    </p>}
     {failed && <div className="task-review-error" role="status">
       <strong>验收阶段失败</strong>
       {task.error && <p>{task.error}</p>}

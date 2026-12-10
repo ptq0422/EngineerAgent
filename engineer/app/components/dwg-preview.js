@@ -86,7 +86,7 @@ export default function DwgPreview({ file, highlights = noHighlights, inspector,
       setResult({ error: "DWG 超出 50 MB 预览上限。" });
       return;
     }
-    const worker = new Worker("/dwg-worker.js?v=linetypes", { type: "module" });
+    const worker = new Worker("/dwg-worker.js?v=text-bounds", { type: "module" });
     let active = true;
     const timeout = setTimeout(() => {
       worker.terminate();

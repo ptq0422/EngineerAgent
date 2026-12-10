@@ -4,6 +4,7 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import Badge from "../components/ui/badge";
 import Button from "../components/ui/button";
 import EmptyState from "../components/ui/empty-state";
+import CadComponentLibrary from "../components/cad-component-library";
 import Icon from "../components/ui-icon";
 import { ResourceLink } from "../components/workbench-navigation";
 import { engineering } from "../lib/engineering-client";
@@ -13,11 +14,9 @@ type CadResources = {
   templates: { name: string; size: number; dwgVersion: string; sha256: string; profilePresent: boolean;
     profileComplete: boolean; missingProfileFields: string[]; profileErrors: string[]; profile: Record<string, unknown> | null }[];
 };
-type ComponentReport = { valid: boolean; dwg_count: number; sidecar_count: number; component_count: number;
-  errors: { message: string }[]; warnings: { message: string }[] };
 
 const folderKinds = [
-  { kind: "components", title: "组件", format: "DWG" },
+  { kind: "components", title: "用户组件目录", format: "DWG" },
   { kind: "patterns", title: "填充图案", format: "PAT" },
   { kind: "styling", title: "线型", format: "LIN" },
 ] as const;
@@ -35,12 +34,11 @@ export default function CadResourceSettings() {
   const [resources, setResources] = useState<CadResources | null>(null);
   const [loadError, setLoadError] = useState("");
   const [reload, setReload] = useState(0);
-  const [busy, setBusy] = useState<FolderKind | "validate" | "profile" | null>(null);
+  const [busy, setBusy] = useState<FolderKind | "profile" | null>(null);
   const [library, setLibrary] = useState<CadLibrary | null>(null);
   const [libraryError, setLibraryError] = useState("");
   const [componentFeedback, setComponentFeedback] = useState("");
   const [componentError, setComponentError] = useState("");
-  const [report, setReport] = useState<ComponentReport | null>(null);
   const [profileName, setProfileName] = useState("");
   const [profileJson, setProfileJson] = useState("");
   const [profileFeedback, setProfileFeedback] = useState("");
@@ -87,19 +85,8 @@ export default function CadResourceSettings() {
       const updated = await engineering("", { action: "cad-resource-library", kind, operation });
       if (updated.cancelled) return;
       setLibrary(updated);
-      setReport(null);
       setComponentFeedback(operation === "choose" ? "已保存目录" : "已重置目录");
     } catch (error) { setComponentError((error as Error).message); }
-    finally { setBusy(null); }
-  }
-
-  async function validate() {
-    setBusy("validate");
-    setComponentError("");
-    setComponentFeedback("");
-    setReport(null);
-    try { setReport(await engineering("", { action: "validate-components" })); }
-    catch (error) { setComponentError((error as Error).message); }
     finally { setBusy(null); }
   }
 
@@ -147,25 +134,16 @@ export default function CadResourceSettings() {
                 {folder && <Button size="sm" disabled={Boolean(busy)} onClick={() => void configure(kind, "reset")}>重置</Button>}
               </div>
             </div>
-            <details className="cad-folder-dropdown">
+            {kind === "components" ? <CadComponentLibrary /> : <details className="cad-folder-dropdown">
               <summary><span>{title}列表</span><span className="cad-folder-count">{items.length} 个</span><Icon name="chevron" /></summary>
               {items.length ? <ul>{items.map(item => <li key={item.file + ":" + item.name} title={item.file}>
                 <strong>{item.name}</strong><span>{item.file}</span>
               </li>)}</ul> : <p className="resource-muted">目录及子目录中暂无 {format} 资源</p>}
-            </details>
+            </details>}
           </div>;
         })}
-        <div className="resource-actions"><Button icon="check" disabled={!library || Boolean(busy)} onClick={() => void validate()}>
-          {busy === "validate" ? "校验中…" : "校验自定义组件库"}
-        </Button></div>
         {componentFeedback && <p className="resource-feedback success" role="status">{componentFeedback}</p>}
         {componentError && <p className="resource-feedback error" role="alert">{componentError}</p>}
-        {report && <div className={`resource-feedback ${report.valid ? "success" : "error"}`} role="status">
-          <strong>{report.valid ? "校验通过" : "校验失败"}</strong>
-          <p>{report.dwg_count} 个 DWG · {report.sidecar_count} 个元数据文件 · {report.component_count} 个组件</p>
-          <p>错误 {report.errors.length} 项 · 警告 {report.warnings.length} 项</p>
-          {[...report.errors, ...report.warnings].map((item, index) => <p key={index}>{item.message}</p>)}
-        </div>}
       </section>
       <section id="cad-template-profiles" className="resource-surface" ref={profileSection}>
         <h3><Icon name="drawing" />CAD 模板档案</h3>

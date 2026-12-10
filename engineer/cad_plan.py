@@ -1,12 +1,15 @@
 """Entry points for version 2 CAD plans and legacy geometry."""
 
-from cad_plan_compile import compile_plan, complete_plate_annotations
+from cad_plan_compile import compile_plan, complete_plate_annotations, resolve_view_layout
 from cad_plan_contract import (
     MAX_PLAN_FEATURES, MAX_STAGE_ENTITIES, OPERATION_CONTRACTS, SUPPORTED_OPERATION_KINDS,
-    VIEW_BOUND_OPERATION_KINDS, CadPlanV2, OperationContract, PlanAnnotation, PlanCoordinateSystem,
+    VIEW_BOUND_OPERATION_KINDS, CadPlanV2, OperationContract, PlanAnnotation, PlanCoordinateSystem, require_executable_checks,
     PlanFeature, PlanOperation, PlanRequirement, PlanSection, PlanView, _TEXT_KIND_BY_ROLE,
 )
 from cad_plan_normalize import normalize_plan_payload
+from cad_presentation import arrange_annotations, validate_geometry_relationships
+from cad_relations import compile_relations
+from cad_sheet import add_sheet_annotations
 
 __all__ = [
     "MAX_PLAN_FEATURES", "MAX_STAGE_ENTITIES", "OPERATION_CONTRACTS", "SUPPORTED_OPERATION_KINDS",
@@ -46,10 +49,31 @@ def legacy_to_plan(geometry) -> CadPlanV2:
                      assumptions=data.get("assumptions", []), output_title=data.get("output_title"))
 
 
-def normalize_plan(geometry, plan=None, *, include_title_block=True):
+def normalize_plan(geometry, plan=None, *, include_title_block=True, layout_annotations=False,
+                   sheet=None, template_profile=None, sheet_area=None):
     if plan is None:
         plan = legacy_to_plan(geometry)
     elif not isinstance(plan, CadPlanV2):
         plan = CadPlanV2.model_validate(normalize_plan_payload(plan))
-        plan = complete_plate_annotations(plan, include_title_block)
-    return plan, compile_plan(plan)
+        plan = complete_plate_annotations(plan, include_title_block and sheet is None)
+    previous_annotations = len(plan.annotations)
+    plan, fields = add_sheet_annotations(plan, sheet, template_profile, getattr(geometry, "output_title", None))
+    plan = resolve_view_layout(plan, sheet_area)
+    compiled = compile_plan(plan)
+    compiled["title_fields"] = fields
+    validate_geometry_relationships(plan, compiled)
+    compiled["requirements"].extend(compile_relations(plan, compiled))
+    require_executable_checks(compiled["requirements"])
+    layout = plan.presentation.get("layout")
+    if layout_annotations:
+        views = [view for view in plan.views if view.kind != "sheet"]
+        if layout == "manual":
+            generated = {op.id for op in plan.annotations[previous_annotations:]}
+            if generated:
+                arrange_annotations(compiled, multiple_views=len(views) > 1, sheet_area=sheet_area,
+                                    generated_only=generated)
+        elif len(views) > 1:
+            arrange_annotations(compiled, multiple_views=True, sheet_area=sheet_area)
+        elif not plan.views or layout == "auto" or sheet is not None:
+            arrange_annotations(compiled, sheet_area=sheet_area, sheet_layout=sheet is not None)
+    return plan, compiled

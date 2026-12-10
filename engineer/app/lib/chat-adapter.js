@@ -87,6 +87,7 @@ export function createChatAdapter({
             ...(message.role === "user" && { requestId: message.id }),
           })), ...((folder || context.length) && { workspace: { enabled: true, files: context } }),
           attachmentIds: attachments.map(file => file.attachmentId).filter(Boolean),
+          visualAttachmentIds: attachments.filter(file => !/\.xlsx$/i.test(file.path)).map(file => file.attachmentId).filter(Boolean),
           activeDwg: activeDwg?.kind === "workspace" ? activeDwg.path : activeDwg?.id,
           threadId, requestId: userMessageId, cadTemplate: cadTemplate || null, workspaceId: bindingId, projectWorkspaceId: projectBindingId,
           projectDescription,

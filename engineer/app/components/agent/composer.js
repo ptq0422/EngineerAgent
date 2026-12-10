@@ -31,8 +31,8 @@ export default function Composer({ selection, setSelection, settings, folderBusy
         event.currentTarget.value = "";
       }} />
 
-    <ComposerPrimitive.Input className="composer-input" aria-label="消息" minRows={2} maxRows={8}
-      disabled={disabled} placeholder="描述你的工程需求，可换行补充尺寸、材料和目标图元…" />
+    <ComposerPrimitive.Input className="composer-input" aria-label="消息" minRows={3} maxRows={8}
+      disabled={disabled} placeholder="描述你要画的图，或说明要修改的位置…" />
 
     <div className="composer-actions">
       <div className="composer-tools">

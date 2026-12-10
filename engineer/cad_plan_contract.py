@@ -7,18 +7,21 @@ import re
 from dataclasses import dataclass
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
+from cad_geometry_checks import DECLARED_RELATIONS, LINEAR_AXES, parse_anchor
 
 SUPPORTED_OPERATION_KINDS = frozenset({
     "dimension", "aligned_dimension", "rotated_dimension", "angular_dimension", "radial_dimension", "diametric_dimension",
-    "hole_diameter_dimension", "hole_location_dimension", "plate_edge_view", "plate_section_view",
+    "hole_diameter_dimension", "hole_location_dimension", "anchored_dimension", "plate_edge_view", "plate_section_view",
     "text", "view_label", "technical_note", "title_block", "centerline", "center_line",
-    "hidden_line", "hidden_lines", "section_mark", "hatch", "feature_group",
+    "hidden_line", "hidden_lines", "section_mark", "hatch", "feature_group", "component_insert",
 })
 @dataclass(frozen=True)
 class OperationContract:
     inputs: frozenset[str]
     parameters: frozenset[str]
+    same_view_refs: str | None = None
+    primary_geometry_role: str | None = None
 
 
 _DIMENSION_KINDS = ("dimension", "aligned_dimension", "rotated_dimension", "angular_dimension", "radial_dimension", "diametric_dimension")
@@ -34,37 +37,60 @@ _ANNOTATION_LAYER_BY_KIND = {
 }
 _CENTERLINE_KINDS = ("centerline", "center_line")
 _HIDDEN_LINE_KINDS = ("hidden_line", "hidden_lines")
+DIMENSION_PLACEMENT = ("auto", "top", "bottom", "left", "right")
 _SECTION_DIRECTIONS = {"left": (-1, 0), "right": (1, 0), "up": (0, 1), "down": (0, -1)}
 _SECTION_TOLERANCE = 1e-9
 MAX_STAGE_ENTITIES = 60
 MAX_PLAN_FEATURES = 200
 OPERATION_CONTRACTS = {
-    **{kind: OperationContract(frozenset({"view"}), frozenset({"kind", "points", "leader_length", "layer", "rotation"}))
+    **{kind: OperationContract(frozenset({"view"}), frozenset({"kind", "points", "leader_length", "layer", "rotation", "text_position"}))
        for kind in _DIMENSION_KINDS},
-    "hole_diameter_dimension": OperationContract(frozenset({"view", "feature_refs"}), frozenset({"leader_length", "layer"})),
-    "hole_location_dimension": OperationContract(frozenset({"view", "feature_refs"}), frozenset({"axis", "datum", "position", "layer"})),
-    "plate_edge_view": OperationContract(frozenset({"view", "outline", "feature_refs"}), frozenset({"thickness", "layer", "hidden_layer"})),
+    "hole_diameter_dimension": OperationContract(frozenset({"view", "feature_refs"}), frozenset({"leader_length", "layer", "text_position"}),
+                                                 same_view_refs="feature_refs"),
+    "hole_location_dimension": OperationContract(frozenset({"view", "feature_refs"}), frozenset({"axis", "datum", "position", "layer"}),
+                                                 same_view_refs="feature_refs"),
+    "anchored_dimension": OperationContract(frozenset({"view", "anchors"}), frozenset({"axis", "position", "layer", "text_position"}),
+                                             same_view_refs="anchors"),
+    "component_insert": OperationContract(frozenset({"view", "anchors"}), frozenset({"component_id", "layer", "scale", "angle"}),
+                                           same_view_refs="anchors"),
+    "plate_edge_view": OperationContract(frozenset({"view", "outline", "feature_refs"}), frozenset({"thickness", "layer", "hidden_layer"}),
+                                          primary_geometry_role="outline"),
     "plate_section_view": OperationContract(frozenset({"view", "source"}), frozenset({"pattern"})),
     **{kind: OperationContract(frozenset({"view"}), frozenset({"content", "insertion_point", "height", "layer", "style"}))
        for kind in _TEXT_KINDS},
-    **{kind: OperationContract(frozenset({"view", "feature_refs"}), frozenset({"extension", "segments", "layer", "linetype"}))
+    **{kind: OperationContract(frozenset({"view", "feature_refs"}), frozenset({"extension", "segments", "layer", "linetype"}),
+                               same_view_refs="feature_refs")
        for kind in _CENTERLINE_KINDS},
-    **{kind: OperationContract(frozenset({"view", "feature_refs"}), frozenset({"lines", "segments", "layer", "linetype"}))
+    **{kind: OperationContract(frozenset({"view", "feature_refs"}), frozenset({"lines", "segments", "layer", "linetype"}),
+                               same_view_refs="feature_refs")
        for kind in _HIDDEN_LINE_KINDS},
     "section_mark": OperationContract(
         frozenset({"view", "section_view"}),
         frozenset({"lines", "start", "end", "cutting_line", "display_segments", "layer", "label", "label_start", "label_end", "end_labels", "text_height", "style", "direction", "viewing_direction"}),
     ),
-    "hatch": OperationContract(frozenset({"view", "boundaries"}), frozenset({"pattern", "layer", "scale", "angle", "separate_outer_loops", "exclude_voids"})),
+    "hatch": OperationContract(frozenset({"view", "boundaries"}), frozenset({"pattern", "layer", "scale", "angle", "separate_outer_loops", "exclude_voids"}),
+                               same_view_refs="boundaries"),
     "feature_group": OperationContract(frozenset({"view", "features"}), frozenset({"layer", "linetype"})),
     "cutting_line": OperationContract(frozenset({"view", "section_view", "feature_refs"}), frozenset({"cutting_line", "display_segments", "viewing_direction", "label", "end_labels", "layer", "text_height", "avoid_overlay_with_centerline"})),
 }
 VIEW_BOUND_OPERATION_KINDS = frozenset({
     "dimension", "aligned_dimension", "rotated_dimension", "angular_dimension", "radial_dimension", "diametric_dimension",
-    "hole_diameter_dimension", "hole_location_dimension", "plate_edge_view", "plate_section_view",
-    "text", "view_label", "technical_note", "centerline", "center_line", "hidden_line",
-    "hidden_lines", "section_mark", "hatch",
+    "hole_diameter_dimension", "hole_location_dimension", "anchored_dimension", "plate_edge_view", "plate_section_view",
+    "view_label", "centerline", "center_line", "hidden_line",
+    "hidden_lines", "section_mark", "hatch", "component_insert",
 })
+PENDING_REQUIREMENT_KINDS = frozenset({"deferred", "projection_alignment"})
+
+
+def require_executable_checks(requirements):
+    pending = [
+        f"{item.get('id') or item['kind']}（{item.get('expected', {}).get('deferred_check') or item['kind']}）"
+        for item in requirements
+        if item["kind"] in PENDING_REQUIREMENT_KINDS and item.get("severity", "error") == "error"
+    ]
+    if pending:
+        raise ValueError("以下必验规则尚无自动检查：" + "、".join(pending)
+                         + "。请改用可执行的验收规则，或在任务单中明确需要人工确认的事项。")
 
 Coordinate = Annotated[float, Field(ge=-1e8, le=1e8)]
 PlanPoint = Annotated[list[Coordinate], Field(min_length=2, max_length=2)]
@@ -161,6 +187,17 @@ class PlanFeature(BaseModel):
                         or not all(_finite_point([value, 0]) for value in bulges)
                         or any(bulge and start == end for start, end, bulge in zip(points, ends, bulges))):
                     raise ValueError(f"特征 {self.id} 的 bulges 必须为每段提供有限凸度，非零凸度须连接不同顶点。")
+            if "circular_reliefs" in self.geometry:
+                reliefs = self.geometry["circular_reliefs"]
+                if not isinstance(reliefs, list) or len(reliefs) > 100:
+                    raise ValueError(f"特征 {self.id} 的 circular_reliefs 必须是圆形避让列表。")
+                for item in reliefs:
+                    if (not isinstance(item, dict) or item.keys() - {"circle", "segment", "clearance", "side"}
+                            or not isinstance(item.get("circle"), str)
+                            or type(item.get("segment")) is not int or item["segment"] < 0
+                            or not _finite_point([item.get("clearance", 0), 0]) or item.get("clearance", 0) < 0
+                            or item.get("side", "inside") not in ("inside", "left", "right")):
+                        raise ValueError(f"特征 {self.id} 的圆形避让须给出 circle、从零开始的 segment 和有效间隙与方向。")
         elif kind == "block":
             position = self.geometry.get("position") or self.geometry.get("insertion_point") or (self.geometry.get("points") or [None])[0]
             component_id = self.geometry.get("component_id") or self.properties.get("component_id")
@@ -190,6 +227,27 @@ class PlanView(BaseModel):
     coordinate_space: Literal["view", "sheet"] = "view"
     scale: float = Field(default=1, gt=0, le=1e6)
     section: PlanSection | None = None
+    _outline_view: str | None = PrivateAttr(default=None)
+    _layout_origin: list[float] | None = PrivateAttr(default=None)
+
+    @property
+    def parent_view_id(self):
+        return self.parent_view or self._outline_view
+
+    @property
+    def origin_point(self):
+        return self.origin if self.origin is not None else self._layout_origin
+
+    @property
+    def edge_direction(self):
+        kind = self.kind.casefold()
+        if self.direction is None and kind == "orthographic":
+            return "top"
+        return self.direction if isinstance(self.direction, str) else kind
+
+    @property
+    def edge_span_axis(self):
+        return int(self.edge_direction in {"left", "right"})
 
     @model_validator(mode="after")
     def validate_view_values(self):
@@ -211,6 +269,11 @@ class PlanOperation(BaseModel):
     outputs: list[str] = Field(default_factory=list, max_length=40)
     parameters: dict[str, Any] = Field(default_factory=dict, max_length=60)
     depends_on: list[str] = Field(default_factory=list, max_length=40)
+    _reference_view: str | None = PrivateAttr(default=None)
+
+    @property
+    def view_id(self):
+        return self.inputs.get("view") or self._reference_view
 
     @model_validator(mode="after")
     def validate_operation_shape(self):
@@ -225,6 +288,8 @@ class PlanOperation(BaseModel):
                 raise ValueError(f"操作 {self.id} 不支持 inputs 字段：{', '.join(sorted(unknown_inputs))}。")
             if unknown_parameters:
                 raise ValueError(f"操作 {self.id} 不支持 parameters 字段：{', '.join(sorted(unknown_parameters))}。")
+        if "text_position" in self.parameters and not _finite_point(self.parameters["text_position"]):
+            raise ValueError(f"操作 {self.id} 的 text_position 必须是有效二维坐标。")
         if kind == "hatch":
             boundaries = _reference_list(self.inputs.get("boundaries", []))
             if not boundaries or not all(isinstance(value, str) and value for value in boundaries):
@@ -248,6 +313,31 @@ class PlanOperation(BaseModel):
         elif kind in _DIMENSION_KINDS:
             if "points" not in self.parameters:
                 raise ValueError(f"尺寸操作 {self.id} 必须提供 points。")
+        elif kind == "anchored_dimension":
+            anchors = self.inputs.get("anchors")
+            if not isinstance(anchors, list) or len(anchors) != 2:
+                raise ValueError(f"尺寸操作 {self.id} 必须提供两个 inputs.anchors。")
+            for anchor in anchors:
+                parse_anchor(anchor)
+            if "axis" in self.parameters and self.parameters["axis"] not in LINEAR_AXES:
+                raise ValueError(f"尺寸操作 {self.id} 的 axis 须为 x、y 或 aligned。")
+            position = self.parameters.get("position")
+            if position is not None and position not in DIMENSION_PLACEMENT and not _finite_point(position):
+                raise ValueError(f"尺寸操作 {self.id} 的 position 须为二维坐标或 auto、top、bottom、left、right。")
+        elif kind == "component_insert":
+            anchors = self.inputs.get("anchors")
+            component_id = self.parameters.get("component_id")
+            if not isinstance(component_id, str) or not re.fullmatch(r"[a-f0-9]{24}", component_id):
+                raise ValueError(f"组件操作 {self.id} 须填写 search_components 返回的 component_id。")
+            if not isinstance(anchors, list) or not 1 <= len(anchors) <= 40:
+                raise ValueError(f"组件操作 {self.id} 需要 1 至 40 个插入锚点。")
+            for anchor in anchors:
+                parse_anchor(anchor)
+            if len(set(anchors)) != len(anchors):
+                raise ValueError(f"组件操作 {self.id} 的插入锚点不能重复。")
+            scale, angle = (self.parameters.get("scale", 1), self.parameters.get("angle", 0))
+            if not _finite_point([scale, angle]) or scale <= 0:
+                raise ValueError(f"组件操作 {self.id} 需要正比例和有限旋转角。")
         elif kind in _HOLE_DIMENSION_KINDS:
             if len(_reference_list(self.inputs.get("feature_refs"))) != 1:
                 raise ValueError(f"尺寸操作 {self.id} 必须引用一个圆孔。")
@@ -273,7 +363,8 @@ class PlanOperation(BaseModel):
             if self.outputs:
                 raise ValueError(f"板件剖视操作 {self.id} 的 outputs 由编译器按材料区域生成。")
         elif kind in {"text", "view_label", "technical_note", "title_block"}:
-            missing = {"content", "insertion_point", "height"} - self.parameters.keys()
+            required = {"content"} if kind == "view_label" and self.inputs.get("view") else {"content", "insertion_point", "height"}
+            missing = required - self.parameters.keys()
             if missing:
                 raise ValueError(f"文字操作 {self.id} 缺少：{', '.join(sorted(missing))}。")
         elif kind in {"hidden_line", "hidden_lines", "section_mark"}:
@@ -305,11 +396,22 @@ class PlanRequirement(BaseModel):
             return value
         data = dict(value)
         expected = dict(data.get("expected") or {})
-        for key in ("entity_type", "layer", "minimum", "value", "diameter", "tolerance", "content", "name"):
+        for key in ("entity_type", "layer", "minimum", "value", "diameter", "tolerance", "content", "name", "axis", "count", "unit"):
             if key in data:
                 expected.setdefault(key, data.pop(key))
         data["expected"] = expected
         return data
+
+
+class HolePatternCheck(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(min_length=1, max_length=100)
+    outline: str = Field(min_length=1, max_length=100)
+    holes: list[Annotated[str, Field(min_length=1, max_length=100)]] = Field(min_length=1, max_length=MAX_PLAN_FEATURES)
+    count: int | None = Field(default=None, ge=1, le=MAX_PLAN_FEATURES)
+    pitch_x: float | None = Field(default=None, gt=0, le=1e8)
+    pitch_y: float | None = Field(default=None, gt=0, le=1e8)
 
 
 class CadPlanV2(BaseModel):
@@ -324,6 +426,8 @@ class CadPlanV2(BaseModel):
     coordinate_system: PlanCoordinateSystem = Field(default_factory=PlanCoordinateSystem)
     presentation: dict[str, Any] = Field(default_factory=dict, max_length=80)
     requirements: list[PlanRequirement] = Field(default_factory=list, max_length=300)
+    hole_patterns: list[HolePatternCheck] = Field(default_factory=list, max_length=50,
+        description="同一视图内的安装孔验收。outline 引用闭合轮廓，holes 引用圆或 hole_pattern。可校验数量和 X/Y 孔距。")
     stages: list[dict[str, Any]] = Field(default_factory=list, max_length=30)
     assumptions: list[str] = Field(default_factory=list, max_length=30)
     output_title: str | None = Field(default=None, max_length=120)
@@ -339,30 +443,21 @@ class CadPlanV2(BaseModel):
             raise ValueError("v2 计划中的 view id 不能重复。")
         feature_by_id = {feature.id: feature for feature in self.features}
         view_by_id = {view.id: view for view in self.views}
-        if len(view_ids) > 1:
-            missing_origins = [view.id for view in self.views
-                               if view.coordinate_space == "view" and view.origin is None]
-            if missing_origins:
-                raise ValueError(f"多视图计划中的每个 view 都必须提供图纸 origin：{', '.join(missing_origins)}。")
         if len(operation_ids) != len(self.operations) + len(self.annotations):
             raise ValueError("v2 计划中的 operation id 不能重复。")
         entity_ids = [*feature_ids, *view_ids, *operation_ids]
         if len(set(entity_ids)) != len(entity_ids):
             raise ValueError("v2 计划中的 feature、view 和 operation id 必须全局唯一。")
-        for view in self.views:
-            if view.parent_view and view.parent_view not in view_ids:
-                raise ValueError(f"视图 {view.id} 引用了不存在的父视图 {view.parent_view}。")
-            if view.kind.casefold() in {"section", "partial_section"} and not view.parent_view:
-                raise ValueError(f"剖视图 {view.id} 必须指定 parent_view。")
-        _validate_view_graph({view.id: view for view in self.views})
         if view_ids:
             for feature in self.features:
                 if not feature.view:
                     raise ValueError(f"多视图计划中的特征 {feature.id} 必须指定 view。")
                 if feature.view not in view_ids:
                     raise ValueError(f"特征 {feature.id} 引用了不存在的视图 {feature.view}。")
-        output_ids = [output for operation in [*self.operations, *self.annotations]
-                      for output in operation.outputs]
+        operations = [*self.operations, *self.annotations]
+        output_pairs = _operation_outputs(operations)
+        output_ids = [output for output, _ in output_pairs]
+        output_owner = dict(output_pairs)
         if len(set(output_ids)) != len(output_ids):
             raise ValueError("v2 计划中的 operation output id 不能重复。")
         if set(output_ids) & (feature_ids | view_ids | operation_ids):
@@ -371,9 +466,8 @@ class CadPlanV2(BaseModel):
         if len(set(requirement_ids)) != len(requirement_ids):
             raise ValueError("v2 计划中的 requirement id 不能重复。")
         known = feature_ids | view_ids | operation_ids | set(output_ids)
-        operation_by_id = {operation.id: operation for operation in [*self.operations, *self.annotations]}
-        derived_sections = set()
-        for operation in [*self.operations, *self.annotations]:
+        operation_by_id = {operation.id: operation for operation in operations}
+        for operation in operations:
             if operation.kind.casefold() not in SUPPORTED_OPERATION_KINDS:
                 raise ValueError(f"暂未注册的 v2 操作类型：{operation.kind}。")
             for output in operation.outputs:
@@ -390,21 +484,40 @@ class CadPlanV2(BaseModel):
                     raise ValueError(f"操作 {operation.id} 的 {key} 必须是单个视图 ID。")
                 if value and value not in view_ids:
                     raise ValueError(f"操作 {operation.id} 引用了不存在的视图 {value}。")
-            if view_ids and operation.kind.casefold() in VIEW_BOUND_OPERATION_KINDS and not operation.inputs.get("view"):
+
+        view_by_id = _resolve_projection_parents(view_by_id, feature_by_id, operations)
+        for view in view_by_id.values():
+            if view.parent_view_id and view.parent_view_id not in view_ids:
+                raise ValueError(f"视图 {view.id} 引用了不存在的父视图 {view.parent_view_id}。")
+            if view.kind.casefold() in {"section", "partial_section"} and not view.parent_view:
+                raise ValueError(f"剖视图 {view.id} 必须指定 parent_view。")
+        _validate_view_graph(view_by_id)
+        _validate_operation_graph(operation_by_id, output_owner)
+        resolved_operations = _resolve_operation_views(operations, feature_by_id, output_owner)
+        self.views = list(view_by_id.values())
+        self.operations = [resolved_operations[op.id] for op in self.operations]
+        self.annotations = [resolved_operations[op.id] for op in self.annotations]
+
+        derived_sections = set()
+        for operation in resolved_operations.values():
+            if view_ids and operation.kind.casefold() in VIEW_BOUND_OPERATION_KINDS and not operation.view_id:
                 raise ValueError(f"操作 {operation.id} 在多视图计划中必须指定 inputs.view。")
-            feature_view = operation.inputs.get("view")
+            feature_view = operation.view_id
             if operation.kind.casefold() == "plate_edge_view":
                 outline = feature_by_id.get(operation.inputs["outline"])
-                top = view_by_id[operation.inputs["view"]]
-                front = view_by_id.get(top.parent_view)
+                edge = view_by_id[operation.inputs["view"]]
+                front = view_by_id.get(edge.parent_view_id)
                 if front is None or outline is None or outline.view != front.id:
-                    raise ValueError(f"板件俯视操作 {operation.id} 的 outline 必须属于目标视图的父视图。")
-                if not (front.kind.casefold() == "front" or front.direction == "front") or not (
-                    top.kind.casefold() == "top" or top.direction == "top"
-                ):
-                    raise ValueError(f"板件俯视操作 {operation.id} 必须从正视图生成俯视图。")
-                if front.scale != top.scale or (front.origin or [0, 0])[0] != (top.origin or [0, 0])[0]:
-                    raise ValueError(f"板件俯视操作 {operation.id} 的两个视图必须使用相同的 X 原点和比例。")
+                    raise ValueError(f"板件边视操作 {operation.id} 的 outline 必须属于目标视图的父视图。")
+                if not (front.kind.casefold() == "front" or front.direction == "front"
+                        or (front.kind.casefold() == "orthographic" and front.direction is None)):
+                    raise ValueError(f"板件边视操作 {operation.id} 的轮廓视图 {front.id} 应设为 front。")
+                if edge.edge_direction not in {"top", "bottom", "left", "right"}:
+                    raise ValueError(f"板件边视操作 {operation.id} 的目标方向须为 top、bottom、left 或 right。")
+                axis = edge.edge_span_axis
+                if front.scale != edge.scale or (front.origin is not None and edge.origin is not None
+                                                 and front.origin[axis] != edge.origin[axis]):
+                    raise ValueError(f"板件边视操作 {operation.id} 的两个视图必须使用相同的 {'XY'[axis]} 原点和比例。")
                 feature_view = front.id
             elif operation.kind.casefold() == "plate_section_view":
                 view = view_by_id[operation.inputs["view"]]
@@ -413,7 +526,7 @@ class CadPlanV2(BaseModel):
                     raise ValueError(f"板件剖视操作 {operation.id} 的 source 必须引用 plate_edge_view 操作。")
                 top = view_by_id.get(source.inputs["view"])
                 if (view.kind.casefold() not in {"section", "partial_section"}
-                        or top is None or view.parent_view != top.parent_view):
+                        or top is None or view.parent_view_id != top.parent_view_id):
                     raise ValueError(f"板件剖视操作 {operation.id} 的目标剖视与来源俯视必须共用父正视图。")
                 if view.id in derived_sections:
                     raise ValueError(f"视图 {view.id} 只能有一个板件剖视派生操作。")
@@ -432,12 +545,9 @@ class CadPlanV2(BaseModel):
                     raise ValueError(f"操作 {operation.id} 引用了不存在的对象：{', '.join(missing)}。")
                 if view_ids and feature_view:
                     mismatched = [item for item in values
-                                  if item in feature_ids and feature_by_id[item].view != feature_view]
+                                  if item in feature_by_id and feature_by_id[item].view != feature_view]
                     if mismatched:
                         raise ValueError(f"操作 {operation.id} 引用的对象不属于视图 {feature_view}：{', '.join(mismatched)}。")
-        output_owner = {output: operation.id for operation in [*self.operations, *self.annotations]
-                        for output in operation.outputs}
-        _validate_operation_graph(operation_by_id, output_owner)
         for requirement in self.requirements:
             expected = requirement.expected
             if requirement.kind == "entity_exists":
@@ -473,6 +583,9 @@ class CadPlanV2(BaseModel):
                     raise ValueError(f"验收规则 {requirement.id or requirement.kind} 必须提供 view 或 target。")
             elif requirement.kind == "deferred":
                 pass
+            elif requirement.kind in DECLARED_RELATIONS:
+                if not requirement.target:
+                    raise ValueError(f"验收规则 {requirement.id} 必须指定 target。")
             else:
                 raise ValueError(f"暂未注册的 v2 验收规则：{requirement.kind}。")
             if requirement.target and requirement.target not in known:
@@ -480,6 +593,75 @@ class CadPlanV2(BaseModel):
             if requirement.view and requirement.view not in view_ids:
                 raise ValueError(f"验收规则 {requirement.id or requirement.kind} 引用了不存在的视图 {requirement.view}。")
         return self
+
+
+def primary_geometry_output(operation):
+    if operation.outputs:
+        return operation.outputs[0]
+    contract = OPERATION_CONTRACTS.get(operation.kind.casefold())
+    if contract and contract.primary_geometry_role:
+        return f"{operation.id}.{contract.primary_geometry_role}"
+    return None
+
+
+def _operation_outputs(operations):
+    return [(output, operation.id) for operation in operations
+            for output in operation.outputs or [primary_geometry_output(operation)] if output is not None]
+
+
+def _same_view_references(operation):
+    contract = OPERATION_CONTRACTS.get(operation.kind.casefold())
+    if not contract or not contract.same_view_refs:
+        return []
+    refs = _reference_list(operation.inputs.get(contract.same_view_refs))
+    if contract.same_view_refs == "anchors":
+        return [parse_anchor(ref)[0] for ref in refs]
+    return [ref for ref in refs if isinstance(ref, str)]
+
+
+def _operation_dependencies(operation, output_owner):
+    yield from operation.depends_on
+    yield from (ref for ref in _same_view_references(operation) if ref in output_owner)
+    if operation.kind.casefold() == "plate_section_view":
+        yield operation.inputs["source"]
+
+
+def _resolve_projection_parents(views, features, operations):
+    parents = {}
+    for operation in operations:
+        if operation.kind.casefold() != "plate_edge_view":
+            continue
+        target = views.get(operation.inputs["view"])
+        outline = features.get(operation.inputs["outline"])
+        if target and target.parent_view is None and outline and outline.view in views and outline.view != target.id:
+            if parents.setdefault(target.id, outline.view) != outline.view:
+                raise ValueError(f"板件俯视 {target.id} 引用了不同的来源视图。")
+    for view_id, view in views.items():
+        inferred = parents.get(view_id)
+        if view._outline_view != inferred:
+            views[view_id] = view.model_copy()
+            views[view_id]._outline_view = inferred
+    return views
+
+
+def _resolve_operation_views(operations, features, output_owner):
+    resolved = {operation.id: operation for operation in operations}
+    for operation in _ordered_operations(operations, output_owner):
+        refs = _same_view_references(operation)
+        owners = {ref: features[ref].view if ref in features else resolved[output_owner[ref]].view_id
+                  for ref in refs if ref in features or ref in output_owner}
+        views = {view for view in owners.values() if view is not None}
+        explicit = operation.inputs.get("view")
+        if len(views) > 1 or (explicit and views - {explicit}):
+            details = "、".join(f"{ref}（{view}）" for ref, view in owners.items() if view is not None)
+            raise ValueError(f"操作 {operation.id} 的引用必须属于同一视图，与操作视图 {explicit or '未指定'} 核对：{details}。")
+        inferred = None
+        if explicit is None and len(views) == 1 and all(owners.get(ref) for ref in refs):
+            inferred = next(iter(views))
+        if operation._reference_view != inferred:
+            resolved[operation.id] = operation.model_copy()
+            resolved[operation.id]._reference_view = inferred
+    return resolved
 
 
 def _validate_operation_graph(operation_by_id, output_owner):
@@ -492,7 +674,7 @@ def _validate_operation_graph(operation_by_id, output_owner):
         if operation_id in visited:
             return
         visiting.add(operation_id)
-        for dependency in operation_by_id[operation_id].depends_on:
+        for dependency in _operation_dependencies(operation_by_id[operation_id], output_owner):
             owner = dependency if dependency in operation_by_id else output_owner.get(dependency)
             if owner:
                 visit(owner)
@@ -513,7 +695,7 @@ def _validate_view_graph(view_by_id):
         if view_id in visited:
             return
         visiting.add(view_id)
-        parent = view_by_id[view_id].parent_view
+        parent = view_by_id[view_id].parent_view_id
         if parent:
             visit(parent)
         visiting.remove(view_id)
@@ -523,16 +705,17 @@ def _validate_view_graph(view_by_id):
         visit(view_id)
 
 
-def _ordered_operations(operations):
+def _ordered_operations(operations, output_owner=None):
     operation_by_id = {operation.id: operation for operation in operations}
-    output_owner = {output: operation.id for operation in operations for output in operation.outputs}
+    if output_owner is None:
+        output_owner = dict(_operation_outputs(operations))
     ordered = []
     visited = set()
 
     def visit(operation):
         if operation.id in visited:
             return
-        for dependency in operation.depends_on:
+        for dependency in _operation_dependencies(operation, output_owner):
             owner_id = dependency if dependency in operation_by_id else output_owner.get(dependency)
             if owner_id:
                 visit(operation_by_id[owner_id])

@@ -1,47 +1,6 @@
 import { createHash } from "node:crypto";
 
-const componentStringFields = ["name", "spec", "category", "unit", "standard", "material", "part_number", "description"];
 const units = new Set(["mm", "cm", "m", "in", "ft"]);
-
-function isCoordinate(value: unknown): value is number[] {
-  return Array.isArray(value) && (value.length === 2 || value.length === 3) &&
-    value.every(item => typeof item === "number" && Number.isFinite(item));
-}
-
-export function validateComponentMetadata(value: unknown) {
-  const errors: string[] = [];
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    return ["元数据根节点必须是块名到配置的对象。"];
-  }
-  const rows = Object.entries(value);
-  if (!rows.length) errors.push("元数据至少需要包含一个块配置。");
-  for (const [blockName, row] of rows) {
-    if (!blockName.trim() || !row || typeof row !== "object" || Array.isArray(row)) {
-      errors.push(`块 ${blockName || "(空名称)"} 的配置必须是对象。`);
-      continue;
-    }
-    const item = row as Record<string, unknown>;
-    for (const field of componentStringFields) {
-      if (field in item && typeof item[field] !== "string") errors.push(`块 ${blockName} 的 ${field} 必须是字符串。`);
-    }
-    if ("aliases" in item && (!Array.isArray(item.aliases) || !item.aliases.every(alias => typeof alias === "string"))) {
-      errors.push(`块 ${blockName} 的 aliases 必须是字符串数组。`);
-    }
-    for (const field of ["size", "base_point"]) {
-      if (field in item && !isCoordinate(item[field])) errors.push(`块 ${blockName} 的 ${field} 必须是 2 或 3 个有限数字。`);
-    }
-    if ("ports" in item) {
-      if (!item.ports || typeof item.ports !== "object" || Array.isArray(item.ports)) {
-        errors.push(`块 ${blockName} 的 ports 必须是名称到坐标的对象。`);
-      } else {
-        for (const [name, point] of Object.entries(item.ports)) {
-          if (!name.trim() || !isCoordinate(point)) errors.push(`块 ${blockName} 的接口 ${name || "(空名称)"} 坐标无效。`);
-        }
-      }
-    }
-  }
-  return errors;
-}
 
 export function validateCadTemplateProfile(value: unknown) {
   if (!value || typeof value !== "object" || Array.isArray(value)) return ["模板档案必须是 JSON 对象。"];

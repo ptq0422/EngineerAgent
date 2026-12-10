@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 import Icon from "./ui-icon";
 
-const statusLabels = { running: "进行中", done: "已完成", failed: "失败", stopped: "已停止" };
+export const statusLabels = { running: "进行中", done: "已完成", rejected: "草稿待修订", failed: "失败", stopped: "已停止" };
 const kindLabels = { model: "模型", tool: "工具", mcp: "MCP" };
 
 export const toolNames = {
@@ -58,6 +58,7 @@ export function ToolCallCard({ event }) {
         {duration && ` · ${duration}s`}
       </small>
     </span>
+    {event.detail && <p className="activity-detail">{event.detail}</p>}
   </li>;
 }
 

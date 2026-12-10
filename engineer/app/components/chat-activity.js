@@ -1,8 +1,8 @@
 "use client";
 
 import { useEffect } from "react";
+import { statusLabels } from "./tool-call-card";
 
-const statusLabels = { running: "进行中", done: "已完成", failed: "失败", stopped: "已停止" };
 const kinds = { model: "模型", tool: "工具", mcp: "MCP", step: "阶段" };
 const toolNames = {
   project_sources: "检索项目资料",
@@ -20,6 +20,7 @@ const toolNames = {
   inspect_drawing: "检查来源图纸",
   create_drawing: "规划图纸生成",
   modify_drawing: "规划图纸修改",
+  revise_obround_slots: "规划圆头槽联动修改",
   search_standards: "查询工程规范",
   search_components: "搜索图块组件",
   save_drawing_unit: "保存默认图纸单位",
@@ -66,20 +67,32 @@ export default function ChatActivity({ run, model, setRun, label }) {
   const events = run?.events || [];
   const actualModel = events.find(event => event.kind === "model")?.name;
   const active = events.findLast(event => event.kind !== "model" && event.status === "running");
+  const revisions = events.filter(event => event.status === "rejected").length;
+  const entries = [];
+  for (const event of events) {
+    const previous = entries.at(-1);
+    if (event.status === "rejected" && previous?.status === "rejected" && previous.name === event.name && previous.detail === event.detail) {
+      previous.count += 1;
+    } else {
+      entries.push({ ...event, count: 1 });
+    }
+  }
   return <details className="chat-activity">
     <summary>
       <span title={actualModel || model}>{label && actualModel ? `${label} · ${actualModel}` : actualModel || model}</span>
       {run && <small className={running ? "activity-running" : ""} aria-live="polite">
         {running && active ? toolNames[active.name] || active.name : statusLabels[run.status]}
       </small>}
+      {revisions > 0 && <small>{revisions} 次草稿修订</small>}
     </summary>
     <section className="chat-activity-list" aria-label="本轮运行记录">
       {!events.length && <p>{running ? "正在连接，等待运行记录…" :
         run ? "本轮未收到工具记录。" : "发送消息后可查看本轮模型与工具调用。"}</p>}
-      {events.length > 0 && <ol>{events.map(event => <li className={event.kind === "mcp" ? "activity-mcp" : undefined} key={event.id}>
+      {entries.length > 0 && <ol>{entries.map(event => <li className={event.kind === "mcp" ? "activity-mcp" : undefined} key={event.id}>
         <small>{kinds[event.kind]}</small>
         <span title={event.name}>{toolNames[event.name] || event.name}</span>
-        <small>{statusLabels[event.status]}{event.endedAt != null && ` · ${((event.endedAt - event.startedAt) / 1000).toFixed(1)} 秒`}</small>
+        <small>{statusLabels[event.status]}{event.count > 1 ? ` · ${event.count} 次` : event.endedAt != null && ` · ${((event.endedAt - event.startedAt) / 1000).toFixed(1)} 秒`}</small>
+        {event.detail && <p className="activity-detail">{event.detail}</p>}
       </li>)}</ol>}
     </section>
   </details>;

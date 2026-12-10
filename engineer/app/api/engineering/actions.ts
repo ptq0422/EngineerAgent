@@ -8,7 +8,7 @@ import { validateCadTemplateProfile } from "../../lib/cad-library";
 import { callLocalAgent, localUser } from "../../lib/local-agent";
 import { registerWorkspace, resolveWorkspace } from "../../lib/workspace-binding";
 import { FolderPickerError, pickWindowsFolder } from "../../lib/windows-folder-picker";
-import { accepted, directory, maxBytes, respond, templateProfileName, units } from "./shared";
+import { accepted, directory, maxBytes, respond, sidecarName, templateProfileName, units } from "./shared";
 
 export type ActionContext = { body: Record<string, any>; request: NextRequest };
 export type ActionHandler = (context: ActionContext) => Promise<Response>;
@@ -116,6 +116,16 @@ const searchComponents: ActionHandler = async (context) => {
   return user.reply(result.data, result.status);
 };
 
+const validateComponents: ActionHandler = async ({ body, request }) => {
+  const user = localUser(request);
+  const project = body.binding ? await resolveWorkspace(user.id, body.binding) : null;
+  if ((body.binding || body.library === "project") && !project) return user.reply({ error: "请先绑定项目文件夹。" }, 404);
+  const result = await callLocalAgent("/component-validation", {
+    user_id: user.id, project_path: project, library: body.library || null,
+  }, request.signal);
+  return user.reply(result.data, result.status);
+};
+
 const openOutput: ActionHandler = async (context) => {
   const { body, request } = context;
   if (typeof body.receipt !== "string") return invalid();
@@ -145,7 +155,7 @@ export const ACTIONS: Record<string, ActionHandler> = {
   "open-output": openOutput,
   "standards": searchStandards,
   "components": searchComponents,
-  "validate-components": forward("/component-validation", (_body, userId) => ({ user_id: userId })),
+  "validate-components": validateComponents,
   "cad-resource-library": cadResourceLibrary,
 };
 
@@ -154,7 +164,19 @@ export async function handleUpload(request: NextRequest): Promise<Response> {
   const form = await request.formData();
   const kind = form.get("kind");
   const file = form.get("file");
-  if (kind === "components") return respond({ error: "请在设置中选择组件文件夹。" }, 400);
+  if (kind === "components") {
+    const metadata = form.get("metadata");
+    if (!(file instanceof File) || !accepted(kind, file.name) || !file.size || file.size > maxBytes ||
+        (metadata instanceof File && (metadata.name !== sidecarName(file.name) || !metadata.size || metadata.size > 1_000_000))) {
+      return respond({ error: "请选择不超过 20 MB 的 DWG。元数据可选，文件名须为同名 .components.json，大小不超过 1 MB。" }, 400);
+    }
+    const user = localUser(request);
+    const result = await callLocalAgent("/component-upload", { user_id: user.id, name: file.name,
+      dwg: Buffer.from(await file.arrayBuffer()).toString("base64"),
+      metadata: metadata instanceof File ? await metadata.text() : null,
+    }, request.signal);
+    return user.reply(result.data, result.status === 200 ? 201 : result.status);
+  }
   const profileFile = form.get("profile");
   const root = typeof kind === "string" ? directory(kind) : undefined;
   if (!root || !(file instanceof File) || !accepted(String(kind), file.name) || !file.size || file.size > maxBytes ||

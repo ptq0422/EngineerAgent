@@ -8,7 +8,7 @@ import Icon from "./ui-icon";
 import Button from "./ui/button";
 import EmptyState from "./ui/empty-state";
 import IconButton from "./ui/icon-button";
-import ProjectComponentLibrary from "./project-component-library";
+import CadComponentLibrary from "./cad-component-library";
 
 const imageTypes = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg",
   gif: "image/gif", webp: "image/webp", bmp: "image/bmp", avif: "image/avif" };
@@ -22,7 +22,7 @@ export function WorkspaceBrowser({ folder, defaultFolder, hasWorkspace, files, l
     <div className="file-tools">
       <strong title={folder ?? defaultFolder ?? undefined}>{folder?.split(/[/\\]/).filter(Boolean).at(-1) ?? "本地工作区"}</strong>
       <div className="file-actions">
-        {projectBindingId && <ProjectComponentLibrary key={projectBindingId} binding={projectBindingId} />}
+        <CadComponentLibrary key={projectBindingId ?? "local"} binding={projectBindingId} />
         <Button size="sm" icon="folder" onClick={choose} disabled={busy || folderBusy} title={hasWorkspace ? "更换工作区" : "选择工作区"}>
           {hasWorkspace ? "更换" : "选择"}
         </Button>

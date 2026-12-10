@@ -68,6 +68,10 @@ def scan_resources(folders):
                         {"name": name.decode(), "file": relative, "path": str(path), "sha256": sha256(content).hexdigest()}
                         for name in names
                     )
+    if not any(item["name"].casefold() == "dashed" for item in rows["styling"]):
+        path = Path(__file__).resolve().with_name("cad-linetypes.lin")
+        rows["styling"].append({"name": "DASHED", "file": path.name, "path": str(path),
+                                "sha256": sha256(path.read_bytes()).hexdigest()})
     return rows
 
 

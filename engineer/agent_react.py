@@ -13,7 +13,7 @@ from openjiuwen.core.foundation.tool import LocalFunction, ToolCard
 from openjiuwen.core.runner import Runner
 from openjiuwen.core.single_agent import AgentCard, ReActAgent, ReActAgentConfig
 
-from agent_models import AGENT_TIMEOUT, DEFAULT_MODEL, REQUEST_MODEL, model_configs
+from agent_models import AGENT_TIMEOUT, DEFAULT_MODEL, REQUEST_MODEL, channel_unavailable_message, model_configs
 from agent_activity import activity
 
 logger = logging.getLogger(__name__)
@@ -29,6 +29,15 @@ class ReActIterationLimit(HTTPException):
         super().__init__(502, "模型在工具调用轮次上限内未完成请求。")
 
 
+class ModelChannelUnavailable(HTTPException):
+    def __init__(self, name, base_url, upstream_status=None):
+        if upstream_status is None:
+            detail = channel_unavailable_message(name, base_url)
+        else:
+            detail = f"模型 {name} 的上游服务暂不可用（HTTP {upstream_status}）。"
+        super().__init__(503, detail)
+
+
 def ability(function, description, parameters):
     @wraps(function)
     async def observed(*args, **kwargs):
@@ -36,6 +45,11 @@ def ability(function, description, parameters):
             result = await function(*args, **kwargs)
             if isinstance(result, dict) and result.get("error"):
                 event["status"] = "failed"
+                if function.__name__ == "create_drawing":
+                    if result.get("status") == "invalid_draft":
+                        event["status"] = "rejected"
+                    detail = str(result["error"])
+                    event["detail"] = detail if len(detail) <= 900 else detail[:899] + "…"
             return result
 
     return LocalFunction(
@@ -62,6 +76,7 @@ async def run_react(query, instructions, *tools, max_iterations=4):
         max_iterations=max_iterations, parallel_tool_calls=False,
     ))
     registered = []
+    event = {}
     try:
         for item in tools:
             registration = Runner.resource_mgr.add_tool(item)
@@ -70,7 +85,7 @@ async def run_react(query, instructions, *tools, max_iterations=4):
             registered.append(item.card.id)
             agent.ability_manager.add(item.card)
         async with asyncio.timeout(AGENT_TIMEOUT):
-            with activity("model", request.model_name):
+            with activity("model", request.model_name) as event:
                 inputs = {"query": query, "conversation_id": uuid4().hex}
                 sink = TEXT_STREAM.get()
                 answer = {}
@@ -94,9 +109,19 @@ async def run_react(query, instructions, *tools, max_iterations=4):
         raise
     except Exception as exc:
         logger.error("ReAct request failed for %s (%s)", request.model_name, type(exc).__name__)
-        detail = str(exc)
-        if "no_available_channel" in detail or "No available channel" in detail:
-            raise HTTPException(503, f"模型 {request.model_name} 当前没有可用通道，请切换模型或稍后重试。CAD 尚未执行。") from exc
+        detail = str(exc).casefold()
+        if any(marker in detail for marker in ("get_channel_failed", "no_available_channel", "no available channel")):
+            raise ModelChannelUnavailable(request.model_name, client.api_base) from exc
+        cause = exc
+        for _ in range(5):
+            if cause is None:
+                break
+            upstream_status = getattr(cause, "status_code", None)
+            if upstream_status in {502, 503, 504}:
+                error = ModelChannelUnavailable(request.model_name, client.api_base, upstream_status)
+                event["detail"] = error.detail
+                raise error from exc
+            cause = cause.__cause__
         raise HTTPException(502, f"模型 {request.model_name} 未能完成请求，请检查服务端日志。") from exc
     finally:
         for tool_id in registered:

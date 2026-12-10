@@ -13,6 +13,36 @@ _JOIN = re.compile(r"和|及|、|并|同时|同步|再|然后|之后|随后|接�
 _ORDER = re.compile(r"再|然后|之后|随后|接着|最后|最终|(?:完成|做好|画好|保存|出图|验收)后|(?:生成|建模|绘制|制作)后|\bthen\b|\bfollowed by\b", re.I)
 _REFERENCE = re.compile(r"(?:已有|现有|上传的|附件中的|参考|根据|基于|从)\s*(?:的|这个|该)?\s*(?:Solid\s*Works|AutoCAD)?\s*$", re.I)
 _NEGATED = re.compile(r"(?:不用|不需要|不要|不做|不生成|不画)\s*$")
+_NEW_DRAWING = re.compile(
+    r"^\s*(?:请\s*)?(?:(?:帮|给)我\s*)?(?:用\s*AutoCAD\s*)?"
+    r"(?:新建|新画|另画|重新(?:画|绘制)|画|绘制|生成|创建)\s*(?:一\s*[张幅个份套]|新的)",
+    re.I,
+)
+_DRAWING_REFERENCE = re.compile(r"当前(?:的)?(?:图纸|DWG|图档)|这张图|原图|上一[张份]|在.{0,20}基础上|继续(?:画|绘制)", re.I)
+_NON_CAD_DRAWING = re.compile(r"流程图|统计图|柱状图|插画|海报|\b(?:SVG|PNG)\b", re.I)
+_EXPLICIT_CAD_OUTPUT = re.compile(
+    r"(?<!如何)(?<!怎么)(?<!怎样)(?:生成|新建|创建|绘制)\s*(?:一[张幅份套]\s*)?(?:新的\s*)?(?:可编辑的?\s*)?"
+    r"(?:(?:二维|2\s*D)\s*)?(?:AutoCAD\s*)?(?:DWG\b|图纸|工程图)", re.I,
+)
+_NAMED_CAD_DRAFT = re.compile(
+    r"(?<!如何)(?<!怎么)(?<!怎样)(?:生成|新建|创建|绘制)[^。！？；\r\n]{1,90}"
+    r"(?:AutoCAD\s*DWG|二维(?:工程)?图纸)\s*(?:的\s*)?(?:待确认\s*)?任务单", re.I,
+)
+_EXPLICIT_CAD_EDIT = re.compile(
+    r"(?:修改|编辑|调整|更改|更新|修补|补画)\s*(?:这张图|原图|现有|已有|当前|上一|DWG)"
+    r"|在.{0,20}(?:图纸|原图|DWG|图档)(?:的)?基础上"
+    r"|(?:原图|现有图纸|已有图纸|当前图纸|当前.?DWG).{0,8}(?:上|中)(?:补|加|改|调整|删除)",
+    re.I,
+)
+
+
+def standalone_cad_creation(text, document_requested):
+    """Require a fresh CAD plan for direct requests to draw a new object."""
+    if document_requested or _NON_CAD_DRAWING.search(text) or re.search(_OUTPUTS["solidworks"], text, re.I):
+        return False
+    if (_EXPLICIT_CAD_OUTPUT.search(text) or _NAMED_CAD_DRAFT.search(text)) and not _EXPLICIT_CAD_EDIT.search(text):
+        return True
+    return bool(_NEW_DRAWING.search(text) and not _DRAWING_REFERENCE.search(text))
 
 
 def workflow_intent(text, document_requested):

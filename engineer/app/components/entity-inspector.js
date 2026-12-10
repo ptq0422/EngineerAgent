@@ -11,7 +11,7 @@ const labels = {
   lineType: "线型设置", effectiveLineType: "实际线型", lineweight: "线宽编码", center: "圆心", radius: "半径",
   startPoint: "起点", endPoint: "终点", startAngle: "起始角（弧度）", endAngle: "结束角（弧度）",
   vertices: "顶点（最多显示 200 个）", numberOfVertices: "顶点数", position: "位置",
-  insertionPoint: "插入点", text: "文字", textHeight: "字高", styleName: "文字样式",
+  insertionPoint: "插入点", text: "文字", textHeight: "字高", styleName: "文字样式", measurement: "测量值",
   fontName: "字体", bigFontName: "大字体", name: "名称", patternName: "填充图案",
   rotation: "旋转角（弧度）", elevation: "高程", thickness: "厚度", extrusionDirection: "挤出方向",
 };
