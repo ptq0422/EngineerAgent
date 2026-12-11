@@ -20,7 +20,7 @@ export default function AgentMessage() {
   const open = useOpenPreview();
   const live = useLiveActivity();
   const { tasks, parameters } = useThreadTasks();
-  const { id, metadata } = useAuiState(state => state.message);
+  const { id, metadata, content } = useAuiState(state => state.message);
   const activeReply = useAuiState(state => Boolean(live?.run) && state.thread.isRunning &&
     state.thread.messages.at(-1)?.id === id && state.thread.messages.at(-2)?.id === live?.run?.userMessageId);
 
@@ -32,6 +32,14 @@ export default function AgentMessage() {
   const ids = engineeringTaskIds?.length ? engineeringTaskIds : engineeringTaskId ? [engineeringTaskId] : [];
   const messageTasks = ids.length ? ids.map(taskId => tasks.find(item => item.id === taskId)).filter(Boolean)
     : cadId ? tasks.filter(item => item.result?.cadId === cadId) : [];
+  const allTasksCompleted = messageTasks.length > 0 && (!ids.length || messageTasks.length === ids.length) &&
+    messageTasks.every(item => item.status === "completed");
+  const staleConfirmation = allTasksCompleted && content.length === 1 && content[0].type === "text" && [
+    "已生成工程任务单，请核对参数、目标和影响范围后点击确认执行。",
+    "已准备 WPS 文档任务单。核对后点击确认执行，完成后可在对话中下载 DOCX。",
+    `已准备 ${messageTasks.length} 项工程任务，按指定顺序确认执行。`,
+    `已准备 ${messageTasks.length} 项工程任务，可分别确认并并行执行。`,
+  ].includes(content[0].text.trim());
   const task = messageTasks.find(item => item.kind === "create" || item.kind === "modify");
   const documents = messageTasks.filter(item => item.kind === "wps" && item.status === "completed");
   const replyActivity = activity ?? (activeReply ? live.run : null);
@@ -56,9 +64,9 @@ export default function AgentMessage() {
 
     {workflowClarification || cadClarification
       ? <WorkflowConfirmation id={id} confirmation={workflowClarification} legacy={cadClarification} />
-      : <div className="agent-text"><MessagePrimitive.Parts components={markdownParts} /></div>}
+      : !staleConfirmation && <div className="agent-text"><MessagePrimitive.Parts components={markdownParts} /></div>}
 
-    {drawingId && <ArtifactCard name={artifactName} kind="dwg" meta={artifactMeta}
+    {drawingId && <ArtifactCard name={artifactName} kind="dwg" meta={artifactMeta} cadId={drawingId}
       status={oldArtifact ? `旧参数版本 ${artifactVersion}` : undefined}
       onAcceptance={taskArtifact ? () => openTaskReview(task, threadId, "acceptance") : undefined}
       onOpen={() => open("cad", null, drawingId, artifactName)} downloadHref={`/api/cad/${encodeURIComponent(drawingId)}`} />}

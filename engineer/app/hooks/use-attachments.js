@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { fileReference, referenceKey } from "../components/reference-chip";
 import { isDocumentAttachment, isTextFile } from "../lib/workspace-files";
 
@@ -11,7 +11,7 @@ import { isDocumentAttachment, isTextFile } from "../lib/workspace-files";
 export default function useAttachments({ picked, setPicked, importDwg }) {
   const [draftReferences, setDraftReferences] = useState([]);
   const [attachments, setAttachments] = useState([]);
-  const [busy, setBusy] = useState(false);
+  const [pendingBatches, setPendingBatches] = useState(0);
   const [error, setError] = useState("");
 
   const references = useMemo(
@@ -35,13 +35,13 @@ export default function useAttachments({ picked, setPicked, importDwg }) {
     setDraftReferences([]);
   }
 
-  function clearAll() {
+  const clearAll = useCallback(() => {
     setDraftReferences([]);
     setAttachments([]);
-  }
+  }, []);
 
   async function attachFiles(nextFiles) {
-    setBusy(true);
+    setPendingBatches(count => count + 1);
     setError("");
     try {
       if (nextFiles.length > 6) throw new Error("一次最多添加 6 个附件。");
@@ -83,12 +83,12 @@ export default function useAttachments({ picked, setPicked, importDwg }) {
     } catch (caught) {
       setError(caught.message || "附件读取失败，请重试。");
     } finally {
-      setBusy(false);
+      setPendingBatches(count => count - 1);
     }
   }
 
   return {
-    references, attachments, draftReferences, busy, error,
-    setDraftReferences, setAttachments, addReference, removeReference, clearDrafts, clearAll, attachFiles,
+    references, attachments, draftReferences, busy: pendingBatches > 0, error,
+    addReference, removeReference, clearDrafts, clearAll, attachFiles,
   };
 }

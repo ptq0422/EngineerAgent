@@ -31,25 +31,37 @@ export function workspaceEntries({ files, workspaceId }, binding, thread) {
       previewUrl: url + "&preview=1",
       async getFile(signal) {
         const response = await fetch(url, { signal });
-        if (!response.ok) throw new Error("无法读取工作区文件，请刷新列表后重试。");
+        if (!response.ok) {
+          const result = await response.json().catch(() => null);
+          throw new Error(typeof result?.error === "string" && result.error.trim()
+            ? result.error : "请刷新工作区文件列表后重试。");
+        }
         return new File([await response.blob()], entry.name);
       },
     };
   });
 }
 
-export async function readContext(entries) {
+export async function readContext(entries, signal) {
   const files = [];
   let remaining = inputLimit;
   for (const entry of entries.slice(0, contextCount)) {
-    const file = await entry.getFile();
-    if (!isTextFile(entry.path) || file.size > remaining) throw new Error("选中的文本超过本次读取上限。请减少所选文件后重试。");
-    const bytes = await file.arrayBuffer();
-    let content;
-    try { content = new TextDecoder("utf-8", { fatal: true }).decode(bytes); }
-    catch { throw new Error(`无法读取「${entry.name}」的文本，请先转换为 UTF-8。`); }
-    files.push({ path: entry.path, content });
-    remaining -= bytes.byteLength;
+    try {
+      signal?.throwIfAborted();
+      const file = await entry.getFile(signal);
+      if (!isTextFile(entry.path)) throw new Error("只能读取文本文件作为工作区上下文。");
+      if (file.size > remaining) throw new Error("选中的文本超过本次读取上限，请减少所选文件后重试。");
+      const bytes = await file.arrayBuffer();
+      let content;
+      try { content = new TextDecoder("utf-8", { fatal: true }).decode(bytes); }
+      catch { throw new Error("请先将文件转换为 UTF-8。"); }
+      files.push({ path: entry.path, content });
+      remaining -= bytes.byteLength;
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      const reason = error?.name === "Error" && error.message ? error.message : "请检查本地服务或刷新工作区文件列表后重试。";
+      throw new Error(`无法读取工作区文件「${entry.path}」。${reason}`, { cause: error });
+    }
   }
   return files;
 }

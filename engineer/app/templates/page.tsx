@@ -85,15 +85,16 @@ function TemplateLibrary({ requestedThreadId }: { requestedThreadId: string | nu
   }
 
   const currentHref = requestedThreadId === null ? undefined : `/templates?${new URLSearchParams({ thread: requestedThreadId })}`;
-  return <ResourcePage page="templates" currentHref={currentHref} headingAside={<div className="template-thread" title={thread?.title}>
+  return <ResourcePage page="templates" tutorial currentHref={currentHref} headingAside={<div className="template-thread" title={thread?.title} data-tutorial-target="template-thread">
       <Icon name="chat" />
       <span>{requestedThreadId === null ? "当前对话" : "目标对话"}</span>
       {thread ? <strong>{thread.title}</strong> : ready ? <ResourceLink href="/">打开工作台</ResourceLink> : <span>读取中…</span>}
     </div>}>
       {storageError && <p className="resource-feedback error" role="alert">{storageError}</p>}
-      <nav className="template-tabs" aria-label="模板分类">
+      <nav className="template-tabs" aria-label="模板分类" data-tutorial-target="template-types">
         <Button variant="ghost" icon="drawing" aria-pressed={category === "cad"} onClick={() => showCategory("cad")}>AutoCAD 图纸</Button>
-        <Button variant="ghost" icon="file" aria-pressed={category === "wps"} onClick={() => showCategory("wps")}>WPS 文档</Button>
+        <Button variant="ghost" icon="file" aria-pressed={category === "wps"} data-tutorial-target="template-wps-tab"
+          onClick={() => showCategory("wps")}>WPS 文档</Button>
       </nav>
       <div hidden={category !== "cad"}><CadTemplates thread={thread} bind={name => bindTemplate("cadTemplate", name)} /></div>
       <div hidden={category !== "wps"}><WpsTemplates key={thread?.id || "unbound"} thread={thread}

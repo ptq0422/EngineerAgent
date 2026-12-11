@@ -119,7 +119,7 @@ export default function WpsTemplates({ thread, bind }: { thread: TemplateThread 
   return <section className="template-category" aria-label="WPS 文档模板">
     <div className="template-binding">
       <Icon name="file" />
-      <div><span>本对话 WPS 模板</span><strong>{bound?.title || (selected ? "已绑定模板" : "尚未绑定")}</strong></div>
+      <div data-tutorial-target="wps-template-current"><span>本对话 WPS 模板</span><strong>{bound?.title || (selected ? "已绑定模板" : "尚未绑定")}</strong></div>
       {selected && library && !bound && <Badge tone="warning">模板缺失</Badge>}
     </div>
     <div className="template-catalog-layout">
@@ -132,16 +132,17 @@ export default function WpsTemplates({ thread, bind }: { thread: TemplateThread 
           }}>上传模板</Button>
         </div>
         <div className="template-search">
-          <input type="search" aria-label="搜索 WPS 模板" placeholder="按模板名称搜索" value={query} onChange={event => setQuery(event.target.value)} />
+          <input type="search" aria-label="搜索 WPS 模板" data-tutorial-target="template-search"
+            placeholder="按模板名称搜索" value={query} onChange={event => setQuery(event.target.value)} />
           {library && <span>{templates.length} 个文件</span>}
         </div>
         {loadError && <div className="resource-feedback error" role="alert">{loadError} <Button size="sm"
           onClick={() => { setLoadError(""); setReload(value => value + 1); }}>重试</Button></div>}
         {!library && !loadError && <p role="status" className="resource-muted">正在读取模板…</p>}
-        <ul className="resource-file-list">{templates.map(item => <li key={item.id} className="template-wps-file">
+        <ul className="resource-file-list">{templates.map(item => <li key={item.id} className="template-wps-file" data-tutorial-target="template-option">
           <span className="resource-file-icon"><Icon name="file" /></span>
           <span className="resource-file-title"><strong>{item.title}</strong><small>DOCX{item.size != null ? ` · ${(item.size / 1024).toFixed(1)} KB` : ""}</small></span>
-          {selected === item.id ? <Badge tone="brand">当前绑定</Badge> : <Button size="sm" aria-label={`绑定 ${item.title}`}
+          {selected === item.id ? <Badge tone="brand">当前绑定</Badge> : <Button size="sm" data-tutorial-target="template-bind" aria-label={`绑定 ${item.title}`}
             disabled={!thread || Boolean(busy)} onClick={() => choose(item)}>绑定</Button>}
         </li>)}</ul>
         {library && !templates.length && <EmptyState icon="file" title={term ? "没有匹配的模板" : "还没有上传 WPS 模板"}
@@ -160,43 +161,48 @@ export default function WpsTemplates({ thread, bind }: { thread: TemplateThread 
         </details>}
       </section>
       <section className="resource-surface template-detail">
-        <h2>{library && !library.generationAvailable ? "创建文档副本" : "创建生成任务"}</h2>
-        {activity && <ChatActivity run={activity} model="规划文档" label="规划文档" setRun={setActivity} />}
-        <dl className="resource-facts">
-          <div><dt>使用模板</dt><dd>{bound?.title || "请先绑定模板"}</dd></div>
-          {thread?.binding?.path && <div><dt>保存位置</dt><dd>{thread.binding.path}</dd></div>}
-        </dl>
-        <form className="resource-form" onSubmit={generate}>
-          <label>任务说明<textarea rows={4} maxLength={6000} value={instruction} required
-            disabled={!bound || Boolean(busy)} placeholder="例如，把标题改为设备验收记录，保留正文。"
-            onChange={event => setInstruction(event.target.value)} /></label>
-          {library && <p className="resource-muted">{library.generationAvailable
-            ? "智能体会先拟定任务单，经确认后生成独立文档。"
-            : "创建独立副本后，可在 WPS 中编辑并保存。"}</p>}
-          <Button type="submit" variant="primary" icon="task" disabled={!bound || !thread || !instruction.trim() || Boolean(busy)}>
-            {busy === "generate" ? "正在创建…" : library && !library.generationAvailable ? "创建文档副本" : "创建任务单"}
-          </Button>
-        </form>
-        {task && <div className="template-wps-result">
-          <strong role="status">{task.status === "completed" ? "任务已完成" : task.engineeringTask ? "任务单已保存" : "副本已就绪"}</strong>
-          {task.title && <p className="resource-muted">使用模板 {task.title}</p>}
-          {task.engineeringTask && thread && <Button size="sm" icon="task" onClick={() => {
-            taskSection.current?.scrollIntoView({ block: "start" });
-            openTaskReview(task.engineeringTask, thread.id);
-          }}>核对任务单</Button>}
-          {task.verified && <p>WPS 工作流校验通过</p>}
-          {task.previewUrl && <iframe className="word-preview" src={task.previewUrl} title="Word 成品预览" />}
-          {task.verified && !task.previewUrl && <p>可下载 Word 成品查看。</p>}
-          {task.savedPath && <p>已保存到 <code>{task.savedPath}</code></p>}
-          <OpenOutput receipt={task.outputReceipt} />
-          {task.saveError && <p role="status">{task.saveError}</p>}
-          {task.download && <a href={task.download}>下载 Word 成品</a>}
-          {!task.engineeringTask && !task.download && <>
-            <p>请在 WPS 中打开并保存 <code>{task.windowsPath}</code></p>
-            <Button disabled={Boolean(busy)} onClick={() => void run("complete", async () =>
-              setTask(await request({ action: "complete", taskId: task.id })))}>WPS 保存后，标记完成</Button>
-          </>}
-        </div>}
+        <div className="resource-sticky-content">
+          <div className="resource-section-head">
+            <h2 data-tutorial-target="wps-create-heading">{library && !library.generationAvailable ? "创建文档副本" : "创建生成任务"}</h2>
+          </div>
+          {activity && <ChatActivity run={activity} model="规划文档" label="规划文档" setRun={setActivity} />}
+          <dl className="resource-facts">
+            <div><dt>使用模板</dt><dd>{bound?.title || "请先绑定模板"}</dd></div>
+            {thread?.binding?.path && <div><dt>保存位置</dt><dd>{thread.binding.path}</dd></div>}
+          </dl>
+          <form className="resource-form" onSubmit={generate}>
+            <label>任务说明<textarea rows={4} maxLength={6000} value={instruction} required data-tutorial-target="wps-instructions"
+              disabled={!bound || Boolean(busy)} placeholder="例如，把标题改为设备验收记录，保留正文。"
+              onChange={event => setInstruction(event.target.value)} /></label>
+            {library && <p className="resource-muted">{library.generationAvailable
+              ? "智能体会先拟定任务单，经确认后生成独立文档。"
+              : "创建独立副本后，可在 WPS 中编辑并保存。"}</p>}
+            <Button type="submit" variant="primary" icon="task" data-tutorial-target="wps-create"
+              disabled={!bound || !thread || !instruction.trim() || Boolean(busy)}>
+              {busy === "generate" ? "正在创建…" : library && !library.generationAvailable ? "创建文档副本" : "创建任务单"}
+            </Button>
+          </form>
+          {task && <div className="template-wps-result">
+            <strong role="status">{task.status === "completed" ? "任务已完成" : task.engineeringTask ? "任务单已保存" : "副本已就绪"}</strong>
+            {task.title && <p className="resource-muted">使用模板 {task.title}</p>}
+            {task.engineeringTask && thread && <Button size="sm" icon="task" data-tutorial-target="wps-review" onClick={() => {
+              taskSection.current?.scrollIntoView({ block: "start" });
+              openTaskReview(task.engineeringTask, thread.id);
+            }}>核对任务单</Button>}
+            {task.verified && <p>WPS 工作流校验通过</p>}
+            {task.previewUrl && <iframe className="word-preview" src={task.previewUrl} title="Word 成品预览" data-tutorial-target="wps-preview" />}
+            {task.verified && !task.previewUrl && <p>可下载 Word 成品查看。</p>}
+            {task.savedPath && <p>已保存到 <code>{task.savedPath}</code></p>}
+            <OpenOutput receipt={task.outputReceipt} />
+            {task.saveError && <p role="status">{task.saveError}</p>}
+            {task.download && <a href={task.download} data-tutorial-target="wps-download">下载 Word 成品</a>}
+            {!task.engineeringTask && !task.download && <>
+              <p>请在 WPS 中打开并保存 <code>{task.windowsPath}</code></p>
+              <Button disabled={Boolean(busy)} data-tutorial-target="wps-complete" onClick={() => void run("complete", async () =>
+                setTask(await request({ action: "complete", taskId: task.id })))}>WPS 保存后，标记完成</Button>
+            </>}
+          </div>}
+        </div>
       </section>
     </div>
     {feedback && <p className="resource-feedback success" role="status">{feedback}</p>}

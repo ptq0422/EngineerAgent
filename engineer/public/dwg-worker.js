@@ -1,6 +1,7 @@
 import { Dwg_File_Type, LibreDwg } from "/dwg-runtime/dist/libredwg-web.js";
 import { resolveDwgLineType, withLineTypeDashes } from "./dwg-line-types.mjs";
 import { fitDwgText, modelGeometryViewBox } from "./dwg-text-bounds.mjs";
+import { renderDwgSvg } from "./dwg-svg-text.mjs";
 
 function prepareDimensionGraphics(database) {
   const blocks = database.tables.BLOCK_RECORD.entries;
@@ -124,8 +125,9 @@ self.onmessage = async ({ data }) => {
       return result;
     });
     const dimensionGraphics = prepareDimensionGraphics(database);
+    const toSvg = source => renderDwgSvg(source, prepared => reader.dwg_to_svg(prepared));
     // Adapt common CAD screen colors to the light preview canvas.
-    let svg = reader.dwg_to_svg(database)
+    let svg = toSvg(database)
       .replace(/\b(stroke|fill)="rgb\(255,\s*255,\s*255\)"/gi, '$1="var(--dwg-default-stroke, #242c38)"')
       .replace(/\b(stroke|fill)="rgb\(0,\s*255,\s*255\)"/gi, '$1="#007e87"')
       // LibreDWG puts the CAD color on the parent group. Remove that inherited stroke
@@ -141,7 +143,7 @@ self.onmessage = async ({ data }) => {
         const cleaned = style.replace(/(?:^|;)\s*fill\s*:\s*(?:rgb\(0,\s*0,\s*0\)|#000(?:000)?|black)\s*;?/i, "");
         return `${prefix}style="${cleaned}"`;
       });
-    const geometryViewBox = modelGeometryViewBox(database, geometry => reader.dwg_to_svg(geometry));
+    const geometryViewBox = modelGeometryViewBox(database, toSvg);
     svg = fitDwgText(finishDimensionGraphics(svg, dimensionGraphics), database.entities, dimensionGraphics.padding, geometryViewBox);
     svg = withLineTypeDashes(svg, lineTypes);
     if (hatchGraphics.size) {
@@ -168,8 +170,7 @@ self.onmessage = async ({ data }) => {
       self.postMessage({ entities, total: database.entities.length, renderNote: "这张图纸可读取部分属性，当前预览器无法绘制其图元。" });
       return;
     }
-    const viewBox = svg.match(/viewBox="([^"]+)"/)?.[1];
-    self.postMessage({ svg, viewBox, entities, total: database.entities.length });
+    self.postMessage({ svg, entities, total: database.entities.length });
   } catch {
     self.postMessage({ error: "无法解析 DWG，请检查文件是否损坏，或尝试从 CAD 另存为 DWG。" });
   } finally {

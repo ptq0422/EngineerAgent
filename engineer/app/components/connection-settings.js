@@ -40,7 +40,7 @@ function ConnectionForm({ mode, current, onSaved, pending, setPending }) {
   return <form className="connection-form" onSubmit={submit} onChange={() => { setPassed(false); setError(""); }}>
     <p>{model ? "使用 OpenAI 官方接口或兼容 Chat Completions 的服务。" :
       "填写智能体的完整 POST 地址。接口接收 messages，返回 text 和可选的 fileId。"}</p>
-    <fieldset className="connection-fields" disabled={Boolean(pending)}>
+    <fieldset className="connection-fields" data-tutorial-target="connection-fields" disabled={Boolean(pending)}>
     <label>{model ? "API 基础地址" : "智能体接口地址"}
       <input type="url" name="url" maxLength={2048} required defaultValue={current.url}
         placeholder={model ? "https://api.openai.com/v1" : "http://127.0.0.1:8080/chat"} />
@@ -66,8 +66,9 @@ function ConnectionForm({ mode, current, onSaved, pending, setPending }) {
   </form>;
 }
 
-export default function ConnectionSettings({ settings, onSaved }) {
+export default function ConnectionSettings({ settings, onSaved, onModelConfigured }) {
   const dialog = useRef(null);
+  const saved = useRef(false);
   const mode = "model";
   const [pending, setPending] = useState("");
   const [editing, setEditing] = useState("");
@@ -77,33 +78,40 @@ export default function ConnectionSettings({ settings, onSaved }) {
     settings.models.find(profile => profile.id === editing) ?? settings.modelDefaults;
 
   return <>
-    <button type="button" className="settings-toggle" onClick={() => {
+    <button type="button" className="settings-toggle" data-tutorial-target="connect" aria-haspopup="dialog" title="管理大模型连接配置" onClick={() => {
+      saved.current = false;
       setNotice("");
       setVersion(value => value + 1);
       dialog.current.showModal();
-    }}>接入设置</button>
-    <dialog ref={dialog} className="settings-dialog" aria-labelledby="settings-heading"
+    }}>模型接入</button>
+    <dialog ref={dialog} className="settings-dialog" aria-labelledby="settings-heading" onClose={() => {
+      if (saved.current) onModelConfigured?.();
+    }}
       onCancel={event => { if (pending) event.preventDefault(); }}>
-      <div className="settings-heading">
-        <h2 id="settings-heading">接入设置</h2>
-        <button type="button" aria-label="关闭接入设置" disabled={pending}
-          onClick={() => dialog.current.close()}>×</button>
+      <div className="settings-dialog-content">
+        <div className="settings-heading">
+          <h2 id="settings-heading">模型接入设置</h2>
+          <button type="button" aria-label="关闭模型接入设置" disabled={pending}
+            onClick={() => dialog.current.close()}>×</button>
+        </div>
+        <p className="settings-note">配置加密保存在本地服务中。使用同一浏览器打开此工作台，重启后也可继续使用。</p>
+        {mode === "model" && <label className="model-profile-picker">模型配置
+          <select value={editing} disabled={pending} onChange={event => { setEditing(event.target.value); setNotice(""); }}>
+            <option value="">新增模型</option>
+            {settings.models.map(profile => <option key={profile.id} value={profile.id}>{profile.name} · {new URL(profile.url).host}</option>)}
+          </select>
+        </label>}
+        <ConnectionForm key={`${mode}-${editing}-${version}`} mode={mode} current={current}
+          pending={pending} setPending={setPending} onSaved={(next, savedMode, reset, profileId) => {
+            saved.current = savedMode === "model" && !reset;
+            if (savedMode === "model") setEditing(reset ? "" : profileId);
+            onSaved(next, savedMode, reset, profileId);
+            setNotice(reset ? "已清除本次配置。" : "已保存，可在对话中使用。");
+            setVersion(value => value + 1);
+          }} />
+        <p className="settings-notice" role="status">{notice}</p>
       </div>
-      <p className="settings-note">配置加密保存在本地服务中。使用同一浏览器打开此工作台，重启后也可继续使用。</p>
-      {mode === "model" && <label className="model-profile-picker">模型配置
-        <select value={editing} disabled={pending} onChange={event => { setEditing(event.target.value); setNotice(""); }}>
-          <option value="">新增模型</option>
-          {settings.models.map(profile => <option key={profile.id} value={profile.id}>{profile.name} · {new URL(profile.url).host}</option>)}
-        </select>
-      </label>}
-      <ConnectionForm key={`${mode}-${editing}-${version}`} mode={mode} current={current}
-        pending={pending} setPending={setPending} onSaved={(next, savedMode, reset, profileId) => {
-          if (savedMode === "model") setEditing(reset ? "" : profileId);
-          onSaved(next, savedMode, reset, profileId);
-          setNotice(reset ? "已清除本次配置。" : "已保存，可在对话中使用。");
-          setVersion(value => value + 1);
-        }} />
-      <p className="settings-notice" role="status">{notice}</p>
+      <div className="workbench-tutorial-slot" data-tutorial-slot />
     </dialog>
   </>;
 }

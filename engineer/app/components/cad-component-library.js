@@ -123,7 +123,7 @@ export default function CadComponentLibrary({ binding = null }) {
   const sources = binding ? [...filters, ["project", origins.project]] : filters;
   const reportIssues = report ? [...report.errors, ...report.warnings] : [];
   return <>
-    <Button size="sm" variant="ghost" icon="block" aria-haspopup="dialog" onClick={() => {
+    <Button size="sm" icon="block" aria-haspopup="dialog" data-tutorial-target="components-open" onClick={() => {
       dialog.current.showModal();
       if (!busy) void load(query, 0);
     }}>组件库</Button>
@@ -132,21 +132,24 @@ export default function CadComponentLibrary({ binding = null }) {
         <header className={styles.header}>
           <h2 id={title}>AutoCAD 组件库</h2>
           <div className={styles.actions}>
-            <button type="button" className={styles.secondary} disabled={Boolean(busy)} onClick={() => void validate()}>
+            <button type="button" className={styles.secondary} data-tutorial-target="components-validate"
+              disabled={Boolean(busy)} onClick={() => void validate()}>
               {busy === "validate" ? "校验中…" : "校验组件库"}
             </button>
-            <button type="button" className={styles.primary} aria-expanded={uploadOpen} aria-controls={uploadId}
+            <button type="button" className={styles.primary} data-tutorial-target="components-upload" aria-expanded={uploadOpen} aria-controls={uploadId}
               disabled={Boolean(busy)} onClick={() => setUploadOpen(open => !open)}><Icon name="plus" />上传组件</button>
-            <button type="button" className={styles.close} aria-label="关闭组件库" onClick={() => dialog.current.close()}><Icon name="close" /></button>
           </div>
+          <button type="button" className={styles.close} aria-label="关闭组件库" data-tutorial-target="components-close"
+            onClick={() => dialog.current.close()}><Icon name="close" /></button>
         </header>
 
         <div className={styles.toolbar}>
-          <div className={styles.segmented} role="group" aria-label="组件来源">
+          <div className={styles.segmented} role="group" aria-label="组件来源" data-tutorial-target="components-sources">
             {sources.map(([value, label]) => <button type="button" key={value} aria-pressed={value === library}
               disabled={Boolean(busy)} onClick={() => { setLibrary(value); void load(query.trim(), 0, value); }}>{label}</button>)}
           </div>
-          <form className={styles.search} onSubmit={event => { event.preventDefault(); void load(query.trim(), 0); }}>
+          <form className={styles.search} data-tutorial-target="components-search"
+            onSubmit={event => { event.preventDefault(); void load(query.trim(), 0); }}>
             <Icon name="search" />
             <input type="search" aria-label="搜索组件" value={query} maxLength={100} placeholder="名称、规格或组件 ID"
               onChange={event => setQuery(event.target.value)} />
@@ -154,14 +157,14 @@ export default function CadComponentLibrary({ binding = null }) {
           </form>
         </div>
 
-        {uploadOpen && <form id={uploadId} className={styles.upload} onSubmit={upload}>
+        {uploadOpen && <form id={uploadId} className={styles.upload} data-tutorial-target="components-upload-form" onSubmit={upload}>
           <label>包含命名图块的 DWG<input name="file" type="file" accept=".dwg" required disabled={Boolean(busy)} /></label>
           <label>同名 .components.json（可选）<input name="metadata" type="file" accept=".json" disabled={Boolean(busy)} /></label>
           <button type="submit" className={styles.primary} disabled={Boolean(busy)}>{busy === "upload" ? "登记中…" : "校验并登记"}</button>
         </form>}
 
         {report && <div className={styles.report} data-valid={report.valid}>
-          <div className={styles.reportHeader}>
+          <div className={styles.reportHeader} data-tutorial-target="components-validation">
             <span className={styles.reportTitle} role="status"><Icon name={report.valid ? "check" : "alert"} />
               {report.valid ? (report.warnings.length ? "校验完成，有警告" : "校验通过") : "校验失败"}</span>
             <span>{report.dwg_count} 个 DWG · {report.errors.length} 个错误 · {report.warnings.length} 个警告</span>
@@ -203,7 +206,8 @@ export default function CadComponentLibrary({ binding = null }) {
                   {Object.entries(component.ports).map(([name, point]) => <div key={name}><dt>{name}</dt><dd>{point.join(", ")}</dd></div>)}
                 </dl>
               </details>
-              <button type="button" className={styles.copy} aria-label={`复制「${component.name}」引用`} onClick={() => void copy(component)}>
+              <button type="button" className={styles.copy} data-tutorial-target="components-copy"
+                aria-label={`复制「${component.name}」引用`} onClick={() => void copy(component)}>
                 <Icon name="copy" /><span>复制引用</span>
               </button>
             </li>)}
@@ -216,15 +220,19 @@ export default function CadComponentLibrary({ binding = null }) {
           {pages > 1 && <div className={styles.pagination}>
             <button type="button" className={styles.pageButton} aria-label="上一页" disabled={Boolean(busy) || currentPage <= 1}
               onClick={() => void load(search, offset - pageSize)}><Icon name="chevron" /></button>
-            <select aria-label="跳至页码" value={currentPage} disabled={Boolean(busy)}
-              onChange={event => void load(search, (Number(event.target.value) - 1) * pageSize)}>
-              {Array.from({ length: pages }, (_, index) => <option key={index} value={index + 1}>第 {index + 1} 页 / 共 {pages} 页</option>)}
-            </select>
+            <div className={styles.pagePicker}>
+              <select aria-label="跳至页码" value={currentPage} disabled={Boolean(busy)}
+                onChange={event => void load(search, (Number(event.target.value) - 1) * pageSize)}>
+                {Array.from({ length: pages }, (_, index) => <option key={index} value={index + 1}>第 {index + 1} 页 / 共 {pages} 页</option>)}
+              </select>
+              <span className={styles.compactPage} aria-hidden="true">{currentPage} / {pages}<Icon name="chevron" /></span>
+            </div>
             <button type="button" className={styles.pageButton} aria-label="下一页" disabled={Boolean(busy) || data?.next_offset == null}
               onClick={() => void load(search, data.next_offset)}><Icon name="chevron" /></button>
           </div>}
           {feedback && <span className={styles.toast} role="status">{feedback}</span>}
         </footer>
+        <div className="workbench-tutorial-slot" data-tutorial-slot />
       </div>
     </dialog>
   </>;

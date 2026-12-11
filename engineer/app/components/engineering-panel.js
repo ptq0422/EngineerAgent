@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import DwgPreview from "./dwg-preview";
 import SolidWorksToolDirectory from "./solidworks-tool-directory";
 import { FilePreviewDialog } from "./file-preview";
@@ -10,7 +10,7 @@ import EmptyState from "./ui/empty-state";
 import Button from "./ui/button";
 import IconButton from "./ui/icon-button";
 import ChatActivity from "./chat-activity";
-import { readThreadTasks } from "../hooks/use-thread-tasks";
+import useThreadTasks, { activeTaskStatuses } from "../hooks/use-thread-tasks";
 import { DocumentRecommendation, WebReferences } from "./web-reference";
 import TaskAcceptance, { hasTaskAcceptance, TaskVersion, taskValue } from "./task-acceptance";
 import TaskReviewSummary, { modificationScopes } from "./task-review-summary";
@@ -176,6 +176,7 @@ function TaskReviewDialog({ task, threadId, currentVersion, view, setView, refre
   const titleId = useId();
   const completed = task.status === "completed";
   const acceptance = view === "acceptance";
+  const canViewAcceptance = hasTaskAcceptance(task);
   const name = task.result?.filename || task.plan.outputTitle || kinds[task.kind];
   useEffect(() => {
     const element = dialog.current;
@@ -187,7 +188,7 @@ function TaskReviewDialog({ task, threadId, currentVersion, view, setView, refre
     dialog.current?.querySelector(".task-review-content")?.scrollTo(0, 0);
   }, [view]);
 
-  return <dialog className="task-review-dialog engineering-review-dialog" ref={dialog} aria-labelledby={titleId}
+  return <dialog className="task-review-dialog engineering-review-dialog" ref={dialog} aria-labelledby={titleId} data-tutorial-task={task.id}
     onClose={event => { if (!event.currentTarget.open) onClose(); }}>
     <div className="task-review-frame">
       <header className="task-review-header">
@@ -198,22 +199,24 @@ function TaskReviewDialog({ task, threadId, currentVersion, view, setView, refre
         <span className={`task-status ${task.status}`} role="status">{states[task.status] || task.status}</span>
         <IconButton icon="close" label="关闭任务窗口" onClick={() => dialog.current.close()} />
       </header>
-      <div className="task-review-content">
+      <div className="task-review-content" data-tutorial-target="task-content">
         {acceptance ? <>
           <TaskVersion task={task} currentVersion={currentVersion} result={completed} />
           <TaskAcceptance task={task} />
         </> : <Plan key={task.revision} task={task} threadId={threadId} currentVersion={currentVersion} refresh={refresh}
           onConfirmed={() => dialog.current?.close()} />}
       </div>
-      {(hasTaskAcceptance(task) || acceptance) && <footer className="task-review-footer">
-        <Button size="sm" onClick={() => setView(acceptance ? "plan" : "acceptance")}>
+      {(canViewAcceptance || acceptance) && <footer className="task-review-footer">
+        <Button size="sm" data-tutorial-target={!acceptance ? "acceptance-view" : undefined}
+          onClick={() => setView(acceptance ? "plan" : "acceptance")}>
           {acceptance ? "查看任务单" : "查看验收"}
         </Button>
-        {completed && <Button size="sm" variant="primary" icon="eye" onClick={() => {
+        {completed && <Button size="sm" variant="primary" icon="eye" data-tutorial-target="acceptance-drawing" onClick={() => {
           dialog.current.close();
           openTaskDrawing(task, threadId, name);
         }}>打开图纸</Button>}
       </footer>}
+      <div className="workbench-tutorial-slot" data-tutorial-slot />
     </div>
   </dialog>;
 }
@@ -263,15 +266,17 @@ function ResultRow({ task, threadId, currentVersion, onAcceptance }) {
       {task.result?.desktopOpened && <small>{solidworks ? "已在 SolidWorks 中打开" : "已在 AutoCAD 中打开"}</small>}
       {task.result?.desktopOpenWarning && <small className="task-warning" role="status">{task.result.desktopOpenWarning}</small>}
     </div>
-    <div className="result-actions">
+    <div className="result-actions" data-tutorial-artifact={task.result?.cadId}>
       {solidworks || wps
-        ? <FilePreviewDialog name={name} url={fileUrl + "&preview=1"} download={solidworks ? fileUrl : undefined}>
+        ? <FilePreviewDialog name={name} url={fileUrl + "&preview=1"} download={solidworks ? fileUrl : undefined}
+            tutorialTarget={wps ? "wps-result" : undefined}>
           {solidworks && <OpenOutput receipt={task.result?.outputReceipt} />}
         </FilePreviewDialog>
         : <Button variant="ghost" size="sm" aria-label={"预览 " + name}
             onClick={() => openTaskDrawing(task, threadId, name)}>{caption}</Button>}
-      {!wps && !solidworks && <Button size="sm" aria-haspopup="dialog" onClick={() => onAcceptance(task.id)}>查看验收</Button>}
-      {wps && <a className="result-preview icon-label" href={fileUrl} aria-label={`下载 ${name}`}>
+      {!wps && !solidworks && <Button size="sm" aria-haspopup="dialog" data-tutorial-target="acceptance-open"
+        onClick={() => onAcceptance(task.id)}>查看验收</Button>}
+      {wps && <a className="result-preview icon-label" href={fileUrl} aria-label={`下载 ${name}`} data-tutorial-target="wps-download">
         <Icon name="file" />下载 Word
       </a>}
     </div>
@@ -325,7 +330,7 @@ function Plan({ task, threadId, refresh, currentVersion, onConfirmed }) {
     }).then(setPreview).catch(e => { if (!controller.signal.aborted) setError(e.message); });
     return () => controller.abort();
   }, [previewOpen, fileUrl, task.kind, plan.source]);
-  const confirm = canConfirm && <div className="task-confirm">
+  const confirm = canConfirm && <div className="task-confirm" data-tutorial-target="task-confirm">
     <label><input type="checkbox" checked={agreed} disabled={busy || scopeChanged} onChange={e => setAgreed(e.target.checked)} />我已核对本版本参数、目标及影响范围</label>
     <Button variant="primary" icon="check" disabled={!agreed || busy || scopeChanged}
       onClick={() => void run({ action: "confirm" })}>{busy ? "提交中…" : "确认并执行此版本"}</Button>
@@ -493,9 +498,7 @@ function Plan({ task, threadId, refresh, currentVersion, onConfirmed }) {
 }
 
 export default function EngineeringPanel({ threadId, kind, refreshKey, onDelivered = null, tasks: provided = null }) {
-  const [localTasks, setLocalTasks] = useState([]);
-  const [localLoaded, setLocalLoaded] = useState(false);
-  const [localParameters, setLocalParameters] = useState({ version: 0, rows: [] });
+  const local = useThreadTasks(provided ? null : threadId, { kind, refreshKey, pollInterval: 1000 });
   const [draft, setDraft] = useState(null);
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
@@ -508,20 +511,10 @@ export default function EngineeringPanel({ threadId, kind, refreshKey, onDeliver
   const initializedStatuses = useRef(false);
 
   // 由 AgentPanel 传入时共用同一份任务数据，避免两个面板各自轮询。
-  const tasks = provided?.tasks ?? localTasks;
-  const parameters = provided?.parameters ?? localParameters;
-  const loaded = provided ? true : localLoaded;
-  const errorMessage = error || provided?.error || "";
+  const { tasks, parameters, refresh } = provided ?? local;
+  const loaded = Boolean(provided) || local.loaded;
+  const errorMessage = error || (provided ?? local).error;
   const reviewTask = tasks.find(task => task.id === review?.taskId);
-
-  const localRefresh = useCallback(async () => {
-    const data = await readThreadTasks(threadId);
-    setLocalTasks(data.tasks ?? []);
-    setLocalParameters(data.parameters ?? { version: 0, rows: [] });
-    setLocalLoaded(true);
-    return data;
-  }, [threadId]);
-  const refresh = provided?.refresh ?? localRefresh;
 
   useEffect(() => {
     if (!onDelivered) return;
@@ -549,7 +542,7 @@ export default function EngineeringPanel({ threadId, kind, refreshKey, onDeliver
     }
   }, [tasks, loaded, threadId]);
   const visible = tasks.filter(task => task.kind in kinds && (!kind || task.kind === kind));
-  const pending = visible.filter(task => ["awaiting_confirmation", "queued", "executing", "verifying"].includes(task.status)).length;
+  const pending = visible.filter(task => activeTaskStatuses.includes(task.status)).length;
   const results = visible.filter(task => task.status === "completed");
   useEffect(() => { if (pending) setOpened(true); }, [Boolean(pending)]);
   useEffect(() => {
@@ -563,33 +556,15 @@ export default function EngineeringPanel({ threadId, kind, refreshKey, onDeliver
     window.addEventListener("engineering-task-focus", handler);
     return () => window.removeEventListener("engineering-task-focus", handler);
   }, [threadId, kind, tasks]);
-  useEffect(() => {
-    if (provided) return;
-    let active = true;
-    const load = () => { if (active) localRefresh().catch(e => active && setError(e.message)); };
-    // detail 既可能是线程 id（旧格式），也可能是 { threadId, task }。
-    const updated = event => {
-      const detail = event.detail;
-      const target = typeof detail === "string" ? detail : detail?.threadId;
-      if (target !== threadId) return;
-      setOpened(true);
-      if (detail?.task?.id) setLocalTasks(previous => [detail.task, ...previous.filter(task => task.id !== detail.task.id)]);
-      load();
-    };
-    load();
-    const timer = pending ? setInterval(load, 1000) : null;
-    window.addEventListener("engineering-task-updated", updated);
-    return () => { active = false; if (timer) clearInterval(timer); window.removeEventListener("engineering-task-updated", updated); };
-  }, [provided, localRefresh, threadId, refreshKey, Boolean(pending)]);
   function edit(index, key, value) { setDraft(old => ({ ...old, rows: old.rows.map((row, i) => i === index ? { ...row, [key]: value } : row) })); }
   const region = id => ({ id: `${panelId}-${id}`, role: "tabpanel", "aria-labelledby": `${panelId}-tab-${id}`, hidden: tab !== id, tabIndex: 0 });
   return <>
     <details className="engineering-panel" open={opened || Boolean(kind)} onToggle={e => setOpened(e.currentTarget.open)}>
-    <summary><span className="task-panel-icon"><Icon name="task" /></span><strong>工程任务</strong>
+    <summary data-tutorial-target={kind === "wps" ? "wps-task-overview" : "task-overview"}><span className="task-panel-icon"><Icon name="task" /></span><strong>任务总览</strong>
       {pending > 0 && <span className="task-count">{pending} 待处理</span>}
       <Icon name="chevron" />
     </summary>
-    <div className="engineering-tabs" role="tablist" aria-label="工程任务"
+    <div className="engineering-tabs" role="tablist" aria-label="任务总览"
       onKeyDown={event => {
         const index = tabs.findIndex(item => item.id === tab);
         const next = { ArrowLeft: (index + tabs.length - 1) % tabs.length, ArrowRight: (index + 1) % tabs.length,
@@ -600,6 +575,7 @@ export default function EngineeringPanel({ threadId, kind, refreshKey, onDeliver
         document.getElementById(`${panelId}-tab-${tabs[next].id}`)?.focus();
       }}>
       {tabs.map(({ id, label, icon }) => <Button key={id} variant="ghost" size="sm" icon={icon} role="tab" id={`${panelId}-tab-${id}`}
+        data-tutorial-target={id === "results" ? (kind === "wps" ? "wps-results-tab" : "task-results-tab") : undefined}
         aria-selected={tab === id} aria-controls={`${panelId}-${id}`} tabIndex={tab === id ? 0 : -1} onClick={() => setTab(id)}>
         {label}{id === "results" && results.length > 0 && <span className="tab-count">{results.length}</span>}
       </Button>)}
@@ -608,7 +584,7 @@ export default function EngineeringPanel({ threadId, kind, refreshKey, onDeliver
     <section {...region("tasks")}>
       {!kind && <SolidWorksToolDirectory />}
       {!visible.length && <EmptyState icon="task" title="暂无任务" description="在对话里描述工程需求，任务单会显示在这里。" />}
-      {visible.map(task => <button type="button" className="engineering-task task-review-trigger"
+      {visible.map(task => <button type="button" className="engineering-task task-review-trigger" data-tutorial-task={task.id}
         aria-haspopup="dialog" key={task.id} onClick={() => setReview({ taskId: task.id, view: "plan" })}>
         <Icon name={task.kind === "wps" ? "file" : task.kind.startsWith("solidworks") ? "block" : "drawing"} />
         <strong title={task.plan.outputTitle || kinds[task.kind]}>{task.plan.outputTitle || kinds[task.kind]}</strong>

@@ -166,8 +166,8 @@ export default function EntityInspector({ id, result, selected, onSelect, openIn
     }
   }
 
-  return <aside id={id} className="entity-panel" aria-label="图纸检查">
-    <header className="entity-heading">
+  return <aside id={id} className="entity-panel" aria-label="图纸检查" data-tutorial-protect>
+    <header className="entity-heading" data-tutorial-target="inspector-heading">
       <h2>图纸检查</h2>
       {onClose && <IconButton size="sm" icon="close" label="关闭图纸检查" onClick={onClose} />}
     </header>
@@ -187,7 +187,7 @@ export default function EntityInspector({ id, result, selected, onSelect, openIn
           <option value="">全部类型</option>{options.types.map(value => <option key={value} value={value}>{types[value] || value}</option>)}
         </select>
       </div>
-      {current && <section key={selected} className="entity-selection" aria-label="当前图元">
+      {current && <section key={selected} className="entity-selection" data-tutorial-target="entity-detail" aria-label="当前图元">
         <div className="entity-selection-title">
           <Icon name="entity" />
           <strong title={current.type}>{types[current.type] || current.type}</strong>
@@ -197,7 +197,8 @@ export default function EntityInspector({ id, result, selected, onSelect, openIn
           <div><dt>句柄</dt><dd><code>{current.handle ? `#${current.handle}` : "—"}</code></dd></div>
         </dl>
         <div className="entity-selection-actions">
-          {current.handle && openInChat && <Button size="sm" variant="primary" icon="clip" onClick={() => openInChat(current)}>引用到对话</Button>}
+          {current.handle && openInChat && <Button size="sm" variant="primary" icon="clip" data-tutorial-target="entity-reference"
+            onClick={() => openInChat(current)}>引用到对话</Button>}
           <Button size="sm" onClick={locateInList}>定位到列表</Button>
           {current.layer && layer !== current.layer && <Button size="sm" onClick={() => selectLayer(current.layer)}>只看此图层</Button>}
         </div>
@@ -208,12 +209,16 @@ export default function EntityInspector({ id, result, selected, onSelect, openIn
           {!entityShape(current) && <p>预览暂无此图元的定位轮廓。</p>}
         </details>}
       </section>}
-      <p className="entity-result-count" role="status">{visible.length
-        ? `显示 ${currentPage * pageSize + 1}–${Math.min((currentPage + 1) * pageSize, visible.length)} 项，共 ${visible.length}`
-        : "没有匹配的图元"}</p>
-      {visible.length > 0 ? <ul ref={list} className="entity-list">{visible.slice(currentPage * pageSize, (currentPage + 1) * pageSize).map(({ entity, index }) =>
+      <div className="entity-list-heading">
+        <p className="entity-result-count" role="status">{visible.length
+          ? `显示 ${currentPage * pageSize + 1}–${Math.min((currentPage + 1) * pageSize, visible.length)} 项，共 ${visible.length}`
+          : "没有匹配的图元"}</p>
+        {visible.length > 0 && <span>图层</span>}
+      </div>
+      {visible.length > 0 ? <ul ref={list} className="entity-list" data-tutorial-target="entity-list">{visible.slice(currentPage * pageSize, (currentPage + 1) * pageSize).map(({ entity, index }) =>
         <li key={index}><button aria-pressed={selected === index} onClick={() => onSelect(index)}>
-          <strong>{types[entity.type] || entity.type} · #{entity.handle || index + 1}</strong><small>{entity.layer || "—"}</small>
+          <strong>{types[entity.type] || entity.type} · #{entity.handle || index + 1}</strong>
+          <small title={entity.layer || undefined}>{entity.layer || "—"}</small>
         </button></li>)}</ul> : <EmptyState icon={null}
           action={(query || layer || type) && <Button size="sm" onClick={() => selectLayer("")}>清除筛选</Button>} />}
       {lastPage > 0 && <div className="entity-filters entity-pagination">

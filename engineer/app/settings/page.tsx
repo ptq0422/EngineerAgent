@@ -86,25 +86,26 @@ function PreferenceSettings() {
     <div className="settings-grid">
       {loadError && <div className="resource-feedback error settings-wide" role="alert">{loadError} <Button size="sm"
         onClick={() => { setLoadError(""); setReload(value => value + 1); }}>重试</Button></div>}
-      <section className="resource-surface" id="output-location">
+      <section className="resource-surface preference-card" id="output-location">
         <h2><Icon name="folder" />保存位置</h2>
         <p className="resource-muted">有工作区的对话将成果写入工作区。其他对话首次产出时，会在下方位置创建独立文件夹。</p>
-        <dl className="resource-facts"><div><dt>当前保存位置</dt><dd>{preferences
+        <dl className="resource-facts" data-tutorial-target="settings-output-location"><div><dt>当前保存位置</dt><dd>{preferences
           ? preferences.outputFolder || preferences.defaultOutputFolder || "Windows 文档 / EngineerAgent 成果"
           : loadError ? "暂不可用" : "正在读取…"}</dd></div></dl>
         <div className="resource-actions">
-          <Button variant="primary" icon="folder" disabled={!preferences || folderWorking}
+          <Button variant="primary" icon="folder" data-tutorial-target="settings-output-choose" disabled={!preferences || folderWorking}
             onClick={() => void saveFolder("choose-output")}>{folderWorking ? "处理中…" : "选择保存位置"}</Button>
-          <Button disabled={!preferences?.outputFolder || folderWorking} onClick={() => void saveFolder("output-folder")}>恢复默认</Button>
+          <Button data-tutorial-target="settings-output-reset" disabled={!preferences?.outputFolder || folderWorking}
+            onClick={() => void saveFolder("output-folder")}>恢复默认</Button>
         </div>
         <Status feedback={folderFeedback} />
       </section>
-      <section className="resource-surface" id="drawing-preferences">
+      <section className="resource-surface preference-card" id="drawing-preferences">
         <h2><Icon name="ruler" />长期记忆</h2>
         <p className="resource-muted">新建图纸时优先采用任务指定的单位，默认单位用于未指定的任务。</p>
         <dl className="resource-facts"><div><dt>当前默认单位</dt><dd>{preferences
           ? units[preferences.unit] || "毫米（默认）" : loadError ? "暂不可用" : "正在读取…"}</dd></div></dl>
-        <form className="resource-form" onSubmit={event => { event.preventDefault(); void saveUnit(); }}>
+        <form className="resource-form resource-actions preference-unit-form" onSubmit={event => { event.preventDefault(); void saveUnit(); }}>
           <label>默认图纸单位 <select value={unit} disabled={!preferences || unitWorking}
             onChange={event => { setUnit(event.target.value as Unit | ""); setUnitFeedback(null); }}>
             <option value="" disabled>未设置（按毫米）</option>
@@ -128,7 +129,9 @@ function PreferenceSettings() {
 }
 
 export default function Settings() {
-  return <ResourcePage page="settings">
+  return <ResourcePage page="settings" tutorial headingAside={
+    <ResourceLink className="ui-button ui-button--sm ui-button--secondary" href="/?tutorial=1">工作台教程</ResourceLink>
+  }>
     <nav className="resource-jump-nav" aria-label="设置分组">
       <ResourceLink href="#output-location">保存位置</ResourceLink><ResourceLink href="#drawing-preferences">长期记忆</ResourceLink>
       <ResourceLink href="#web-search">联网搜索</ResourceLink><ResourceLink href="#cad-resources">CAD 资源</ResourceLink>

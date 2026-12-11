@@ -1,55 +1,68 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 // 工程任务的活跃状态：处于这些状态时按固定间隔轮询，其余情况只在事件触发时刷新。
 export const activeTaskStatuses = ["awaiting_confirmation", "queued", "executing", "verifying"];
+const emptyParameters = { version: 0, rows: [] };
+const emptySnapshot = { tasks: [], parameters: emptyParameters, loaded: false, error: "" };
 
-export async function readThreadTasks(threadId, signal) {
+async function readThreadTasks(threadId, signal) {
   const response = await fetch(`/api/tasks?${new URLSearchParams({ thread: threadId })}`, { cache: "no-store", signal });
   const data = await response.json();
   if (!response.ok) throw new Error(data.error || "任务列表读取失败。");
   return data;
 }
 
+function keepNewestTask(current, incoming) {
+  // The task store writes UTC ISO timestamps with up to microsecond precision.
+  if (current?.updatedAt && incoming.updatedAt && current.updatedAt > incoming.updatedAt) return current;
+  return incoming;
+}
+
 // 一个线程的任务与共享参数。所有面板共用同一份数据，避免各自轮询。
-export default function useThreadTasks(threadId) {
-  const [tasks, setTasks] = useState([]);
-  const [parameters, setParameters] = useState({ version: 0, rows: [] });
-  const [loaded, setLoaded] = useState(false);
-  const [error, setError] = useState("");
+export default function useThreadTasks(threadId, { kind, refreshKey, pollInterval = 1200 } = {}) {
+  const [snapshot, setSnapshot] = useState(emptySnapshot);
+  const scopeRef = useRef(null);
+  const { tasks, parameters, loaded, error } = snapshot.threadId === threadId ? snapshot : emptySnapshot;
 
   const refresh = useCallback(async () => {
-    if (!threadId) return undefined;
-    const data = await readThreadTasks(threadId);
-    setTasks(data.tasks ?? []);
-    setParameters(data.parameters ?? { version: 0, rows: [] });
-    setLoaded(true);
-    return data;
+    const scope = scopeRef.current;
+    if (!scope || scope.threadId !== threadId) return;
+    scope.request?.abort();
+    const request = new AbortController();
+    scope.request = request;
+    const isCurrent = () => scopeRef.current === scope && scope.request === request && !request.signal.aborted;
+    try {
+      const data = await readThreadTasks(threadId, request.signal);
+      if (!isCurrent()) return;
+      setSnapshot(previous => {
+        const current = previous.threadId === threadId ? previous : emptySnapshot;
+        const byId = new Map(current.tasks.map(task => [task.id, task]));
+        const incomingParameters = data.parameters ?? emptyParameters;
+        return { threadId, tasks: (data.tasks ?? []).map(task => keepNewestTask(byId.get(task.id), task)),
+          parameters: current.parameters.version > incomingParameters.version ? current.parameters : incomingParameters,
+          loaded: true, error: "" };
+      });
+      return data;
+    } catch (error) {
+      if (!isCurrent()) return;
+      setSnapshot(previous => ({ ...(previous.threadId === threadId ? previous : emptySnapshot), threadId,
+        error: error.message + " 正在尝试重新连接。" }));
+      throw error;
+    } finally {
+      if (scope.request === request) scope.request = null;
+    }
   }, [threadId]);
 
-  const pending = tasks.some(task => activeTaskStatuses.includes(task.status));
+  const pending = tasks.some(task => (!kind || task.kind === kind) && activeTaskStatuses.includes(task.status));
+  const shouldPoll = pending || Boolean(error);
 
   useEffect(() => {
-    let alive = true;
-    let recovering = false;
-    let loading = false;
-    const load = async () => {
-      if (!alive || loading) return;
-      loading = true;
-      try {
-        await refresh();
-        recovering = false;
-        if (alive) setError("");
-      } catch (error) {
-        recovering = true;
-        if (alive) setError(error.message + " 正在尝试重新连接。");
-      } finally {
-        loading = false;
-      }
-    };
-    load();
-    const timer = setInterval(() => { if (pending || recovering) load(); }, 1200);
+    if (!threadId) return;
+    const scope = { threadId, request: null };
+    scopeRef.current = scope;
+    const load = () => { void refresh().catch(() => {}); };
     // detail 既可能是线程 id（旧格式），也可能是 { threadId, task }（新版由适配器带出任务快照）。
     const updated = event => {
       const detail = event.detail;
@@ -57,20 +70,38 @@ export default function useThreadTasks(threadId) {
       if (target !== threadId) return;
       const incoming = detail?.tasks ?? (detail?.task?.id ? [detail.task] : []);
       if (incoming.length) {
-        const ids = new Set(incoming.map(task => task.id));
-        setTasks(previous => [...incoming, ...previous.filter(task => !ids.has(task.id))]);
+        setSnapshot(previous => {
+          const current = previous.threadId === threadId ? previous : emptySnapshot;
+          const byId = new Map(current.tasks.map(task => [task.id, task]));
+          const changed = new Map();
+          for (const task of incoming) {
+            const latest = changed.get(task.id) ?? byId.get(task.id);
+            if (keepNewestTask(latest, task) !== latest) changed.set(task.id, task);
+          }
+          if (!changed.size) return previous;
+          return { ...current, threadId, tasks: [...changed.values(), ...current.tasks.filter(task => !changed.has(task.id))] };
+        });
       }
       load();
     };
     window.addEventListener("engineering-task-updated", updated);
     window.addEventListener("online", load);
+    load();
     return () => {
-      alive = false;
-      clearInterval(timer);
+      scopeRef.current = null;
+      scope.request?.abort();
       window.removeEventListener("engineering-task-updated", updated);
       window.removeEventListener("online", load);
     };
-  }, [refresh, threadId, pending]);
+  }, [refresh, threadId, refreshKey]);
+
+  useEffect(() => {
+    if (!threadId || !shouldPoll) return;
+    const timer = setInterval(() => {
+      if (!scopeRef.current?.request) void refresh().catch(() => {});
+    }, pollInterval);
+    return () => clearInterval(timer);
+  }, [refresh, threadId, shouldPoll, pollInterval]);
 
   return { tasks, parameters, loaded, error, refresh, pending };
 }
