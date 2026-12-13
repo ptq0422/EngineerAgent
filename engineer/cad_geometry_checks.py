@@ -8,14 +8,14 @@ DRAWING_ID = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]{0,99}")
 LINEAR_AXES = ("aligned", "x", "y")
 EXTREMA = {"min_x": (0, -1), "max_x": (0, 1), "min_y": (1, -1), "max_y": (1, 1)}
 DECLARED_RELATIONS = frozenset({"linear_dimension_relation", "feature_presence_relation", "feature_count",
-                               "feature_diameter", "feature_dimension"})
+                               "feature_geometry", "feature_diameter", "feature_dimension"})
 FEATURE_ENTITY_TYPES = ("line", "polyline", "circle")
 
 
 def parse_anchor(reference):
     feature, _, point = reference.partition(":") if isinstance(reference, str) else ("", "", "")
-    if not DRAWING_ID.fullmatch(feature) or not re.fullmatch(r"center|bounds_center|start|end|vertex\.[0-9]{1,6}|(?:min|max)_[xy]", point):
-        raise ValueError(f"测量点 {reference} 应引用圆心、线端、顶点、包络中点或轮廓极值，例如 part:max_y。")
+    if not DRAWING_ID.fullmatch(feature) or not re.fullmatch(r"center|bounds_center|insertion_point|start|end|vertex\.[0-9]{1,6}|(?:min|max)_[xy]", point):
+        raise ValueError(f"测量点 {reference} 应引用圆心、线端、顶点、包络中点、轮廓极值或图块插入点，例如 fitting:insertion_point。")
     return feature, point
 
 
@@ -27,8 +27,11 @@ def anchor_point(reference, facts):
         index = int(point[7:])
         value = vertices[index] if index < len(vertices) else None
     elif point == "bounds_center":
-        points = profile_extrema(item)
-        value = [(min(axis) + max(axis)) / 2 for axis in zip(*points)] if points else None
+        if "radius" in item and "center" in item:
+            value = item["center"]
+        else:
+            points = [item["start"], item["end"]] if "start" in item and "end" in item else profile_extrema(item)
+            value = [(min(axis) + max(axis)) / 2 for axis in zip(*points)] if points else None
     elif point in EXTREMA:
         axis, direction = EXTREMA[point]
         if "center" in item and "radius" in item:
@@ -40,6 +43,8 @@ def anchor_point(reference, facts):
                 candidates = [item["start"], item["end"]]
             # For a flat extreme, choose the positive end along the other axis.
             value = max(candidates, key=lambda p: (direction * p[axis], p[1 - axis]), default=None)
+    elif point in {"start", "end"} and item.get("vertices") and not item.get("closed"):
+        value = item["vertices"][0 if point == "start" else -1]
     else:
         value = item.get(point)
     if value is None:
@@ -93,35 +98,49 @@ def profile_extrema(item):
     return points
 
 
+def _relief_chord(segment, center, radius):
+    """A valid cut needs two distinct intersections strictly inside one straight edge."""
+    a, b, bulge = segment
+    length = math.dist(a, b)
+    if bulge or not length:
+        return None
+    dx, dy = (b[0] - a[0]) / length, (b[1] - a[1]) / length
+    cx, cy = center[0] - a[0], center[1] - a[1]
+    along = cx * dx + cy * dy
+    offset = abs(dx * cy - dy * cx)
+    if offset >= radius:
+        return None
+    half = math.sqrt((radius - offset) * (radius + offset))
+    enter, leave = along - half, along + half
+    if not 0 < enter < leave < length:
+        return None
+    first = [a[0] + enter * dx, a[1] + enter * dy]
+    second = [a[0] + leave * dx, a[1] + leave * dy]
+    return enter, leave, first, second
+
+
 def cut_circular_reliefs(vertices, closed, bulges, reliefs):
     """Replace chord intervals by the selected side of each intersecting circle."""
     segments = list(profile_segments(vertices, closed, bulges))
     orientation = math.fsum(a[0] * b[1] - a[1] * b[0] for a, b, _ in segments) if closed else 0
     cuts = {}
     for index, center, radius, side in reliefs:
-        if index >= len(segments) or segments[index][2]:
-            raise ValueError(f"圆形避让必须引用一条直线段，第 {index} 段不可用。")
-        a, b, _ = segments[index]
-        length = math.dist(a, b)
-        if not length:
-            raise ValueError(f"第 {index} 段的端点重合。")
-        dx, dy = (b[0] - a[0]) / length, (b[1] - a[1]) / length
-        cx, cy = center[0] - a[0], center[1] - a[1]
-        along = cx * dx + cy * dy
-        offset = abs(dx * cy - dy * cx)
-        if offset >= radius:
-            raise ValueError(f"避让圆与第 {index} 段没有两个交点。")
-        half = math.sqrt((radius - offset) * (radius + offset))
-        enter, leave = along - half, along + half
-        if not 0 < enter < leave < length:
-            raise ValueError(f"避让圆的两个交点必须位于第 {index} 段的内部。")
+        candidates = {i: chord for i, segment in enumerate(segments)
+                      if (chord := _relief_chord(segment, center, radius)) is not None}
+        label = f"避让圆（圆心 {center}，半径 {radius:g}）"
+        if not candidates:
+            raise ValueError(f"{label} 找不到两个交点均在线段内部的直边。请核对原轮廓、圆心和间隙。")
+        if index is None and len(candidates) == 1:
+            index = next(iter(candidates))
+        if index not in candidates:
+            issue = "有多条可用直边" if index is None else f"第 {index} 段不可用"
+            raise ValueError(f"{label} {issue}，请给出原轮廓的 segment，候选为 {list(candidates)}。")
+        enter, leave, first, second = candidates[index]
         if side == "inside":
             if not orientation:
                 raise ValueError("inside 需要有明确环绕方向的闭合轮廓。")
             side = "left" if orientation > 0 else "right"
         sign = 1 if side == "right" else -1
-        first = [a[0] + enter * dx, a[1] + enter * dy]
-        second = [a[0] + leave * dx, a[1] + leave * dy]
         start, end = (math.atan2(y - center[1], x - center[0]) for x, y in (first, second))
         sweep = (sign * (end - start)) % math.tau
         cuts.setdefault(index, []).append((enter, leave, first, second, sign * math.tan(sweep / 4)))
@@ -229,6 +248,8 @@ def _rounded_dimensions(item, frame):
 
 
 def _frame(view):
+    if view is None or view.coordinate_space == "sheet":
+        return {"origin": [0, 0], "scale": 1}
     return {"origin": view.origin_point or [0, 0], "scale": view.scale}
 
 
@@ -293,6 +314,8 @@ def compiled_geometry(calls, outputs):
                              "closed": bool(args.get("closed")), "layer": args.get("layer")}
         elif kind == "draw_line":
             facts[output] = {"start": args["start"], "end": args["end"], "layer": args.get("layer")}
+        elif kind == "component_insert":
+            facts[output] = {"insertion_point": args["position"], "layer": args.get("layer")}
         elif kind == "dimension_create" and args["kind"] != "angular":
             first, second = args["points"][:2]
             if args["kind"] == "rotated":
@@ -300,7 +323,9 @@ def compiled_geometry(calls, outputs):
                 value = abs((second[0] - first[0]) * math.cos(angle) + (second[1] - first[1]) * math.sin(angle))
             else:
                 value = math.dist(first, second)
-            facts[output] = {"measurement": value}
+            facts[output] = {"measurement": value * args.get("measurement_scale", 1)}
+            if args["kind"] == "diametric":
+                facts[output]["axis"] = "diametric"
             if args["kind"] in {"diametric", "aligned", "rotated"}:
                 facts[output]["witnesses"] = [first, second]
             if args["kind"] in {"aligned", "rotated"}:
@@ -328,12 +353,98 @@ def _projected_edge_points(position, bounds, span):
             for index in (1 - span, 3 - span)]
 
 
+def _span_matches(item, endpoints, frame):
+    points = item.get("witnesses", [])
+    if item.get("axis") not in LINEAR_AXES or len(points) != 2:
+        return False
+    local = [_local(point, frame) for point in points]
+    return any(_matches(a, endpoints[:2]) and _matches(b, endpoints[2:4])
+               for a, b in (local, local[::-1]))
+
+
+def bind_span(criterion, view, plan, compiled, facts):
+    frame = _frame(view)
+    values = list(criterion.values)
+    if criterion.millimeters:
+        values[-1] /= _MM_PER_UNIT[plan.unit]
+    candidates = [key for key, owner in zip(compiled["call_outputs"], compiled["call_views"])
+                  if (owner is None or view and owner == view.id)
+                  and _span_matches(facts.get(key, {}), values, frame)]
+    candidates.sort(key=lambda key: abs(facts[key]["measurement"] - values[-1]))
+    return {"kind": "dimension_span", "values": values, "frame": frame, "unit": plan.unit,
+            "outputs": {"target": candidates[0]} if candidates else {}}
+
+
+_MM_PER_UNIT = {"mm": 1, "cm": 10, "m": 1000, "in": 25.4, "ft": 304.8}
+
+
+def bind_circle_set(criterion, view, plan, compiled, facts):
+    """Bind the user's diameter list to distinct design outputs in the requested local frame."""
+    frame = _frame(view)
+    factor = _MM_PER_UNIT[plan.unit]
+    center = list(criterion.values[:2])
+    sizes = [v / factor if criterion.millimeters else v for v in criterion.values[2:]]
+    tolerance = criterion.tolerance if criterion.tolerance is not None else 1e-6
+    if criterion.tolerance_mm:
+        tolerance /= factor
+    labels = {r["expected"]["circle"]: r["target"] for r in compiled["requirements"]
+              if r["kind"] == "diameter_relation"}
+    candidates = [key for key, owner in zip(compiled["call_outputs"], compiled["call_views"])
+                  if "radius" in facts.get(key, {}) and (not owner or view and owner == view.id)]
+    outputs = {}
+    for i, diameter in enumerate(sizes):
+        options = [key for key in candidates if _same(2 * facts[key]["radius"] / frame["scale"], diameter)]
+        if not options:
+            continue
+        key = min(options, key=lambda k: math.dist(_local(facts[k]["center"], frame), center))
+        candidates.remove(key)
+        outputs[f"circle{i}"] = key
+        if criterion.dimensioned and key in labels:
+            outputs[f"dimension{i}"] = labels[key]
+    return {"kind": "circle_set", "values": [*center, *sizes], "unit": plan.unit, "frame": frame,
+            "outputs": outputs, "dimensioned": criterion.dimensioned, "tolerance": tolerance}
+
+
+def diameter_witnesses_match(circle, dimension):
+    points = dimension.get("witnesses", [])
+    return (len(points) == 2 and _same(math.dist(*points), 2 * circle["radius"])
+            and all(_same(math.dist(point, circle["center"]), circle["radius"]) for point in points))
+
+
+def _check_circle_set(spec, facts):
+    x, y, *sizes = spec["values"]
+    frame, outputs = spec["frame"], spec["outputs"]
+    limit = spec["tolerance"]
+    description = (f"圆心 [{x:g}, {y:g}]，直径 {_values_text(sizes)}，最大圆心距 ≤ {limit:g} {spec['unit']}"
+                   + ("，逐圆原生直径标注" if spec["dimensioned"] else ""))
+    errors, centers = [], []
+    for i, size in enumerate(sizes):
+        circle = facts.get(outputs.get(f"circle{i}"), {})
+        if "center" not in circle or "radius" not in circle:
+            errors.append(f"缺少 Ø{size:g} 圆")
+            continue
+        center = _local(circle["center"], frame)
+        centers.append(center)
+        actual = 2 * circle["radius"] / frame["scale"]
+        if not _same(actual, size) or not _matches(center, [x, y]):
+            errors.append(f"要求 Ø{size:g}，实测 Ø{actual:g}，圆心 {_point_text(center)}")
+        if spec["dimensioned"]:
+            dim = facts.get(outputs.get(f"dimension{i}"), {})
+            if (dim.get("axis") != "diametric" or not _same(dim.get("measurement", -1), size)
+                    or not diameter_witnesses_match(circle, dim)):
+                errors.append(f"Ø{size:g} 缺少匹配的原生直径标注")
+    deviation = max((math.dist(a, b) for i, a in enumerate(centers) for b in centers[i+1:]), default=0)
+    if deviation > limit + 1e-9:
+        errors.append(f"最大圆心距 {deviation:g} 超过 {limit:g}")
+    return not errors, description, "；".join(errors) if errors else f"已逐项核对 {len(sizes)} 个圆，最大圆心距 {deviation:g}"
+
+
 def bind_geometry(criterion, view, plan, evidence, facts):
     kind = criterion.kind
     frame = _frame(view)
     values = list(criterion.values)
     if criterion.millimeters:
-        factor = {"mm": 1, "cm": 10, "m": 1000, "in": 25.4, "ft": 304.8}[plan.unit]
+        factor = _MM_PER_UNIT[plan.unit]
         first_size = 2 if kind in {"hole_geometry", "slot_geometry", "rounded_profile"} else 0
         values[first_size:] = [value / factor for value in values[first_size:]]
     specification = {"kind": kind, "values": values, "frame": frame, "outputs": {}, "unit": plan.unit}
@@ -385,12 +496,20 @@ def bind_geometry(criterion, view, plan, evidence, facts):
 
 def check_geometry(specification, facts):
     kind = specification["kind"]
+    if kind == "circle_set":
+        return _check_circle_set(specification, facts)
     expected = specification["values"]
     outputs = specification["outputs"]
     frame = specification["frame"]
-    expected_text = _describe(kind, expected)
     unit = specification["unit"]
     target = facts.get(outputs.get("target"), {})
+    if kind == "dimension_span":
+        text = f"尺寸 {_point_text(expected[:2])} 至 {_point_text(expected[2:4])} 为 {expected[-1]:g} {unit}"
+        if not _span_matches(target, expected, frame) or "measurement" not in target:
+            return False, text, "缺少两端测量点匹配的原生线性尺寸"
+        value = target["measurement"]
+        return _same(value, expected[-1]), text, f"测量点匹配，实测 {value:g} {unit}"
+    expected_text = _describe(kind, expected)
     actual = _target_values(kind, target, frame)
     if not actual:
         return False, expected_text, "缺少可核对的对应图元"

@@ -33,7 +33,7 @@ export async function POST(request) {
   const emit = frame => writer.write(encoder.encode(JSON.stringify(frame) + "\n"));
   void (async () => {
     try {
-      const result = await chat(request, user, delta => emit({ delta }), signal);
+      const result = await chat(request, user, delta => emit({ delta }), signal, () => emit({ heartbeat: true }));
       await emit({ final: await result.json() });
       await writer.close();
     } catch (error) {
@@ -46,7 +46,7 @@ export async function POST(request) {
   return new Response(readable, { headers });
 }
 
-async function chat(request, user, onDelta, signal = request.signal) {
+async function chat(request, user, onDelta, signal = request.signal, onHeartbeat) {
   const body = await request.json().catch(() => null);
   if (!Array.isArray(body?.messages) || !["demo", "model", "agent"].includes(body.mode)) {
     return Response.json({ error: "无效的对话请求。" }, { status: 400 });
@@ -117,7 +117,7 @@ async function chat(request, user, onDelta, signal = request.signal) {
   }
   const result = await requestUpstream(local ? { url: process.env.ENGINEER_AGENT_URL, key: process.env.AGENT_API_KEY } : connection,
     local ? "agent" : body.mode, modelMessages, signal, local ? 510_000 : model ? 120_000 : 45_000, workspace, local ? user?.id : undefined,
-    { onDelta, attachmentIds, activityId: local && isId(body.activityId) ? body.activityId : undefined,
+    { onDelta, onHeartbeat, attachmentIds, activityId: local && isId(body.activityId) ? body.activityId : undefined,
       webSearch: local && body.webSearch === true, recommendDocuments: local && body.recommendDocuments === true,
       modelProfile: preset, threadId: body.threadId, requestId: body.requestId, cadTemplate: body.cadTemplate, modelConfig: local && model ? connection || undefined : undefined, projectDescription, projectPath, workspacePath: workspacePath || workspaceRoot, activeDwg: typeof body.activeDwg === "string" && body.activeDwg.length <= 1500
       ? body.activeDwg : undefined });

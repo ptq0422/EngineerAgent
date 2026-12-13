@@ -1,6 +1,32 @@
 """Repair collisions using annotations read from the saved DWG."""
 
-from cad_presentation import _boxes_intersect, _line_crosses_label
+import math
+
+from cad_presentation import _boxes_intersect, _line_crosses_label, circle_intersections
+
+
+def caption_shifts(inspected, targets):
+    """Keep each auto caption centered under its view, within six text heights."""
+    boxes = {key: (*info["bounds"][0][:2], *info["bounds"][1][:2])
+             for key, info in inspected.items() if info.get("bounds")}
+    moves = {}
+    for key in sorted(targets & boxes.keys()):
+        left, bottom, right, top = box = boxes[key]
+        height = top - bottom
+        obstacles = [area for other, area in boxes.items()
+                     if other != key and area[0] < right and left < area[2]]
+        if height <= 0 or not any(_boxes_intersect(box, area) for area in obstacles):
+            continue
+        for edge in sorted({area[1] for area in obstacles if area[1] < top}, reverse=True):
+            dy = edge - top - height * 0.35
+            if dy < -6 * height:
+                break
+            proposed = (left, bottom + dy, right, top + dy)
+            if not any(_boxes_intersect(proposed, area) for area in obstacles):
+                moves[key] = dy
+                boxes[key] = proposed
+                break
+    return moves
 
 
 def annotation_boxes(dimensions, texts):
@@ -51,17 +77,71 @@ def _candidate(fact, axis, level):
     return {**fact, "dimension_point": ends[1], "label_boxes": boxes, "annotation_lines": lines}
 
 
-def choose_positions(dimensions, texts, targets):
+def diameter_text_anchor(fact):
+    """Project the actual label center onto its diameter, removing the style's text gap."""
+    points, boxes = fact.get("witnesses", []), fact.get("label_boxes", [])
+    if len(points) != 2 or len(boxes) != 1:
+        return None
+    a, b = points
+    length = math.dist(a, b)
+    if length <= 1e-7:
+        return None
+    axis = [(b[i] - a[i]) / length for i in range(2)]
+    box = boxes[0]
+    along = sum(((box[i] + box[i + 2]) / 2 - a[i]) * axis[i] for i in range(2))
+    return [a[i] + along * axis[i] for i in range(2)]
+
+
+def _diameter_move(working, texts, handle, baseline):
+    fact = working[handle]
+    anchor = diameter_text_anchor(fact)
+    if anchor is None or fact.get("plane_z") != 0:
+        return None
+    a, b = fact["witnesses"]
+    length = math.dist(a, b)
+    axis = [(b[i] - a[i]) / length for i in range(2)]
+    box = fact["label_boxes"][0]
+    width, height = box[2] - box[0], box[3] - box[1]
+    clearance = min(width, height)
+    span = abs(axis[0]) * width + abs(axis[1]) * height
+    if clearance <= 1e-7:
+        return None
+    choices = []
+    for lane in range(5):
+        reach = span / 2 + 2 * clearance + lane * (span + clearance)
+        for end, sign in ((a, -1), (b, 1)):
+            point = [end[i] + sign * reach * axis[i] for i in range(2)]
+            shift = [point[i] - anchor[i] for i in range(2)]
+            moved = [value + shift[i % 2] for i, value in enumerate(box)]
+            candidate = {**fact, "label_boxes": [moved], "annotation_lines": [[end, point], [a, b]]}
+            working[handle] = candidate
+            count = len(conflicts(working, texts, [handle]))
+            if count < baseline:
+                choices.append(((count, lane, math.dist(point, anchor)), point, candidate))
+        if any(rank[0] == 0 for rank, _, _ in choices):
+            break
+    working[handle] = fact
+    if choices:
+        _, point, working[handle] = min(choices, key=lambda entry: entry[0])
+        return point
+    return None
+
+
+def choose_positions(dimensions, texts, targets, circles=()):
     working = dict(dimensions)
     positions = {}
     for handle in sorted(targets, key=lambda key: (-len(conflicts(working, texts, [key])),
                                                    working.get(key, {}).get("measurement", 0), key)):
         fact = working.get(handle, {})
-        axis = _normal_axis(fact)
-        if axis is None or fact.get("plane_z") != 0 or not fact.get("dimension_point") or not fact.get("label_boxes"):
-            continue
         baseline = len(conflicts(working, texts, [handle]))
         if not baseline:
+            continue
+        if fact.get("axis") == "diametric":
+            if point := _diameter_move(working, texts, handle, baseline):
+                positions[handle] = point
+            continue
+        axis = _normal_axis(fact)
+        if axis is None or fact.get("plane_z") != 0 or not fact.get("dimension_point") or not fact.get("label_boxes"):
             continue
         current = fact["dimension_point"][axis]
         a, b = sorted(point[axis] for point in fact["witnesses"])
@@ -74,7 +154,8 @@ def choose_positions(dimensions, texts, targets):
         labels = annotation_boxes(working, texts)
         crosses_text = any(_line_crosses_label(line, box) for line in fact.get("annotation_lines", [])
                            for other, boxes in labels.items() if other != handle for box in boxes)
-        best = (baseline, float("inf"), True, float("inf"), current)
+        span = sorted(p[1 - axis] for p in fact["witnesses"])
+        best = (baseline, float("inf"), float("inf"), True, float("inf"), current)
         move = None
         for level in sorted(levels):
             if a <= level <= b:
@@ -82,7 +163,8 @@ def choose_positions(dimensions, texts, targets):
             working[handle] = candidate = _candidate(fact, axis, level)
             count = len(conflicts(working, texts, [handle]))
             same_side = (current - mid) * (level - mid) > 0
-            rank = (count, round(abs(level - mid), 8), crosses_text and same_side, abs(level - current), level)
+            hits = circle_intersections(circles, axis, level, span, step / 3)
+            rank = (count, hits, round(abs(level - mid), 8), crosses_text and same_side, abs(level - current), level)
             if count < baseline and rank < best:
                 best, move = rank, candidate
         working[handle] = move or fact

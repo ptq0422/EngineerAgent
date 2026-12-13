@@ -145,10 +145,10 @@ export default function TaskTimeline({ task, threadId, afterArtifact }) {
       </div>
       <button type="button" className="task-timeline-link" aria-haspopup="dialog"
         onClick={() => openTaskReview(task, threadId)}>
-        <Icon name="task" />{task.status === "awaiting_confirmation" ? "核对任务单" : "任务单"}
+        <Icon name="task" />{!task.reportOutdated && task.status === "awaiting_confirmation" ? "核对任务单" : "任务单"}
       </button>
       <span className={`task-timeline-state ${task.status}`}>
-        {statusLabels[task.status] || task.status}
+        {task.reportOutdated ? "旧版报告" : statusLabels[task.status] || task.status}
       </span>
     </header>
     {completed ? <details className="task-timeline-details">

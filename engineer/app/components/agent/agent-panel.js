@@ -18,7 +18,7 @@ export default function AgentPanel({ threadId, threadTasks, selection, setSelect
   openSettings, references, attachments, attachmentBusy, attachmentError, onAttach, removeReference,
   onDelivered, webSearch, setWebSearch }) {
   const running = useAuiState(state => state.thread.isRunning);
-  const pending = threadTasks.tasks.filter(task => ["awaiting_confirmation", "queued", "executing", "verifying"].includes(task.status)).length;
+  const pending = threadTasks.tasks.filter(task => !task.reportOutdated && ["awaiting_confirmation", "queued", "executing", "verifying"].includes(task.status)).length;
 
   return <ThreadPrimitive.Root className="chat workspace-panel agent-panel">
     <ThreadTasks.Provider value={threadTasks}>

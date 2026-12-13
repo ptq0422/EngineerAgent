@@ -28,7 +28,7 @@ export default function useThreadTasks(threadId) {
     return data;
   }, [threadId]);
 
-  const pending = tasks.some(task => activeTaskStatuses.includes(task.status));
+  const pending = tasks.some(task => !task.reportOutdated && activeTaskStatuses.includes(task.status));
 
   useEffect(() => {
     let alive = true;

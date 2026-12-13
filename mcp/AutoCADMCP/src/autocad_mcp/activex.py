@@ -103,6 +103,15 @@ def _work():
                 ))
             except OSError as error:
                 future.set_exception(CadError(f"无法访问文件或启动应用，系统错误码：{error.winerror or error.errno}。"))
+            except AttributeError as error:
+                module = getattr(error, "obj", None)
+                if (getattr(module, "__name__", "").startswith("win32com.gen_py.")
+                        and error.name in {"CLSIDToClassMap", "CLSIDToPackageMap",
+                                           "VTablesToClassMap", "VTablesToPackageMap"}):
+                    logger.warning("AutoCAD COM typelib cache is incomplete", exc_info=True)
+                    future.set_exception(CadError("AutoCAD 的 Windows COM 类型库缓存不完整。请修复缓存后重新执行任务。"))
+                else:
+                    future.set_exception(error)
             except Exception as error:
                 future.set_exception(error)
             if initialized:

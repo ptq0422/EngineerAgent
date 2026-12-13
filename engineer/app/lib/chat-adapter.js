@@ -1,3 +1,4 @@
+import { cadAttachmentIds, messageWithReferences } from "./cad-attachments.mjs";
 // 聊天运行时适配器：把一次对话请求（含工作区上下文、附件、流式增量）收敛成一个生成器。
 // 纯逻辑，不持有状态，所有状态与副作用由调用方通过参数注入。
 import { fetchChatActivity } from "../components/chat-activity";
@@ -33,6 +34,7 @@ export function createChatAdapter({
       const [mode, profileId] = selection.split(":");
       const model = modelChoices(settings).find(item => item.value === selection)?.name;
       const userMessageId = messages.findLast(message => message.role === "user")?.id;
+      const attachmentIds = cadAttachmentIds(messages, attachments);
       let traceStarted = false;
       const inputReferences = references.map(({ content, ...reference }) => reference);
       setDraftReferences([]);
@@ -81,12 +83,12 @@ export function createChatAdapter({
               const text = message.content.filter(part => part.type === "text").map(part => part.text).join("\n");
               if (message.role !== "user") return text;
               const refs = message.id === userMessageId ? inputReferences : messages[index + 1]?.metadata?.custom?.inputReferences;
-              return refs?.length ? `${text}\n\n引用（文件路径与图元句柄）：${JSON.stringify(refs)}` : text;
+              return messageWithReferences(text, refs, message.id === userMessageId ? attachments : []);
             })(),
             cadId: message.metadata?.custom?.cadId,
             ...(message.role === "user" && { requestId: message.id }),
           })), ...((folder || context.length) && { workspace: { enabled: true, files: context } }),
-          attachmentIds: attachments.map(file => file.attachmentId).filter(Boolean),
+          attachmentIds,
           visualAttachmentIds: attachments.filter(file => !/\.xlsx$/i.test(file.path)).map(file => file.attachmentId).filter(Boolean),
           activeDwg: activeDwg?.kind === "workspace" ? activeDwg.path : activeDwg?.id,
           threadId, requestId: userMessageId, cadTemplate: cadTemplate || null, workspaceId: bindingId, projectWorkspaceId: projectBindingId,

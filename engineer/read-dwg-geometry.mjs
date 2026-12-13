@@ -26,12 +26,29 @@ try {
         closed: Boolean(entity.flag & 0x200), layer: entity.layer };
     } else if (entity.type === "CIRCLE" && point(entity.center) && Number.isFinite(entity.radius)) {
       geometry[handle] = { center: xy(entity.center), radius: entity.radius };
+    } else if (entity.type === "INSERT" && point(entity.insertionPoint)) {
+      geometry[handle] = { insertion_point: xy(entity.insertionPoint), layer: entity.layer };
+    } else if (entity.type === "HATCH") {
+      const loops = (entity.boundaryPaths ?? []).map(boundary => {
+        const vertices = boundary.vertices;
+        if (boundary.isClosed && vertices?.length && vertices.every(vertex => point(vertex) && !vertex.bulge)) {
+          return vertices.map((vertex, index) => [xy(vertex), xy(vertices[(index + 1) % vertices.length])]);
+        }
+        if (boundary.edges?.length && boundary.edges.every(edge => edge.type === 1 && point(edge.start) && point(edge.end))) {
+          return boundary.edges.map(edge => [xy(edge.start), xy(edge.end)]);
+        }
+        return null;
+      });
+      geometry[handle] = { loops, pattern: entity.patternName };
     } else if (entity.type === "LINE" && point(entity.startPoint) && point(entity.endPoint)) {
       geometry[handle] = { start: xy(entity.startPoint), end: xy(entity.endPoint), layer: entity.layer, linetype: linetype(entity) };
     } else if (entity.type === "DIMENSION" && Number.isFinite(entity.measurement)) {
-      geometry[handle] = { measurement: entity.measurement };
+      geometry[handle] = { measurement: entity.measurement, text_override: entity.text ?? "" };
       if (entity.subclassMarker === "AcDbDiametricDimension" && point(entity.centerPoint) && point(entity.definitionPoint)) {
         geometry[handle].witnesses = [xy(entity.centerPoint), xy(entity.definitionPoint)];
+        geometry[handle].axis = "diametric";
+        geometry[handle].plane_z = [entity.centerPoint, entity.definitionPoint]
+          .every(p => Math.abs(p.z ?? 0) <= 1e-7) ? 0 : null;
       }
       if (["AcDbAlignedDimension", "AcDbRotatedDimension"].includes(entity.subclassMarker)
           && point(entity.subDefinitionPoint1) && point(entity.subDefinitionPoint2)) {

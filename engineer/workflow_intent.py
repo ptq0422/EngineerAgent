@@ -21,15 +21,24 @@ _NEW_DRAWING = re.compile(
 _DRAWING_REFERENCE = re.compile(r"当前(?:的)?(?:图纸|DWG|图档)|这张图|原图|上一[张份]|在.{0,20}基础上|继续(?:画|绘制)", re.I)
 _NON_CAD_DRAWING = re.compile(r"流程图|统计图|柱状图|插画|海报|\b(?:SVG|PNG)\b", re.I)
 _EXPLICIT_CAD_OUTPUT = re.compile(
-    r"(?<!如何)(?<!怎么)(?<!怎样)(?:生成|新建|创建|绘制)\s*(?:一[张幅份套]\s*)?(?:新的\s*)?(?:可编辑的?\s*)?"
+    r"(?<!如何)(?<!怎么)(?<!怎样)(?:生成|新建|创建|绘制|输出|交付)\s*(?:一[张幅份套]\s*)?(?:新的\s*)?(?:可编辑的?\s*)?"
     r"(?:(?:二维|2\s*D)\s*)?(?:AutoCAD\s*)?(?:DWG\b|图纸|工程图)", re.I,
+)
+_CAD_SCHEME_OUTPUT = re.compile(
+    r"(?:出|绘制|生成|新建|创建)\s*(?:一\s*[张幅份套]\s*)?(?:可编辑的?\s*)?"
+    r"(?:(?:二维|2\s*D)\s*)?AutoCAD\s*(?:二维\s*)?(?:建筑\s*)?(?:方案|平面图|图集|DWG|图纸)",
+    re.I,
+)
+_NAMED_CAD_OUTPUT = re.compile(
+    r"^(?:请|帮我|给我|按(?:照)?附件|根据附件|用\s*AutoCAD|[\s，,])*(?:新建|绘制|创建|生成|画)"
+    r"[^。！？；\r\n]{1,80}?(?:二维(?:工程)?图(?:纸)?|工程图|零件图|DWG\b)", re.I,
 )
 _NAMED_CAD_DRAFT = re.compile(
     r"(?<!如何)(?<!怎么)(?<!怎样)(?:生成|新建|创建|绘制)[^。！？；\r\n]{1,90}"
     r"(?:AutoCAD\s*DWG|二维(?:工程)?图纸)\s*(?:的\s*)?(?:待确认\s*)?任务单", re.I,
 )
 _EXPLICIT_CAD_EDIT = re.compile(
-    r"(?:修改|编辑|调整|更改|更新|修补|补画)\s*(?:这张图|原图|现有|已有|当前|上一|DWG)"
+    r"(?:修改|(?<!可)编辑|调整|更改|更新|修补|补画)\s*(?:这张图|原图|现有|已有|当前|上一|DWG)"
     r"|在.{0,20}(?:图纸|原图|DWG|图档)(?:的)?基础上"
     r"|(?:原图|现有图纸|已有图纸|当前图纸|当前.?DWG).{0,8}(?:上|中)(?:补|加|改|调整|删除)",
     re.I,
@@ -56,9 +65,14 @@ def standalone_cad_creation(text, document_requested):
         return False
     if separate_catalog_assembly(text):
         return True
-    if (_EXPLICIT_CAD_OUTPUT.search(text) or _NAMED_CAD_DRAFT.search(text)) and not _EXPLICIT_CAD_EDIT.search(text):
+    if (_EXPLICIT_CAD_OUTPUT.search(text) or _CAD_SCHEME_OUTPUT.search(text)
+            or _NAMED_CAD_DRAFT.search(text) or _NAMED_CAD_OUTPUT.search(text)) and not _EXPLICIT_CAD_EDIT.search(text):
         return True
     return bool(_NEW_DRAWING.search(text) and not _DRAWING_REFERENCE.search(text))
+
+
+def existing_cad_edit(text):
+    return bool(_EXPLICIT_CAD_EDIT.search(text))
 
 
 def workflow_intent(text, document_requested):
@@ -77,6 +91,10 @@ def workflow_intent(text, document_requested):
             continue
         for match in re.finditer(pattern, text, re.I):
             prefix = text[max(0, match.start() - 14):match.start()]
+            if (family == "cad" and document_requested
+                    and re.search(r"(?:当前|这张)(?:的)?\s*$", prefix)
+                    and not re.search(r"(?:修改|绘制|更新|调整|编辑)\s*(?:当前|这张)(?:的)?\s*$", prefix)):
+                continue
             if not (_REFERENCE.search(prefix) or _NEGATED.search(prefix)):
                 matches[family] = match
                 break

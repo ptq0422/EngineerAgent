@@ -10,6 +10,9 @@ from starlette.exceptions import HTTPException
 from cad_resources import draw_with_resources
 from agent_activity import activity
 from cad_coverage import read_saved_geometry, verify_saved_coverage
+from cad_dimension_layout import caption_shifts, choose_positions, conflicts, diameter_text_anchor
+from cad_drawing_style import drawing_layer_lineweights, with_default_text_style
+from cad_revision_checks import comparable, verify_revision
 from cad_geometry_checks import check_geometry
 from cad_plan_contract import PENDING_REQUIREMENT_KINDS, require_executable_checks
 from cad_presentation import check_saved_annotations
@@ -54,20 +57,97 @@ def inside_sheet(area, bounds):
                for point in bounds for axis in range(2))
 
 
+async def repair_created_captions(client, tool, drawing, inspected, targets):
+    moves = caption_shifts(inspected, targets)
+    if not moves:
+        return
+    original = {key: inspected[key]["bounds"] for key in moves}
+
+    async def apply(direction):
+        for handle, dy in moves.items():
+            await tool(client, "entity_transform", drawing=drawing, handle=handle,
+                       operation="move", base=[0, 0], second=[0, direction * dy])
+        await tool(client, "drawing_save", drawing=drawing)
+        for handle in moves:
+            inspected[handle] = await tool(client, "entity_inspect", drawing=drawing, handle=handle)
+
+    def at_expected_position(factor):
+        for handle, dy in moves.items():
+            bounds = inspected[handle].get("bounds")
+            if not bounds or any(abs(bounds[i][j] - original[handle][i][j] - j * factor * dy) > 1e-7
+                                 for i in (0, 1) for j in (0, 1)):
+                return False
+        return True
+
+    await apply(1)
+    if not at_expected_position(1):
+        await apply(-1)
+        if not at_expected_position(0):
+            raise HTTPException(502, "回退视图标题后位置异常，已停止交付。")
+
+
+async def repair_created_dimensions(client, tool, drawing, staged, dimensions, texts, targets, matches, circles=()):
+    """Keep a second placement pass only when the saved DWG has fewer collisions."""
+    async def placements(geometry, positions):
+        for handle, point in positions.items():
+            if geometry[handle].get("axis") == "diametric":
+                await tool(client, "diameter_set_text_position", drawing=drawing, handle=handle, position=point)
+                continue
+            first, second = geometry[handle]["witnesses"]
+            await tool(client, "dimension_set_witnesses", drawing=drawing, handle=handle,
+                       first=first, second=second, dimension_point=point)
+        await tool(client, "drawing_save", drawing=drawing)
+
+    repaired = set()
+    try:
+        original = await read_saved_geometry(staged, dimensions)
+        for _ in range(2):
+            moves = choose_positions(original, texts, targets, circles)
+            if not moves:
+                break
+            await placements(original, moves)
+            readback = await read_saved_geometry(staged, dimensions)
+            def stable(snapshot):
+                return all(
+                    snapshot.get(handle, {}).get("label_boxes")
+                    and all(matches(snapshot[handle].get(key), before[key])
+                            for key in ("axis", "witnesses", "measurement") if key in before)
+                    for handle, before in original.items() if before.get("label_boxes")
+                )
+
+            previous = set(conflicts(original, texts, targets))
+            if not stable(readback) or not set(conflicts(readback, texts, targets)) < previous:
+                restore = {key: (diameter_text_anchor(original[key]) if original[key].get("axis") == "diametric"
+                                 else original[key]["dimension_point"]) for key in moves}
+                await placements(original, restore)
+                restored = await read_saved_geometry(staged, dimensions)
+                if not stable(restored) or set(conflicts(restored, texts, targets)) - previous:
+                    raise HTTPException(502, "回退标注排版后测量数据或碰撞状态异常，已停止交付。")
+                break
+            repaired.update(moves)
+            original = readback
+    except (OSError, RuntimeError, ValueError, TimeoutError) as exc:
+        raise HTTPException(502, "无法回读 AutoCAD 保存后的尺寸标注。") from exc
+    return repaired
+
+
 async def cad_workflow(service, tool, data_root, calls, unit, unit_code, template, artifact_id=None, phase=None,
                        stages=None, call_outputs=None, call_views=None, runtime_operations=None, requirements=None,
-                       component_block=None, sheet=None):
+                       component_block=None, sheet=None, revision_check=None, revision_base=None):
     try:
         require_executable_checks(requirements or [])
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
     from agent_workflows import execute, prepare_components, prepare_call_layers, prepare_text_style, cad_source_copy, cad_value_matches
+    if template is None:
+        calls = with_default_text_style(calls)
     drawing_id = artifact_id or uuid4()
     target = data_root / "cad" / f"{drawing_id}.dwg"
     target.parent.mkdir(parents=True, exist_ok=True)
     drawing = None
     area, title_handle, title_values, text_slots = sheet or (None, None, {}, {})
-    line_layers = {args["layer"].upper(): args["layer"] for command, args in calls if command == "draw_line"
+    line_layers = {args["layer"].upper(): args["layer"] for command, args in calls
+                   if command in {"draw_line", "draw_circle", "draw_polyline"}
                    and not args.get("_styling") and str(args.get("layer")).upper() in {"CENTER", "HIDDEN"}}
     line_styles = {}
     async with service("autocad") as client:
@@ -94,6 +174,12 @@ async def cad_workflow(service, tool, data_root, calls, unit, unit_code, templat
                 created_layers = await prepare_call_layers(client, tool, drawing, [*data["calls"], *operation_layers])
                 await prepare_text_style(client, tool, drawing, data["calls"])
                 await tool(client, "system_variable", name="INSUNITS", value=unit_code, drawing=drawing)
+                if template is None:
+                    weights = drawing_layer_lineweights([*data["calls"], *operation_layers])
+                    if weights:
+                        applied = await tool(client, "drawing_lineweights_apply", drawing=drawing, layers=weights)
+                        if applied.get("layers") != weights:
+                            raise HTTPException(502, "AutoCAD 未应用图层线宽。")
                 for role, layer in sorted(line_layers.items()):
                     line_styles[role] = await tool(client, "layer_apply_drawing_linetype", drawing=drawing,
                                                    name=layer, role=role)
@@ -123,7 +209,8 @@ async def cad_workflow(service, tool, data_root, calls, unit, unit_code, templat
                                 components.append({"handle": inserted["handle"], "id": output_id or inserted["handle"],
                                                    "block": inserted["destination_block_name"],
                                                    "name": inserted["source_block_name"],
-                                                   "position": [float(n) for n in arguments["position"]]})
+                                                   "position": [float(n) for n in arguments["position"]],
+                                                   "angle": arguments.get("angle", 0), "scale": inserted["scale"]})
                             else:
                                 generated = await draw_with_resources(client, tool, drawing, name, arguments)
                             handle = generated[0]
@@ -191,6 +278,10 @@ async def cad_workflow(service, tool, data_root, calls, unit, unit_code, templat
                 drawing = saved["name"]
                 return data
 
+            # Workflow output dictionaries interpret dots in keys as nested paths.
+            # Keep the ID-indexed readback local until the workflow has succeeded.
+            revision_result = {}
+
             async def validate(data):
                 nonlocal drawing
                 if phase:
@@ -198,12 +289,47 @@ async def cad_workflow(service, tool, data_root, calls, unit, unit_code, templat
                 unit_result = await tool(client, "system_variable", name="INSUNITS", drawing=drawing)
                 if unit_result["value"] != unit_code:
                     raise HTTPException(502, "保存后的 CAD 图纸单位校验失败。")
+                handles_by_id = {output_id: handle for output_id, _, handle in data["entity_refs"] if output_id}
                 inspected = {}
                 for handle in data["handles"]:
                     actual = await tool(client, "entity_inspect", drawing=drawing, handle=handle)
                     inspected[handle] = actual
                     if area and not inside_sheet(area, actual.get("bounds")):
                         raise HTTPException(502, "保存后图元未通过图框区域核验。")
+                layout = next((rule["expected"] for rule in data["requirements"]
+                               if rule["kind"] == "annotation_check" and rule["id"] == "__auto_layout"), {})
+                if template is None and not component_block and layout.get("repair_saved_dimensions"):
+                    dimensions = {
+                        handles_by_id[output].upper(): args for output, (name, args) in zip(call_outputs or [], calls)
+                        if output in handles_by_id and name == "dimension_create"
+                    }
+                    targets = {handle for handle, args in dimensions.items()
+                               if args["kind"] in {"aligned", "rotated"} and "annotation_scale" in args
+                               and "text_position" not in args}
+                    targets.update(handles_by_id[key].upper() for key in layout.get("auto_diameters", [])
+                                   if key in handles_by_id and dimensions.get(handles_by_id[key].upper(), {}).get("kind") == "diametric")
+                    if targets:
+                        texts = {handle.upper(): [(*info["bounds"][0][:2], *info["bounds"][1][:2])]
+                                 for handle, info in inspected.items()
+                                 if info.get("type") in {"AcDbText", "AcDbMText"} and info.get("bounds")}
+                        repaired = await repair_created_dimensions(
+                            client, tool, drawing, staged_dwg, dimensions, texts, targets, cad_value_matches,
+                            circles=[args for name, args in calls if name == "draw_circle"],
+                        )
+                        for handle in repaired:
+                            inspected[handle] = await tool(client, "entity_inspect", drawing=drawing, handle=handle)
+                    captions = {handles_by_id[key] for key, view, (name, args)
+                                in zip(call_outputs or (), call_views or (), calls)
+                                if view and key in handles_by_id and name == "text_create"
+                                and str(args.get("layer")).upper() == "VIEW_LABEL" and args.get("alignment") == "center"}
+                    if captions:
+                        await repair_created_captions(client, tool, drawing, inspected, captions)
+                for output, (name, args) in zip(call_outputs or (), calls):
+                    if name != "dimension_create" or "measurement_scale" not in args:
+                        continue
+                    dimension = inspected[handles_by_id[output]]
+                    if not cad_value_matches(dimension.get("measurement_scale"), args["measurement_scale"]):
+                        raise HTTPException(502, f"尺寸 {output} 的实际测量比例与视图比例不符。")
                 if title_handle:
                     actual = await tool(client, "sheet_title_attributes", drawing=drawing, handle=title_handle)
                     if any(actual["values"].get(tag) != text for tag, text in title_values.items()):
@@ -219,7 +345,6 @@ async def cad_workflow(service, tool, data_root, calls, unit, unit_code, templat
                 catalog = await tool(client, "drawing_entity_catalog", drawing=drawing, limit=10000)
                 rows = catalog.get("entities", [])
                 rows_by_handle = {row["handle"]: row for row in rows}
-                handles_by_id = {output_id: handle for output_id, _, handle in data["entity_refs"] if output_id}
                 handles_by_view = {}
                 for _, view_id, handle in data["entity_refs"]:
                     if view_id:
@@ -229,10 +354,15 @@ async def cad_workflow(service, tool, data_root, calls, unit, unit_code, templat
                     actual = inspected[component["handle"]]
                     position = actual.get("insertion_point") or []
                     expected = component["position"]
+                    rotation = actual.get("rotation")
+                    scales = [actual.get(f"{axis}_scale_factor") for axis in "xyz"]
                     if (actual.get("type") != "AcDbBlockReference"
                             or str(actual.get("block_name", "")).casefold() != component["block"].casefold()
-                            or not cad_value_matches(position[:len(expected)], expected)):
-                        raise HTTPException(502, f"保存后的组件 {component['id']} 未通过图块或位置核验。")
+                            or not cad_value_matches(position[:len(expected)], expected)
+                            or rotation is None
+                            or not math.isclose(math.remainder(rotation - component["angle"], math.tau), 0, abs_tol=1e-7)
+                            or not cad_value_matches(scales, [component["scale"]] * 3)):
+                        raise HTTPException(502, f"保存后的组件 {component['id']} 未通过图块、位置、旋转或比例核验。")
                     requirement_results.append({"id": f"component:{component['id']}", "kind": "component_placement",
                                                 "passed": True, "actual": component["name"]})
                 coverage_requirements = []
@@ -251,7 +381,9 @@ async def cad_workflow(service, tool, data_root, calls, unit, unit_code, templat
                     if kind == "annotation_check" and requirement["id"] == "__auto_layout":
                         check_annotations = True
                         continue
-                    if kind == "entity_exists":
+                    if requirement.get("target") and not target_handle and kind in {"entity_exists", "text", "dimension"}:
+                        passed = False
+                    elif kind == "entity_exists":
                         entity_type = str(expected.get("entity_type", "")).casefold()
                         candidate_handles = (handles_by_view.get(requirement["view"], set())
                                              if requirement.get("view") else None)
@@ -317,7 +449,8 @@ async def cad_workflow(service, tool, data_root, calls, unit, unit_code, templat
                         raise HTTPException(502, "AutoCAD 输出未通过 DWG 文件校验。")
                 geometry_outputs = {
                     proof["output"] for item in coverage_requirements
-                    for group in item["expected"].get("groups", []) for proof in group if proof.get("rectangle")
+                    for group in item["expected"].get("groups", []) for proof in group
+                    if proof.get("rectangle") or "pattern" in proof
                 }
                 geometry_outputs.update(
                     output for item in coverage_requirements
@@ -327,6 +460,8 @@ async def cad_workflow(service, tool, data_root, calls, unit, unit_code, templat
                 if check_annotations:
                     geometry_outputs.update(output for output, (name, args) in zip(call_outputs or [], calls)
                                             if name == "dimension_create" and "annotation_scale" in args)
+                indexed = comparable(calls, call_outputs or [])
+                geometry_outputs.update(indexed)
                 geometry_handles = {handles_by_id[output] for output in geometry_outputs if output in handles_by_id}
                 geometry_handles.update(handle for handle, _ in data["styled_lines"])
                 try:
@@ -340,12 +475,13 @@ async def cad_workflow(service, tool, data_root, calls, unit, unit_code, templat
                     by_output = {output: inspected[handle] for output, handle in handles_by_id.items()}
                     passed, actual = check_saved_annotations(calls, call_outputs or [], by_output, geometry_by_output)
                     requirement_results.append({"id": "__auto_layout", "kind": "annotation_check", "passed": passed, "actual": actual})
+                geometry_errors = []
                 for rule in relations:
                     passed, actual = evaluate_relation(rule, geometry_by_output)
                     requirement_results.append({"id": rule["id"], "kind": rule["kind"], "passed": passed, "actual": actual})
                     if not passed and rule.get("severity", "error") == "error":
                         label = rule.get("source") or rule["id"]
-                        raise HTTPException(502, f"DWG 几何关系验收未通过：{rule.get('view') or '全图'} · {label} · {actual}。")
+                        geometry_errors.append(f"DWG 几何关系验收未通过：{rule.get('view') or '全图'} · {label} · {actual}。")
                 for handle, role in data["styled_lines"]:
                     entity = saved_geometry.get(handle.upper(), {})
                     actual = entity.get("linetype", {})
@@ -369,7 +505,15 @@ async def cad_workflow(service, tool, data_root, calls, unit, unit_code, templat
                     requirement_results.append({"id": requirement["id"], "kind": requirement["kind"],
                                                 "passed": passed, "actual": actual})
                     if not passed:
-                        raise HTTPException(502, f"DWG 完整性验收未通过：「{requirement['source']}」{failure_detail}")
+                        geometry_errors.append(f"DWG 完整性验收未通过：「{requirement['source']}」{failure_detail}")
+                if revision_check:
+                    try:
+                        revision_result["revisionComparison"] = await verify_revision(
+                            revision_check, revision_base, handles_by_id, saved_geometry)
+                    except (KeyError, OSError, RuntimeError, ValueError, TimeoutError, TypeError) as exc:
+                        geometry_errors.append(f"DWG 修订复核未通过，{exc}")
+                if geometry_errors:
+                    raise HTTPException(502, "\n".join(geometry_errors))
                 for role, style in sorted(line_styles.items()):
                     requirement_results.append({"id": role, "kind": "drawing_linetype", "passed": True,
                                                 "actual": style["linetype"]})
@@ -377,6 +521,9 @@ async def cad_workflow(service, tool, data_root, calls, unit, unit_code, templat
                         "verified": True, "template": template.name if template else None,
                         **({"sheetAreaVerified": bool(area), "sheetTitleVerified": bool(title_handle or text_slots)}
                            if area or title_handle or text_slots else {}),
+                        "geometryIndexVersion": 1,
+                        "geometryHandles": [[key, handle.upper()] for key, handle in handles_by_id.items()
+                                            if key in geometry_outputs],
                         "requirements": requirement_results}
 
             try:
@@ -395,6 +542,7 @@ async def cad_workflow(service, tool, data_root, calls, unit, unit_code, templat
                     runtime_step.append(("fill_title", fill_title))
                 artifact = await execute("engineering_cad_create", {"calls": calls},
                                          ("prepare", prepare), *steps, *runtime_step, ("save", save), ("validate", validate))
+                artifact.update(revision_result)
                 staged_dwg.replace(target)
                 return artifact
             finally:

@@ -118,6 +118,8 @@ def _inspect_info(doc, entity, reference_counts=None):
     }
     if "Dimension" in result["type"]:
         properties["dimension_scale"] = "ScaleFactor"
+    if result["type"] in {"AcDbAlignedDimension", "AcDbRotatedDimension", "AcDbDiametricDimension", "AcDbRadialDimension"}:
+        properties["measurement_scale"] = "LinearScaleFactor"
     if result["type"] == "AcDbPolyline" or "Dimension" in result["type"]:
         properties["normal"] = "Normal"
     required = {
@@ -374,6 +376,20 @@ def polyline_set_vertices(handle: str, vertices: PolylineVertices, bulges: list[
 
 @mcp.tool()
 @cad.on_sta
+def diameter_set_text_position(handle: str, position: Point, drawing: str) -> dict:
+    """仅调整模型空间标准二维直径标注的原生文字位置，保留测量与样式。"""
+    if not drawing or not re.fullmatch(r"[A-Fa-f0-9]{1,16}", handle):
+        raise CadError("需要指定图纸和有效的直径标注句柄。")
+    entity = _editable_entity(_doc(drawing), handle, {"AcDbDiametricDimension"})
+    if tuple(entity.Normal) != (0, 0, 1) or cad.coordinates(position)[2] != 0 or entity.TextPosition[2] != 0:
+        raise CadError("仅支持标准 XY 平面上的直径标注。")
+    cad.retry_busy(cad.set_property, entity, "TextPosition", cad.point(position))
+    cad.retry_busy(entity.Update)
+    return _info(entity)
+
+
+@mcp.tool()
+@cad.on_sta
 def dimension_set_witnesses(handle: str, first: Point, second: Point, dimension_point: Point | None = None,
                             text_override: str | None = None, drawing: str | None = None) -> dict:
     """更新标准平面无外部关联的原生线性尺寸测量点，保留句柄和原尺寸样式。"""
@@ -566,8 +582,9 @@ def text_style_create(name: str, font_file: str, drawing: str | None = None,
 def dimension_create(kind: Literal["aligned", "rotated", "angular", "radial", "diametric"],
                      points: DimensionPoints, leader_length: float = 0,
                      layer: str | None = None, drawing: str | None = None, rotation: float = 0,
-                     annotation_scale: float | None = None, text_position: Point | None = None) -> dict:
-    """创建尺寸。annotation_scale 调整文字和箭头的大小，测量点和测量值保持原尺度。"""
+                     annotation_scale: float | None = None, text_position: Point | None = None,
+                     measurement_scale: float | None = None) -> dict:
+    """创建尺寸。annotation_scale 调整文字和箭头；measurement_scale 换算放大视图的长度、直径或半径显示值。"""
     method, count = {"aligned": ("AddDimAligned", 3), "rotated": ("AddDimRotated", 3), "angular": ("AddDimAngular", 4),
                      "radial": ("AddDimRadial", 2), "diametric": ("AddDimDiametric", 2)}[kind]
     if len(points) != count:
@@ -583,8 +600,14 @@ def dimension_create(kind: Literal["aligned", "rotated", "angular", "radial", "d
         args.append(leader_length)
     if annotation_scale is not None:
         _positive(annotation_scale)
+    if measurement_scale is not None:
+        _positive(measurement_scale)
+        if kind == "angular":
+            raise CadError("角度尺寸无需设置测量比例。")
 
     def configure_dimension(entity):
+        if measurement_scale is not None:
+            cad.retry_busy(cad.set_property, entity, "LinearScaleFactor", measurement_scale)
         if annotation_scale is not None:
             factor = cad.retry_busy(lambda: float(entity.ScaleFactor))
             if factor > 0:
@@ -594,5 +617,6 @@ def dimension_create(kind: Literal["aligned", "rotated", "angular", "radial", "d
         cad.retry_busy(lambda: entity.Update())
 
     return cad.add_entity(_doc(drawing), layer, method, *args,
-                          configure=configure_dimension if annotation_scale is not None or text_position is not None else None)
+                          configure=configure_dimension if any(value is not None for value in
+                              (annotation_scale, text_position, measurement_scale)) else None)
 

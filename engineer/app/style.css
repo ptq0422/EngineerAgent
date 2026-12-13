@@ -1438,6 +1438,16 @@ body { background: var(--surface-page); color: var(--text-primary); }
   display: grid; gap: 3px; padding: 10px 12px; border-radius: var(--radius-md);
   color: var(--danger); background: var(--danger-soft); overflow-wrap: anywhere;
 }
+.cad-request-trace {
+  display: grid; gap: var(--space-2); padding: 12px; min-width: 0;
+  border: 1px solid var(--border-subtle); border-radius: var(--radius-md);
+  overflow-wrap: anywhere; font-size: var(--font-size-sm);
+}
+.cad-request-trace summary { cursor: pointer; font-weight: 500; }
+.cad-request-trace p, .cad-request-trace small { color: var(--text-secondary); font-size: var(--font-size-xs); }
+.cad-request-trace p { margin: 6px 0; }
+.cad-request-trace ul:not(.task-report-list) { margin: 0; padding-inline-start: 20px; }
+.cad-request-trace .task-report-list { margin-top: 8px; }
 .task-report-list { display: grid; gap: var(--space-2); list-style: none; padding: 0; margin: 0; }
 .task-report-item { padding: 10px 12px; border: 1px solid var(--border-subtle); border-radius: var(--radius-md); }
 .task-report-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-2); }

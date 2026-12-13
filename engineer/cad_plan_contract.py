@@ -9,13 +9,10 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 from cad_geometry_checks import DECLARED_RELATIONS, LINEAR_AXES, parse_anchor
+from cad_spatial_relations import SPATIAL_RULES, simple_polygon
+from cad_point_links import PlanPointLink
 
-SUPPORTED_OPERATION_KINDS = frozenset({
-    "dimension", "aligned_dimension", "rotated_dimension", "angular_dimension", "radial_dimension", "diametric_dimension",
-    "hole_diameter_dimension", "hole_location_dimension", "anchored_dimension", "plate_edge_view", "plate_section_view",
-    "text", "view_label", "technical_note", "title_block", "centerline", "center_line",
-    "hidden_line", "hidden_lines", "section_mark", "hatch", "feature_group", "component_insert",
-})
+
 @dataclass(frozen=True)
 class OperationContract:
     inputs: frozenset[str]
@@ -42,6 +39,7 @@ _SECTION_DIRECTIONS = {"left": (-1, 0), "right": (1, 0), "up": (0, 1), "down": (
 _SECTION_TOLERANCE = 1e-9
 MAX_STAGE_ENTITIES = 60
 MAX_PLAN_FEATURES = 200
+MAX_PLAN_OPERATIONS = 300
 HOSTED_OPENING_KINDS = frozenset({"door_opening", "window_opening"})
 HOSTED_MEASUREMENT_EDGES = {"wall": ("start_cap", "end_cap"),
     **dict.fromkeys(HOSTED_OPENING_KINDS, ("start_jamb", "end_jamb"))}
@@ -54,12 +52,12 @@ OPERATION_CONTRACTS = {
                                                  same_view_refs="feature_refs"),
     "anchored_dimension": OperationContract(frozenset({"view", "anchors"}), frozenset({"axis", "position", "layer", "text_position"}),
                                              same_view_refs="anchors"),
-    "component_insert": OperationContract(frozenset({"view", "anchors"}), frozenset({"component_id", "layer", "scale", "angle"}),
+    "component_insert": OperationContract(frozenset({"view", "anchors", "region"}), frozenset({"component_id", "position", "layer", "scale", "angle"}),
                                            same_view_refs="anchors"),
     "plate_edge_view": OperationContract(frozenset({"view", "outline", "feature_refs"}), frozenset({"thickness", "layer", "hidden_layer"}),
                                           primary_geometry_role="outline"),
     "plate_section_view": OperationContract(frozenset({"view", "source"}), frozenset({"pattern"})),
-    **{kind: OperationContract(frozenset({"view"}), frozenset({"content", "insertion_point", "height", "layer", "style"}))
+    **{kind: OperationContract(frozenset({"view", "angle_anchors"}), frozenset({"content", "insertion_point", "height", "layer", "style"}))
        for kind in _TEXT_KINDS},
     **{kind: OperationContract(frozenset({"view", "feature_refs"}), frozenset({"extension", "segments", "layer", "linetype"}),
                                same_view_refs="feature_refs")
@@ -76,6 +74,8 @@ OPERATION_CONTRACTS = {
     "feature_group": OperationContract(frozenset({"view", "features"}), frozenset({"layer", "linetype"})),
     "cutting_line": OperationContract(frozenset({"view", "section_view", "feature_refs"}), frozenset({"cutting_line", "display_segments", "viewing_direction", "label", "end_labels", "layer", "text_height", "avoid_overlay_with_centerline"})),
 }
+# cutting_line is accepted only by the draft adapter and compiled as section_mark.
+SUPPORTED_OPERATION_KINDS = frozenset(OPERATION_CONTRACTS) - {"cutting_line"}
 VIEW_BOUND_OPERATION_KINDS = frozenset({
     "dimension", "aligned_dimension", "rotated_dimension", "angular_dimension", "radial_dimension", "diametric_dimension",
     "hole_diameter_dimension", "hole_location_dimension", "anchored_dimension", "plate_edge_view", "plate_section_view",
@@ -83,6 +83,19 @@ VIEW_BOUND_OPERATION_KINDS = frozenset({
     "hidden_lines", "section_mark", "hatch", "component_insert",
 })
 PENDING_REQUIREMENT_KINDS = frozenset({"deferred", "projection_alignment"})
+
+
+def operation_field_guide():
+    """Expose canonical field ownership to the planning tool from the validator registry."""
+    groups = {}
+    for kind, contract in OPERATION_CONTRACTS.items():
+        if kind in SUPPORTED_OPERATION_KINDS:
+            groups.setdefault(contract, []).append(kind)
+    return "\n".join(
+        f"{'/'.join(kinds)} inputs({','.join(sorted(contract.inputs))}) "
+        f"parameters({','.join(sorted(contract.parameters))})"
+        for contract, kinds in groups.items()
+    )
 
 
 def require_executable_checks(requirements):
@@ -151,7 +164,11 @@ class PlanFeature(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     id: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z_][A-Za-z0-9_.-]*$")
-    kind: str = Field(min_length=1, max_length=80)
+    kind: str = Field(min_length=1, max_length=80, json_schema_extra={"enum": sorted(
+        _CIRCLE_FEATURE_KINDS | _POLYLINE_FEATURE_KINDS | HOSTED_OPENING_KINDS |
+        {"line", "edge", "rectangle", "rectangular_plate", "rounded_rectangle", "notched_plate",
+         "hole_pattern", "slot_pattern", "obround_slot_pattern", "region", "wall", "block", "reference", "feature_group"}
+    )})
     view: str | None = Field(default=None, max_length=100)
     geometry: dict[str, Any] = Field(default_factory=dict, max_length=40)
     properties: dict[str, Any] = Field(default_factory=dict, max_length=40)
@@ -166,12 +183,17 @@ class PlanFeature(BaseModel):
             if len(points) != 2 or not all(_finite_point(point) for point in points):
                 raise ValueError(f"特征 {self.id} 的直线必须提供两个有限坐标点。")
         elif kind in _CIRCLE_FEATURE_KINDS:
-            allowed = {"center", "radius", "points", "layer", "hatch_pattern", "line_style"}
+            allowed = {"center", "radius", "radius_from", "points", "layer", "hatch_pattern", "line_style"}
             unknown = self.geometry.keys() - allowed
             if unknown:
                 raise ValueError(f"二维圆形特征 {self.id} 不支持字段：{', '.join(sorted(unknown))}。")
             center = self.geometry.get("center") or (self.geometry.get("points") or [None])[0]
             radius = self.geometry.get("radius")
+            if "radius_from" in self.geometry:
+                source = self.geometry["radius_from"]
+                if not isinstance(source, str) or not source or "radius" in self.geometry or not _finite_point(center):
+                    raise ValueError(f"详图圆 {self.id} 需要独立圆心和唯一半径来源 radius_from，不可同时填写 radius。")
+                return self
             if not _finite_point(center) or not isinstance(radius, (int, float)) or isinstance(radius, bool) or not math.isfinite(radius) or radius <= 0:
                 raise ValueError(f"特征 {self.id} 的圆形几何必须提供有效 center 和正 radius。")
         elif kind in _POLYLINE_FEATURE_KINDS:
@@ -197,10 +219,39 @@ class PlanFeature(BaseModel):
                 for item in reliefs:
                     if (not isinstance(item, dict) or item.keys() - {"circle", "segment", "clearance", "side"}
                             or not isinstance(item.get("circle"), str)
-                            or type(item.get("segment")) is not int or item["segment"] < 0
+                            or ("segment" in item and (type(item["segment"]) is not int or item["segment"] < 0))
                             or not _finite_point([item.get("clearance", 0), 0]) or item.get("clearance", 0) < 0
                             or item.get("side", "inside") not in ("inside", "left", "right")):
-                        raise ValueError(f"特征 {self.id} 的圆形避让须给出 circle、从零开始的 segment 和有效间隙与方向。")
+                        raise ValueError(f"特征 {self.id} 的圆形避让须给出 circle 和有效间隙与方向，选填的 segment 须为非负整数。")
+        elif kind in HOSTED_OPENING_KINDS:
+            # Keep one authoritative definition for geometry consumed by the compiler.
+            fields = ["dimension", "leaf_count"] if kind == "door_opening" else ["dimension"]
+            for field in fields:
+                if field not in self.properties:
+                    continue
+                value = self.properties.pop(field)
+                if field in self.geometry and (type(value) is not type(self.geometry[field])
+                                               or value != self.geometry[field]):
+                    raise ValueError(f"开口 {self.id} 的 geometry 和 properties 中 {field} 不一致。")
+                self.geometry[field] = value
+            if kind == "window_opening" and "sill_height" in self.geometry:
+                height = self.geometry.pop("sill_height")
+                if not _finite_point([height, 0]) or self.properties.get("sill_height", height) != height:
+                    raise ValueError(f"窗 {self.id} 的窗台高度无效或冲突。")
+                self.properties["sill_height"] = height
+        elif kind == "region":
+            points = self.geometry.get("points")
+            if (self.geometry.keys() - {"points", "closed"} or self.geometry.get("closed", True) is not True
+                    or not isinstance(points, list) or not 3 <= len(points) <= 200
+                    or not all(_finite_point(point) for point in points) or len({tuple(point) for point in points}) != len(points)):
+                raise ValueError(f"区域 {self.id} 需要 3 至 200 个不同的二维边界顶点，按轮廓顺序给出，不重复首点。")
+            x, y = points[0]
+            area = math.fsum((a[0] - x) * (b[1] - y) - (b[0] - x) * (a[1] - y)
+                             for a, b in zip(points, points[1:] + points[:1]))
+            if abs(area) <= 1e-9:
+                raise ValueError(f"区域 {self.id} 的边界须围成有效面积。")
+            if not simple_polygon(points):
+                raise ValueError(f"区域 {self.id} 的边界不能自交。")
         elif kind == "block":
             position = self.geometry.get("position") or self.geometry.get("insertion_point") or (self.geometry.get("points") or [None])[0]
             component_id = self.geometry.get("component_id") or self.properties.get("component_id")
@@ -267,7 +318,7 @@ class PlanOperation(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     id: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z_][A-Za-z0-9_.-]*$")
-    kind: str = Field(min_length=1, max_length=80)
+    kind: str = Field(min_length=1, max_length=80, json_schema_extra={"enum": sorted(SUPPORTED_OPERATION_KINDS)})
     inputs: dict[str, Any] = Field(default_factory=dict, max_length=40)
     outputs: list[str] = Field(default_factory=list, max_length=40)
     parameters: dict[str, Any] = Field(default_factory=dict, max_length=60)
@@ -293,6 +344,14 @@ class PlanOperation(BaseModel):
                 raise ValueError(f"操作 {self.id} 不支持 parameters 字段：{', '.join(sorted(unknown_parameters))}。")
         if "text_position" in self.parameters and not _finite_point(self.parameters["text_position"]):
             raise ValueError(f"操作 {self.id} 的 text_position 必须是有效二维坐标。")
+        if kind in _TEXT_KINDS and "angle_anchors" in self.inputs:
+            anchors = self.inputs["angle_anchors"]
+            content = self.parameters.get("content")
+            if (not isinstance(anchors, list) or len(anchors) != 2
+                    or not isinstance(content, str) or "{angle}" not in content):
+                raise ValueError(f"文字操作 {self.id} 的角度说明需要两个 angle_anchors 和 {{angle}} 占位符。")
+            for anchor in anchors:
+                parse_anchor(anchor)
         if kind == "hatch":
             boundaries = _reference_list(self.inputs.get("boundaries", []))
             if not boundaries or not all(isinstance(value, str) and value for value in boundaries):
@@ -329,15 +388,24 @@ class PlanOperation(BaseModel):
                 raise ValueError(f"尺寸操作 {self.id} 的 position 须为二维坐标或 auto、top、bottom、left、right。")
         elif kind == "component_insert":
             anchors = self.inputs.get("anchors")
+            position = self.parameters.get("position")
+            region = self.inputs.get("region")
             component_id = self.parameters.get("component_id")
             if not isinstance(component_id, str) or not re.fullmatch(r"[a-f0-9]{24}", component_id):
                 raise ValueError(f"组件操作 {self.id} 须填写 search_components 返回的 component_id。")
-            if not isinstance(anchors, list) or not 1 <= len(anchors) <= 40:
-                raise ValueError(f"组件操作 {self.id} 需要 1 至 40 个插入锚点。")
-            for anchor in anchors:
-                parse_anchor(anchor)
-            if len(set(anchors)) != len(anchors):
-                raise ValueError(f"组件操作 {self.id} 的插入锚点不能重复。")
+            if (anchors is None) == (position is None):
+                raise ValueError(f"组件操作 {self.id} 须二选一：inputs.anchors 引用几何，或 parameters.position 给出视图内二维坐标。")
+            if anchors is not None:
+                if not isinstance(anchors, list) or not 1 <= len(anchors) <= 40:
+                    raise ValueError(f"组件操作 {self.id} 需要 1 至 40 个插入锚点。")
+                for anchor in anchors:
+                    parse_anchor(anchor)
+                if len(set(anchors)) != len(anchors):
+                    raise ValueError(f"组件操作 {self.id} 的插入锚点不能重复。")
+            elif not _finite_point(position):
+                raise ValueError(f"组件操作 {self.id} 的 parameters.position 须为视图内有效二维坐标。")
+            if region is not None and (not isinstance(region, str) or not region):
+                raise ValueError(f"组件操作 {self.id} 的 inputs.region 需要一个设计区域或闭合边界 ID。")
             scale, angle = (self.parameters.get("scale", 1), self.parameters.get("angle", 0))
             if not _finite_point([scale, angle]) or scale <= 0:
                 raise ValueError(f"组件操作 {self.id} 需要正比例和有限旋转角。")
@@ -382,28 +450,38 @@ class PlanAnnotation(PlanOperation):
     """Annotations share the operation envelope so they can be compiled later."""
 
 
+def collect_requirement_fields(value):
+    data = dict(value)
+    expected = dict(data.get("expected") or {})
+    for key in ("center", "circles", "entity_type", "layer", "minimum", "value", "diameter", "tolerance",
+                "content", "name", "axis", "count", "unit"):
+        if key in data:
+            if key in expected and expected[key] != data[key]:
+                raise ValueError(f"验收规则 {data.get('id', '')} 的 {key} 与 expected.{key} 不一致。")
+            expected[key] = data.pop(key)
+    data["expected"] = expected
+    return data
+
+
 class PlanRequirement(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     id: str = Field(default="", max_length=100)
-    kind: str = Field(min_length=1, max_length=80)
+    kind: str = Field(min_length=1, max_length=80, json_schema_extra={"enum": sorted(
+        DECLARED_RELATIONS | SPATIAL_RULES.keys() | {"entity_exists", "text", "dimension", "layer_exists", "view_exists", "deferred"}
+    )})
     target: str | None = Field(default=None, max_length=100)
     view: str | None = Field(default=None, max_length=100)
     expected: dict[str, Any] = Field(default_factory=dict, max_length=40)
     severity: Literal["error", "warning"] = "error"
+    request_quote: str | None = Field(default=None, max_length=500, exclude_if=lambda value: value is None)
 
     @model_validator(mode="before")
     @classmethod
     def collect_expected_fields(cls, value):
         if not isinstance(value, dict):
             return value
-        data = dict(value)
-        expected = dict(data.get("expected") or {})
-        for key in ("entity_type", "layer", "minimum", "value", "diameter", "tolerance", "content", "name", "axis", "count", "unit"):
-            if key in data:
-                expected.setdefault(key, data.pop(key))
-        data["expected"] = expected
-        return data
+        return collect_requirement_fields(value)
 
 
 class HolePatternCheck(BaseModel):
@@ -424,13 +502,14 @@ class CadPlanV2(BaseModel):
     unit: Literal["mm", "cm", "m", "in", "ft"] = "mm"
     features: list[PlanFeature] = Field(default_factory=list, max_length=MAX_PLAN_FEATURES)
     views: list[PlanView] = Field(default_factory=list, max_length=50)
-    operations: list[PlanOperation] = Field(default_factory=list, max_length=300)
+    operations: list[PlanOperation] = Field(default_factory=list, max_length=MAX_PLAN_OPERATIONS)
     annotations: list[PlanAnnotation] = Field(default_factory=list, max_length=200)
     coordinate_system: PlanCoordinateSystem = Field(default_factory=PlanCoordinateSystem)
     presentation: dict[str, Any] = Field(default_factory=dict, max_length=80)
     requirements: list[PlanRequirement] = Field(default_factory=list, max_length=300)
     hole_patterns: list[HolePatternCheck] = Field(default_factory=list, max_length=50,
         description="同一视图内的安装孔验收。outline 引用闭合轮廓，holes 引用圆或 hole_pattern。可校验数量和 X/Y 孔距。")
+    point_links: list[PlanPointLink] = Field(default_factory=list, max_length=150)
     stages: list[dict[str, Any]] = Field(default_factory=list, max_length=30)
     assumptions: list[str] = Field(default_factory=list, max_length=30)
     output_title: str | None = Field(default=None, max_length=120)
@@ -457,6 +536,16 @@ class CadPlanV2(BaseModel):
                     raise ValueError(f"多视图计划中的特征 {feature.id} 必须指定 view。")
                 if feature.view not in view_ids:
                     raise ValueError(f"特征 {feature.id} 引用了不存在的视图 {feature.view}。")
+        for feature in self.features:
+            if feature.kind.casefold() not in _CIRCLE_FEATURE_KINDS or "radius_from" not in feature.geometry:
+                continue
+            parent = feature_by_id.get(feature.geometry["radius_from"])
+            view = view_by_id.get(feature.view)
+            if (not view or view.kind.casefold() != "detail" or view.coordinate_space != "view"
+                    or not parent or parent.kind.casefold() not in _CIRCLE_FEATURE_KINDS
+                    or parent.view != view.parent_view or parent.view == feature.view
+                    or "radius" not in parent.geometry or view_by_id[parent.view].coordinate_space != "view"):
+                raise ValueError(f"详图圆 {feature.id} 的 radius_from 必须引用父视图内直接定义半径的圆。")
         operations = [*self.operations, *self.annotations]
         output_pairs = _operation_outputs(operations)
         output_ids = [output for output, _ in output_pairs]
@@ -469,6 +558,16 @@ class CadPlanV2(BaseModel):
         if len(set(requirement_ids)) != len(requirement_ids):
             raise ValueError("v2 计划中的 requirement id 不能重复。")
         known = feature_ids | view_ids | operation_ids | set(output_ids)
+        for group, members in pattern_members(self.features).items():
+            if group not in known:
+                continue
+            parent = feature_by_id.get(group)
+            if not parent or parent.kind.casefold() != "feature_group":
+                raise ValueError(f"阵列 {group} 与已有实体或操作重名。")
+            for key in members:
+                member = feature_by_id[key]
+                if member.kind.casefold() == "feature_group" or member.view != parent.view:
+                    raise ValueError(f"阵列 {group} 的成员 {key} 必须是同一视图中的独立特征。")
         operation_by_id = {operation.id: operation for operation in operations}
         for operation in operations:
             if operation.kind.casefold() not in SUPPORTED_OPERATION_KINDS:
@@ -499,6 +598,7 @@ class CadPlanV2(BaseModel):
         measurement_features = {**feature_by_id,
             **{f"{feature.id}.{edge}": feature for feature in self.features
                for edge in HOSTED_MEASUREMENT_EDGES.get(feature.kind.casefold(), ())}}
+        known.update(measurement_features)
         resolved_operations = _resolve_operation_views(operations, measurement_features, output_owner)
         self.views = list(view_by_id.values())
         self.operations = [resolved_operations[op.id] for op in self.operations]
@@ -556,11 +656,11 @@ class CadPlanV2(BaseModel):
                         raise ValueError(f"操作 {operation.id} 引用的对象不属于视图 {feature_view}：{', '.join(mismatched)}。")
         for requirement in self.requirements:
             expected = requirement.expected
-            if requirement.kind == "entity_exists":
+            if requirement.kind in {"entity_exists", "text", "dimension"}:
                 minimum = expected.get("minimum", 1)
                 if not isinstance(minimum, int) or isinstance(minimum, bool) or minimum < 0:
                     raise ValueError(f"验收规则 {requirement.id or requirement.kind} 的 minimum 必须是非负整数。")
-            elif requirement.kind == "text":
+            if requirement.kind == "text":
                 if not isinstance(expected.get("content"), str):
                     raise ValueError(f"验收规则 {requirement.id or requirement.kind} 必须提供 expected.content。")
             elif requirement.kind == "dimension":
@@ -573,9 +673,11 @@ class CadPlanV2(BaseModel):
             elif requirement.kind == "feature_geometry":
                 if not requirement.target:
                     raise ValueError(f"验收规则 {requirement.id or requirement.kind} 必须指定目标特征。")
+                if not {"center", "diameter"}.intersection(expected):
+                    raise ValueError(f"验收规则 {requirement.id} 必须提供圆心 center 或直径 diameter。")
                 if "center" in expected and not _finite_point(expected["center"]):
                     raise ValueError(f"验收规则 {requirement.id or requirement.kind} 的 center 无效。")
-                if "diameter" in expected and (not isinstance(expected["diameter"], (int, float))
+                if "diameter" in expected and (type(expected["diameter"]) not in (int, float)
                                                or not math.isfinite(expected["diameter"]) or expected["diameter"] <= 0):
                     raise ValueError(f"验收规则 {requirement.id or requirement.kind} 的 diameter 无效。")
             elif requirement.kind == "layer_exists":
@@ -587,7 +689,7 @@ class CadPlanV2(BaseModel):
             elif requirement.kind == "projection_alignment":
                 if not requirement.view and not requirement.target:
                     raise ValueError(f"验收规则 {requirement.id or requirement.kind} 必须提供 view 或 target。")
-            elif requirement.kind == "deferred":
+            elif requirement.kind in {"entity_exists", "deferred"} or requirement.kind in SPATIAL_RULES:
                 pass
             elif requirement.kind in DECLARED_RELATIONS:
                 if not requirement.target:
@@ -599,6 +701,15 @@ class CadPlanV2(BaseModel):
             if requirement.view and requirement.view not in view_ids:
                 raise ValueError(f"验收规则 {requirement.id or requirement.kind} 引用了不存在的视图 {requirement.view}。")
         return self
+
+
+class CadExecutionPlan(CadPlanV2):
+    """Internal plan after semantic features are expanded into drawable geometry."""
+
+    # A hosted opening can add two wall edges, two jambs, two symbol edges
+    # and one width annotation. Keep validation, with a budget for the expansion.
+    features: list[PlanFeature] = Field(default_factory=list, max_length=MAX_PLAN_FEATURES * 6)
+    operations: list[PlanOperation] = Field(default_factory=list, max_length=MAX_PLAN_OPERATIONS + MAX_PLAN_FEATURES)
 
 
 def primary_geometry_output(operation):
@@ -616,6 +727,10 @@ def _operation_outputs(operations):
 
 
 def _same_view_references(operation):
+    if operation.kind.casefold() == "component_insert":
+        anchors = [parse_anchor(ref)[0] for ref in operation.inputs.get("anchors") or []]
+        region = operation.inputs.get("region")
+        return [*anchors, region] if region else anchors
     contract = OPERATION_CONTRACTS.get(operation.kind.casefold())
     if not contract or not contract.same_view_refs:
         return []
@@ -743,6 +858,20 @@ def _finite_point(point):
 def _require_line(line, operation_id):
     if not isinstance(line, dict) or not _finite_point(line.get("start")) or not _finite_point(line.get("end")):
         raise ValueError(f"操作 {operation_id} 的线段坐标无效。")
+
+
+def pattern_members(features):
+    """Index declared membership, never infer it from an output name or a shared dimension."""
+    groups = {}
+    for feature in features:
+        if isinstance(feature, dict):
+            key, properties = feature["id"], feature.get("properties", {})
+        else:
+            key, properties = feature.id, feature.properties
+        group = properties.get("pattern")
+        if isinstance(group, str) and group:
+            groups.setdefault(group, []).append(key)
+    return groups
 
 
 def _reference_list(value):

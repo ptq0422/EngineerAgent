@@ -1,12 +1,112 @@
 import math
 import unittest
+from unittest.mock import AsyncMock, patch
 
-from cad_dimension_layout import choose_positions, conflicts
+from cad_create_workflow import repair_created_captions, repair_created_dimensions
+from cad_dimension_layout import caption_shifts, choose_positions, conflicts
 from cad_plan import normalize_plan
-from cad_presentation import _arrange_dimensions, check_saved_annotations
+from cad_presentation import _arrange_dimensions, _sheet_notes, check_saved_annotations
+
+
+class SavedDimensionRepairTests(unittest.IsolatedAsyncioTestCase):
+    async def test_caption_moves_below_fixed_text_and_obstacle(self):
+        inspected = {"caption": {"bounds": [[10, 0], [20, 2]]},
+                     "note": {"bounds": [[0, 1], [12, 4]]},
+                     "line": {"bounds": [[11, -2], [21, -1]]}}
+        tool = AsyncMock(return_value={"bounds": [[10, -4.7], [20, -2.7]]})
+        await repair_created_captions(None, tool, "draft", inspected, {"caption"})
+        self.assertEqual(["entity_transform", "drawing_save", "entity_inspect"],
+                         [call.args[1] for call in tool.await_args_list])
+        self.assertEqual([0, -4.7], tool.await_args_list[0].kwargs["second"])
+        self.assertFalse(caption_shifts(inspected, {"caption"}))
+
+    async def test_caption_rollback_if_inspection_loses_bounds(self):
+        caption = {"bounds": [[10, 0], [20, 2]]}
+        inspected = {"caption": caption, "note": {"bounds": [[0, 1], [12, 4]]}}
+        tool = AsyncMock(side_effect=[{}, {}, {}, {}, {}, caption])
+        await repair_created_captions(None, tool, "draft", inspected, {"caption"})
+        self.assertEqual(caption, inspected["caption"])
+        moves = [call.kwargs["second"][1] for call in tool.await_args_list if call.args[1] == "entity_transform"]
+        self.assertEqual([-1.7, 1.7], moves)
+        inspected["note"]["bounds"][0][1] = -100
+        self.assertFalse(caption_shifts(inspected, {"caption"}))
+
+    def diameters(self):
+        return {key: {"axis": "diametric", "plane_z": 0, "measurement": 2 * r,
+                      "witnesses": [[-r, 0], [r, 0]], "label_boxes": [[-r-16, 1, -r-6, 5]],
+                      "annotation_lines": [[[-r-16, 0], [r, 0]]]}
+                for key, r in (("A", 10), ("B", 12))}
+
+    async def test_diameter_repair_moves_only_text_and_preserves_manual_neighbors(self):
+        original = self.diameters()
+        improved = {**original, "A": {**original["A"], "label_boxes": [[18, 1, 28, 5]]}}
+        tool = AsyncMock()
+        with patch("cad_create_workflow.read_saved_geometry", side_effect=[original, improved]):
+            repaired = await repair_created_dimensions(
+                None, tool, "draft", None, {"A", "B"}, {}, {"A"}, lambda actual, expected: actual == expected)
+        self.assertEqual({"A"}, repaired)
+        self.assertEqual(["diameter_set_text_position", "drawing_save"], [c.args[1] for c in tool.await_args_list])
+        self.assertEqual({"drawing": "draft", "handle": "A", "position": [23, 0]}, tool.await_args_list[0].kwargs)
+
+    async def test_diameter_repair_reverts_on_new_collision_or_changed_endpoints(self):
+        original = self.diameters()
+        for delta in ({"witnesses": [[0, -10], [0, 10]]}, {"label_boxes": [[28, 1, 38, 5]]}):
+            changed = {**original, "A": {**original["A"], "label_boxes": [[18, 1, 28, 5]], **delta}}
+            tool = AsyncMock()
+            with patch("cad_create_workflow.read_saved_geometry", side_effect=[original, changed, original]):
+                repaired = await repair_created_dimensions(
+                    None, tool, "draft", None, {"A", "B"}, {"note": [[31, 2, 40, 5]]}, {"A"},
+                    lambda actual, expected: actual == expected)
+            self.assertFalse(repaired)
+            self.assertEqual([-21, 0], tool.await_args_list[2].kwargs["position"])
+
+    def test_dimension_only_layout_protects_explicit_text_and_manual_sheet(self):
+        plan = {"views": [{"id": "detail", "kind": "detail"}],
+                "features": [{"id": f"hole{n}", "kind": "circle", "view": "detail",
+                              "geometry": {"radius": n, "center": [0, 0]}} for n in (19, 20, 21)],
+                "annotations": [{"id": f"d{n}", "kind": "hole_diameter_dimension",
+                                 "inputs": {"feature_refs": [f"hole{n}"]},
+                                 "parameters": {"text_position": [50, 8]} if n == 21 else {}}
+                                for n in (19, 20, 21)]}
+        _, compiled = normalize_plan(None, plan, layout_annotations=True)
+        layout, = [r["expected"] for r in compiled["requirements"] if r["id"] == "__auto_layout"]
+        self.assertEqual(["d19", "d20"], layout["auto_diameters"])
+        self.assertEqual([50, 8], compiled["calls"][-1][1]["text_position"])
+        plan["presentation"] = {"layout": "manual"}
+        _, manual = normalize_plan(None, plan, layout_annotations=True)
+        self.assertFalse(any(r["id"] == "__auto_layout" for r in manual["requirements"]))
+        self.assertTrue(all("annotation_scale" not in args for _, args in manual["calls"]))
+
+    async def test_rolls_back_an_autocad_placement_if_the_measurement_changes(self):
+        original = {"A": {"witnesses": [[0, 0], [100, 0]], "measurement": 100,
+                          "dimension_point": [100, 10], "label_boxes": [[45, 11, 55, 15]]}}
+        changed = {"A": {**original["A"], "dimension_point": [100, 24], "measurement": 99}}
+        tool = AsyncMock()
+        with patch("cad_create_workflow.read_saved_geometry", side_effect=[original, changed, original]), patch(
+            "cad_create_workflow.choose_positions", return_value={"A": [100, 24]}
+        ):
+            repaired = await repair_created_dimensions(
+                None, tool, "draft", None, {"A"}, {}, {"A"}, lambda actual, expected: actual == expected,
+            )
+        self.assertEqual(set(), repaired)
+        updates = [call.kwargs for call in tool.await_args_list if call.args[1] == "dimension_set_witnesses"]
+        self.assertEqual([[100, 24], [100, 10]], [update["dimension_point"] for update in updates])
+        self.assertTrue(all(update["first"] == [0, 0] and update["second"] == [100, 0] for update in updates))
 
 
 class DrawingPresentationTests(unittest.TestCase):
+    def test_sheet_notes_use_free_space_below_a_secondary_view(self):
+        content = "装配前按图纸核对孔径与中心距，清理锐边。"
+        calls = [("text_create", {"content": content}) for _ in range(12)]
+        main = (0, 0, 390, 240)
+        detail = (450, 130, 650, 160)
+        _sheet_notes(calls, list(range(len(calls))), (0, 0, 650, 240), [main, detail],
+                     title_top=258, gap=9, size=4, sheet_area=None)
+        positions = [args["insertion_point"] for _, args in calls]
+        self.assertTrue(all(390 < x < 650 and y < 130 for x, y in positions))
+        self.assertGreater(positions[0][1], positions[-1][1])
+        self.assertEqual([content] * len(calls), [args["content"] for _, args in calls])
+
     def test_saved_dimension_can_move_to_the_other_side_of_its_witnesses(self):
         edited = {"axis": "x", "plane_z": 0, "dimension_point": [1000, 450], "measurement": 1000,
                   "witnesses": [[0, 100], [1000, 100]], "label_boxes": [[470, 455, 530, 475]],
@@ -19,6 +119,15 @@ class DrawingPresentationTests(unittest.TestCase):
         self.assertEqual(set(moved), {"A"})
         self.assertLess(moved["A"][1], 100)
         self.assertEqual(edited["witnesses"], [[0, 100], [1000, 100]])
+
+    def test_repaired_dimension_line_avoids_going_through_a_hole(self):
+        dim = {"axis": "y", "plane_z": 0, "dimension_point": [-5, 100],
+               "witnesses": [[30, 25], [30, 100]], "label_boxes": [[-8, 59, -6, 66]]}
+        labels = {"title": [[-9, 58, -5, 68]]}
+        holes = [{"center": [30, 25], "radius": 8}]
+        point = choose_positions({"gap": dim}, labels, {"gap"}, holes)["gap"]
+        self.assertGreater(abs(point[0] - 30), 8)
+
     def test_short_dimension_text_gets_a_separate_lane_and_avoids_room_label(self):
         def dimension(start, end, y, level):
             return ("dimension_create", {"kind": "rotated", "rotation": 0,
@@ -203,9 +312,39 @@ class DrawingPresentationTests(unittest.TestCase):
                 self.assertLess(regions["face"][2], regions["side"][0])
                 from cad_relations import evaluate_relation
                 from cad_geometry_checks import compiled_geometry
-                rule, = compiled["requirements"]
+                rules = {item["id"]: item for item in compiled["requirements"]}
+                self.assertEqual({"anchors:thickness", "projection:thin", "design:plate", "design:edge"}, set(rules))
                 facts = compiled_geometry(compiled["calls"], compiled["call_outputs"])
-                self.assertTrue(evaluate_relation(rule, facts)[0])
+                for rule in rules.values():
+                    self.assertTrue(evaluate_relation(rule, facts)[0])
+                facts["thin.outline"]["vertices"][0][0] += 1
+                self.assertFalse(evaluate_relation(rules["projection:thin"], facts)[0])
+
+    def test_automatic_projected_views_reserve_caption_and_dimension_space(self):
+        raw = {
+            "views": [{"id": "front", "kind": "front"}, {"id": "top", "kind": "top"}],
+            "features": [{"id": "plate", "kind": "rectangle", "view": "front",
+                          "geometry": {"origin": [0, 0], "width": 400, "height": 100}}],
+            "operations": [
+                {"id": "edge", "kind": "plate_edge_view", "inputs": {"view": "top", "outline": "plate"},
+                 "parameters": {"thickness": 12}},
+                {"id": "span", "kind": "anchored_dimension",
+                 "inputs": {"anchors": ["plate:vertex.3", "plate:vertex.2"]},
+                 "parameters": {"position": "top"}},
+                {"id": "edge_label", "kind": "view_label", "inputs": {"view": "top"},
+                 "parameters": {"content": "俯视图"}},
+            ],
+        }
+        baseline, _ = normalize_plan(None, raw)
+        arranged, result = normalize_plan(None, raw, layout_annotations=True)
+        fixed, placed = ({view.id: view.origin_point for view in plan.views} for plan in (baseline, arranged))
+        self.assertEqual(placed["front"][0], placed["top"][0])
+        self.assertLess(placed["top"][1] - placed["front"][1], fixed["top"][1] - fixed["front"][1])
+        values = dict(zip(result["call_outputs"], (args for _, args in result["calls"])))
+        size = values["edge_label"]["height"]
+        self.assertGreater(values["edge_label"]["insertion_point"][1] - size,
+                           values["span"]["points"][2][1] + size)
+        self.assertEqual(400, math.dist(*values["span"]["points"][:2]))
 
     def test_misplaced_view_label_point_retains_exact_coordinates(self):
         label = self.plan["operations"][1]

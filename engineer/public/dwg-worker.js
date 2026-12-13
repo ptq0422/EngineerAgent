@@ -1,5 +1,6 @@
 import { Dwg_File_Type, LibreDwg } from "/dwg-runtime/dist/libredwg-web.js";
 import { resolveDwgLineType, withLineTypeDashes } from "./dwg-line-types.mjs";
+import { dwgLineweights, withDwgLineweights } from "./dwg-line-weights.mjs";
 import { fitDwgText, modelGeometryViewBox } from "./dwg-text-bounds.mjs";
 
 function prepareDimensionGraphics(database) {
@@ -110,17 +111,24 @@ self.onmessage = async ({ data }) => {
     const hatchGraphics = new Map();
     const lineTypes = new Map();
     const resolveLineType = resolveDwgLineType(database);
+    const lineTypeEntities = new Set(["LINE", "CIRCLE", "ARC", "ELLIPSE", "LWPOLYLINE", "POLYLINE", "SPLINE"]);
+    function recordLineType(entity) {
+      if (!entity.handle || !lineTypeEntities.has(entity.type)) return;
+      const linetype = resolveLineType(entity);
+      lineTypes.set(entity.handle.toUpperCase(), linetype);
+      return linetype.name;
+    }
+    for (const block of database.tables.BLOCK_RECORD.entries) {
+      for (const entity of block.entities) recordLineType(entity);
+    }
     const entities = database.entities.map(entity => {
       const hatch = linearHatchGraphics(entity);
       if (hatch) hatchGraphics.set(entity.handle, hatch);
       const result = Object.fromEntries(fields.filter(field => entity[field] !== undefined).map(field =>
         [field, Array.isArray(entity[field]) ? entity[field].slice(0, 200) : entity[field]]));
       if (hatch) result.hatchOutline = hatch.outline;
-      if (entity.type === "LINE" && entity.handle) {
-        const linetype = resolveLineType(entity);
-        lineTypes.set(entity.handle.toUpperCase(), linetype);
-        result.effectiveLineType = linetype.name;
-      }
+      const linetype = recordLineType(entity);
+      if (linetype) result.effectiveLineType = linetype;
       return result;
     });
     const dimensionGraphics = prepareDimensionGraphics(database);
@@ -144,6 +152,7 @@ self.onmessage = async ({ data }) => {
     const geometryViewBox = modelGeometryViewBox(database, geometry => reader.dwg_to_svg(geometry));
     svg = fitDwgText(finishDimensionGraphics(svg, dimensionGraphics), database.entities, dimensionGraphics.padding, geometryViewBox);
     svg = withLineTypeDashes(svg, lineTypes);
+    svg = withDwgLineweights(svg, dwgLineweights(database));
     if (hatchGraphics.size) {
       const hatches = [...hatchGraphics.values()];
       svg = svg.replace("</svg>", `<defs>${hatches.map(hatch => hatch.pattern).join("")}</defs><g transform="matrix(1,0,0,-1,0,0)">${hatches.map(hatch => hatch.group).join("")}</g></svg>`);

@@ -139,7 +139,7 @@ def drawing_close(drawing: str | None = None, discard_changes: bool = False) -> 
 
 
 @mcp.tool()
-@cad.on_sta
+@cad.on_sta(retry_busy=True)
 def layer_list(drawing: str | None = None) -> dict:
     """列出图层及其可见、锁定、冻结和颜色状态。"""
     _, doc = cad.ready_document(drawing)
@@ -157,21 +157,39 @@ def layer_create(name: str, color_index: int = 7, drawing: str | None = None) ->
     """创建命名图层，颜色索引范围为 1 至 255。"""
     if not name.strip() or not 1 <= color_index <= 255:
         raise CadError("需要输入图层名称及 1 至 255 的颜色索引。")
-    doc = cad.document(cad.application(), drawing)
-    if any(str(layer.Name).casefold() == name.casefold() for layer in doc.Layers):
+    _, doc = cad.ready_document(drawing)
+    layers = cad.retry_busy(lambda: doc.Layers)
+    if cad.retry_busy(lambda: any(str(layer.Name).casefold() == name.casefold() for layer in layers)):
         raise CadError(f"图层已存在：{name}")
-    layer = doc.Layers.Add(name)
+    layer = cad.retry_busy(lambda: layers.Add(name))
     try:
-        color = layer.TrueColor
-        color.ColorIndex = color_index
-        layer.TrueColor = color
+        color = cad.retry_busy(lambda: layer.TrueColor)
+        cad.retry_busy(cad.set_property, color, "ColorIndex", color_index)
+        cad.retry_busy(cad.set_property, layer, "TrueColor", color)
+        return cad.retry_busy(lambda: {"name": str(layer.Name), "color_index": int(layer.TrueColor.ColorIndex)})
     except (AttributeError, cad.pywintypes.com_error):
-        layer.Delete()
+        cad.retry_busy(lambda: layer.Delete())
         raise
-    return {"name": str(layer.Name), "color_index": int(layer.TrueColor.ColorIndex)}
 
 
 _DRAWING_LINETYPES = {"CENTER": (3, -0.75, 1, -0.75), "HIDDEN": (1.5, -0.75)}
+_DRAWING_LINEWEIGHTS = frozenset({
+    0, 5, 9, 13, 15, 18, 20, 25, 30, 35, 40, 50, 53, 60, 70, 80, 90, 100, 106, 120, 140, 158, 200, 211,
+})
+
+
+@mcp.tool()
+@cad.on_sta(retry_busy=True)
+def drawing_lineweights_apply(layers: dict[str, int], drawing: str | None = None) -> dict:
+    """Assign native layer lineweights in hundredths of a millimetre."""
+    if not layers or any(weight not in _DRAWING_LINEWEIGHTS for weight in layers.values()):
+        raise CadError("图层线宽须使用 AutoCAD 支持的物理线宽。")
+    _, doc = cad.ready_document(drawing)
+    targets = [(doc.Layers.Item(name), weight) for name, weight in layers.items()]
+    for layer, weight in targets:
+        cad.set_property(layer, "Lineweight", weight)
+    doc.SetVariable("LWDISPLAY", 1)
+    return {"layers": {str(layer.Name).upper(): int(layer.Lineweight) for layer, _ in targets}}
 
 
 @mcp.tool()

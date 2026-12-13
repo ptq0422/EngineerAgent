@@ -10,6 +10,64 @@ from cad_resources import scan_resources, select_resources, verify_resources
 
 
 class CadPlanTests(unittest.TestCase):
+    def test_shape_bounds_center_is_available_for_lines_and_circles(self):
+        from cad_geometry_checks import anchor_point
+
+        facts = {"line": {"start": [4, -10], "end": [4, 30]}, "circle": {"center": [9, 7], "radius": 5}}
+        self.assertEqual([4, 10], anchor_point("line:bounds_center", facts))
+        self.assertEqual([9, 7], anchor_point("circle:bounds_center", facts))
+
+    def test_closed_curve_with_omitted_closing_bulge_uses_a_straight_closing_edge(self):
+        _, compiled = normalize_plan(None, {"features": [
+            {"id": "body", "kind": "polyline", "geometry": {
+                "points": [[0, 0], [50, 0], [40, 35], [0, 20]], "closed": True, "bulges": [0, 0.2, 0],
+            }},
+        ]})
+        self.assertEqual([0, 0.2, 0, 0], compiled["calls"][0][1]["bulges"])
+
+    def test_scaled_detail_can_reference_the_actual_diameter_of_a_circle(self):
+        from cad_geometry_checks import compiled_geometry
+        from cad_relations import evaluate_relation
+
+        _, compiled = normalize_plan(None, {
+            "views": [{"id": "detail", "kind": "detail", "scale": 2}],
+            "features": [
+                {"id": "rotor", "kind": "circle", "view": "detail", "geometry": {"center": [0, 0], "radius": 180}},
+                {"id": "pitch", "kind": "circle", "view": "detail", "geometry": {"center": [0, 0], "radius": 56}},
+            ],
+            "annotations": [
+                {"id": "rotor_dia", "kind": "hole_diameter_dimension", "inputs": {"feature_refs": ["rotor"]}},
+                {"id": "pitch_dia", "kind": "dimension", "inputs": {"view": "detail"},
+                 "parameters": {"kind": "diametric", "points": [[-56, 0], [56, 0]]}},
+            ],
+        })
+        facts = compiled_geometry(compiled["calls"], compiled["call_outputs"])
+        self.assertEqual(360, facts["rotor_dia"]["measurement"])
+        self.assertEqual(112, facts["pitch_dia"]["measurement"])
+        for rule in compiled["requirements"]:
+            if rule["kind"] == "diameter_relation":
+                self.assertTrue(evaluate_relation(rule, facts)[0])
+        self.assertEqual({"rotor", "pitch"}, {rule["expected"]["circle"] for rule in compiled["requirements"]
+                                              if rule["kind"] == "diameter_relation"})
+
+    def test_scaled_detail_preserves_design_measurement_for_native_linear_dimension(self):
+        from cad_geometry_checks import compiled_geometry
+        from cad_relations import evaluate_relation
+
+        draft = {"views": [{"id": "detail", "kind": "detail", "scale": 4}],
+                 "features": [{"id": "wall", "kind": "line", "view": "detail",
+                               "geometry": {"points": [[0, 0], [240, 0]]}}],
+                 "annotations": [{"id": "width", "kind": "anchored_dimension",
+                                  "inputs": {"anchors": ["wall:start", "wall:end"]}}]}
+        _, compiled = normalize_plan(None, draft)
+        calls = dict(zip(compiled["call_outputs"], compiled["calls"]))
+        self.assertEqual(0.25, calls["width"][1]["measurement_scale"])
+        facts = compiled_geometry(compiled["calls"], compiled["call_outputs"])
+        self.assertEqual(960, facts["width"]["witnesses"][1][0] - facts["width"]["witnesses"][0][0])
+        rule = next(item for item in compiled["requirements"] if item["id"] == "anchors:width")
+        self.assertEqual((True, "要求 240，实测 240 mm"), evaluate_relation(rule, facts))
+        self.assertFalse(evaluate_relation(rule, {**facts, "width": {**facts["width"], "measurement": 960}})[0])
+
     def test_side_projection_and_direct_feature_checks_share_geometric_evidence(self):
         from cad_geometry_checks import compiled_geometry
         from cad_relations import evaluate_relation
@@ -118,6 +176,36 @@ class CadPlanTests(unittest.TestCase):
         self.assertEqual(2, sum(name == "draw_circle" for name, _ in compiled["calls"]))
         self.assertEqual(["front", "front"], compiled["call_views"][-2:])
 
+    def test_component_can_use_free_position_alongside_associative_dimensions(self):
+        from cad_geometry_checks import compiled_geometry
+        from cad_relations import evaluate_relation
+
+        insert = {"id": "fitting", "kind": "component_insert", "inputs": {"view": "plan"},
+                  "parameters": {"component_id": "a" * 24, "position": [25, 20], "angle": 1.25}}
+        size = {"id": "span", "kind": "anchored_dimension",
+                "inputs": {"anchors": ["footprint:vertex.0", "footprint:vertex.1"], "axis": "x"}}
+        draft = {"views": [{"id": "plan", "kind": "top", "origin": [100, 200]}],
+                 "features": [{"id": "footprint", "kind": "polyline", "view": "plan", "layer": "OUTLINE", "geometry": {
+                     "points": [[0, 0], [80, 0], [80, 50], [0, 50]], "closed": True}}],
+                 "operations": [insert, size],
+                 "requirements": [{"id": "containment", "kind": "anchor_containment_relation",
+                                   "expected": {"anchor": "fitting:insertion_point", "boundary": "footprint"}}]}
+        plan, compiled = normalize_plan(None, draft)
+        calls = dict(zip(compiled["call_outputs"], compiled["calls"]))
+        self.assertEqual(("component_insert", {"component_id": "a" * 24, "position": [125, 220],
+                         "angle": 1.25, "scale": 1, "layer": "COMPONENTS"}), calls["fitting"])
+        self.assertEqual("OUTLINE", calls["footprint"][1]["layer"])
+        self.assertEqual([[100, 200], [180, 200]], calls["span"][1]["points"][:2])
+        facts = compiled_geometry(compiled["calls"], compiled["call_outputs"])
+        rule = next(item for item in compiled["requirements"] if item["id"] == "containment")
+        self.assertTrue(evaluate_relation(rule, facts)[0])
+        facts["fitting"]["insertion_point"] = [0, 0]
+        self.assertFalse(evaluate_relation(rule, facts)[0])
+        self.assertEqual(compiled, normalize_plan(None, CadPlanV2.model_validate(plan.model_dump()))[1])
+        insert["inputs"]["anchors"] = ["footprint:vertex.0"]
+        with self.assertRaisesRegex(ValidationError, "二选一"):
+            normalize_plan(None, draft)
+
     def test_explicit_reference_rules_use_profile_extrema_and_actual_native_shapes(self):
         shape = {"id": "outline", "kind": "polyline",
                  "geometry": {"points": [[0, 10], [10, 10], [10, 20], [0, 20]], "closed": True}}
@@ -169,7 +257,8 @@ class CadPlanTests(unittest.TestCase):
             normalize_plan(None, plan)
         plan["operations"] = [{"id": "D", "kind": "hole_diameter_dimension", "inputs": {"feature_refs": ["bore"]}}]
         _, compiled = normalize_plan(None, plan)
-        rule, = compiled["requirements"]
+        rule, design = compiled["requirements"]
+        self.assertEqual("design:bore", design["id"])
         self.assertEqual("diameter_relation", rule["kind"])
         from cad_relations import evaluate_relation
         self.assertFalse(evaluate_relation(rule, {"bore": {"center": [0, 0], "radius": 5},
@@ -189,7 +278,7 @@ class CadPlanTests(unittest.TestCase):
             normalize_plan(None, plan)
         plan["features"][1]["geometry"]["grid"]["x"] = [15, 85]
         _, compiled = normalize_plan(None, plan)
-        rule, = compiled["requirements"]
+        rule, = [row for row in compiled["requirements"] if row["kind"] == "hole_pattern_relation"]
         facts = compiled_geometry(compiled["calls"], compiled["call_outputs"])
         self.assertTrue(evaluate_relation(rule, facts)[0])
         facts["mount_1"]["center"] = [4, 6]
@@ -329,6 +418,10 @@ class CadPlanTests(unittest.TestCase):
                     "height": 3.5, "insertion_point": [0, -30]}},
             ],
         }
+        draft["requirements"] = [
+            {"id": "length", "kind": "feature_dimension", "target": "slots", "axis": "x", "value": 3, "unit": "cm"},
+            {"id": "width", "kind": "feature_dimension", "target": "slots", "axis": "y", "value": 10},
+        ]
         plan, compiled = normalize_plan(None, draft)
         original_calls = dict(zip(compiled["call_outputs"], (args for _, args in compiled["calls"])))
         self.assertEqual(3.5, original_calls["caption"]["height"])
@@ -338,7 +431,16 @@ class CadPlanTests(unittest.TestCase):
             published.write_bytes(b"original")
             base = {"archive": str(archive), "published": str(published), "sha256": digest(archive)}
             task = {"plan": {"planV2": plan.model_dump(mode="json"), "geometry": {}, "outputTitle": "张紧板（新建方案待确认）"}}
+            binding = {"path": "features.slots.geometry.width", "value": 30, "unit": "mm"}
+            task["plan"]["drawingParameters"] = [{"id": "slot_size", "bindings": [binding]}]
+            with self.assertRaisesRegex(ValueError, "slot_size"):
+                plan_slot_revision(task, base, ["slots"], 5)
+            binding.update(path="features.slots.geometry.height", value=10)
             revised = plan_slot_revision(task, base, ["slots"], 5)
+            self.assertEqual([3.5, 10], [rule["expected"]["value"] for rule in revised["planV2"]["requirements"]])
+            revised_rules = {rule["id"]: rule["expected"] for rule in revised["requirements"]}
+            self.assertEqual(35, revised_rules["length"]["value"])
+            self.assertEqual(["slots_1", "slots_2"], revised_rules["length"]["members"])
             calls = {output: args for output, (_, args) in zip(revised["callOutputs"], revised["calls"])}
             self.assertEqual([[22.5, 20], [57.5, 20]], [list(point) for point in calls["d"]["points"][:2]])
             self.assertEqual([22.5, 95], calls["edge.hidden_1"]["start"])
@@ -463,19 +565,22 @@ class CadPlanTests(unittest.TestCase):
             raw["features"].append({"id": boundary, "kind": "polyline", "view": "cut", "geometry": {
                 "points": [[left, 0], [right, 0], [right, 10], [left, 10]], "closed": True,
             }})
-            raw["operations"].append({"id": f"hatch_{index}", "kind": "hatch",
-                                      "inputs": {"view": "cut", "boundary": boundary},
-                                      "parameters": {"pattern": "ANSI31", "layer": "SECTION"}})
+        raw["operations"].append({"id": "fill", "kind": "hatch",
+                                  "inputs": {"view": "cut", "boundaries": ["material_1", "material_2", "material_3"]},
+                                  "parameters": {"pattern": "ANSI31", "layer": "SECTION"}})
 
         plan, compiled = normalize_plan(None, raw)
 
-        self.assertEqual(["hatch"] * 3, [op.kind for op in plan.operations])
+        self.assertEqual(["hatch"], [op.kind for op in plan.operations])
+        outputs = ["fill", "fill.loop_2", "fill.loop_3"]
         self.assertEqual(
-            [([f"material_{i}"], [f"hatch_{i}"], "cut", "ANSI31", "SECTION") for i in range(1, 4)],
+            [([f"material_{i}"], [output], "cut", "ANSI31", "SECTION") for i, output in enumerate(outputs, 1)],
             [(op["boundary_refs"], op["outputs"], op["view"], op["pattern"], op["layer"])
              for op in compiled["runtime_operations"]],
         )
         self.assertEqual(3, compiled["requirements"][0]["expected"]["minimum"])
+        relation = next(rule for rule in compiled["requirements"] if rule["kind"] == "section_hatch_relation")
+        self.assertEqual(outputs, [hatch["target"] for hatch in relation["expected"]["hatches"]])
 
     def test_plate_edge_view_and_dimensions_follow_the_same_hole_pattern(self):
         def compile_with_first_column(x):

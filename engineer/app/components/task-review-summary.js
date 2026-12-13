@@ -1,27 +1,78 @@
 "use client";
 
-import { TaskVersion, taskRequirements, taskValue } from "./task-acceptance";
+import { RevisionComparison, RequestTrace, TaskVersion, measurementSummary, taskRequirements, taskValue } from "./task-acceptance";
 import { templateProfileSummary } from "../lib/cad-template-profile";
 
 export const modificationScopes = {
   selected: "仅选中实体", same_radius: "模型空间内全部同半径圆", current_block: "仅当前图块参照",
 };
 
+function RevisionImpact({ impact }) {
+  const { objects, parents, views, outputs } = impact;
+  const links = Object.entries(parents).filter(([, source]) => source != null);
+  const changes = (label, delta) => <div>
+    <strong>{label}</strong>
+    {Object.entries({ changed: "修改", added: "新增", removed: "移除" }).map(([key, name]) =>
+      delta[key].length > 0 && <div key={key}>{name} {delta[key].length} 项 · {delta[key].join("、")}</div>)}
+    {!Object.values(delta).some(ids => ids.length) && " · 无变化"}
+  </div>;
+  return <details className="task-review-checks" style={{ overflowWrap: "anywhere" }}>
+    <summary>修订影响 · {links.length} 个关联对象</summary>
+    {changes("计划对象", objects)}
+    {views.length > 0 && <div>涉及视图 · {views.join("、")}</div>}
+    {links.length > 0 && <div>引用关系 · {links.map(([id, source]) => source + " → " + id).join("、")}</div>}
+    {outputs ? changes("编译输出（含排版）", outputs) : <div>缺少可比的编译输出</div>}
+    <small>每个关联对象列出一条来源。保存后的实际几何以 DWG 复核为准。</small>
+  </details>;
+}
+
 export default function TaskReviewSummary({ task, currentVersion, children }) {
   const plan = task.plan;
   const modifying = task.kind === "modify";
   const criteria = plan.coverage ?? [];
   const requirements = taskRequirements(plan);
-  const dimensions = requirements.filter(rule => ["dimension", "feature_geometry"].includes(rule.kind));
+  const dimensions = requirements.filter(rule => ["dimension", "feature_geometry", "feature_diameter", "feature_dimension"].includes(rule.kind));
   const dimensionsFromCoverage = criteria.filter(item => typeof item.expected === "string");
   const parameters = task.parameters ?? [];
   const primaryValues = parameters.slice(0, 4).map(row => [row.name, [row.value, row.unit].filter(Boolean).join(" ")]);
   const keyValues = [...primaryValues];
+  if (plan.excelRevision) {
+    const { path, previousSha256, sha256, changes } = plan.excelRevision;
+    keyValues.push(["验收表版本", `${path} · ${previousSha256.slice(0, 10)} → ${sha256.slice(0, 10)}`]);
+    for (const row of changes) {
+      if (row.datum) {
+        const format = values => values.map(x => Number(x.toPrecision(10))).join("、");
+        keyValues.push([`${row.label} · ${row.cell}`, `${row.before} → ${row.after} ${row.unit} · ${row.datum}`]);
+        if (row.added?.length) {
+          keyValues.push(["阵列孔数", `${row.members.length - row.added.length} → ${row.members.length}，新增 ${row.added.join("、")}`]);
+          for (const change of row.textChanges ?? []) keyValues.push(["孔数文字", `${change.before} → ${change.after}`]);
+        }
+        keyValues.push(["各列孔心 X", `${format(row.columnsBefore)} → ${format(row.columnsAfter)} ${row.unit}`]);
+        keyValues.push(["左右孔心边距", `${format(row.marginsBefore)} → ${format(row.marginsAfter)} ${row.unit}`]);
+        continue;
+      }
+      keyValues.push([`${row.label} · ${row.cell}`,
+        `${row.before} → ${row.after} ${row.unit} · 直接绑定 ${row.members.length} 个图元（${row.members.join("、")}）`]);
+    }
+    keyValues.push(["复核提示", "请检查自由文字中的旧尺寸。确认后另存新图，原图保留。"]);
+  }
+  if (plan.featureRevision?.summary) keyValues.push(["联动修改", plan.featureRevision.summary]);
   for (const slot of plan.slotChanges ?? []) {
     keyValues.push([`${slot.id} 槽长`, `${slot.before} → ${slot.after} ${plan.unit || ""}`]);
   }
   for (const opening of plan.openingChanges ?? []) {
     keyValues.push([`${opening.name} 洞口宽度`, `${opening.before} → ${opening.after} ${plan.unit || ""}`]);
+    if (opening.marginsAfter) {
+      keyValues.push(["距墙起点、终点", `${opening.marginsBefore.join("、")} → ${opening.marginsAfter.join("、")} ${plan.unit || ""}`]);
+    }
+  }
+  if (plan.holeChanges) {
+    const { count, deltaMm, diameterMm, originalDiametersMm, sections, unit } = plan.holeChanges;
+    keyValues.push([`${count} 个安装孔`, `X ${deltaMm[0]} mm，Y ${deltaMm[1]} mm`]);
+    if (diameterMm != null) keyValues.push(["孔径", `${originalDiametersMm.join(" / ")} → ${diameterMm} mm`]);
+    for (const section of sections) {
+      keyValues.push([`${section.name} 剖切位置`, `${section.axis.toUpperCase()} ${section.station} → ${section.after} ${unit}`]);
+    }
   }
   for (const item of dimensionsFromCoverage.slice(0, 3)) {
     if (primaryValues.some(([name, value]) => item.source === `${name} ${value}` && item.expected === value)) continue;
@@ -29,7 +80,9 @@ export default function TaskReviewSummary({ task, currentVersion, children }) {
   }
   if (dimensionsFromCoverage.length === 0) {
     for (const rule of dimensions.slice(0, 3)) {
-      keyValues.push([rule.target || rule.id || "尺寸要求", taskValue(rule.expected)]);
+      const value = ["feature_dimension", "feature_diameter"].includes(rule.kind)
+        ? measurementSummary(rule) : taskValue(rule.expected);
+      keyValues.push([rule.target || rule.id || "尺寸要求", value]);
     }
   }
   if (modifying) {
@@ -66,6 +119,8 @@ export default function TaskReviewSummary({ task, currentVersion, children }) {
       {templateProfileSummary(template?.profile).map(([label, value]) =>
         <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}
     </dl>
+    {plan.revisionCheck && !task.result && <RevisionComparison check={plan.revisionCheck} />}
+    {plan.revisionImpact && <RevisionImpact impact={plan.revisionImpact} />}
     {keyValues.length > 0 && <div className="task-review-key-values">
       <h4>关键参数</h4>
       <dl className="task-review-facts">
@@ -84,6 +139,7 @@ export default function TaskReviewSummary({ task, currentVersion, children }) {
             `${criteria.length || requirements.length ? " · " : ""}默认参数 ${plan.geometry.assumptions.length} 项`}
         </p>
       </div>}
+    <RequestTrace task={task} />
     {children}
   </section>;
 }

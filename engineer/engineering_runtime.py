@@ -2,6 +2,7 @@
 import asyncio
 import json
 import logging
+import os
 from contextlib import contextmanager
 from uuid import uuid4
 from pathlib import Path
@@ -17,13 +18,15 @@ from wps_document_workflow import execute_new_document, execute_source_report, e
 from deepseek_search import reference_decided
 from solidworks_workflow import RadialPart, build_radial_part
 from solidworks_tools import execute_sequence
+from cad_request_evidence import assess_request
 from cad_resources import verify_resources
 from cad_plan_revision import verify_revision_base
+from cad_wps_report import verify_report_source
 from project_components import create_project_components, library_for
 
 logger = logging.getLogger(__name__)
 
-ROOT = Path(__file__).resolve().parent / '.data' / 'engineering'
+ROOT = Path(os.environ.get('ENGINEER_TASK_ROOT') or Path(__file__).resolve().parent / '.data' / 'engineering').resolve()
 STORE = TaskStore(ROOT)
 JOBS = {}
 QUEUES = {name: asyncio.Lock() for name in ('cad', 'wps', 'solidworks')}
@@ -137,6 +140,8 @@ async def execute_task(task):
                     await asyncio.to_thread(verify_revision_base, plan["revisionBase"])
             if category != 'wps' and artifact_path.exists():
                 raise HTTPException(409, '已有未经完整校验的成果，请先核对。')
+            if category == 'wps' and plan.get("cadReportSource"):
+                await asyncio.to_thread(verify_report_source, plan["cadReportSource"])
             if category == 'wps' and not wps_input_unchanged(plan, artifact_path):
                 raise HTTPException(409, '文档任务副本已变化，请核对已有文件后重新规划。')
             if not STORE.claim(task):
@@ -184,9 +189,12 @@ async def execute_task(task):
                                             stages=plan['geometry'].get('stages'), call_outputs=plan.get('callOutputs'),
                                             call_views=plan.get('callViews'),
                                              runtime_operations=plan.get('runtimeOperations'), requirements=plan.get('requirements'),
-                                             sheet=sheet)
+                                             sheet=sheet, revision_check=plan.get("revisionCheck"),
+                                             revision_base=plan.get("revisionBase"))
                 result['template'] = template['name'] if template else None
                 result['workflow'] = 'create'
+                if plan.get("requestContract"):
+                    result["requestEvidence"] = assess_request(plan, result)
             elif task['kind'] == 'modify':
                 edits = app.CadModification.model_validate({'source': plan['source'], 'edits': plan['edits']}).edits
                 result = await modify_cad_workflow(scoped_cad_service, app.tool, app.DATA, Path(plan['sourcePath']), plan['sourceDigest'],
@@ -342,6 +350,9 @@ async def request(body: TaskRequest):
     if task['thread'] != body.thread_id:
         raise HTTPException(404, '该任务不属于当前对话。')
     if body.action == 'get':
+        if source := task['plan'].get('cadReportSource'):
+            with STORE.connect() as db:
+                task['reportOutdated'] = source['taskId'] in STORE.revision_parents(db, task['owner'], task['thread'])
         return task
     if body.action == 'confirm':
         recommendation = task['plan'].get('webRecommendation')

@@ -259,6 +259,7 @@ function ResultRow({ task, threadId, currentVersion, onAcceptance }) {
     <span className="result-icon"><Icon name={wps ? "file" : solidworks ? "block" : "drawing"} /></span>
     <div className="result-description">
       <div className="result-name" title={name}>{name}</div>
+      {task.reportOutdated && <small className="task-warning">历史报告，仅适用于修订前的图纸</small>}
       {!wps && <TaskVersion task={task} currentVersion={currentVersion} result />}
       {task.result?.desktopOpened && <small>{solidworks ? "已在 SolidWorks 中打开" : "已在 AutoCAD 中打开"}</small>}
       {task.result?.desktopOpenWarning && <small className="task-warning" role="status">{task.result.desktopOpenWarning}</small>}
@@ -302,9 +303,9 @@ function Plan({ task, threadId, refresh, currentVersion, onConfirmed }) {
   const outdated = task.outdated || (task.parameterVersion != null && currentVersion != null && task.parameterVersion !== currentVersion);
   const waitingForDependency = task.status === "awaiting_confirmation"
     && Boolean(plan.dependsOn) && task.dependencyPending !== false;
-  const canConfirm = task.status === "awaiting_confirmation" && !outdated && !task.pendingWebRecommendation && !waitingForDependency;
+  const canConfirm = task.status === "awaiting_confirmation" && !outdated && !task.reportOutdated && !task.pendingWebRecommendation && !waitingForDependency;
   const canRetry = task.status === "failed" && task.retryable !== false &&
-    task.confirmedRevision === task.revision && !outdated;
+    task.confirmedRevision === task.revision && !outdated && !task.reportOutdated;
   async function run(body) {
     setBusy(true); setError(""); setAgreed(false);
     try {
@@ -419,15 +420,78 @@ function Plan({ task, threadId, refresh, currentVersion, onConfirmed }) {
           </tr>)}</tbody>
         </table></div>
       </details>}
+      {plan.equipmentComparison && <section>
+        <h3>{plan.revisionBase ? "原稿设备布置" : "检修通道方案"} · 净宽 {plan.equipmentComparison.site.aisle} mm</h3>
+        {plan.equipmentComparison.assessment && <p>{plan.equipmentComparison.assessment}</p>}
+        {plan.equipmentComparison.preference && <p>偏好原文 · {plan.equipmentComparison.preference.quote}</p>}
+        <div className="confirmation-scroll"><table><thead><tr><th>方案</th><th>单程合计</th><th>最远路线</th><th>入口到各检修中心</th></tr></thead>
+          <tbody>{plan.equipmentComparison.candidates.map(row => <tr key={row.token}>
+            <th>{row.name}{row.token === plan.equipmentComparison.selected && " · 已选"}</th>
+            <td>{row.total == null ? "—" : row.total / 1000 + " m"}</td>
+            <td>{row.longest == null ? "—" : row.longest / 1000 + " m"}</td>
+            <td>{row.errors.join("、") || row.devices.map(item => item.name + " " + item.distance / 1000 + " m").join("、")}
+              {row.shortestFor?.length > 0 && <div>路线最短的设备 · {row.shortestFor.join("、")}</div>}</td>
+          </tr>)}</tbody></table></div>
+        <p>选择理由 · {plan.equipmentComparison.reason}</p>
+        <small>按正方形包络检查平面通行，允许经过空闲检修区。</small>
+      </section>}
+      {plan.plateComparison && <section>
+        <h3>{plan.revisionBase ? "原稿开窗方案" : "安装板开窗方案"}</h3>
+        {plan.plateComparison.order && <p>优先顺序 · {plan.plateComparison.order.join(" → ")}</p>}
+        <div className="confirmation-scroll"><table><thead><tr><th>方案</th><th>窗口数</th><th>窗口总周长 mm</th><th>最小净距 mm</th><th>剩余体积 cm³</th></tr></thead>
+          <tbody>{plan.plateComparison.candidates.map(row => <tr key={row.token}>
+            <th>{row.name}{row.token === plan.plateComparison.selected && " · 已选"}
+              {row.token === plan.plateComparison.recommended && " · 推荐"}</th>
+            <td>{row.windows.length}</td>
+            <td>{row.before && row.before.windowPerimeter + " → "}{row.windowPerimeter}</td>
+            <td>{row.before && row.before.gap.toFixed(4) + " → "}{row.gap.toFixed(4)}</td>
+            <td>{row.before && row.before.volume.toFixed(2) + " → "}{row.errors.join("、") || row.volume?.toFixed(2)}</td>
+          </tr>)}</tbody></table></div>
+        <p>选择理由 · {plan.plateComparison.reason}</p>
+        <small>按理想贯通开口比较，未校核强度。</small>
+      </section>}
+      {plan.layoutComparison && <section>
+        <h3>{plan.revisionBase ? "原稿分区比较" : "候选分区比较"} · 外轮廓目标 {plan.layoutComparison.target} m²</h3>
+        <div className="confirmation-scroll"><table><thead><tr><th>方案</th><th>外轮廓面积</th><th>内部分隔线</th><th>分区几何</th></tr></thead>
+          <tbody>{plan.layoutComparison.candidates.map((row, i) => <tr key={i}>
+            <th>{row.name}{row.token === plan.layoutComparison.selected && !row.errors.length && " · 已选"}</th>
+            <td>{row.area} m²</td><td>{row.partitionLength == null ? "—" : row.partitionLength + " m"}</td>
+            <td>{row.errors.join("、") || "通过"}
+              {row.detail && <div>最远过门数 {row.detail.before.worst} → {row.detail.after.worst}，合计 {row.detail.before.total} → {row.detail.after.total}
+                {row.token === plan.layoutComparison.recommended && <strong> · 推荐</strong>}</div>}
+            </td>
+          </tr>)}</tbody>
+        </table></div>
+        <p>选择理由 · {plan.layoutComparison.reason}</p>
+        {plan.layoutComparison.refinement ? <small>按从入口房间出发的室内过门数比较。仅核对房间连接，未验证家具及通行净宽。</small>
+          : <small>概念分区未扣墙厚，未验证通行。</small>}
+      </section>}
+      {plan.designBasis && <details>
+        <summary>{plan.revisionBase ? "原始方案依据（不代表本次修订值）" : "方案依据"}
+          {plan.designBasis.grant && " · 整体设计授权 " + plan.designBasis.grant}</summary>
+        {plan.designBasis.inputs.length > 0 && <div className="confirmation-scroll">
+          <table><thead><tr><th>对象</th><th>条件</th><th>取值</th><th>依据</th></tr></thead>
+            <tbody>{plan.designBasis.inputs.map((row, index) => <tr key={index}>
+              <th>{row.object}</th><td>{row.label}</td><td>{row.value}</td>
+              <td>{row.origin} {[row.parameter, ...row.clauses].filter(Boolean).join("、")}</td>
+            </tr>)}</tbody></table>
+        </div>}
+      </details>}
       {plan.drawingParameters?.length > 0 && <div className="confirmation-scroll">
         <table><caption>图纸资料参数</caption><thead><tr><th>参数</th><th>采用值</th><th>来源</th><th>绑定</th></tr></thead>
           <tbody>{plan.drawingParameters.map(row => <tr key={row.id}><th>{row.label}</th>
-            <td>{row.status === "resolved" ? `${row.value} ${row.unit === "count" ? "个" : row.unit}` : row.status === "conflict" ? "来源冲突" : "待确认"}</td>
+            <td>{row.status === "resolved" ? `${row.value} ${row.unit === "count" ? "个" : row.unit}` : row.status === "conflict" ? "来源冲突" : "待确认"}
+              {row.originLabel && <small>{row.originLabel}</small>}
+              {row.reason && <div>{row.reason}</div>}
+            </td>
             <td>{row.evidence.map((source, index) => <div key={index}>
               {source.path} · {source.location}{source.cell ? `!${source.cell}` : ` · ${source.locator}`}
               {source.qualifier !== "unread" && ` · ${source.qualifier === "maximum" ? "上限 " : source.qualifier === "minimum" ? "下限 " : ""}${source.value} ${(source.unit || row.unit) === "count" ? "个" : source.unit || row.unit}`}
             </div>)}</td>
-            <td>{row.bindings.map(binding => <div key={binding.path}><code>{binding.path}</code></div>)}</td>
+            <td>{row.bindings.map(binding => <div key={binding.path}><code>{binding.path}</code>
+              {plan.parameterTargets?.[binding.path]?.length > 0 &&
+                <small>已核对 {plan.parameterTargets[binding.path].join("、")}</small>}
+            </div>)}</td>
           </tr>)}</tbody>
         </table>
       </div>}
@@ -467,6 +531,8 @@ function Plan({ task, threadId, refresh, currentVersion, onConfirmed }) {
     {parameterSnapshot}
   </>;
   return <div className="engineering-plan">
+    {plan.cadReportSource && <p>来源 DWG 摘要 {plan.cadReportSource.sha256.slice(0, 16)}　复核时间 {plan.cadReportSource.checkedAt}</p>}
+    {task.reportOutdated && <p className="task-warning">来源图纸已有修订版。请选择新图，发送“根据当前图纸重新生成 WPS 验收报告”。</p>}
     {outdated && <p className="task-warning">工程参数已更新。请重新规划，再确认新版本。</p>}
     {waitingForDependency && <p role="status">前置任务完成后，可确认执行此任务。</p>}
     {["wps", "solidworks", "solidworks_mcp", "cad_component"].includes(task.kind) ? resources : <TaskReviewSummary task={task} currentVersion={currentVersion}>
@@ -549,7 +615,7 @@ export default function EngineeringPanel({ threadId, kind, refreshKey, onDeliver
     }
   }, [tasks, loaded, threadId]);
   const visible = tasks.filter(task => task.kind in kinds && (!kind || task.kind === kind));
-  const pending = visible.filter(task => ["awaiting_confirmation", "queued", "executing", "verifying"].includes(task.status)).length;
+  const pending = visible.filter(task => !task.reportOutdated && ["awaiting_confirmation", "queued", "executing", "verifying"].includes(task.status)).length;
   const results = visible.filter(task => task.status === "completed");
   useEffect(() => { if (pending) setOpened(true); }, [Boolean(pending)]);
   useEffect(() => {
@@ -612,7 +678,7 @@ export default function EngineeringPanel({ threadId, kind, refreshKey, onDeliver
         aria-haspopup="dialog" key={task.id} onClick={() => setReview({ taskId: task.id, view: "plan" })}>
         <Icon name={task.kind === "wps" ? "file" : task.kind.startsWith("solidworks") ? "block" : "drawing"} />
         <strong title={task.plan.outputTitle || kinds[task.kind]}>{task.plan.outputTitle || kinds[task.kind]}</strong>
-        <span className={`task-status ${task.status}`}>{activeStatuses.includes(task.status) && <span className="progress-spinner" aria-hidden="true" />}{states[task.status]}</span>
+        <span className={`task-status ${task.status}`}>{activeStatuses.includes(task.status) && <span className="progress-spinner" aria-hidden="true" />}{task.reportOutdated ? "旧版报告" : states[task.status]}</span>
         <Icon name="chevron" />
       </button>)}
     </section>

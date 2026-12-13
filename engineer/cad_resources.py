@@ -11,6 +11,8 @@ from pydantic import BaseModel
 from starlette.exceptions import HTTPException
 
 KINDS = ("components", "patterns", "styling")
+# Native names used by the plan contract can be passed directly to AutoCAD.
+NATIVE_HATCHES = {"ANSI31", "SOLID"}
 
 
 class LibraryRequest(BaseModel):
@@ -99,7 +101,8 @@ def select_resources(rows, calls, operations=()):
 
     for _, args in calls:
         if pattern := args.get("_hatch"):
-            args["_hatch"] = find("patterns", pattern)
+            builtin = pattern.upper() in NATIVE_HATCHES
+            args["_hatch"] = find("patterns", pattern, required=not builtin) or {"name": pattern.upper()}
         if style := args.get("_styling"):
             args["_styling"] = find("styling", style)
 
@@ -113,6 +116,8 @@ def select_resources(rows, calls, operations=()):
 
 def verify_resources(calls, operations=()):
     def verify(resource):
+        if "path" not in resource and resource.get("name") in NATIVE_HATCHES:
+            return
         path = Path(resource["path"])
         try:
             unchanged = path.resolve() == path and sha256(path.read_bytes()).hexdigest() == resource["sha256"]
@@ -141,6 +146,6 @@ async def draw_with_resources(client, tool, drawing, name, args):
                    name=style["name"], file_path=style["path"])
     if pattern:
         result = await tool(client, "boundary_create", drawing=drawing, kind="hatch", handles=handles,
-                            pattern=pattern["name"], pattern_file=pattern["path"])
+                            pattern=pattern["name"], **({"pattern_file": pattern["path"]} if "path" in pattern else {}))
         handles.extend(row["handle"] for row in result["entities"])
     return handles

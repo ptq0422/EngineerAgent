@@ -7,13 +7,14 @@ from cad_geometry_checks import (
     profile_extrema,
 )
 from cad_resources import add_resource_options
+from cad_spatial_relations import SPATIAL_RULES, containment_requirement, segment_angle
 from cad_presentation import geometry_bounds, place_view_origins
 from cad_plan_contract import (
     MAX_STAGE_ENTITIES, CadPlanV2, PlanAnnotation, PlanFeature, PlanRequirement, _ANNOTATION_LAYER_BY_KIND,
     _CIRCLE_FEATURE_KINDS, _DIMENSION_KINDS, _HOLE_DIMENSION_KINDS,
     _POLYLINE_FEATURE_KINDS, _SECTION_DIRECTIONS, _SECTION_TOLERANCE, _TEXT_KINDS,
     _as_list, _finite_point, _ordered_operations, _reference_list, _require_line,
-    primary_geometry_output,
+    primary_geometry_output, pattern_members,
 )
 
 
@@ -89,11 +90,15 @@ def _section_mark_calls(view, parent_view):
             calls.append(("draw_line", {"start": _transform_point(wing, parent_view),
                                          "end": _transform_point(endpoint, parent_view), "layer": section.layer}))
             outputs.append(f"{view.id}.arrow_{index}_{side}")
-        label_point = [endpoint[0] + perpendicular[0] * 2.5,
-                       endpoint[1] + perpendicular[1] * 2.5]
+        # Both ends need clearance from the profile, including reversed cuts.
+        other = second if index == 1 else first
+        outward = [(a-b)/math.dist(first,second) for a,b in zip(endpoint,other)]
+        reach = section.text_height * (1 + len(label)/2)
+        label_point = [endpoint[i] + outward[i]*reach + direction[i]*section.text_height*0.6
+                       for i in (0, 1)]
         calls.append(("text_create", {"content": label,
                                       "insertion_point": _transform_point(label_point, parent_view),
-                                      "height": _transform_length(section.text_height, parent_view),
+                                      "height": _transform_length(section.text_height, parent_view), "alignment": "center",
                                       "layer": section.layer, "style": "ENGINEER_CN"}))
         outputs.append(f"{view.id}.label_{index}")
     return calls, outputs
@@ -129,7 +134,7 @@ def _feature_call(feature: PlanFeature, view=None, features=None):
                 if circle is None or circle.kind.casefold() not in _CIRCLE_FEATURE_KINDS or circle.view != feature.view:
                     raise ValueError(f"特征 {feature.id} 的圆形避让必须引用同一视图的圆：{item['circle']}。")
                 center = circle.geometry.get("center") or circle.geometry["points"][0]
-                reliefs.append((item["segment"], center, circle.geometry["radius"] + item.get("clearance", 0),
+                reliefs.append((item.get("segment"), center, circle.geometry["radius"] + item.get("clearance", 0),
                                 item.get("side", "inside")))
             try:
                 points, bulges = cut_circular_reliefs(points, closed, bulges, reliefs)
@@ -175,14 +180,12 @@ def _orthogonal_profile_edges(outline):
 
 
 def _plate_openings(operation, outline, feature_by_id):
+    groups = pattern_members(feature_by_id.values())
     for ref in _reference_list(operation.inputs.get("feature_refs")):
-        feature = feature_by_id[ref]
-        members = [feature]
-        if feature.kind.casefold() == "feature_group":
-            members = [item for item in feature_by_id.values() if item.properties.get("pattern") == ref]
-            if not members:
+        for key in groups.get(ref, [ref]):
+            member = feature_by_id[key]
+            if member.kind.casefold() == "feature_group":
                 raise ValueError(f"板件操作 {operation.id} 引用的阵列 {ref} 没有二维实体。")
-        for member in members:
             if member.view != outline.view:
                 raise ValueError(f"板件开孔 {member.id} 不属于正视图。")
             yield member
@@ -336,9 +339,9 @@ def _plate_section_calls(operation, view, source, feature_by_id, include_label):
     return calls, outputs, hatches
 
 
-def _hole_dimension_call(operation, view, feature_by_id):
-    if len(operation.outputs) > 1 or (view and view.scale != 1):
-        raise ValueError(f"关联尺寸操作 {operation.id} 使用 1:1 视图，且最多声明一个 output。")
+def _hole_dimension_call(operation, view, feature_by_id, cuts=()):
+    if len(operation.outputs) > 1:
+        raise ValueError(f"关联尺寸操作 {operation.id} 最多声明一个 output。")
     feature = feature_by_id[_reference_list(operation.inputs["feature_refs"])[0]]
     if feature.kind.casefold() not in _CIRCLE_FEATURE_KINDS:
         raise ValueError(f"尺寸操作 {operation.id} 必须引用一个圆孔实体。")
@@ -351,7 +354,14 @@ def _hole_dimension_call(operation, view, feature_by_id):
             raise ValueError(f"尺寸操作 {operation.id} 的 leader_length 必须为非负数。")
         x, y = center
         radius = feature.geometry["radius"]
-        points = [[x - radius, y], [x + radius, y]]
+        # A horizontal leader on a horizontal cutting plane obscures the cut line.
+        if "text_position" not in parameters and any(
+                abs(a[1] - y) < 1e-7 and abs(b[1] - y) < 1e-7
+                and min(a[0], b[0]) <= x <= max(a[0], b[0]) for a, b in cuts):
+            offset = radius / math.sqrt(2)
+            points = [[x - offset, y + offset], [x + offset, y - offset]]
+        else:
+            points = [[x - radius, y], [x + radius, y]]
         arguments.update(kind="diametric", leader_length=leader_length)
     else:
         datum = parameters["datum"]
@@ -362,20 +372,33 @@ def _hole_dimension_call(operation, view, feature_by_id):
         points = [datum, center, parameters["position"]]
         arguments.update(kind="rotated", rotation=0 if horizontal else math.pi / 2)
     arguments["points"] = [_transform_point(point, view) for point in points]
+    if view and view.scale != 1:
+        arguments["measurement_scale"] = 1 / view.scale
     if "text_position" in parameters:
         arguments["text_position"] = _transform_point(parameters["text_position"], view)
     return "dimension_create", arguments
 
 
-def resolve_view_layout(plan: CadPlanV2, sheet_area=None):
+def _execution_features(plan):
+    # Preserve symbolic references in the plan and resolve from the latest parent on each compile.
+    features = {f.id: f for f in plan.features}
+    for feature in plan.features:
+        if feature.kind.casefold() in _CIRCLE_FEATURE_KINDS and "radius_from" in feature.geometry:
+            geometry = dict(feature.geometry)
+            geometry["radius"] = features[geometry.pop("radius_from")].geometry["radius"]
+            features[feature.id] = feature.model_copy(update={"geometry": geometry})
+    return features
+
+
+def resolve_view_layout(plan: CadPlanV2, sheet_area=None, *, footprints=None, clearance=None, section_below=False):
     views = {view.id: view for view in plan.views if view.coordinate_space == "view"}
-    if len(views) < 2 or all(view.origin_point is not None for view in views.values()):
+    if len(views) < 2 or (footprints is None and all(view.origin_point is not None for view in views.values())):
         return plan
-    features = {feature.id: feature for feature in plan.features}
+    features = _execution_features(plan)
     local_views = {key: view.model_copy(update={"origin": [0, 0]}) for key, view in views.items()}
     geometry = {key: [] for key in views}
-    for feature in plan.features:
-        if feature.view in views and feature.kind.casefold() not in {"reference", "hole_projection", "feature_group"}:
+    for feature in features.values():
+        if feature.view in views and feature.kind.casefold() not in {"reference", "hole_projection", "feature_group", "region"}:
             name, args, _ = _feature_call(feature, local_views[feature.view], features)
             geometry[feature.view].append((name, args))
     operations = {operation.id: operation for operation in [*plan.operations, *plan.annotations]}
@@ -397,7 +420,8 @@ def resolve_view_layout(plan: CadPlanV2, sheet_area=None):
                    if box is None or any(name == "component_insert" for name, _ in geometry[key])]
     if unsupported:
         raise ValueError(f"视图自动布局缺少可计算的边界：{', '.join(unsupported)}。请指定视图 origin。")
-    origins = place_view_origins(views, bounds, projections, sheet_area=sheet_area)
+    origins = place_view_origins(views, footprints or bounds, projections,
+                                 sheet_area=sheet_area, clearance=clearance, section_below=section_below)
     for child, parent in projections.items():
         axis = views[child].edge_span_axis
         if origins[child][axis] != origins[parent][axis]:
@@ -414,7 +438,7 @@ def resolve_view_layout(plan: CadPlanV2, sheet_area=None):
     return plan.model_copy(update={"views": resolved})
 
 
-def compile_plan(plan: CadPlanV2):
+def compile_plan(plan: CadPlanV2, *, auto_leaders=False):
     """Compile the first operation slice while preserving logical references."""
     coordinates = plan.coordinate_system
     if (coordinates.model_origin != [0, 0] or coordinates.view_origin != [0, 0]
@@ -426,10 +450,20 @@ def compile_plan(plan: CadPlanV2):
     call_outputs = []
     runtime_operations = []
     section_requirements = []
-    feature_by_id = {feature.id: feature for feature in plan.features}
+    section_hatches = []
+    placement_requirements = []
+    component_outputs = {}
+    region_facts = {}
+    feature_by_id = _execution_features(plan)
+    patterns = pattern_members(plan.features)
+    projected_outputs = {}
 
     views = {view.id: view for view in plan.views}
-    for feature in plan.features:
+    for feature in feature_by_id.values():
+        if feature.kind.casefold() == "region":
+            region_facts[feature.id] = {"vertices": [
+                _transform_point(point, views.get(feature.view)) for point in feature.geometry["points"]], "closed": True}
+            continue
         if feature.kind.casefold() in {"reference", "hole_projection", "feature_group"}:
             continue
         name, arguments, output = _feature_call(feature, views.get(feature.view), feature_by_id)
@@ -438,7 +472,7 @@ def compile_plan(plan: CadPlanV2):
         calls.append((name, arguments))
         call_outputs.append(output)
 
-    feature_geometry = compiled_geometry(calls, call_outputs)
+    feature_geometry = {**compiled_geometry(calls, call_outputs), **region_facts}
     output_views = {feature.id: feature.view for feature in plan.features}
     for view in plan.views:
         if view.kind.casefold() not in {"section", "partial_section"}:
@@ -448,6 +482,8 @@ def compile_plan(plan: CadPlanV2):
         calls.extend(section_calls)
         call_outputs.extend(section_outputs)
         output_views.update({output: parent_view.id for output in section_outputs})
+        projected_outputs[f"section_mark:{view.id}"] = (
+            parent_view.id, [key for key, (name, _) in zip(section_outputs, section_calls) if name == "draw_line"])
 
     operations = _ordered_operations([*plan.operations, *plan.annotations])
     operation_by_id = {operation.id: operation for operation in operations}
@@ -463,6 +499,7 @@ def compile_plan(plan: CadPlanV2):
             calls.extend(edge_calls)
             call_outputs.extend(edge_outputs)
             feature_geometry.update(compiled_geometry(edge_calls, edge_outputs))
+            projected_outputs[f"projection:{operation.id}"] = (operation.view_id, edge_outputs)
         elif kind == "plate_section_view":
             source = operation_by_id[operation.inputs["source"]]
             section_calls, section_outputs, hatches = _plate_section_calls(
@@ -471,28 +508,51 @@ def compile_plan(plan: CadPlanV2):
             calls.extend(section_calls)
             call_outputs.extend(section_outputs)
             runtime_operations.extend(hatches)
+            projected_outputs[f"section_profile:{operation.id}"] = (
+                view.id, [key for key, (name, _) in zip(section_outputs, section_calls) if name == "draw_polyline"])
+            section_hatches.append({
+                "id": f"{operation.id}:hatches", "kind": "section_hatch_relation", "view": view.id,
+                "expected": {"hatches": [{"target": item["outputs"][0], "boundary": item["boundary_refs"][0],
+                                          "pattern": item["pattern"]} for item in hatches]},
+                "severity": "error",
+            })
             section_requirements.append(PlanRequirement(
                 id=operation.id, kind="entity_exists", view=view.id,
                 expected={"entity_type": "HATCH", "layer": view.section.layer, "minimum": len(hatches)},
             ))
         elif kind in _HOLE_DIMENSION_KINDS:
-            calls.append(_hole_dimension_call(operation, view, feature_by_id))
+            cuts = (v.section.cutting_line for v in plan.views
+                    if auto_leaders and v.section and v.parent_view_id == operation.view_id)
+            calls.append(_hole_dimension_call(operation, view, feature_by_id, cuts))
             call_outputs.append(operation.outputs[0] if operation.outputs else operation.id)
         elif kind == "component_insert":
-            anchors = operation.inputs["anchors"]
-            if operation.outputs and len(operation.outputs) != len(anchors):
-                raise ValueError(f"组件操作 {operation.id} 的 outputs 数量须与插入锚点一致。")
-            for anchor in anchors:
+            point = parameters.get("position")
+            positions = [_transform_point(point, view)] if point is not None else []
+            for anchor in operation.inputs.get("anchors") or []:
                 feature, _ = parse_anchor(anchor)
                 if feature not in feature_geometry or output_views.get(feature) != operation.view_id:
                     raise ValueError(f"组件操作 {operation.id} 的锚点 {anchor} 须引用同一视图中已有的几何。")
+                positions.append(anchor_point(anchor, feature_geometry))
+            if operation.outputs and len(operation.outputs) != len(positions):
+                raise ValueError(f"组件操作 {operation.id} 的 outputs 数量须与插入位置一致。")
+            for position in positions:
                 calls.append(("component_insert", {"component_id": parameters["component_id"],
-                    "position": anchor_point(anchor, feature_geometry), "layer": parameters.get("layer", "COMPONENTS"),
+                    "position": position, "layer": parameters.get("layer", "COMPONENTS"),
                     "scale": _transform_length(parameters.get("scale", 1), view), "angle": parameters.get("angle", 0)}))
-            call_outputs.extend(operation.outputs or [f"{operation.id}.{i}" for i in range(1, len(anchors) + 1)])
+            outputs = operation.outputs or ([operation.id] if point is not None else
+                                             [f"{operation.id}.{i}" for i in range(1, len(positions) + 1)])
+            call_outputs.extend(outputs)
+            component_outputs[operation.id] = outputs
+            if region := operation.inputs.get("region"):
+                boundary = feature_geometry.get(region, {})
+                if (output_views.get(region) != operation.view_id
+                        or not ("radius" in boundary or boundary.get("closed"))):
+                    raise ValueError(f"组件操作 {operation.id} 的区域 {region} 须引用同一视图的设计区域或闭合轮廓。")
+                placement_requirements.extend(containment_requirement(output, "insertion_point", region, operation.view_id)
+                                              for output in outputs)
         elif kind == "anchored_dimension":
-            if len(operation.outputs) > 1 or (view and view.scale != 1):
-                raise ValueError(f"关联尺寸操作 {operation.id} 使用 1:1 视图，且最多声明一个 output。")
+            if len(operation.outputs) > 1:
+                raise ValueError(f"关联尺寸操作 {operation.id} 最多只能声明一个 output。")
             anchors = operation.inputs["anchors"]
             for anchor in anchors:
                 feature, _ = parse_anchor(anchor)
@@ -525,6 +585,8 @@ def compile_plan(plan: CadPlanV2):
                          "layer": parameters.get("layer", "DIM")}
             if axis != "aligned":
                 arguments["rotation"] = 0 if axis == "x" else math.pi / 2
+            if view and view.scale != 1:
+                arguments["measurement_scale"] = 1 / view.scale
             if "text_position" in parameters:
                 arguments["text_position"] = _transform_point(parameters["text_position"], view)
             calls.append(("dimension_create", arguments))
@@ -549,6 +611,8 @@ def compile_plan(plan: CadPlanV2):
                 if not _finite_point([rotation, 0]):
                     raise ValueError(f"尺寸操作 {operation.id} 的 rotation 无效。")
                 arguments["rotation"] = rotation
+            if annotation_kind != "angular" and view and view.scale != 1:
+                arguments["measurement_scale"] = 1 / view.scale
             calls.append(("dimension_create", arguments))
             call_outputs.append(operation.outputs[0] if operation.outputs else operation.id)
         elif kind in {"text", "view_label", "technical_note", "title_block"}:
@@ -565,6 +629,12 @@ def compile_plan(plan: CadPlanV2):
             required = {"content", "insertion_point", "height"} - parameters.keys()
             if required:
                 raise ValueError(f"文字操作 {operation.id} 缺少：{', '.join(sorted(required))}。")
+            if anchors := operation.inputs.get("angle_anchors"):
+                refs = [parse_anchor(anchor)[0] for anchor in anchors]
+                if any(ref not in feature_geometry for ref in refs) or output_views.get(refs[0]) != output_views.get(refs[1]):
+                    raise ValueError(f"文字操作 {operation.id} 的测角点须引用同一视图内已编译的几何。")
+                angle = segment_angle(anchors, feature_geometry)
+                parameters["content"] = parameters["content"].replace("{angle}", f"{angle:.2f}°")
             parameters["insertion_point"] = _transform_point(parameters["insertion_point"], view)
             parameters["height"] = _transform_length(parameters["height"], view)
             if kind in _ANNOTATION_LAYER_BY_KIND and parameters.get("layer") is None:
@@ -573,6 +643,7 @@ def compile_plan(plan: CadPlanV2):
             call_outputs.append(operation.outputs[0] if operation.outputs else operation.id)
         elif kind in {"centerline", "center_line"}:
             refs = _reference_list(operation.inputs.get("feature_refs", []))
+            refs = list(dict.fromkeys(key for ref in refs for key in patterns.get(ref, [ref])))
             generated_outputs = []
             explicit_segments = parameters.get("segments")
             if explicit_segments:
@@ -607,7 +678,7 @@ def compile_plan(plan: CadPlanV2):
                     generated_outputs.append(f"{operation.id}.{ref}.{'xy'[axis]}")
                     continue
                 if not feature or feature.kind.casefold() not in {"circle", "cylindrical_bore", "hole", "shaft"}:
-                    raise ValueError(f"中心线操作 {operation.id} 需要圆孔或圆头槽实体 ID，阵列请引用展开后的成员。")
+                    raise ValueError(f"中心线操作 {operation.id} 需要圆孔或圆头槽，无法解析成员 {ref}。")
                 center = feature.geometry.get("center")
                 radius = feature.geometry.get("radius")
                 if not _finite_point(center) or not isinstance(radius, (int, float)) or not math.isfinite(radius) or radius <= 0:
@@ -655,11 +726,30 @@ def compile_plan(plan: CadPlanV2):
             boundaries = _reference_list(operation.inputs.get("boundaries", []))
             if not boundaries:
                 raise ValueError(f"填充操作 {operation.id} 必须提供 boundaries。")
-            runtime_operations.append({"id": operation.id, "kind": "hatch", "boundary_refs": boundaries,
-                                       "view": operation.view_id,
-                                       "pattern": parameters.get("pattern", "ANSI31"),
-                                       "layer": parameters.get("layer", "SECTION"),
-                                       "outputs": operation.outputs or [operation.id]})
+            shapes = [feature_geometry.get(boundary, {}) for boundary in boundaries]
+            closed = all(shape.get("closed") or "radius" in shape for shape in shapes)
+            separate = parameters.get("separate_outer_loops", closed)
+            if separate and not closed:
+                raise ValueError(f"填充操作 {operation.id} 的每个独立外环必须是闭合轮廓。")
+            groups = [[boundary] for boundary in boundaries] if separate else [boundaries]
+            primary = (operation.outputs or [operation.id])[0]
+            pattern = parameters.get("pattern", "ANSI31")
+            hatches = []
+            for index, group in enumerate(groups):
+                output = primary if index == 0 else f"{primary}.loop_{index + 1}"
+                runtime_operations.append({
+                    "id": operation.id if index == 0 else output, "kind": "hatch",
+                    "boundary_refs": group, "view": operation.view_id, "pattern": pattern,
+                    "layer": parameters.get("layer", "SECTION"), "outputs": [output],
+                })
+                shape = feature_geometry.get(group[0], {})
+                if len(group) == 1 and shape.get("closed") and not any(shape.get("bulges", [])):
+                    hatches.append({"target": output, "boundary": group[0], "pattern": pattern})
+            if hatches:
+                section_hatches.append({
+                    "id": f"{operation.id}:hatches", "kind": "section_hatch_relation", "view": operation.view_id,
+                    "expected": {"hatches": hatches}, "severity": "error",
+                })
         elif kind == "feature_group":
             if not operation.inputs.get("features"):
                 raise ValueError(f"特征组操作 {operation.id} 必须提供 features。")
@@ -681,25 +771,36 @@ def compile_plan(plan: CadPlanV2):
             ]
     requirements = []
     for item in [*plan.requirements, *section_requirements]:
-        if item.kind in DECLARED_RELATIONS:
+        if item.kind in DECLARED_RELATIONS or item.kind in SPATIAL_RULES:
             continue
         requirement = item.model_dump(mode="json")
         expected = requirement["expected"]
         if requirement["kind"] == "dimension" and "value" not in expected and "diameter" in expected:
             expected["value"] = expected["diameter"]
         requirements.append(requirement)
+    requirements.extend(section_hatches)
     for runtime_operation in runtime_operations:
         output_views.update({output: runtime_operation.get("view")
                              for output in runtime_operation["outputs"]})
-    if section_requirements:
-        compiled_ids = [*call_outputs, *(output for op in runtime_operations for output in op["outputs"])]
-        if len(set(compiled_ids)) != len(compiled_ids):
-            raise ValueError("板件剖视的输出 ID 与其他绘图图元重名。")
+    compiled_ids = [*call_outputs, *(output for op in runtime_operations for output in op["outputs"])]
+    drawn = set(compiled_ids)
+    if len(drawn) != len(compiled_ids):
+        raise ValueError("绘图输出 ID 重复，请检查操作与图元的命名。")
+    for rule in requirements:
+        if rule["kind"] in {"entity_exists", "dimension", "text"} and rule.get("target"):
+            target = rule["target"]
+            if target not in drawn:
+                raise ValueError(f"验收规则 {rule['id']} 的 target {target} 必须指向实际绘图输出。")
+            if rule.get("view") and output_views.get(target) != rule["view"]:
+                raise ValueError(f"验收规则 {rule['id']} 的 {target} 不属于视图 {rule['view']}。")
     return {"calls": calls, "call_outputs": call_outputs, "runtime_operations": runtime_operations,
             "call_views": [output_views.get(output) for output in call_outputs],
-            "view_outputs": {view.id: [output for output, owner in output_views.items() if owner == view.id]
+            "view_outputs": {view.id: [output for output, owner in output_views.items()
+                                       if owner == view.id and output in drawn]
                              for view in plan.views},
-            "requirements": requirements, "stages": stages}
+            "requirements": requirements, "stages": stages,
+            "region_facts": region_facts, "placement_requirements": placement_requirements,
+            "component_outputs": component_outputs, "pattern_members": patterns, "projected_outputs": projected_outputs}
 
 
 def complete_plate_annotations(plan, include_title_block):
