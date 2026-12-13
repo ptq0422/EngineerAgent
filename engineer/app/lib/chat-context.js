@@ -8,7 +8,9 @@ export const OpenPreview = createContext(null);
 export const LiveActivity = createContext(null);
 // 线程任务：AgentPanel 拉取一次，消息里的任务进度与工程任务面板共用。
 export const ThreadTasks = createContext({ tasks: [], parameters: { version: 0, rows: [] }, refresh: async () => {} });
+export const AttachmentBusy = createContext(false);
 
 export function useOpenPreview() { return useContext(OpenPreview); }
 export function useLiveActivity() { return useContext(LiveActivity); }
 export function useThreadTasks() { return useContext(ThreadTasks); }
+export function useAttachmentBusy() { return useContext(AttachmentBusy); }

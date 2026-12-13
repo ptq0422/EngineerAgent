@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { parseDwgSvg } from "../lib/dwg-svg.mjs";
 import { cadDisplayCategory, cadEntityVisible, defaultCadDisplay } from "./cad-drawing-tools";
 import EntityInspector, { entityShape } from "./entity-inspector";
 import Button from "./ui/button";
@@ -42,6 +43,7 @@ export default function DwgPreview({ file, highlights = noHighlights, inspector,
   const [internalLocateVersion, setInternalLocateVersion] = useState(0);
   const canvasRef = useRef(null);
   const paperRef = useRef(null);
+  const vectorRef = useRef(null);
   const zoomAnchor = useRef(null);
   const dragRef = useRef(null);
   const movedRef = useRef(false);
@@ -93,7 +95,7 @@ export default function DwgPreview({ file, highlights = noHighlights, inspector,
       setResult({ error: "DWG 超出 50 MB 预览上限。" });
       return;
     }
-    const worker = new Worker("/dwg-worker.js?v=text-bounds", { type: "module" });
+    const worker = new Worker("/dwg-worker.js?v=svg-validation", { type: "module" });
     let active = true;
     const timeout = setTimeout(() => {
       worker.terminate();
@@ -106,9 +108,11 @@ export default function DwgPreview({ file, highlights = noHighlights, inspector,
       setResult(message);
     }
     worker.onmessage = ({ data }) => {
-      if (data.svg) {
-        finish({ ...data, svgSource: data.svg, svg: undefined, url: null });
-      } else finish(data);
+      const { svg, ...drawing } = data;
+      if (svg === undefined) return finish(drawing);
+      const svgSource = parseDwgSvg(svg);
+      if (!svgSource) return finish({ error: "图纸已读取，但生成的 SVG 无法显示。可以尝试重新解析或在 CAD 中另存后再打开。" });
+      finish({ ...drawing, svgSource, viewBox: svgSource.getAttribute("viewBox") });
     };
     worker.onerror = () => finish({ error: "DWG 解析器加载失败，请刷新后重试。" });
     file.arrayBuffer().then(buffer => {
@@ -126,20 +130,25 @@ export default function DwgPreview({ file, highlights = noHighlights, inspector,
     const visibleHandles = new Set(visibleEntities.map(entity => String(entity.handle || "")).filter(Boolean));
     const hiddenHandles = new Set(result.entities.map(entity => entity.handle).filter(Boolean).map(String)
       .filter(handle => !visibleHandles.has(handle)));
-    const document = new DOMParser().parseFromString(result.svgSource, "image/svg+xml");
-    document.documentElement.setAttribute("preserveAspectRatio", "xMinYMin meet");
-    if (viewBox) document.documentElement.setAttribute("viewBox", viewBox);
-    const groups = new Map(Array.from(document.getElementsByTagName("g"), node => [node.getAttribute("id"), node]));
-    for (const handle of hiddenHandles) groups.get(handle)?.remove();
+    const svg = result.svgSource.cloneNode(true);
+    svg.setAttribute("preserveAspectRatio", "xMinYMin meet");
+    if (viewBox) svg.setAttribute("viewBox", viewBox);
+    for (const group of svg.querySelectorAll("g[data-dwg-handle]")) {
+      if (hiddenHandles.has(group.getAttribute("data-dwg-handle"))) group.remove();
+    }
     const hiddenHighlights = new Set([...hiddenHandles].map(handle => handle.toUpperCase()));
     const visibleHighlights = new Set([...visibleHandles].map(handle => handle.toUpperCase()));
-    for (const highlight of document.querySelectorAll("[data-dwg-highlight]")) {
+    for (const highlight of svg.querySelectorAll("[data-dwg-highlight]")) {
       const handle = highlight.getAttribute("data-dwg-highlight").toUpperCase();
       if (hiddenHighlights.has(handle) || (layer && !visibleHighlights.has(handle))) highlight.remove();
     }
-    const svg = new XMLSerializer().serializeToString(document.documentElement);
     setResult(current => current.svgSource === result.svgSource ? { ...current, svgDisplay: svg } : current);
   }, [result.svgSource, result.entities, layer, visibleEntities, viewBox]);
+
+  useLayoutEffect(() => {
+    // Mount the validated SVG tree without parsing it again as HTML.
+    if (result.svgDisplay) vectorRef.current?.replaceChildren(result.svgDisplay);
+  }, [result.svgDisplay]);
 
   useLayoutEffect(() => {
     const canvas = canvasRef.current;
@@ -155,8 +164,8 @@ export default function DwgPreview({ file, highlights = noHighlights, inspector,
   useLayoutEffect(() => {
     const canvas = canvasRef.current;
     if (!selectedInsert || !canvas || !result.svgDisplay) return;
-    const group = Array.from(paperRef.current?.querySelectorAll(".dwg-vector-preview g[id]") ?? [])
-      .find(node => node.id === String(selectedInsert));
+    const group = Array.from(paperRef.current?.querySelectorAll(".dwg-vector-preview g[data-dwg-handle]") ?? [])
+      .find(node => node.getAttribute("data-dwg-handle") === String(selectedInsert));
     if (!group) return;
     let box;
     try { box = group.getBBox(); }
@@ -221,8 +230,8 @@ export default function DwgPreview({ file, highlights = noHighlights, inspector,
     const nextZoom = Math.max(100, Math.min(2400, Math.round(zoom * 2)));
     setZoom(nextZoom);
     requestAnimationFrame(() => {
-      const group = [...canvas.querySelectorAll(".dwg-vector-preview g[id]")]
-        .find(node => node.id === String(entity.handle));
+      const group = [...canvas.querySelectorAll(".dwg-vector-preview g[data-dwg-handle]")]
+        .find(node => node.getAttribute("data-dwg-handle") === String(entity.handle));
       if (!group) return;
       const bounds = group.getBoundingClientRect();
       const canvasBounds = canvas.getBoundingClientRect();
@@ -274,7 +283,7 @@ export default function DwgPreview({ file, highlights = noHighlights, inspector,
       }}>
         {result.svgDisplay ? <div className="dwg-stage" style={{ "--dwg-scale": zoom / 100, "--dwg-aspect": aspectRatio }}>
           <div className="dwg-image-stack" ref={paperRef}>
-            <div className="dwg-vector-preview" role="img" aria-label={file.name} dangerouslySetInnerHTML={{ __html: result.svgDisplay }} />
+            <div className="dwg-vector-preview" ref={vectorRef} role="img" aria-label={file.name} />
             {viewBox && <svg className="dwg-pick-layer" viewBox={viewBox} preserveAspectRatio="xMinYMin meet"
               fill="none" aria-label="图元定位" onClick={event => {
                 const index = event.target.getAttribute("data-entity");
@@ -294,7 +303,7 @@ export default function DwgPreview({ file, highlights = noHighlights, inspector,
           {notesFocused ? "返回整图" : "在图纸中定位"}
         </Button> : !notesVisible && <small>在「显示」中勾选技术说明后即可定位。</small>}
       </details>}
-      {result.svgDisplay && <div className="dwg-toolbar" role="group" aria-label="图纸缩放">
+      {result.svgDisplay && <div className="dwg-toolbar" role="group" aria-label="图纸缩放" data-tutorial-target="drawing-zoom">
         {visibleEntities[selected] && ["TEXT", "MTEXT"].includes(visibleEntities[selected].type) &&
           <IconButton icon="expand" label="放大所选文字" onClick={focusSelectedText} />}
         <IconButton icon="minus" label="缩小图纸" disabled={zoom <= 25} onClick={() => zoomAt(Math.max(25, zoom - 25))} />

@@ -25,7 +25,7 @@ function waitForRetry(delay, signal) {
 export function createChatAdapter({
   threadId, selection, settings, references, attachments, folder, picked, files,
   bindingId, projectBindingId, projectDescription, cadTemplate, activeDwg, webSearch,
-  setDraftReferences, setAttachments, setRun, setActive, setLocal,
+  clearAll, setRun, setActive, setLocal,
   setGeneratedCad, setGeneratedName, rememberDwg, loadFolder,
 }) {
   return {
@@ -37,8 +37,6 @@ export function createChatAdapter({
       const attachmentIds = cadAttachmentIds(messages, attachments);
       let traceStarted = false;
       const inputReferences = references.map(({ content, ...reference }) => reference);
-      setDraftReferences([]);
-      setAttachments([]);
       const initial = { id, model, userMessageId, inputReferences, status: "running", events: [] };
       setRun(initial);
 
@@ -52,9 +50,11 @@ export function createChatAdapter({
       try {
         let context = [];
         if (mode !== "demo" && folder && picked.length) {
-          try { context = await readContext(files.filter(file => picked.includes(file.path))); }
+          try { context = await readContext(files.filter(file => picked.includes(file.path)), abortSignal); }
           catch (error) {
-            const text = error.name === "Error" ? error.message : "无法读取所选文件，请刷新工作区列表。";
+            if (abortSignal.aborted) return;
+            const reason = error instanceof Error && error.message ? error.message : "无法读取所选文件，请刷新工作区列表。";
+            const text = reason + "\n\n附件和引用已保留，可以重新发送。";
             yield { content: [{ type: "text", text }], metadata: { custom: { inputReferences, activity: await finish("failed") } } };
             return;
           }
@@ -63,7 +63,6 @@ export function createChatAdapter({
         const contextBytes = [...context, ...attachmentContext].reduce((total, file) =>
           total + new TextEncoder().encode(file.content).byteLength, 0);
         if (contextBytes > inputLimit) {
-          setAttachments(attachments);
           yield { content: [{ type: "text", text: "所选工作区资料和附件合计超过 48 KB，请减少文件后重试。" }],
             metadata: { custom: { inputReferences, activity: await finish("failed") } } };
           return;
@@ -95,6 +94,8 @@ export function createChatAdapter({
           projectDescription,
           webSearch, recommendDocuments: localStorage.getItem(recommendationPreference) !== "off" }),
         };
+        if (abortSignal.aborted) return;
+        clearAll();
         let data, response;
         for (const delay of [0, 1000, 3000, 7000]) {
           if (delay) {

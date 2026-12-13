@@ -240,7 +240,7 @@ export default function TaskAcceptance({ task }) {
   const failed = validationFailed(task);
   const counts = { passed: 0, failed: 0, pending: 0 };
   for (const row of rows) counts[row.status]++;
-  return <div className="task-acceptance">
+  return <div className="task-acceptance" data-tutorial-target="acceptance-report">
     {task.status === "completed" && task.result?.verified && <p role="status">
       {counts.failed ? `DWG 已保存并回读，${counts.failed} 项验收未通过。` : "DWG 已保存并回读。逐项验收见下方。"}
     </p>}
@@ -252,11 +252,11 @@ export default function TaskAcceptance({ task }) {
       {!task.result?.requirements?.length && <p>本次执行未保存逐项验收结果。</p>}
     </div>}
     {rows.length ? <>
-      <div className="task-report-counts" aria-label="验收统计">{Object.entries(statuses).map(([key, [label, tone]]) =>
+      <div className="task-report-counts" aria-label="验收统计" data-tutorial-target="acceptance-counts">{Object.entries(statuses).map(([key, [label, tone]]) =>
         <Badge key={key} tone={tone}>{label} {counts[key]}</Badge>)}</div>
       <ul className="task-report-list" aria-label="验收项目">{rows.map((row, index) => {
         const [label, tone] = statuses[row.status];
-        return <li key={index} className="task-report-item">
+        return <li key={index} className="task-report-item" data-tutorial-target="acceptance-item">
           <div className="task-report-heading"><div><strong>{row.title}</strong>{row.subject && <small>{row.subject}</small>}</div>
             <Badge tone={tone}>{label}</Badge></div>
           <dl className="task-report-values">

@@ -1,7 +1,7 @@
 "use client";
 
 import { useId } from "react";
-import Button from "./ui/button";
+import IconButton from "./ui/icon-button";
 import Icon from "./ui-icon";
 
 export const defaultCadDisplay = {
@@ -54,9 +54,10 @@ export default function CadDrawingTools({ value, onChange, entities, disabled })
     if (category) counts[category] = (counts[category] || 0) + 1;
   }
   return <>
-    <Button size="sm" icon="eye" className="cad-display-toggle" disabled={disabled} popoverTarget={id}>
-      显示{hiddenCount > 0 && <span className="cad-display-count" title={`已隐藏 ${hiddenCount} 类标注`}>{hiddenCount}</span>}
-    </Button>
+    <IconButton size="sm" icon="eye" label={hiddenCount ? `图纸显示选项，已隐藏 ${hiddenCount} 类标注` : "图纸显示选项"}
+      className="cad-display-toggle" disabled={disabled} popoverTarget={id}>
+      {hiddenCount > 0 && <span className="cad-display-count" aria-hidden="true">{hiddenCount}</span>}
+    </IconButton>
     <div id={id} popover="auto" className="cad-display-options" role="group" aria-label="图纸显示选项">
       {items.map(([key, label, icon]) => {
         const count = counts[key] || 0;

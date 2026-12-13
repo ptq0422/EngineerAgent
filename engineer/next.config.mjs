@@ -8,4 +8,14 @@ export default {
   outputFileTracingExcludes: {
     "*": [".data/**"],
   },
+  webpack(config, { dev, isServer }) {
+    if (dev && !isServer) {
+      config.module.rules.push({
+        test: /[\\/]next[\\/]dist[\\/]compiled[\\/]mini-css-extract-plugin[\\/]hmr[\\/]hotModuleReplacement\.js$/,
+        enforce: "pre",
+        use: fileURLToPath(new URL("./webpack/css-hmr-guard.cjs", import.meta.url)),
+      });
+    }
+    return config;
+  },
 };
