@@ -8,6 +8,19 @@ export function isTextFile(name) {
   return textExtensions.test(name) || /(?:^|\/)(README|Makefile|Dockerfile)$/i.test(name);
 }
 
+export function splitWorkspaceFileName(name) {
+  const extensionStart = name.lastIndexOf(".");
+  const hasExtension = extensionStart > 0 && extensionStart < name.length - 1;
+  const stem = hasExtension ? name.slice(0, extensionStart) : name;
+  const extension = hasExtension ? name.slice(extensionStart) : "";
+  const dimensions = /\d+(?:\.\d+)?(?:\s*[×x*]\s*\d+(?:\.\d+)?)+(?:\s*(?:mm|cm|毫米|厘米))?[)）]?$/iu.exec(stem);
+  const revision = /(?:v|rev|r|版本)[ ._-]?(?:\d+(?:[._-]\d+)*|[a-z]\d*)[)）]?$/iu.exec(stem);
+  const number = /\d+(?:\.\d+)?(?:\s*(?:mm|cm|毫米|厘米))?[)）]?$/iu.exec(stem);
+  const identifier = dimensions?.[0] ?? revision?.[0] ?? number?.[0] ?? "";
+  const suffix = identifier.length > 4 ? stem.slice(-identifier.length) : Array.from(stem).slice(-4).join("");
+  return [stem.slice(0, stem.length - suffix.length), suffix + extension];
+}
+
 export function usableContext(value) {
   const files = [];
   let remaining = inputLimit;

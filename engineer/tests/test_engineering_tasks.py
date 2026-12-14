@@ -27,12 +27,46 @@ class StoreTests(unittest.TestCase):
     def create(self, key='request', **kwargs):
         return self.store.create(self.owner, 'chat-A', key, 'create', {'unit': 'mm'}, **kwargs)
 
+    def test_report_version_follows_verified_parent_and_blocks_queue(self):
+        plan = {"cadReportSource": {"taskId": "parent"}}
+        def create(key, data=plan, kind="wps", thread="chat-A"):
+            return self.store.create(self.owner, thread, key, kind, data)
+
+        pending = create("pending")
+        running = create("queued")
+        queued = self.store.confirm(self.owner, running["id"], 1)
+        sibling = create("other", {"cadReportSource": {"taskId": "sibling"}})
+        revision = {"revisionBase": {"taskId": "parent"}}
+        other = create("external", revision, "create", "chat-B")
+        self.store.state(other, "completed", result={"verified": True})
+        child = create("revision", revision, "create")
+        self.store.state(child, "failed", result={"verified": True})
+        self.store.check_report_version(self.owner, "chat-A", "parent")
+        self.store.state(child, "completed", result={"verified": True})
+        versions = {t["id"]: t.get("reportOutdated") for t in self.store.list(self.owner, "chat-A")}
+        self.assertTrue(versions[pending["id"]])
+        self.assertFalse(versions[sibling["id"]])
+        with self.assertRaisesRegex(HTTPException, "修订版"):
+            self.store.confirm(self.owner, pending["id"], 1)
+        with self.assertRaisesRegex(HTTPException, "修订版"):
+            self.store.claim(queued)
+        self.assertEqual("queued", self.store.confirm(self.owner, sibling["id"], 1)["status"])
+
     def test_idempotent_and_owner_isolated(self):
         first = self.create()
         self.assertEqual(first['id'], self.create()['id'])
         with self.assertRaises(HTTPException):
             self.store.get(str(uuid4()), first['id'])
         self.assertEqual([], self.store.list(self.owner, 'chat-B'))
+
+    def test_records_execution_on_legacy_activity_list(self):
+        task = self.create()
+        first_run = {"id": "planning", "events": [{"name": "create"}]}
+        self.store.change(self.owner, task["id"], lambda row: row.update(activityRuns=[first_run]))
+        self.store.record_activity(task, "execute", "确认执行", "done", [{"name": "save"}])
+        runs = self.store.get(self.owner, task["id"])["activityRuns"]
+        self.assertEqual(first_run, runs["planning"])
+        self.assertEqual([{"name": "save"}], runs["execute"]["events"])
 
     def test_confirmation_version_and_parameter_invalidation(self):
         task = self.create()
@@ -103,6 +137,48 @@ class ComponentResourceTests(unittest.TestCase):
             with self.assertRaises(HTTPException):
                 verify_component_resources([resource])
 
+
+class ComponentRegistrationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_upload_publishes_only_inspected_pairs_and_preserves_existing_files(self):
+        from base64 import b64encode
+        from component_registration import ComponentUpload, register_component
+        from project_components import component_identity
+
+        @asynccontextmanager
+        async def service(_):
+            yield object()
+
+        with tempfile.TemporaryDirectory() as directory:
+            data = Path(directory)
+            root = data / "user"
+            content = b"AC1032actual-pair-fixture"
+            body = ComponentUpload(name="valve.dwg", dwg=b64encode(content).decode(),
+                                   metadata='{"VALVE":{"name":"试验阀门"}}')
+            accepted = False
+
+            async def tool(client, name, *, path=None, **kwargs):
+                if name == "acad_start":
+                    return {}
+                source = Path(path)
+                self.assertEqual(content, source.read_bytes())
+                self.assertEqual(body.metadata, source.with_suffix(".components.json").read_text(encoding="utf-8"))
+                return ({"valid": True, "blocks": [{"block_name": "VALVE", "name": "试验阀门", "unit": "mm"}]}
+                        if accepted else {"valid": False, "error": "块名不匹配"})
+
+            with self.assertRaisesRegex(HTTPException, "块名不匹配"):
+                await register_component(body, root, data, service, tool, builtin_roots=())
+            self.assertFalse(root.exists())
+            accepted = True
+            result = await register_component(body, root, data, service, tool, builtin_roots=())
+            target = root / body.name
+            self.assertEqual(component_identity(target, "VALVE"), result["blocks"][0]["component_id"])
+            with self.assertRaises(HTTPException) as duplicate:
+                await register_component(body, root, data, service, tool, builtin_roots=())
+            self.assertEqual(409, duplicate.exception.status_code)
+            self.assertEqual(content, target.read_bytes())
+            self.assertEqual(body.metadata, target.with_suffix(".components.json").read_text(encoding="utf-8"))
+
+
 class RuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         import agent_backend
@@ -121,6 +197,124 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             item.start()
         self.runtime.JOBS.clear()
         self.runtime.QUEUES = {'cad': asyncio.Lock(), 'wps': asyncio.Lock()}
+
+    async def test_cad_confirmation_keeps_workbook_and_blocks_conflicts_before_model(self):
+        from base64 import b64encode
+        from run_cad_joint_plan import workbook
+        from test_cad_complex_plate import plate
+
+        uploaded = await self.app.extract_chat_attachment(self.app.ChatAttachment(
+            user_id=self.owner, name="test.xlsx", content_base64=b64encode(workbook()).decode()))
+        messages = [{"role": "user", "content": "按附件用 AutoCAD 新建定位板二维工程图。横向孔距 92 mm，安装孔径 12 mm。"}]
+        ids = [uploaded["attachmentId"]]
+
+        async def ask(keys):
+            return await self.app.chat(self.app.ChatRequest(user_id=self.owner, thread_id="joint",
+                                                            messages=messages, attachment_ids=keys))
+
+        async def model(query, instructions, *tools, **kwargs):
+            rules = json.loads(query)["source_drawing_acceptance"]
+            self.assertEqual("横向孔距 92 mm", rules[0]["confirmed_clauses"][0]["original"])
+            create = next(tool for tool in tools if tool.__name__ == "create_drawing")
+            result = await create(plan=plate())
+            self.assertEqual("planned", result["status"], result)
+            return "已提交"
+
+        with patch.object(self.app, "run_react", AsyncMock()) as react:
+            response = await ask(ids)
+            group, = response["workflowClarification"]["groups"]
+            row, = group["questions"]
+            self.assertIn("G2", row["prompt"])
+            self.assertEqual([], self.store.list(self.owner, "joint"))
+            messages.append({"role": "assistant", "content": response["text"]})
+            messages.append({"role": "user", "content": "工程确认单答复\n仍按 92 mm"})
+            self.assertIn("workflowClarification", await ask(ids))
+            with self.assertRaisesRegex(HTTPException, "验收表缺失"):
+                await ask([])
+            react.assert_not_awaited()
+
+        keys = response["workflowClarification"]["cadAttachmentIds"]
+        messages[-1]["content"] = f"工程确认单答复\n{group['title']}\n{row['label']}（{row['prompt']}）：{row['options'][0]}"
+        with patch.object(self.app, "run_react", model), patch.object(self.app, "ability", lambda fn, *_: fn):
+            plan = (await ask(keys))["engineeringTask"]["plan"]
+        self.assertEqual(4, len([r for r in plan["requirements"] if r.get("source_sha256")]))
+        self.assertIn("已确认按验收表采用 90 mm", str(plan["requestTrace"]["links"]))
+        self.assertNotIn("92 mm", str(plan["requestTrace"]["review"]))
+        self.assertIn("92 mm", str(plan["requestTrace"]["messages"]))
+
+    async def test_bound_revision_chat_exposes_constraints_and_keeps_approved_base(self):
+        from engineering_tasks import digest
+        from test_cad_parameter_guard import bound_plate
+
+        drawing = str(uuid4())
+        source = self.root / "cad" / f"{drawing}.dwg"
+        source.parent.mkdir(exist_ok=True)
+        source.write_bytes(b"verified-test-drawing")
+        original = {"id": "original", "kind": "create", "status": "completed", "plan": bound_plate(),
+                    "result": {"cadId": drawing, "savedPath": str(source), "geometryHandles": [["holes_1", "A"]]}}
+        checkpoint = {"file": str(source), "digest": digest(source), "result": {"verified": True}}
+
+        async def model(query, instructions, *tools, **kwargs):
+            ctx = json.loads(query)
+            self.assertIn("G3", ctx["active_drawing_plan"]["parameter_constraints"][0]["source"])
+            self.assertEqual(6, len(ctx["active_hole_revision"]["holes"]))
+            calls = {fn.__name__: fn for fn in tools}
+            conflict = await calls["revise_linked_holes"](section_view_id="section", diameter_mm=16)
+            self.assertIn("G3", conflict["error"])
+            direct = await calls["modify_drawing"](source=drawing, edits=[{"operation": "radius", "handle": "A", "radius": 8}])
+            self.assertIn("关联修订", direct["error"])
+            self.assertIn("原计划", (await calls["create_drawing"](plan={}))["error"])
+            moved = await calls["revise_linked_holes"](section_view_id="section", offset_mm=[0, 5])
+            self.assertEqual("planned", moved["status"])
+            return "已提交"
+
+        body = self.app.ChatRequest(user_id=self.owner, active_dwg=drawing, thread_id="bound",
+            messages=[{"role": "user", "content": "修改当前图纸，下排孔上移 5 mm，保留孔径。"}])
+        with (patch.object(self.store, "list", return_value=[original]),
+              patch.object(self.store, "recovered_record", return_value=checkpoint),
+              patch.object(self.app, "ability", lambda fn, *_: fn), patch.object(self.app, "run_react", model)):
+            task = (await self.app.chat(body))["engineeringTask"]
+        self.assertEqual("awaiting_confirmation", task["status"])
+        self.assertEqual("original", task["plan"]["revisionBase"]["taskId"])
+        self.assertEqual(6, len(task["plan"]["parameterTargets"]["features.holes.geometry.diameter"]))
+        self.assertEqual(1, len(self.store.list(self.owner, "bound")))
+
+    async def test_cad_record_checks_current_file_and_refuses_stale_wps_execution(self):
+        drawing = str(uuid4())
+        path = self.root / "cad" / (drawing + ".dwg")
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(b"test version")
+        plan = {"planV2": {"views": [], "features": [], "unit": "mm"}, "outputTitle": "样件"}
+        task = {"id": "source", "kind": "create", "status": "completed", "plan": plan,
+                "result": {"cadId": drawing, "savedPath": str(path), "verified": True,
+                           "geometryHandles": [["overall", "E1"]]}}
+        body = self.app.ChatRequest(user_id=self.owner, thread_id="review", active_dwg=drawing,
+            workspace_path=str(self.root), messages=[{"role": "user", "content": "请读取当前 DWG，生成 WPS 验收报告"}])
+        with (patch.object(self.store, "list", return_value=[task]),
+              patch.object(self.app, "WPS_ROOT", self.root),
+              patch.object(self.app, "run_react", side_effect=AssertionError("不应让模型猜测尺寸")),
+              patch("cad_wps_report.verify_dwg", return_value=("passed", "1 项几何关系通过")),
+              patch("cad_wps_report.read_saved_geometry", return_value={"E1": {"measurement": 240, "axis": "x"}})):
+            report = (await self.app.chat(body))["engineeringTask"]
+        self.assertEqual("wps", report["kind"])
+        self.assertIn("240（#E1）", str(report["plan"]["documentSections"]))
+        self.assertEqual("source", report["plan"]["cadReportSource"]["taskId"])
+        path.write_bytes(b"changed version")
+        queued = self.store.confirm(self.owner, report["id"], report["revision"])
+        with patch.object(self.runtime, "execute_new_document") as writer:
+            await self.runtime.execute_task(queued)
+            writer.assert_not_awaited()
+        self.assertIn("来源 DWG", self.store.get(self.owner, queued["id"])["error"])
+
+    def test_revision_null_collections_use_defaults_but_required_title_remains_required(self):
+        revision = self.app.DrawingPlanRevision.model_validate({"output_title": "增窗", "summary": "新增窗",
+            "geometry_updates": None, "input_updates": None, "remove_annotations": None,
+            "add_features": [{"id": "window"}]})
+        self.assertEqual({}, revision.geometry_updates)
+        self.assertEqual([], revision.remove_annotations)
+        self.assertEqual("window", revision.add_features[0]["id"])
+        with self.assertRaises(ValueError):
+            self.app.DrawingPlanRevision.model_validate({"output_title": None, "summary": "增窗"})
 
     async def asyncTearDown(self):
         await asyncio.gather(*self.runtime.JOBS.values(), return_exceptions=True)
@@ -418,6 +612,354 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("先绘制零件外轮廓。\n\n方案已确认。\n\n已生成并提交工程任务，系统将自动执行。", result['text'])
         self.assertTrue(replay['text'].startswith("先绘制零件外轮廓。\n\n方案已确认。"))
         self.assertEqual(result['engineeringTask']['id'], replay['engineeringTask']['id'])
+    async def test_cad_first_submission_schema_units_and_audit(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from cad_plan_audit import audit, checkpoint
+        from cad_plan_contract import SUPPORTED_OPERATION_KINDS
+
+        schema = self.app.Geometry.model_json_schema()
+        options = schema["properties"]["plan"]["anyOf"]
+        self.assertEqual([{"$ref": "#/$defs/CadPlanV2"}, {"type": "null"}], options)
+        for name in ("PlanOperation", "PlanAnnotation"):
+            self.assertEqual(SUPPORTED_OPERATION_KINDS, set(schema["$defs"][name]["properties"]["kind"]["enum"]))
+        cursor = checkpoint(self.store.path)
+        self.app.drawing_unit.return_value = "cm"
+        async def model(query, instructions, *tools, **kwargs):
+            draw = next(tool.func for tool in tools if tool.name == "create_drawing")
+            raw = {"features": [{"id": "plate", "kind": "rectangle", "geometry": {"width": 8, "height": 4}}]}
+            result = await draw(plan=raw, **options_for_request)
+            self.assertEqual("planned", result["status"], result)
+            return "已建单"
+
+        with patch.object(self.app, "run_react", model):
+            for unit, code, options_for_request in (("cm", 5, {}), ("in", 1, {"unit": "in"})):
+                request = self.app.ChatRequest(user_id=self.owner, thread_id=unit, request_id=unit,
+                    messages=[{"role": "user", "content": "绘制一份矩形板二维 AutoCAD DWG。"}])
+                result = await self.app.invoke_request(request, self.app.chat)
+                plan = result["engineeringTask"]["plan"]
+                self.assertEqual(unit, plan["planV2"]["unit"])
+                self.assertEqual(unit, plan["geometry"]["unit"])
+                self.assertEqual(code, plan["unitCode"])
+                self.assertEqual("draw_polyline", plan["calls"][0][0])
+        output = StringIO()
+        with redirect_stdout(output):
+            audit(self.store.path, 1, after=cursor, expected=3)
+        self.assertIn("首稿通过 2/3，未找到任务单 1", output.getvalue())
+        with redirect_stdout(StringIO()), self.assertRaisesRegex(ValueError, "超过预期"):
+            audit(self.store.path, 1, after=cursor, expected=1)
+
+    async def test_same_sheet_details_use_blank_layout_or_registered_template(self):
+        directory = self.root / "templates"
+        directory.mkdir()
+        (directory / "test.dwt").write_bytes(b"AC1032test template")
+        (directory / "test.cad-template.json").write_text(json.dumps({
+            "model_area": [-100, -120, 500, 270],
+            "title_block": {"text_slots": {"图名": [80, -40, 440, -15, 6], "工程索引": [80, -50, 440, -41, 6]},
+                            "sheet_fields": {"drawing_number": "工程索引"}},
+        }, ensure_ascii=False), encoding="utf-8")
+        sheet = {"title": "安装布置", "drawing_number": "T-001", "notes": ["原图尺寸供安装核对。" * 24]}
+        plan = {"views": [
+            {"id": "front", "kind": "front", "origin": [0, 90]},
+            {"id": "top", "kind": "top", "origin": [0, 0]},
+        ], "features": [
+            {"id": "body", "kind": "line", "view": "front", "geometry": {"points": [[0, 0], [380, 40]]}},
+            {"id": "bore", "kind": "circle", "view": "top", "geometry": {"center": [40, 30], "radius": 9}},
+        ], "annotations": [
+            {"id": "length", "kind": "rotated_dimension", "inputs": {"view": "front"},
+             "parameters": {"points": [[0, 0], [380, 0], [190, -25]], "rotation": 0}},
+        ]}
+        self.assertNotIn("title_fields", self.app.Geometry.model_json_schema()["properties"])
+
+        async def submit(mode, template_name, *, manual=False, fields=None):
+            async def model(query, instructions, *tools, **kwargs):
+                context = json.loads(query)["cad_sheet"]
+                self.assertEqual("template" if template_name else "blank", context["mode"])
+                self.assertEqual(fields or [], context["registered_title_fields"])
+                draft = {**plan, "presentation": {"layout": "manual"}} if manual else plan
+                response = await tools[0](plan=draft, sheet=sheet)
+                self.assertEqual("planned", response.get("status"), response)
+                return "已建单"
+            request = self.app.ChatRequest(user_id=self.owner, thread_id=mode, request_id=mode,
+                cad_template=template_name, messages=[{"role": "user", "content": "画一张二维图纸"}])
+            with patch.object(self.app, "run_react", model):
+                return (await self.app.chat(request))["engineeringTask"]["plan"]
+
+        (directory / "frame.dwg").write_bytes(b"AC1032unregistered frame")
+        with patch.object(self.app, "TEMPLATE_ROOT", directory), patch.object(self.app, "ability", lambda fn, *_: fn):
+            blank = await submit("blank", None)
+            framed = await submit("frame", "frame.dwg")
+            templated = await submit("template", "test.dwt", fields=["图名", "工程索引"])
+            manual = await submit("manual", None, manual=True)
+        self.assertEqual({}, blank["geometry"]["title_fields"])
+        self.assertTrue(any(args.get("content") == sheet["title"] for _, args in blank["calls"]))
+        self.assertEqual({"图名": "安装布置", "工程索引": "T-001"}, templated["geometry"]["title_fields"])
+        self.assertFalse(any(args.get("content") == sheet["title"] for _, args in templated["calls"]))
+        self.assertEqual({}, framed["geometry"]["title_fields"])
+        self.assertTrue(any(args.get("content") == sheet["title"] for _, args in framed["calls"]))
+        for compiled in (blank, framed, templated, manual):
+            dimension = next(args for name, args in compiled["calls"] if name == "dimension_create")
+            self.assertEqual([[0, 90], [380, 90]], dimension["points"][:2])
+            if compiled is manual:
+                self.assertNotIn("annotation_scale", dimension)
+                self.assertEqual([190, 65], dimension["points"][2])
+            else:
+                self.assertGreater(dimension["annotation_scale"], 1)
+            note = next(args for name, args in compiled["calls"] if name == "text_create" and args["layer"] == "TECHNICAL_NOTE")
+            self.assertIn("\n", note["content"])
+            self.assertEqual(sheet["notes"][0], note["content"].replace("\n", ""))
+            x, y = note["insertion_point"]
+            if compiled is blank:
+                self.assertTrue(y < 21 or (x > 49 and y < 90))
+            else:
+                self.assertLess(y, 21)
+
+    async def test_source_cells_drive_the_plan_and_limits_and_conflicts_cannot_bind(self):
+        from base64 import b64encode
+        from io import BytesIO
+        from openpyxl import Workbook
+
+        raw = BytesIO()
+        book = Workbook()
+        book.active.title = "出图参数"
+        book.active["D8"] = "数值"
+        book.active["E8"] = "单位"
+        book.active["D9"] = 16
+        book.active["D10"] = 12
+        book.active["D11"] = 4
+        book.active["E11"] = "个"
+        book.save(raw)
+        attachment = self.app.ChatAttachment(user_id=self.owner, name="参数.xlsx", content_base64=b64encode(raw.getvalue()).decode())
+        draft = {"features": [{"id": "bore", "kind": "circle", "geometry": {"center": [50, 30]}}],
+                 "operations": [{"id": "diameter", "kind": "hole_diameter_dimension", "inputs": {"feature_refs": ["bore"]}}]}
+        reports = [{"id": "bore_d", "label": "孔径", "unit": "mm", "evidence": [{"source_id": 1, "cell": "D9"}]},
+                   {"id": "pin_max", "label": "销孔上限", "unit": "mm",
+                    "evidence": [{"source_id": 1, "cell": "D10", "qualifier": "maximum"}]}]
+        visual = [{"path": "上传/原图.pdf", "location": "第 1 页", "detail": "标注 18", "evidence": "正视图孔引线", "status": "observed"}]
+
+        async def model(query, instructions, *tools, **kwargs):
+            self.assertEqual(visual, json.loads(query)["visual_observations"])
+            create = tools[0]
+            wrong_count = {"id": "count", "label": "孔数", "unit": "mm", "evidence": [{"source_id": 1, "cell": "D11"}]}
+            rejected = await create(plan=draft, source_parameters=[wrong_count])
+            self.assertEqual("invalid_draft", rejected["status"])
+            self.assertIn("计数使用 count", rejected["error"])
+            if "仅有上限" in query:
+                pending = await create(plan=draft, source_parameters=reports,
+                                       parameter_bindings={"features.bore.geometry.diameter": "pin_max"})
+                self.assertEqual("awaiting_user", pending["status"])
+                self.assertEqual("awaiting_user", (await create(plan=draft))["status"])
+                return "等待确认"
+            conflict = {**reports[0], "evidence": [*reports[0]["evidence"],
+                        {"source_id": 2, "locator": "正视图孔引线", "value": 18}]}
+            rejected = await create(plan=draft, source_parameters=[conflict],
+                                    parameter_bindings={"features.bore.geometry.diameter": "bore_d"})
+            self.assertEqual("invalid_draft", rejected["status"])
+            agreeing = {**reports[0], "evidence": [*reports[0]["evidence"],
+                        {"source_id": 2, "locator": "正视图孔引线", "value": 1.6, "unit": "cm"}]}
+            proposed = await create(plan=draft, source_parameters=[agreeing, reports[1], {**wrong_count, "unit": "count"}],
+                                    parameter_bindings={"features.bore.geometry.diameter": "bore_d"})
+            self.assertEqual("planned", proposed["status"], proposed)
+            return "已生成任务单"
+
+        with patch.object(self.app, "DATA", self.root), patch.object(self.app, "ability", lambda fn, *_: fn), \
+             patch.object(self.app, "run_react", model), patch.object(self.app, "read_visual_sources", return_value=visual) as read_visual:
+            uploaded = await self.app.extract_chat_attachment(attachment)
+            request = self.app.ChatRequest(user_id=self.owner, thread_id="sources", request_id="sources",
+                attachment_ids=[uploaded["attachmentId"]], workspace={"files": [
+                    {"path": "上传/参数.xlsx", "content": uploaded["content"]}]},
+                messages=[{"role": "user", "content": "请根据资料生成样件 A 的可编辑二维 AutoCAD DWG 待确认任务单。"}])
+            limited = request.model_copy(deep=True, update={"thread_id":"limit", "request_id":"limit"})
+            limited.messages[0].content += "仅有上限。"
+            response = await self.app.chat(limited)
+            group, = response["workflowClarification"]["groups"]
+            question, = group["questions"]
+            self.assertIn("上限 12 mm", question["prompt"])
+            self.assertEqual([], self.store.list(self.owner, "limit"))
+            plan = (await self.app.chat(request))["engineeringTask"]["plan"]
+        self.assertTrue(read_visual.await_args.kwargs["cad_drawing"])
+        self.assertEqual(visual, plan["visualObservations"])
+        self.assertEqual([], plan["componentResources"])
+        self.assertEqual(8, plan["calls"][0][1]["radius"])
+        self.assertEqual(["resolved", "pending", "resolved"], [row["status"] for row in plan["drawingParameters"]])
+        self.assertEqual("count", plan["drawingParameters"][2]["unit"])
+        self.assertEqual("D9", plan["drawingParameters"][0]["evidence"][0]["cell"])
+        self.assertTrue(plan["drawingParameters"][0]["evidence"][0]["sha256"])
+        self.assertEqual("diameter_relation", plan["requirements"][0]["kind"])
+
+    async def test_old_confirmed_plan_with_unverifiable_requirement_fails_before_autocad(self):
+        from cad_create_workflow import cad_workflow
+
+        def service(_):
+            self.fail("An unexecutable requirement must fail before acquiring AutoCAD.")
+
+        with self.assertRaisesRegex(HTTPException, "必验规则尚无自动检查.*verify_configuration") as error:
+            await cad_workflow(service, None, self.root, [], "毫米", 4, None,
+                requirements=[{"id": "verify_configuration", "kind": "deferred", "severity": "error"}])
+        self.assertEqual(422, error.exception.status_code)
+
+    async def test_workbook_requirements_survive_planning_and_check_native_geometry(self):
+        from base64 import b64encode
+        from copy import deepcopy
+        from io import BytesIO
+        from openpyxl import Workbook
+        from cad_create_workflow import cad_workflow
+        from cad_geometry_checks import compiled_geometry
+
+        raw = BytesIO()
+        book = Workbook()
+        book.active.title = "CAD 验收"
+        book.active.append(["要求类型", "视图 ID", "对象 ID", "图元类型", "起点", "终点", "方向", "数值", "单位", "名称"])
+        book.active.append(["线性尺寸", "left", "wheelbase", None, "front_wheel:center", "rear_wheel:center",
+                            "x", 2682, "mm", "轴距"])
+        book.active.append(["必画图元", "rear", "rear_lamp", "polyline", None, None, None, None, None, "尾灯"])
+        book.active.append(["线性尺寸", "rear", "clearance", None, "datum:start", "rear_lamp:vertex.0",
+                            "y", 12, "cm", "距基准高度"])
+        book.save(raw)
+        attachment = self.app.ChatAttachment(user_id=self.owner, name="验收.xlsx", content_base64=b64encode(raw.getvalue()).decode())
+        draft = {
+            "views": [{"id": "left", "kind": "left", "origin": [100, 500]},
+                      {"id": "rear", "kind": "rear", "origin": [600, 0]}],
+            "features": [
+                {"id": "front_wheel", "kind": "circle", "view": "left", "geometry": {"center": [879, 300], "radius": 300}},
+                {"id": "rear_wheel", "kind": "circle", "view": "left", "geometry": {"center": [3561, 300], "radius": 300}},
+                {"id": "datum", "kind": "line", "view": "rear", "geometry": {"points": [[0, 0], [20, 0]]}},
+                {"id": "rear_lamp", "kind": "polyline", "view": "rear",
+                 "geometry": {"points": [[0, 120], [0, 125], [5, 128]]}},
+            ],
+            "requirements": [{"id": "front_size", "kind": "circle", "target": "front_wheel",
+                              "expected": {"center": [879, 300], "diameter": 600}}],
+            "annotations": [
+                {"id": "wheelbase", "kind": "rotated_dimension", "inputs": {"view": "left"},
+                 "parameters": {"rotation": 0, "points": [[879, 300], [3561, 300], [2000, -50]]}},
+                {"id": "front_x", "kind": "hole_location_dimension",
+                 "inputs": {"view": "left", "feature_refs": ["front_wheel"], "datum": [0, 0]},
+                 "parameters": {"axis": "x", "position": [400, -100]}},
+                {"id": "clearance", "kind": "anchored_dimension",
+                 "inputs": {"view": "rear", "anchors": ["datum:start", "rear_lamp:vertex.0"]},
+                 "parameters": {"axis": "y", "position": [-20, 60]}},
+            ],
+        }
+
+        async def model(query, instructions, *tools, **kwargs):
+            self.assertEqual(3, len(json.loads(query)["source_drawing_acceptance"]))
+            create = next(tool for tool in tools if tool.__name__ == "create_drawing")
+            shifted = deepcopy(draft)
+            shifted["annotations"][0]["parameters"]["points"] = [[879, 330], [3561, 330], [2000, -50]]
+            rejected = await create(plan=shifted)
+            self.assertEqual("invalid_draft", rejected["status"])
+            self.assertIn("CAD 验收!H2", rejected["error"])
+            self.assertIn("测量点没有落在", rejected["error"])
+            missing = deepcopy(draft)
+            missing["features"].pop()
+            missing["annotations"].pop()
+            rejected = await create(plan=missing)
+            self.assertEqual("invalid_draft", rejected["status"])
+            self.assertIn("CAD 验收!A3 · 尾灯 视图 rear 缺少对象 rear_lamp", rejected["error"])
+            submitted = await create(plan=draft)
+            self.assertEqual("planned", submitted["status"], submitted)
+            return "已提交"
+
+        with (
+            patch.object(self.app, "DATA", self.root),
+            patch.object(self.app, "ability", lambda fn, *_: fn),
+            patch.object(self.app, "run_react", model),
+        ):
+            uploaded = await self.app.extract_chat_attachment(attachment)
+            request = self.app.ChatRequest(user_id=self.owner, thread_id="source-audit", request_id="source-audit",
+                attachment_ids=[uploaded["attachmentId"]], messages=[{"role": "user", "content": "按附件画二维图纸"}])
+            plan = (await self.app.chat(request))["engineeringTask"]["plan"]
+
+        rules = plan["requirements"]
+        self.assertEqual(3, sum(bool(rule.get("source_sha256")) for rule in rules))
+        self.assertEqual(120, rules[-1]["expected"]["value"])
+        facts = compiled_geometry(plan["calls"], plan["callOutputs"])
+        self.assertEqual([[600, 0], [600, 120]], facts["clearance"]["witnesses"])
+
+        catalog, layers = {}, set()
+
+        @asynccontextmanager
+        async def service(_):
+            yield object()
+
+        async def tool(_, name, /, **args):
+            if name == "drawing_new":
+                return {"name": "draft"}
+            if name == "drawing_lineweights_apply":
+                return {"layers": args["layers"]}
+            if name == "drawing_save":
+                Path(args["new_path"]).write_bytes(b"AC1032test")
+                return {"name": "saved"}
+            if name == "system_variable":
+                return {"value": 4}
+            if name == "layer_create":
+                layers.add(args["name"])
+            if name == "layer_list":
+                return {"layers": [{"name": layer} for layer in layers]}
+            if name == "drawing_entity_catalog":
+                return {"entities": list(catalog.values())}
+            if name == "entity_inspect":
+                return catalog[args["handle"]]
+            if name in ("draw_circle", "draw_line", "draw_polyline", "dimension_create", "text_create"):
+                handle = f"{len(catalog) + 1:X}"
+                catalog[handle] = {"handle": handle, "type": name, "layer": args.get("layer")}
+                return catalog[handle]
+            return {}
+
+        async def draw(change=None):
+            catalog.clear()
+            layers.clear()
+
+            async def read_geometry(path, handles):
+                self.assertTrue(path.is_file())
+                readback = deepcopy(facts)
+                if change == "shifted":
+                    readback["wheelbase"]["witnesses"] = [[979, 830], [3661, 830]]
+                elif change == "wrong_radius":
+                    readback["front_wheel"]["radius"] -= 1
+                elif change == "wrong_datum":
+                    readback["front_x"]["witnesses"][0] = [100, 501]
+                elif change == "missing":
+                    del readback["rear_lamp"]
+                return {handle: readback[output] for handle, output in zip(catalog, plan["callOutputs"])
+                        if handle in handles and output in readback}
+
+            with patch("cad_create_workflow.read_saved_geometry", read_geometry):
+                return await cad_workflow(service, tool, self.root, plan["calls"], "毫米", 4, None,
+                    call_outputs=plan["callOutputs"], call_views=plan["callViews"], requirements=rules)
+
+        self.assertTrue((await draw())["verified"])
+        with self.assertRaisesRegex(HTTPException, "front_size.*直径 598"):
+            await draw("wrong_radius")
+        with self.assertRaisesRegex(HTTPException, "location:front_x.*测量点没有落在"):
+            await draw("wrong_datum")
+        with self.assertRaisesRegex(HTTPException, r"CAD 验收!H2.*测量点没有落在"):
+            await draw("shifted")
+        # The workbook presence rule also checks geometry that wasn't used by a dimension.
+        rules[:] = [rule for rule in rules if rule.get("target") != "clearance"]
+        with self.assertRaisesRegex(HTTPException, r"CAD 验收!A3.*缺少 rear_lamp"):
+            await draw("missing")
+
+    async def test_clarification_exposes_visual_limit_notice_alongside_text_sources(self):
+        notice = "本轮附件图像识读被模型通道限流（HTTP 429）。"
+
+        async def model(query, instructions, *tools, **kwargs):
+            clarify = next(tool for tool in tools if tool.__name__ == "clarify_workflows")
+            await clarify(groups=[{"family": "cad", "questions": [
+                {"label": "来源图", "prompt": "请提供用于确认轮廓的原图。"}
+            ]}])
+            return "请补充原图。"
+
+        body = self.app.ChatRequest(user_id=self.owner, thread_id="A", request_id="limited-image",
+                                    attachment_ids=[uuid4()], workspace={"files": [
+                                        {"path": "上传/规格.xlsx", "content": "[规格]\nC4=孔径 | E4=16"}
+                                    ]}, messages=[{"role": "user", "content": "画一个轴承座"}])
+        with patch.object(self.app, "ability", lambda fn, *_: fn), patch.object(self.app, "run_react", model), \
+             patch.object(self.app, "load_visuals", return_value=([{"location": "第 1 页"}], [])), \
+             patch.object(self.app, "read_visual_sources", side_effect=HTTPException(429, notice)):
+            result = await self.app.chat(body)
+        self.assertEqual([notice], result["workflowClarification"]["notices"])
+        self.assertEqual("cad", result["workflowClarification"]["groups"][0]["family"])
 
     async def test_v2_plan_is_saved_for_confirmation_and_execution(self):
         v2 = {
@@ -497,6 +1039,11 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         response = await submit(complete, 'complete', 'ready', history=[{'role': 'user', 'content': '验收：99 个矩形槽'}])
         submitted = response['engineeringTask']['plan']
         self.assertEqual([3, 4, 2, 1], [row['planned'] for row in submitted['coverage']])
+        self.assertEqual('rectangular_slot', submitted['drawingCriteria'][1]['kind'])
+        trace = submitted["requestTrace"]
+        self.assertEqual([requirement], trace["messages"])
+        self.assertEqual(["slots_1", "slots_2", "slots_3", "slots_4"], trace["links"][1]["outputs"])
+        self.assertEqual([], trace["review"])
         slot_rule = next(row for row in submitted['requirements'] if row['id'] == 'request_coverage_2')
         self.assertEqual('request_coverage', slot_rule['kind'])
         self.assertEqual(['slots_1', 'slots_2', 'slots_3', 'slots_4'], [group[0]['output'] for group in slot_rule['expected']['groups']])
@@ -505,6 +1052,35 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             {'role': 'user', 'content': requirement}, {'role': 'assistant', 'content': '请先确认以下事项。\n板厚？'},
         ], current='新建图纸确认\n板厚（板厚是多少？）：8 mm')
         self.assertIn('「正视图 4 个矩形槽」要求 4 项，任务单实际规划 2 项', followup['text'])
+
+    async def test_original_request_rejects_a_self_consistent_but_incomplete_circle_plan(self):
+        from copy import deepcopy
+        draft = {"unit": "mm", "views": [{"id": "front", "kind": "front"}],
+                 "features": [{"id": f"c{n}", "view": "front", "kind": "circle",
+                               "geometry": {"center": [20, 30], "radius": n/2}} for n in (16, 24, 38)],
+                 "annotations": [{"id": f"d{n}", "kind": "hole_diameter_dimension",
+                                  "inputs": {"feature_refs": [f"c{n}"]}} for n in (16, 24, 38)]}
+        async def model(query, instructions, *tools, **kwargs):
+            partial = deepcopy(draft)
+            partial["features"].pop()
+            partial["annotations"].pop()
+            rejected = await tools[0](plan=partial)
+            self.assertEqual("invalid_draft", rejected["status"])
+            self.assertIn("缺少 Ø38", rejected["coverage"][0]["planned"])
+            complete = await tools[0](plan=draft)
+            self.assertEqual("planned", complete["status"])
+            return "已重新核对。"
+
+        body = self.app.ChatRequest(user_id=self.owner, thread_id="circle-coverage", request_id="rings",
+            messages=[{"role": "user", "content": "绘制 AutoCAD 图。以 (20,30) 为共同圆心，画直径 16、24、38 的三个同心圆。每个圆标一个原生直径尺寸。"}])
+        with patch.object(self.app, "ability", lambda fn, *_: fn), patch.object(self.app, "run_react", model):
+            response = await self.app.chat(body)
+        submitted = response["engineeringTask"]["plan"]
+        geometry, = [rule["expected"]["geometry"] for rule in submitted["requirements"]
+                     if rule["kind"] == "request_coverage"]
+        self.assertEqual(6, len(geometry["outputs"]))
+        self.assertEqual(set(geometry["outputs"].values()), set(submitted["requestTrace"]["links"][0]["outputs"]))
+        self.assertTrue(geometry["dimensioned"])
 
     async def test_compact_plate_plan_expands_cutouts_patterns_and_axes(self):
         outer_notches = [
@@ -566,6 +1142,252 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual('queued', response['engineeringTask']['status'])
         self.assertNotIn('cadId', response)
 
+    async def test_fresh_drawing_request_cannot_return_a_previous_preview_as_its_result(self):
+        old_id = uuid4()
+        responses = []
+
+        async def model(query, instructions, *tools, **kwargs):
+            context = json.loads(query)
+            self.assertTrue(context["cad_creation_requested"])
+            self.assertNotIn("active_dwg", context)
+            self.assertNotIn("engineering_artifacts", context)
+            responses.append(context.get("plan_only_workflow"))
+            if len(responses) == 2:
+                draw = next(tool for tool in tools if tool.__name__ == "create_drawing")
+                await draw(entities=[{"kind": "circle", "points": [[0, 0]], "radius": 10}], output_title="新样图")
+            return "汽车模型已绘制完成，正在显示昨天的 DWG。"
+
+        body = self.app.ChatRequest(user_id=self.owner, thread_id="A", request_id="another-car",
+            active_dwg=str(old_id), messages=[
+                {"role": "assistant", "content": "昨天已生成汽车模型", "cad_id": old_id},
+                {"role": "user", "content": "帮我画一个汽车模型，尺寸样子你定，我只看结果"},
+            ])
+        with patch.object(self.app, "ability", lambda fn, *_: fn), patch.object(self.app, "run_react", model):
+            response = await self.app.chat(body)
+        self.assertEqual([None, "AutoCAD 二维图纸"], responses)
+        self.assertEqual("create", response["engineeringTask"]["kind"])
+        self.assertEqual("awaiting_confirmation", response["engineeringTask"]["status"])
+        self.assertEqual("新样图", response["engineeringTask"]["plan"]["outputTitle"])
+        self.assertNotIn("cadId", response)
+
+    async def test_fresh_drawing_recovers_plan_error_if_model_turn_fails_after_tool_rejection(self):
+        attempts = []
+
+        async def model(query, instructions, *tools, **kwargs):
+            context = json.loads(query)
+            names = {tool.name for tool in tools}
+            self.assertTrue(names.isdisjoint({"modify_drawing", "create_wps_document", "plan_solidworks_operations"}))
+            draw = next(tool.func for tool in tools if tool.name == "create_drawing")
+            attempts.append(context.get("last_cad_planning_error"))
+            if len(attempts) == 1:
+                rejected = await draw(entities=[])
+                self.assertIn("至少需要一个几何实体", rejected["error"])
+                raise HTTPException(502, "模型未能完成请求。")
+            await draw(entities=[{"kind": "circle", "points": [[0, 0]], "radius": 10}])
+            return "已规划"
+
+        body = self.app.ChatRequest(user_id=self.owner, thread_id="A", request_id="attached-cad-recovery",
+            messages=[{"role": "user", "content": (
+                "请根据上传的 NSK 图纸和 Excel 参数表，生成一份可编辑的二维 AutoCAD DWG 任务单。"
+                "区分原图的长圆槽和定位销孔。"
+            )}])
+        with patch.object(self.app, "run_react", model):
+            result = await self.app.invoke_request(body, self.app.chat)
+        self.assertIsNone(attempts[0])
+        self.assertIn("至少需要一个几何实体", attempts[1])
+        task = self.store.get(self.owner, result["engineeringTask"]["id"])
+        self.assertEqual("awaiting_confirmation", task["status"])
+        planning = task["activityRuns"]["planning"]
+        self.assertEqual("done", planning["status"])
+        rejected, accepted = planning["events"]
+        self.assertEqual("rejected", rejected["status"])
+        self.assertEqual(attempts[1], rejected["detail"])
+        self.assertEqual("done", accepted["status"])
+
+    async def test_fallback_repairs_a_cad_draft_by_id_without_resending_the_plan(self):
+        attempts = []
+
+        async def model(query, instructions, *tools, **kwargs):
+            context = json.loads(query)
+            names = {tool.name: tool.func for tool in tools}
+            self.assertTrue(context["cad_creation_requested"])
+            attempts.append(context.get("draft_revision"))
+            if attempts == [None]:
+                result = await names["create_drawing"](
+                    output_title="验收草稿", plan={"features": [
+                        {"id": "outer", "kind": "rectangle",
+                         "geometry": {"origin": [0, 0], "width": 100, "height": 40}},
+                        {"id": "hole", "kind": "circle", "geometry": {"center": [50, 20], "radius": 5}},
+                    ], "requirements": [
+                        {"id": "width", "kind": "feature_dimension", "target": "outer",
+                         "expected": {"axis": "x", "value": 90}},
+                        {"id": "hole_size", "kind": "feature_diameter", "target": "hole",
+                         "expected": {"value": 10}},
+                    ]},
+                )
+                self.assertEqual(1, result["draft_revision"])
+                self.assertIn("实测 100", result["error"])
+                return "需要修订"
+            self.assertEqual(1, context["draft_revision"])
+            current = await names["read_drawing_draft"](ids=["width"])
+            self.assertEqual(90, current["objects"][0]["object"]["expected"]["value"])
+            change = {"section": "requirements", "id": "width", "values": {"expected": {"value": 100}}}
+            stale = await names["patch_drawing_draft"](revision=2, changes=[change])
+            self.assertIn("草稿版本", stale["error"])
+            accepted = await names["patch_drawing_draft"](revision=1, changes=[change])
+            self.assertEqual("planned", accepted["status"])
+            return "已规划"
+
+        body = self.app.ChatRequest(user_id=self.owner, thread_id="A", request_id="patch-invalid-cad-draft",
+                                    messages=[{"role": "user", "content": "设计一块盖板，输出一份可编辑的二维 AutoCAD DWG。确认后生成可编辑 DWG。"}])
+        with patch.object(self.app, "run_react", model):
+            response = await self.app.invoke_request(body, self.app.chat)
+        self.assertEqual([None, 1], attempts)
+        task = response["engineeringTask"]
+        self.assertEqual("awaiting_confirmation", task["status"])
+        self.assertEqual(["outer", "hole"], [feature["id"] for feature in task["plan"]["planV2"]["features"]])
+        self.assertEqual(["width", "hole_size"], [rule["id"] for rule in task["plan"]["planV2"]["requirements"]])
+
+    async def test_attachment_based_cad_scheme_recovers_without_repeating_catalog_searches(self):
+        attempts = []
+
+        async def model(query, instructions, *tools, **kwargs):
+            context = json.loads(query)
+            self.assertTrue(context["cad_creation_requested"])
+            by_name = {tool.name: tool.func for tool in tools}
+            attempts.append(context.get("plan_only_workflow"))
+            if len(attempts) == 1:
+                result = await by_name["search_components"](queries=[{"query": "门"}, {"query": "门"}])
+                self.assertEqual([0, 0], [row["total"] for row in result["results"]])
+                raise self.app.ReActIterationLimit()
+            self.assertNotIn("search_components", by_name)
+            self.assertEqual(0, context["component_search_results"][0]["total"])
+            await by_name["create_drawing"](entities=[{"kind": "circle", "points": [[0, 0]], "radius": 10}])
+            return "已规划"
+
+        body = self.app.ChatRequest(user_id=self.owner, thread_id="A", request_id="attached-scheme-recovery",
+            messages=[{"role": "user", "content": "根据附件构件表，设计一套住宅，出一套可编辑的二维 AutoCAD 建筑方案。"}])
+        search = AsyncMock(return_value={"components": [], "total": 0, "warnings": []})
+        with patch.object(self.app, "components", search), patch.object(self.app, "run_react", model):
+            result = await self.app.invoke_request(body, self.app.chat)
+        search.assert_awaited_once()
+        self.assertEqual([None, "AutoCAD 二维图纸"], attempts)
+        self.assertEqual("awaiting_confirmation", result["engineeringTask"]["status"])
+
+    def test_explicit_edit_keeps_modify_workflow_with_new_output(self):
+        from workflow_intent import standalone_cad_creation
+
+        self.assertFalse(standalone_cad_creation("修改当前图纸上的定位孔，生成一份新的 DWG。", False))
+        self.assertFalse(standalone_cad_creation("在原图基础上补圆角，生成一份 DWG。", False))
+        self.assertFalse(standalone_cad_creation("在原图上补画安装示意，优先用组件库的标准件。", False))
+
+    async def test_legacy_drawing_geometry_edits_are_submitted_as_one_confirmation(self):
+        source = self.root / 'layout.dwg'
+        source.write_bytes(b'AC1032original')
+        target_rows = [
+            {'handle': 'A', 'type': 'AcDbLine', 'start': [0, 0, 0], 'end': [0, 30, 0]},
+            {'handle': 'B', 'type': 'AcDbPolyline', 'vertices': [[30, 0], [0, 30]], 'bulges': [0.414], 'closed': False},
+            {'handle': 'C', 'type': 'AcDbRotatedDimension', 'witnesses': [[0, 0], [30, 0]], 'measurement': 30.0,
+             'dimension_point': [30, -6], 'rotation_angle': 0, 'plane_z': 0, 'text_override': ''},
+        ]
+
+        async def inspect(_service, _tool, _root, path, query):
+            self.assertEqual(source, path)
+            self.assertEqual(query.handles, ['A', 'B', 'C'])
+            return {'entities': target_rows, 'next_offset': None, 'unit_code': 4}, 'source-digest'
+
+        async def model(_query, _instructions, *tools, **_kwargs):
+            calls = {fn.__name__: fn for fn in tools}
+            await calls['inspect_drawing'](source=source.name, handles=['A', 'B', 'C'])
+            result = await calls['modify_drawing'](source=source.name, edits=[
+                {'handle': 'A', 'operation': 'line_endpoints', 'end': [0, 45]},
+                {'handle': 'B', 'operation': 'polyline_vertices',
+                 'changes': [{'index': 0, 'point': [45, 0]}, {'index': 1, 'point': [0, 45]}]},
+                {'handle': 'C', 'operation': 'dimension_witnesses', 'second': [45, 0]},
+            ])
+            self.assertEqual('planned', result['status'])
+            return '已提交任务单'
+
+        body = self.app.ChatRequest(user_id=self.owner, thread_id='A', request_id='legacy-geometry',
+            workspace_path=str(self.root), active_dwg=source.name,
+            messages=[{'role': 'user', 'content': '把当前 DWG 的开口调整到 45 mm，同步修改相关尺寸，先给任务单。'}])
+        with patch.object(self.app, 'ability', lambda fn, *_: fn), patch.object(self.app, 'run_react', model), \
+                patch.object(self.app, 'inspect_cad', inspect):
+            response = await self.app.chat(body)
+        task = response['engineeringTask']
+        self.assertEqual(('modify', 'awaiting_confirmation'), (task['kind'], task['status']))
+        self.assertTrue(task['plan']['geometryEditGroup'])
+        self.assertEqual([45, -6], task['plan']['rows'][-1]['after']['dimension_point'])
+        self.assertEqual(45, task['plan']['rows'][-1]['after']['measurement'])
+        with self.assertRaisesRegex(HTTPException, '整体复核'):
+            await self.runtime.change_scope(task, self.runtime.TaskRequest(user_id=str(self.owner),
+                thread_id='A', task_id=task['id'], action='scope', handles=['A']))
+        self.assertEqual(source.read_bytes(), b'AC1032original')
+
+    async def test_separate_catalog_assembly_uses_source_plan_and_rejects_circle_only_draft(self):
+        original_id, modification_id = str(uuid4()), str(uuid4())
+        original_plan = {"unit": "mm", "views": [{"id": "face", "kind": "front"}], "features": [
+            {"id": "plate", "kind": "polyline", "view": "face", "geometry": {"points": [[0, 0], [60, 0], [60, 45], [0, 45]], "closed": True}},
+            {"id": "mount", "kind": "hole", "view": "face", "geometry": {"center": [20, 20], "radius": 5}}],
+            "hole_patterns": [{"id": "fasteners", "outline": "plate", "holes": ["mount"], "count": 1}]}
+        previous = [
+            {"kind": "modify", "status": "completed", "result": {"cadId": modification_id},
+             "plan": {"source": original_id}},
+            {"kind": "create", "status": "completed", "result": {"cadId": original_id},
+             "plan": {"outputTitle": "盖板零件图", "planV2": original_plan}},
+        ]
+        component_id = "a" * 24
+
+        async def catalog(body, sink, **kwargs):
+            sink[component_id] = {"component_id": component_id, "name": "六角头紧固件"}
+            return {"total": 1, "components": [sink[component_id]]}
+
+        async def model(query, instructions, *tools, **kwargs):
+            context = json.loads(query)
+            self.assertEqual(original_id, context["assembly_reference"]["cadId"])
+            self.assertNotIn("plan", context["assembly_reference"])
+            self.assertEqual([{"id": "fasteners", "count": 1}], context["assembly_reference"]["mounting_patterns"])
+            tool = {fn.__name__: fn for fn in tools}
+            self.assertIn("create_catalog_assembly", tool)
+            self.assertNotIn("modify_drawing", tool)
+            rejected = await tool["create_drawing"](plan=original_plan)
+            self.assertIn("缺少从组件库检索并插入的真实图块", rejected["error"])
+            await tool["search_components"]("六角头")
+            accepted = await tool["create_catalog_assembly"]("fasteners", component_id, 11)
+            self.assertEqual("planned", accepted["status"])
+            return "已提交安装示意任务单"
+
+        request = self.app.ChatRequest(user_id=self.owner, thread_id="ASSEMBLY", request_id="add-hardware",
+            active_dwg=modification_id, messages=[{"role": "user", "content":
+                "给一张装上螺栓的安装示意，优先选组件库里有的规格，并同步确定安装孔径。"}])
+        with patch.object(self.store, "list", return_value=previous), patch.object(self.app, "components", catalog), \
+                patch.object(self.app, "ability", lambda fn, *_: fn), patch.object(self.app, "run_react", model):
+            task = (await self.app.chat(request))["engineeringTask"]
+        self.assertEqual("create", task["kind"])
+        self.assertEqual(original_id, task["plan"]["assemblySource"]["cadId"])
+        self.assertEqual([5.5], [args["radius"] for name, args in task["plan"]["calls"] if name == "draw_circle"])
+        self.assertEqual([[20, 20]], [args["position"] for name, args in task["plan"]["calls"] if name == "component_insert"])
+        self.assertEqual(5, original_plan["features"][1]["geometry"]["radius"])
+
+    async def test_engineering_drawing_cannot_drop_all_dimensions_after_a_rejection(self):
+        draft = {"features": [{"id": "base", "kind": "polyline", "geometry": {
+            "points": [[0, 0], [100, 0], [100, 40], [0, 40]], "closed": True}}]}
+
+        async def model(query, instructions, *tools, **kwargs):
+            create = next(tool for tool in tools if tool.__name__ == "create_drawing")
+            rejected = await create(plan=draft)
+            self.assertIn("工程图缺少原生尺寸标注", rejected["error"])
+            accepted = await create(plan={**draft, "operations": [{"id": "width", "kind": "anchored_dimension",
+                "inputs": {"anchors": ["base:vertex.0", "base:vertex.1"]}}]})
+            self.assertEqual("planned", accepted["status"])
+            return "已提交任务单"
+
+        body = self.app.ChatRequest(user_id=self.owner, thread_id="CAD-SIZE", request_id="plate",
+                                    messages=[{"role": "user", "content": "画一张底板的二维 CAD 工程图。"}])
+        with patch.object(self.app, "ability", lambda fn, *_: fn), patch.object(self.app, "run_react", model):
+            result = await self.app.chat(body)
+        self.assertEqual("awaiting_confirmation", result["engineeringTask"]["status"])
+
     async def test_iteration_limit_reports_last_plan_rejection(self):
         async def model(query, instructions, *tools, **kwargs):
             await tools[0](entities=[])
@@ -618,7 +1440,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             response = await self.app.chat(body)
         self.assertEqual(10, lookup.await_count)
         self.assertEqual(2, len(attempts))
-        self.assertEqual("queued", response["engineeringTask"]["status"])
+        self.assertEqual("awaiting_confirmation", response["engineeringTask"]["status"])
         self.assertIsNone(response["webWarning"])
 
     async def test_create_workflow_draws_confirmed_stages_in_order(self):
@@ -633,6 +1455,9 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             operations.append(name)
             if name == 'drawing_new':
                 return {'name': 'draft'}
+            if name == 'drawing_lineweights_apply':
+                self.assertEqual({'0': 35}, args['layers'])
+                return {'layers': args['layers']}
             if name == 'drawing_save':
                 Path(args['new_path']).write_bytes(b'AC1032test')
                 return {'name': 'saved'}
@@ -657,6 +1482,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         async def tool(_, name, /, **args):
             if name == 'drawing_new':
                 return {'name': 'draft'}
+            if name == 'drawing_lineweights_apply':
+                return {'layers': args['layers']}
             if name == 'drawing_save':
                 Path(args['new_path']).write_bytes(b'AC1032test')
                 return {'name': 'saved'}
@@ -715,6 +1542,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         open_slot = False
         moved_hole = False
         wrong_linetype = False
+        stale_hatch = False
         drawing_closed = False
         catalog, layers, fills = {}, set(), []
         hidden_style = {'linetype': 'EA_HIDDEN', 'pattern': [1.5, -0.75], 'global_scale': 3}
@@ -747,16 +1575,20 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             if name == 'layer_apply_drawing_linetype':
                 self.assertEqual(('HIDDEN', 'HIDDEN'), (args['name'], args['role']))
                 return hidden_style
+            if name == 'drawing_lineweights_apply':
+                self.assertEqual(18, args['layers']['HIDDEN'])
+                return {'layers': args['layers']}
             if name == 'drawing_entity_catalog':
                 self.assertEqual('saved', args['drawing'])
-                return {'entities': [entry for handle, entry in catalog.items() if handle != skipped_hatch]}
+                return {'entities': [{k: v for k, v in entry.items() if k != 'pattern_name'}
+                                     for handle, entry in catalog.items() if handle != skipped_hatch]}
             if name == 'entity_style':
                 catalog[args['handle']]['layer'] = args['value']
             if name == 'boundary_create':
                 self.assertEqual('ANSI31', args['pattern'])
                 boundary, = args['handles']
                 fills.append(catalog[boundary]['vertices'])
-                hatch = entity('AcDbHatch')
+                hatch = entity('AcDbHatch', vertices=catalog[boundary]['vertices'])
                 hatch['pattern_name'] = args['pattern']
                 return {'entities': [hatch]}
             if name == 'draw_polyline':
@@ -768,6 +1600,10 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                 line = entity('AcDbLine', 'HIDDEN')
                 line.update(start=args['start'], end=args['end'], scale=args['linetype_scale'])
                 return line
+            if name == 'draw_line':
+                line = entity('AcDbLine', args['layer'])
+                line.update(start=args['start'], end=args['end'], scale=1)
+                return line
             if name.startswith('draw_') or name == 'text_create':
                 return entity(name, args.get('layer'), args.get('vertices'))
             return {}
@@ -776,17 +1612,26 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(drawing_closed)
             self.assertTrue(path.is_file())
             circle, = [handle for handle in handles if catalog[handle]['type'] == 'AcDbCircle']
-            slot, = [handle for handle in handles if catalog[handle]['type'] == 'AcDbPolyline']
+            slot, = [handle for handle in handles if catalog[handle]['type'] == 'AcDbPolyline'
+                     and catalog[handle]['vertices'][0] == [60, 35]]
             self.assertEqual([60, 35], catalog[slot]['vertices'][0])
             facts = {circle: {'center': [52 if moved_hole else 50, 25], 'radius': 5}}
             if not open_slot:
-                facts[slot] = {'vertices': catalog[slot]['vertices']}
+                facts[slot] = {'vertices': catalog[slot]['vertices'], 'closed': True, 'bulges': [0] * 4}
             for handle in handles - {circle, slot}:
                 line = catalog[handle]
-                facts[handle] = {**line, 'linetype': {
-                    'name': 'Continuous' if wrong_linetype else 'EA_HIDDEN', 'pattern': hidden_style['pattern'],
-                    'scale': line['scale'] * hidden_style['global_scale'],
-                }}
+                if line['type'] == 'AcDbHatch':
+                    vertices = line['vertices']
+                    if stale_hatch:
+                        vertices = [[x + 2, y] for x, y in vertices]
+                    facts[handle] = {'loops': [list(zip(vertices, vertices[1:] + vertices[:1]))], 'pattern': line['pattern_name']}
+                elif line['type'] == 'AcDbPolyline':
+                    facts[handle] = {'vertices': line['vertices'], 'closed': True, 'bulges': [], 'layer': line['layer']}
+                else:
+                    facts[handle] = {**line, 'linetype': {
+                        'name': 'Continuous' if wrong_linetype else 'EA_HIDDEN', 'pattern': hidden_style['pattern'],
+                        'scale': line['scale'] * hidden_style['global_scale'],
+                    }}
             return facts
 
         async def draw():
@@ -799,7 +1644,21 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                                           runtime_operations=compiled['runtime_operations'], requirements=requirements)
 
         result = await draw()
+        self.assertIn("body", dict(result["geometryHandles"]))
+        self.assertIn("edge.outline", dict(result["geometryHandles"]))
         self.assertEqual([{'id': 'derived', 'kind': 'entity_exists', 'passed': True},
+                          {'id': 'derived:hatches', 'kind': 'section_hatch_relation', 'passed': True,
+                           'actual': '已核对 2 处剖面填充的实际边界'},
+                          {'id': 'section_mark:cut.aa', 'kind': 'generated_geometry', 'passed': True,
+                           'actual': '已核对 5 个关联图元'},
+                          {'id': 'projection:edge', 'kind': 'generated_geometry', 'passed': True,
+                           'actual': '已核对 3 个关联图元'},
+                          {'id': 'section_profile:derived', 'kind': 'generated_geometry', 'passed': True,
+                           'actual': '已核对 2 个关联图元'},
+                          {'id': 'pattern:slots', 'kind': 'generated_geometry', 'passed': True,
+                           'actual': '已核对 1 个关联图元'},
+                          {'id': 'design:body', 'kind': 'generated_geometry', 'passed': True,
+                           'actual': '已核对 2 个关联图元'},
                           {'id': 'request_coverage_1', 'kind': 'request_coverage', 'passed': True, 'actual': 2},
                           {'id': 'request_coverage_2', 'kind': 'request_coverage', 'passed': True, 'actual': 1},
                           {'id': 'request_coverage_3', 'kind': 'request_coverage', 'passed': True,
@@ -813,7 +1672,17 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(HTTPException, '图纸验收未通过：derived'):
             await draw()
         skipped_hatch = None
+        stale_hatch = True
+        catalog.clear()
+        with self.assertRaisesRegex(HTTPException, '填充边界与剖面轮廓不符'):
+            await draw()
+        stale_hatch = False
         open_slot = True
+        catalog.clear()
+        with self.assertRaisesRegex(HTTPException, 'pattern:slots.*slots_1'):
+            await draw()
+        # Exercise the independent request-coverage check as well.
+        requirements[:] = [rule for rule in requirements if rule['id'] != 'pattern:slots']
         catalog.clear()
         with self.assertRaisesRegex(HTTPException, 'DWG 完整性验收未通过.*实际核对到 0 项'):
             await draw()

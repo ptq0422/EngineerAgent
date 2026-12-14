@@ -1,7 +1,6 @@
 from collections import Counter
 from dataclasses import dataclass
 from hashlib import sha256
-import json
 from math import cos, isfinite, sin
 import os
 from pathlib import Path
@@ -12,7 +11,7 @@ import unicodedata
 from win32com.client import gencache
 
 from . import activex as cad
-from .component_validation import validate_library
+from .component_validation import library_files, load_sidecar, validate_library
 from .geometry import _array, _positive
 from .protocol import CadError, Point, mcp
 
@@ -41,65 +40,47 @@ class LibraryFile:
     kind: str
     category: str
     identity: str
+    relative_path: str = ""
 
 
-def _libraries(library_type=None):
+def _library_roots(library_type=None):
     if library_type == "designcenter":
         samples = Path(os.environ.get("AUTOCAD_EXE", cad.DEFAULT_EXE)).parent / "Sample"
         for locale in ("zh-CN", "en-US"):
             root = samples / locale / "DesignCenter"
             if root.is_dir():
-                root = root.resolve()
-                files = []
-                for entry in sorted(root.glob("*.dwg")):
-                    path = entry.resolve()
-                    if path.is_relative_to(root) and path.is_file():
-                        files.append(LibraryFile(path, "designcenter", _DESIGNCENTER_CATEGORIES.get(path.stem, "其他示例"),
-                                                 os.path.normcase(str(path))))
-                return files, []
+                return [(root, "designcenter", False)], []
         return [], ["未找到 AutoCAD 安装目录下的 DesignCenter 示例库。"]
     project = os.environ.get("AUTOCAD_MCP_PROJECT_COMPONENT_DIR", "").strip()
-    project_root = Path(project).resolve() if project and Path(project).is_dir() else None
-    project_files = []
-    if project_root:
-        for entry in sorted(project_root.glob("*.dwg")):
-            path = entry.resolve()
-            if path.is_relative_to(project_root) and path.is_file():
-                project_files.append(LibraryFile(path, "project", path.parent.name, os.path.normcase(str(path))))
-    if library_type == "project":
-        return project_files, []
     root_value = os.environ.get("AUTOCAD_MCP_COMPONENTS_DIR", "").strip()
-    root = Path(root_value) if root_value else _DEFAULT_ROOT
+    builtin = Path(root_value) if root_value else _DEFAULT_ROOT
     configured = [Path(value.strip()) for value in os.environ.get("AUTOCAD_MCP_BLOCK_DIRS", "").split(os.pathsep)
                   if value.strip()]
-    files = {item.path: item for item in project_files}
-    warnings = []
-    if not root.is_absolute():
-        warnings.append(f"组件库路径必须是绝对路径：{root}")
-    elif not root.is_dir():
-        warnings.append(f"组件库目录不存在：{root}")
-    else:
-        root = root.resolve()
-        for entry in sorted(root.rglob("*.dwg")):
-            path = entry.resolve()
-            if not path.is_relative_to(root) or not path.is_file():
-                continue
-            parent = path.parent
-            category = parent.name if parent != root else "未分类"
-            identity = path.relative_to(root).as_posix()
-            files.setdefault(path, LibraryFile(path, "components", category, identity))
-    for item in configured:
-        if not item.is_absolute() or not item.is_dir():
-            warnings.append(f"自定义图块库目录不存在或不是绝对路径：{item}")
+    roots = [(Path(project), "project", False)] if project else []
+    roots += [(builtin, "components", True), *((path, "custom", True) for path in configured)]
+    return [item for item in roots if library_type in (None, item[1])], []
+
+
+def _libraries(library_type=None):
+    roots, warnings = _library_roots("designcenter" if library_type == "designcenter" else None)
+    files = {}
+    for root, kind, recursive in roots:
+        if not root.is_absolute() or not root.is_dir():
+            if library_type in (None, kind):
+                warnings.append(f"组件库目录不存在或不是绝对路径：{root}")
             continue
-        base = item.resolve()
-        for entry in sorted(base.rglob("*.dwg")):
-            path = entry.resolve()
-            if not path.is_relative_to(base) or not path.is_file():
-                continue
+        root = root.resolve()
+        for path in library_files(root, "*.dwg", recursive):
+            relative = path.relative_to(root).as_posix()
+            category = path.parent.name
             identity = os.path.normcase(str(path))
-            files.setdefault(path, LibraryFile(path, "custom", path.parent.name, identity))
-    return list(files.values()), warnings
+            if kind == "components":
+                category = category if path.parent != root else "未分类"
+                identity = relative
+            elif kind == "designcenter":
+                category = _DESIGNCENTER_CATEGORIES.get(path.stem, "其他示例")
+            files.setdefault(path, LibraryFile(path, kind, category, identity, relative))
+    return [file for file in files.values() if library_type in (None, file.kind)], warnings
 
 
 _BUSY_CODES = (0x80010001, 0x8001010A)
@@ -152,23 +133,11 @@ def _spec(name, library):
 def _sidecar(path):
     if not path.is_file():
         return {}
-    data = json.loads(path.read_text(encoding="utf-8-sig"))
-    if not isinstance(data, dict):
-        raise ValueError("图块元数据必须为块名到配置的映射。")
-    for name, row in data.items():
-        if not isinstance(row, dict) or any(
-            key in row and not isinstance(row[key], str) for key in ("name", "spec", "category")
-        ) or not isinstance(row.get("aliases", []), list) or not all(
-            isinstance(alias, str) for alias in row.get("aliases", [])
-        ):
-            raise ValueError(f"图块 {name} 的名称、规格、分类或别名格式无效。")
-        ports = row.get("ports", {})
-        if not isinstance(ports, dict) or not all(
-            isinstance(point, list) and len(point) in (2, 3)
-            and all(isinstance(value, (int, float)) and not isinstance(value, bool) for value in point)
-            for point in ports.values()
-        ):
-            raise ValueError(f"图块 {name} 的 ports 必须为名称到 [x, y] 或 [x, y, z] 的映射。")
+    if path.resolve() != path:
+        raise ValueError("组件元数据必须是组件目录内的普通文件。")
+    data, issues = load_sidecar(path)
+    if issues:
+        raise ValueError("；".join(f"{issue.path.rsplit('#', 1)[-1]} {issue.message}" for issue in issues[:5]))
     return data
 
 
@@ -206,12 +175,27 @@ def _ports(metadata, position, angle, scale):
 
 
 @mcp.tool()
-def component_validate(library: str | None = None) -> dict:
+def component_validate(library: str | None = None, catalog: bool = False) -> dict:
     """离线检查组件库文件配对、元数据格式和重复块名。
 
     单位、规格、尺寸和接口坐标是可选资料。缺失时只返回 warnings，不阻止组件插入。
-    library 省略时检查项目组件库或 AUTOCAD_MCP_COMPONENTS_DIR 指定的目录。
+    catalog=true 时检查搜索所用的全部来源，可用 library 按来源筛选。默认可传入单个目录。
     """
+    if catalog:
+        _validate_page(library, 0, 1)
+        roots, warnings = _library_roots("designcenter" if library == "designcenter" else None)
+        claimed = set()
+        libraries = []
+        for path, kind, recursive in roots:
+            report = validate_library(path, recursive=recursive, claimed=claimed)
+            if library in (None, kind):
+                libraries.append({**report, "library": kind})
+        errors = [{**issue, "library": report["library"]} for report in libraries for issue in report["errors"]]
+        notices = [{**issue, "library": report["library"]} for report in libraries for issue in report["warnings"]]
+        notices.extend({"message": message} for message in warnings)
+        return {"valid": not errors, "errors": errors, "warnings": notices, "libraries": libraries,
+                **{field: sum(report[field] for report in libraries)
+                   for field in ("dwg_count", "sidecar_count", "component_count")}}
     root_value = library or os.environ.get("AUTOCAD_MCP_COMPONENTS_DIR", "").strip()
     root = Path(root_value) if root_value else _DEFAULT_ROOT
     return validate_library(root)
@@ -227,7 +211,7 @@ def _index(app, library):
     cached = _cache.get(path)
     if cached is not None and cached[0] == token:
         return cached[1]
-    metadata = _sidecar(sidecar)
+    metadata = {name.casefold(): row for name, row in _sidecar(sidecar).items()}
     rows = []
     source = _db(app, path)
     for block in source.Blocks:
@@ -235,7 +219,7 @@ def _index(app, library):
         if name.startswith("*") or block.IsLayout or block.IsXRef or not block.Count:
             continue
         spec, aliases = _spec(name, library)
-        extra = metadata.get(name, {})
+        extra = metadata.get(name.casefold(), {})
         try:
             base_point = [round(float(value), 6) for value in block.Origin]
         except Exception:
@@ -247,10 +231,31 @@ def _index(app, library):
             "description": str(block.Comments or ""), "unit_code": int(block.Units),
             "unit": _unit_name(block.Units), "base_point": base_point,
             "ports": extra.get("ports", {}), "size": extra.get("size"),
-            "source": str(path), "library": library.kind, "_revision": revision,
+            "source": str(path), "source_ref": library.relative_path or path.name,
+            "library": library.kind, "_revision": revision,
         })
     _cache[path] = (token, rows)
     return rows
+
+
+@mcp.tool()
+@cad.on_sta(retry_busy=True)
+def component_inspect_source(path: str) -> dict:
+    """核对待登记 DWG 的可插入块和同名元数据。以只读方式解析源文件。"""
+    source = cad.file_path(path, ".dwg", True)
+    library = LibraryFile(source, "custom", source.parent.name, os.path.normcase(str(source)))
+    try:
+        rows = _index(cad.application(), library)
+        metadata = _sidecar(source.with_suffix(".components.json"))
+    except (ValueError, OSError, cad.pywintypes.com_error) as error:
+        return {"valid": False, "error": str(error)}
+    if not rows:
+        return {"valid": False, "error": "DWG 没有可插入的命名图块。请先在 AutoCAD 将几何定义为块。"}
+    block_names = {row["block_name"].casefold() for row in rows}
+    missing = [name for name in metadata if name.casefold() not in block_names]
+    if missing:
+        return {"valid": False, "error": "元数据中以下块名在 DWG 中未找到：" + "、".join(missing[:10])}
+    return {"valid": True, "blocks": [{key: row[key] for key in ("name", "block_name", "unit")} for row in rows]}
 
 
 def _catalog(app, library_type):
@@ -259,8 +264,7 @@ def _catalog(app, library_type):
         if not path.is_file():
             del _cache[path]
     rows = []
-    pending = [library for library in files
-               if library_type is None or library.kind == library_type]
+    pending = files
     errors = []
     # 首次索引可能撞上 AutoCAD 拒绝入口呼叫，失败项再补一轮，避免清单残缺。
     for attempt in range(2):
@@ -335,6 +339,8 @@ def _relevance(row, query):
     terms = [word for word in query.split() if _normalize(word)]
     if not terms:
         return 0
+    if len(terms) == 1 and _normalize(terms[0]) == row.get("component_id"):
+        return 100
     total = 0
     for term in terms:
         score = _term_score(term, row)
@@ -352,9 +358,14 @@ def _validate_page(library, offset, limit):
 def _page(rows, warnings, offset, limit, preserve=False):
     if not preserve:
         rows.sort(key=lambda row: (row["library"], row["category"], row["name"], row["source"], row["component_id"]))
-    items = [{key: value for key, value in row.items() if key != "_revision"}
-             for row in rows[offset:offset + limit]]
+    def title_key(row):
+        return unicodedata.normalize("NFKC", row["name"]).strip().casefold()
+
+    same_names = Counter(map(title_key, rows))
+    items = [{**{key: value for key, value in row.items() if key != "_revision"},
+              "same_name_count": same_names[title_key(row)]} for row in rows[offset:offset + limit]]
     return {"components": items, "total": len(rows), "warnings": warnings,
+            "offset": offset, "page_size": limit,
             "next_offset": offset + limit if offset + limit < len(rows) else None}
 
 
@@ -398,7 +409,8 @@ def component_search(query: str = "", spec: str = "", category: str = "",
         if score is None:
             continue
         scored.append((score + (20 if spec.strip() else 0), row))
-    scored.sort(key=lambda item: (-item[0], item[1]["library"] != "project", len(item[1]["name"]), item[1]["name"]))
+    scored.sort(key=lambda item: (-item[0], item[1]["library"] != "project", len(item[1]["name"]), item[1]["name"],
+                                  item[1]["library"], item[1]["source_ref"], item[1]["component_id"]))
     ordered = [{**row, "score": score} for score, row in scored]
     return _page(ordered, warnings, offset, limit, preserve=True)
 

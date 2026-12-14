@@ -4,7 +4,8 @@ import { MessagePrimitive, ThreadPrimitive, useAui, useAuiState } from "@assista
 import { useEffect, useRef } from "react";
 import { ReferenceChip, referenceKey } from "../reference-chip";
 import Icon from "../ui-icon";
-import { useLiveActivity, useOpenPreview, useThreadTasks } from "../../lib/chat-context";
+import Button from "../ui/button";
+import { useAttachmentBusy, useLiveActivity, useOpenPreview, useThreadTasks } from "../../lib/chat-context";
 import AgentMessage from "./agent-message";
 import { markdownParts } from "./markdown-text";
 import { MessageTime } from "../engineering-time";
@@ -61,8 +62,10 @@ function FailureConversationNotes() {
 }
 
 // 消息列表：独立滚动，空态给出可直接发送的起点。
-export default function MessageList({ prompts, selection, folderBusy }) {
+export default function MessageList({ prompts, selection, folderBusy, onStartTutorial }) {
   const aui = useAui();
+  const running = useAuiState(state => state.thread.isRunning);
+  const attachmentBusy = useAttachmentBusy();
   return <ThreadPrimitive.Viewport className="messages">
     <ThreadPrimitive.Empty>
       <div className="welcome">
@@ -70,9 +73,11 @@ export default function MessageList({ prompts, selection, folderBusy }) {
         <h3>从工程需求开始</h3>
         <p className="welcome-hint">描述尺寸、材料或要修改的图元，助手会先核对参数再生成图纸。</p>
         <div className="suggestions">{prompts.map(prompt =>
-          <button key={prompt} disabled={folderBusy || !selection} onClick={() => {
+          <button key={prompt} disabled={folderBusy || !selection || attachmentBusy} onClick={() => {
             aui.thread().append({ role: "user", content: [{ type: "text", text: prompt }] });
           }}>{prompt}</button>)}</div>
+        {onStartTutorial && <Button className="welcome-tutorial" variant="ghost" size="sm" icon="books"
+          onClick={onStartTutorial}>使用教程</Button>}
       </div>
     </ThreadPrimitive.Empty>
     <ThreadPrimitive.Messages components={{ UserMessage, AssistantMessage: AgentMessage }} />

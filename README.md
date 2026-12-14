@@ -6,6 +6,10 @@ EngineerAgent 是一个本地 AI 工程工作台。它通过 openJiuwen agent-co
 - [agent-core](agent-core/README.zh.md) 是从 AtomGit 克隆的 openJiuwen Python SDK。基础安装无需外部数据库，需使用 Python 3.11–3.13。如果后续启用需要外部数据库的存储后端，由 Docker 提供对应服务。
 - [mcp](mcp/README.md) 包含 AutoCADMCP 和 WpsMCP。两个服务默认使用 stdio，由 Windows 上的 MCP 客户端启动。
 
+## CAD 开发入口
+
+先读 [二维 CAD 架构与联调](mcp/AutoCADMCP/docs/CAD架构.md)。文档说明从附件、需求契约和 plan v2 到确认执行、DWG 回读和视觉复核的完整流程，并列出新机器安装、测试、故障定位及已知边界。历史实验见 [开发进度与路线图](mcp/AutoCADMCP/docs/CAD开发进度与路线图.md)。
+
 ## 启动前端
 
 在 `engineer` 目录使用 Node.js 24 运行以下命令，然后打开 [本机工作台](http://127.0.0.1:3047)。

@@ -5,7 +5,7 @@ import { ThreadPrimitive, useAuiState } from "@assistant-ui/react";
 import EngineeringPanel from "../engineering-panel";
 import AcceptancePanel from "../acceptance-panel";
 import Button from "../ui/button";
-import { ThreadTasks, useLiveActivity } from "../../lib/chat-context";
+import { AttachmentBusy, ThreadTasks, useLiveActivity } from "../../lib/chat-context";
 import ToolCallList from "../tool-call-card";
 import ThreadHeader from "./thread-header";
 import MessageList from "./message-list";
@@ -24,16 +24,18 @@ const modes = [{ id: "chat", label: "对话", icon: "chat" }, { id: "acceptance"
 // 顶部页签切到验收模块时对话只是隐藏，运行中的请求、滚动位置与已保存的报告都保留。
 export default function AgentPanel({ threadId, selection, setSelection, settings, folderBusy, project,
   openSettings, references, attachments, attachmentBusy, attachmentError, onAttach, removeReference,
-  onDelivered, threadTasks, webSearch, setWebSearch, folder, files, acceptanceFile, resolveFile, contextUsage, setCompactContext }) {
+  onDelivered, threadTasks, webSearch, setWebSearch, folder, files, acceptanceFile, resolveFile, contextUsage, setCompactContext,
+  onStartTutorial, onTutorial }) {
   const running = useAuiState(state => state.thread.isRunning);
   const messages = useAuiState(state => state.thread.messages);
   const { run } = useLiveActivity();
-  const pending = threadTasks.tasks.filter(task => task.status === "awaiting_confirmation").length;
+  const pending = threadTasks.tasks.filter(task => !task.reportOutdated && ["awaiting_confirmation", "queued", "executing", "verifying"].includes(task.status)).length;
   const [mode, setMode] = useState("chat");
   const panelId = useId();
 
   return <ThreadPrimitive.Root className="chat workspace-panel agent-panel">
     <ThreadTasks.Provider value={threadTasks}>
+    <AttachmentBusy.Provider value={attachmentBusy}>
       <div className="agent-mode-tabs" role="tablist" aria-label="助手面板"
         onKeyDown={event => {
           const index = modes.findIndex(item => item.id === mode);
@@ -52,8 +54,8 @@ export default function AgentPanel({ threadId, selection, setSelection, settings
       </div>
       <div className="agent-mode-body" id={`${panelId}-chat`} role="tabpanel"
         aria-labelledby={`${panelId}-tab-chat`} hidden={mode !== "chat"}>
-        <ThreadHeader project={project} running={running} pending={pending} disabled={folderBusy} onOpenSettings={openSettings} />
-        <MessageList prompts={prompts} selection={selection} folderBusy={folderBusy} />
+        <ThreadHeader project={project} running={running} pending={pending} disabled={folderBusy} onOpenSettings={openSettings} onTutorial={onTutorial} />
+        <MessageList prompts={prompts} selection={selection} folderBusy={folderBusy} onStartTutorial={onStartTutorial} />
         <EngineeringPanel threadId={threadId} onDelivered={onDelivered} tasks={threadTasks} />
         <DesignPulse tasks={threadTasks.tasks.filter(task => !task.thread || task.thread === threadId)}
           threadId={threadId} stale={threadTasks.error} />
@@ -71,6 +73,7 @@ export default function AgentPanel({ threadId, selection, setSelection, settings
           selection={selection} messages={messages} references={references}
           projectDescription={project?.description} resolveFile={resolveFile} />
       </div>
+    </AttachmentBusy.Provider>
     </ThreadTasks.Provider>
   </ThreadPrimitive.Root>;
 }

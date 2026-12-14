@@ -1,0 +1,182 @@
+[
+  {
+    "id": "drawing",
+    "route": "create",
+    "expect": "deliver",
+    "sha256": "f3141a667a473dfed0e36907f04b3e762d15bd48c8cfe05eca930170cdfabc55",
+    "measurements": {
+      "width": 320,
+      "height": 180,
+      "pitch": 80,
+      "gap": 110,
+      "offset_x": 40,
+      "offset_y": 35,
+      "default_thickness": 15,
+      "d1": 14,
+      "d2": 14,
+      "detail_dim": 14
+    },
+    "circles": {
+      "holes_1": [
+        40,
+        35,
+        7.0
+      ],
+      "holes_2": [
+        120,
+        35,
+        7.0
+      ],
+      "holes_3": [
+        200,
+        35,
+        7.0
+      ],
+      "holes_4": [
+        280,
+        35,
+        7.0
+      ],
+      "holes_5": [
+        40,
+        145,
+        7.0
+      ],
+      "holes_6": [
+        120,
+        145,
+        7.0
+      ],
+      "holes_7": [
+        200,
+        145,
+        7.0
+      ],
+      "holes_8": [
+        280,
+        145,
+        7.0
+      ]
+    },
+    "radii": {
+      "bore": 28
+    }
+  },
+  {
+    "id": "original-report",
+    "route": "report",
+    "expect": "deliver",
+    "source": "drawing",
+    "contains": [
+      "直径尺寸（mm）为 14（#"
+    ]
+  },
+  {
+    "id": "resize",
+    "route": "excel",
+    "expect": "deliver",
+    "source": "drawing",
+    "sha256": "85004af9ed7cc9d6acaaedc0fab3b30ef3c3b514827566c42df72043c28819ba",
+    "measurements": {
+      "width": 320,
+      "height": 180,
+      "pitch": 80,
+      "gap": 110,
+      "offset_x": 40,
+      "offset_y": 35,
+      "default_thickness": 15,
+      "d1": 18,
+      "d2": 18,
+      "detail_dim": 18
+    },
+    "circles": {
+      "holes_1": [
+        40,
+        35,
+        9.0
+      ],
+      "holes_2": [
+        120,
+        35,
+        9.0
+      ],
+      "holes_3": [
+        200,
+        35,
+        9.0
+      ],
+      "holes_4": [
+        280,
+        35,
+        9.0
+      ],
+      "holes_5": [
+        40,
+        145,
+        9.0
+      ],
+      "holes_6": [
+        120,
+        145,
+        9.0
+      ],
+      "holes_7": [
+        200,
+        145,
+        9.0
+      ],
+      "holes_8": [
+        280,
+        145,
+        9.0
+      ]
+    },
+    "radii": {
+      "bore": 36
+    }
+  },
+  {
+    "id": "updated-report",
+    "route": "report",
+    "expect": "deliver",
+    "source": "resize",
+    "contains": [
+      "直径尺寸（mm）为 18（#",
+      "由 14 调整为 18 mm，直接绑定 8 个图元"
+    ]
+  },
+  {
+    "id": "unbound",
+    "route": "excel",
+    "expect": "blocked",
+    "source": "resize",
+    "stage": "rebind",
+    "http": 422,
+    "cells": [
+      "CAD 验收!G2"
+    ],
+    "sha256": "f332991da6aff2f5103c3112422a965ce652a5ad5ee04b3b8cd6f070ef6fe4f5"
+  },
+  {
+    "id": "mixed",
+    "route": "excel",
+    "expect": "rejected",
+    "stage": "instruction",
+    "http": 422
+  },
+  {
+    "id": "missing",
+    "route": "excel",
+    "expect": "rejected",
+    "stage": "selection",
+    "http": 422
+  },
+  {
+    "id": "old-report",
+    "route": "report",
+    "expect": "rejected",
+    "source": "drawing",
+    "stage": "planning",
+    "http": 409
+  }
+]

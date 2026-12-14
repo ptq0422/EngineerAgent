@@ -3,8 +3,10 @@ import asyncio
 import json
 import logging
 import re
+import os
 from contextlib import contextmanager
-from uuid import uuid4
+from uuid import UUID, uuid4
+from typing import Annotated
 from pathlib import Path
 
 from pydantic import BaseModel, Field
@@ -13,17 +15,21 @@ from starlette.responses import FileResponse
 
 from engineering_tasks import TaskStore, digest, now
 from agent_outputs import artifact_filename, register_saved_output
+from agent_outputs import drawing_title_for_delivery
 from agent_activity import activity, capture
 from wps_document_workflow import execute_new_document, execute_source_report, execute_template_document
 from solidworks_workflow import RadialPart, build_radial_part
 from solidworks_tools import execute_sequence, primary_solidworks_file, read_resume, resume_manifest, verified_feature_reference
 from solidworks_trace import CURRENT_TRACE, SolidWorksTrace
+from cad_request_evidence import assess_request
 from cad_resources import verify_resources
+from cad_plan_revision import verify_revision_base
+from cad_wps_report import verify_report_source
 from project_components import create_project_components, library_for
 
 logger = logging.getLogger(__name__)
 
-ROOT = Path(__file__).resolve().parent / '.data' / 'engineering'
+ROOT = Path(os.environ.get('ENGINEER_TASK_ROOT') or Path(__file__).resolve().parent / '.data' / 'engineering').resolve()
 STORE = TaskStore(ROOT)
 JOBS = {}
 FAILURE_NOTE_JOBS = {}
@@ -51,7 +57,15 @@ class Parameter(BaseModel):
     source: str = Field(default='', max_length=500)
 
 
+PlotCoordinate = Annotated[float, Field(ge=0, le=1, allow_inf_nan=False)]
+
+
 class TaskRequest(BaseModel):
+    plot_focus: tuple[PlotCoordinate, PlotCoordinate] | None = None
+    review_attachment: UUID | None = None
+    review_page: int = Field(default=1, ge=1, le=4)
+    image_digest: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    model_profile: str | None = Field(default=None, max_length=100)
     preview_page: int | None = Field(default=None, ge=0)
     preview_model: int | None = Field(default=None, ge=0)
     user_id: str
@@ -512,10 +526,14 @@ async def execute_task(task):
                 raise HTTPException(409, '模板快照内容已变化，任务终止。')
             if category == 'cad':
                 verify_component_resources(plan.get('componentResources'))
+                if plan.get("revisionBase"):
+                    await asyncio.to_thread(verify_revision_base, plan["revisionBase"])
             if category != 'wps' and artifact_path.exists():
                 raise HTTPException(409, '已有未经完整校验的成果，请先核对。')
             if task['kind'] == 'solidworks_mcp' and (task.get('nextAttempt') == 'recovery' or plan.get("resumeCheckpoint")):
                 raise HTTPException(409, '已取消保存点回放，请核对已保存的模型。')
+            if category == 'wps' and plan.get("cadReportSource"):
+                await asyncio.to_thread(verify_report_source, plan["cadReportSource"])
             if category == 'wps' and not wps_input_unchanged(plan, artifact_path):
                 raise HTTPException(409, '文档任务副本已变化，请核对已有文件后重新规划。')
             if not STORE.claim(task):
@@ -563,13 +581,17 @@ async def execute_task(task):
                                             stages=plan['geometry'].get('stages'), call_outputs=plan.get('callOutputs'),
                                             call_views=plan.get('callViews'),
                                              runtime_operations=plan.get('runtimeOperations'), requirements=plan.get('requirements'),
-                                             sheet=sheet)
+                                             sheet=sheet, revision_check=plan.get("revisionCheck"),
+                                             revision_base=plan.get("revisionBase"))
                 result['template'] = template['name'] if template else None
                 result['workflow'] = 'create'
+                if plan.get("requestContract"):
+                    result["requestEvidence"] = assess_request(plan, result)
             elif task['kind'] == 'modify':
                 edits = app.CadModification.model_validate({'source': plan['source'], 'edits': plan['edits']}).edits
                 result = await modify_cad_workflow(scoped_cad_service, app.tool, app.DATA, Path(plan['sourcePath']), plan['sourceDigest'],
-                                                   edits, plan['calls'], app.UNITS, artifact_id=task['id'], phase=phase)
+                                                   edits, plan['calls'], app.UNITS, artifact_id=task['id'], phase=phase,
+                                                   repair_dimension_layout=plan.get('repairDimensionLayout', False))
             elif task['kind'] == 'solidworks_mcp':
                 trace = SolidWorksTrace(artifact_path.with_suffix(".trace"))
                 def on_node(step, status, detail):
@@ -772,7 +794,8 @@ async def deliver(task, result):
     elif task['kind'] == 'solidworks':
         filename = artifact_filename(plan.get('outputTitle'), '零件-' + task['id'], '.sldprt')
     else:
-        filename = artifact_filename(plan.get('outputTitle'), ('修改图纸-' if task['kind'] == 'modify' else '图纸-') + task['id'], '.dwg')
+        filename = artifact_filename(drawing_title_for_delivery(plan.get('outputTitle')),
+                                     ('修改图纸-' if task['kind'] == 'modify' else '图纸-') + task['id'], '.dwg')
     delivery = await app.publish_output(path, plan.get('outputFolder'), filename)
     saved_path = delivery.get('savedPath')
     if task["kind"] in ("create", "modify", "solidworks") and saved_path and Path(saved_path).is_file():
@@ -864,8 +887,14 @@ async def request(body: TaskRequest):
     task = STORE.get(body.user_id, body.task_id)
     if task['thread'] != body.thread_id:
         raise HTTPException(404, '该任务不属于当前对话。')
+    if body.action in ('cad_plot', 'cad_review'):
+        from cad_visual_review import visual_action
+        return await visual_action(STORE, task, body)
     if body.action == 'get':
         present_solidworks_delivery(task)
+        if source := task['plan'].get('cadReportSource'):
+            with STORE.connect() as db:
+                task['reportOutdated'] = source['taskId'] in STORE.revision_parents(db, task['owner'], task['thread'])
         return task
     if body.action == 'confirm':
         task = STORE.confirm(body.user_id, body.task_id, body.revision)
@@ -887,11 +916,14 @@ async def request(body: TaskRequest):
 
 async def change_scope(task, body):
     import agent_backend as app
+    from agent_cad import NATIVE_GEOMETRY_EDITS
     from agent_workflows import cad_source_copy
     if task['kind'] != 'modify' or task['status'] != 'awaiting_confirmation':
         raise HTTPException(409, '仅待确认的修改任务可调整范围。')
     plan = task['plan']
     seed = plan['seedEdits']
+    if plan.get('repairDimensionLayout') or any(edit['operation'] in NATIVE_GEOMETRY_EDITS for edit in seed):
+        raise HTTPException(422, '成组几何及尺寸修改须整体复核。请重新规划所需的修改范围。')
     if body.scope not in ('selected', 'same_radius', 'current_block'):
         raise HTTPException(422, '无效作用范围。')
     originals = {row['handle']: row['original'] for row in plan['seedRows']}

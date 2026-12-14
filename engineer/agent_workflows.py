@@ -176,16 +176,42 @@ async def inspect_cad(service, tool, data_root, source, query):
     async with cad_source_copy(service, tool, data_root, source, True) as (client, drawing, _, digest):
         path = drawing["path"]
         units = await tool(client, "system_variable", drawing=path, name="INSUNITS")
-        if query.handle:
-            entities = [{"handle": query.handle}]
+        if query.handle or query.handles:
+            handles = list(dict.fromkeys([query.handle] if query.handle else query.handles))
             next_offset = None
         else:
             result = await tool(client, "entity_find", drawing=path, layer=query.layer,
                                 object_type=query.object_type, offset=query.offset, limit=12)
-            entities, next_offset = result["entities"], result["next_offset"]
-        details = [await tool(client, "entity_inspect", drawing=path, handle=row["handle"]) for row in entities]
+            handles, next_offset = [row["handle"] for row in result["entities"]], result["next_offset"]
+        details = await inspect_edit_entities(client, tool, path, handles)
         return {"entities": details, "next_offset": next_offset, "unit_code": units["value"]}, digest
 
+
+def saved_dimension_properties(entity_type, native):
+    from agent_cad import linear_dimension_location
+    fields = ("witnesses", "rotation_angle", "dimension_point", "plane_z")
+    if any(field not in native for field in fields):
+        return {}
+    values = {field: native[field] for field in fields}
+    values["dimension_point"] = linear_dimension_location(entity_type, values["witnesses"],
+                                                            values["rotation_angle"], values["dimension_point"])
+    return values
+
+
+async def inspect_edit_entities(client, tool, path, handles):
+    from cad_coverage import read_saved_geometry
+    details = [await tool(client, "entity_inspect", drawing=path, handle=handle) for handle in handles]
+    dimensions = {row["handle"] for row in details if row.get("type") in {"AcDbAlignedDimension", "AcDbRotatedDimension"}}
+    if dimensions:
+        try:
+            saved = await read_saved_geometry(path, dimensions)
+        except (OSError, RuntimeError, ValueError, TimeoutError):
+            logger.warning("Could not read source dimension witnesses", exc_info=True)
+            saved = {}
+        for row in details:
+            if row["handle"] in dimensions:
+                row.update(saved_dimension_properties(row["type"], saved.get(row["handle"].upper(), {})))
+    return details
 
 
 

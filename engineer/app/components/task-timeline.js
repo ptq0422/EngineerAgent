@@ -123,6 +123,7 @@ export default function TaskTimeline({ task, threadId, afterArtifact }) {
   const completed = task.status === "completed";
   const progress = task.kind === "solidworks_mcp" && task.plan?.operations?.length ? designProgress(task) : null;
   const firstFailure = solidWorksFirstFailure(task);
+  const belowCompletedArtifact = completed && afterArtifact;
   const current = items.find(item => item.status === "failed" || item.status === "running");
   const timeline =
     <ol className="task-steps">
@@ -141,21 +142,22 @@ export default function TaskTimeline({ task, threadId, afterArtifact }) {
         {item.time && <time className="task-step-time">{item.time}</time>}
       </li>)}
     </ol>;
-  return <section className="task-timeline" aria-label="工程任务进度">
+  return <section className={`task-timeline${belowCompletedArtifact ? " task-timeline--after-artifact" : ""}`}
+    aria-label={completed ? "工程任务执行记录" : "工程任务进度"}>
     <header className="task-timeline-head">
       <span className="task-timeline-icon" aria-hidden="true"><Icon name="task" /></span>
       <div>
         <strong title={task.plan?.outputTitle || kindLabels[task.kind]}>
-          {completed && afterArtifact ? "工程任务" : task.plan?.outputTitle || kindLabels[task.kind] || "工程任务"}
+          {belowCompletedArtifact ? "执行记录" : task.plan?.outputTitle || kindLabels[task.kind] || "工程任务"}
         </strong>
         <small>{progress ? `${progress.done} / ${progress.total} 项完成 · ${progress.percent}%` : `${done} / ${items.length} 步完成`}</small>
       </div>
-      <button type="button" className="task-timeline-link" aria-haspopup="dialog"
+      <button type="button" className="task-timeline-link" data-tutorial-task={task.id} aria-haspopup="dialog"
         onClick={() => openTaskReview(task, threadId)}>
-        <Icon name="task" />{task.status === "awaiting_confirmation" ? "核对任务单" : "任务单"}
+        <Icon name="task" />{!task.reportOutdated && task.status === "awaiting_confirmation" ? "核对任务单" : "任务单"}
       </button>
       <span className={`task-timeline-state ${task.status}`}>
-        {statusLabels[task.status] || task.status}
+        {task.reportOutdated ? "旧版报告" : statusLabels[task.status] || task.status}
       </span>
     </header>
     {progress && <div className="design-track" aria-hidden="true"><span style={{width: progress.percent + "%"}} /></div>}
@@ -167,7 +169,7 @@ export default function TaskTimeline({ task, threadId, afterArtifact }) {
     </details> : timeline}
     {((task.error && !task.failureNoteInChat) || (!completed && hasTaskAcceptance(task))) && <div className="task-timeline-error">
       {task.error && !task.failureNoteInChat && task.error !== firstFailure && <p role="status">{task.error}</p>}
-      {!completed && hasTaskAcceptance(task) && <button type="button" className="task-timeline-link"
+      {!completed && hasTaskAcceptance(task) && <button type="button" className="task-timeline-link" data-tutorial-target="acceptance-open"
         aria-haspopup="dialog" onClick={() => openTaskReview(task, threadId, "acceptance")}>查看验收</button>}
     </div>}
   </section>;

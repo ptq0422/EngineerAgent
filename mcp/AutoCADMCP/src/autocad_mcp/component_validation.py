@@ -77,7 +77,7 @@ def _validate_row(block_name, row, path):
     return issues
 
 
-def _load_sidecar(path):
+def load_sidecar(path):
     try:
         data = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, UnicodeError, json.JSONDecodeError) as error:
@@ -94,18 +94,31 @@ def _load_sidecar(path):
     return data, issues
 
 
-def validate_library(root):
+def library_files(root, pattern, recursive=True):
+    entries = root.rglob(pattern) if recursive else root.glob(pattern)
+    return sorted(path for path in entries if path.is_file() and path.resolve() == path)
+
+
+def validate_library(root, *, recursive=True, claimed=None):
     """检查组件库，返回 MCP 和命令行共用的字典报告。"""
     root = Path(root).expanduser()
     issues = []
     if not root.is_absolute():
         issues.append(Issue("error", "root_absolute", str(root), "组件库路径必须是绝对路径。"))
+        return _report(root, [], issues)
     elif not root.is_dir():
         issues.append(Issue("error", "root_missing", str(root), "组件库目录不存在。"))
         return _report(root, [], issues)
 
-    dwgs = sorted(path.resolve() for path in root.rglob("*.dwg") if path.is_file())
-    sidecars = sorted(path.resolve() for path in root.rglob("*.components.json") if path.is_file())
+    root = root.resolve()
+    dwgs = library_files(root, "*.dwg", recursive)
+    sidecars = library_files(root, "*.components.json", recursive)
+    if claimed is not None:
+        previous = set(claimed)
+        claimed.update(dwgs)
+        claimed.update(sidecars)
+        dwgs = [path for path in dwgs if path not in previous]
+        sidecars = [path for path in sidecars if path not in previous]
     dwg_set = set(dwgs)
     sidecar_set = set(sidecars)
     rows_by_block = defaultdict(list)
@@ -121,7 +134,7 @@ def validate_library(root):
         if _sidecar_dwg(sidecar) not in dwg_set:
             issues.append(Issue("warning", "orphan_sidecar", str(sidecar),
                                 "组件元数据没有找到同名 DWG。"))
-        data, row_issues = _load_sidecar(sidecar)
+        data, row_issues = load_sidecar(sidecar)
         issues.extend(row_issues)
         if data is None:
             continue

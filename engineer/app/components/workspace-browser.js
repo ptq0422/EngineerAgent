@@ -1,14 +1,14 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { contextCount, isTextFile } from "../lib/workspace-files";
+import { contextCount, isTextFile, splitWorkspaceFileName } from "../lib/workspace-files";
 import DwgPreview from "./dwg-preview";
 import { RemoteFilePreview } from "./file-preview";
 import Icon from "./ui-icon";
 import Button from "./ui/button";
 import EmptyState from "./ui/empty-state";
 import IconButton from "./ui/icon-button";
-import ProjectComponentLibrary from "./project-component-library";
+import CadComponentLibrary from "./cad-component-library";
 
 const imageTypes = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg",
   gif: "image/gif", webp: "image/webp", bmp: "image/bmp", avif: "image/avif" };
@@ -27,8 +27,8 @@ export function WorkspaceBrowser({ folder, defaultFolder, hasWorkspace, files, d
     <div className="file-tools">
       <strong title={folder ?? defaultFolder ?? undefined}>{folder?.split(/[/\\]/).filter(Boolean).at(-1) ?? "本地工作区"}</strong>
       <div className="file-actions">
-        {projectBindingId && <ProjectComponentLibrary key={projectBindingId} binding={projectBindingId} />}
-        <Button size="sm" icon="folder" onClick={choose} disabled={busy || folderBusy} title={hasWorkspace ? "更换工作区" : "选择工作区"}>
+        <CadComponentLibrary key={projectBindingId ?? "local"} binding={projectBindingId} />
+        <Button size="sm" icon="folder" onClick={choose} disabled={busy || folderBusy} data-tutorial-target="workspace" title={hasWorkspace ? "更换工作区" : "选择工作区"}>
           {hasWorkspace ? "更换" : "选择"}
         </Button>
         {resetLabel && <IconButton className="workspace-reset" size="sm" icon="close" label={resetLabel} onClick={reset} disabled={busy || folderBusy} />}
@@ -47,7 +47,8 @@ export function WorkspaceBrowser({ folder, defaultFolder, hasWorkspace, files, d
         </span>)}
       </nav>
       <div className="file-toolbar">
-        <input type="search" aria-label="筛选工作区文件" placeholder="筛选文件" value={filter} onChange={event => setFilter(event.target.value)} />
+        <input type="search" aria-label="筛选工作区文件" data-tutorial-target="file-filter"
+          placeholder="筛选文件" value={filter} onChange={event => setFilter(event.target.value)} />
         <span>文本引用 {picked.length}/{contextCount}</span>
       </div>
       {visible.length > 0 ? <ul className="workspace-file-list">
@@ -59,17 +60,29 @@ export function WorkspaceBrowser({ folder, defaultFolder, hasWorkspace, files, d
           </li>;
           const text = isTextFile(file.path);
           const isReferenced = referenced.includes(file.path);
+          const directory = file.path === file.name ? "" : file.path.slice(0, -(file.name.length + 1));
+          const [nameStart, nameEnd] = splitWorkspaceFileName(file.name);
           return <li key={file.path} className={isReferenced ? "workspace-file-referenced" : undefined}>
-            <button className="workspace-file-open" title={file.path} aria-label={file.path}
+            <button className="workspace-file-open" data-tutorial-target="file-open" title={file.path} aria-label={file.path}
+              aria-description={isReferenced ? "已引用到当前对话" : undefined}
               aria-current={file.path === currentPath ? "true" : undefined} onClick={() => open(file)}>
-              <span className="workspace-file-name"><Icon name={/\.(sldprt|sldasm)$/i.test(file.name) ? "block" : /\.(dwg|slddrw)$/i.test(file.name) ? "drawing" : "file"} /><span>{file.name}</span></span>
-              {isReferenced && <small className="workspace-file-reference-state">已引用</small>}
+              <span className="workspace-file-name">
+                <Icon name={/\.(sldprt|sldasm)$/i.test(file.name) ? "block" : /\.(dwg|slddrw)$/i.test(file.name) ? "drawing" : "file"} />
+                <span className="workspace-file-label">
+                  {nameStart && <span className="workspace-file-name-start">{nameStart}</span>}
+                  <span className="workspace-file-name-end">{nameEnd}</span>
+                </span>
+              </span>
+              {(directory || isReferenced) && <span className="workspace-file-meta">
+                {directory && <small>{directory}</small>}
+                {isReferenced && <small className="workspace-file-reference-state">已引用</small>}
+              </span>}
             </button>
-            {text ? <input type="checkbox" aria-label={`发送给模型：${file.path}`}
+            {text ? <input type="checkbox" data-tutorial-target="file-reference" aria-label={`发送给模型：${file.path}`}
               disabled={busy || (!picked.includes(file.path) && picked.length >= contextCount)}
               checked={picked.includes(file.path)} onChange={event => setPicked(event.target.checked
                 ? [...picked, file.path] : picked.filter(path => path !== file.path))} />
-              : <IconButton className="workspace-reference-button" size="sm" icon={isReferenced ? "check" : "clip"}
+              : <IconButton className="workspace-reference-button" size="sm" data-tutorial-target="file-reference" icon={isReferenced ? "check" : "clip"}
                   label={`${isReferenced ? "已引用" : "引用"} ${file.path}`} title={isReferenced ? "已引用到对话" : "引用到对话"}
                   disabled={busy || isReferenced} onClick={() => onReference(file.path)} />}
           </li>;

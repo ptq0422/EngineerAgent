@@ -124,30 +124,39 @@ export function RemoteFilePreview({ url, name, onReference, referencePath }) {
   return <WordPreview data={data} />;
 }
 
-export function FilePreviewDialog({ name, url, download, children, className = "", label = "预览" }) {
+export function FilePreviewDialog({ name, url, download, children, className = "", triggerLabel = "预览",
+  downloadLabel = "下载原文件", description, dialogClassName = "", tutorialTarget }) {
   const dialog = useRef(null);
   const heading = useRef(null);
   const titleId = useId();
   const [open, setOpen] = useState(false);
   return <>
     <Button className={className} type="button" size="sm" variant="ghost" icon="eye" aria-haspopup="dialog"
-      aria-label={"预览 " + name} onClick={() => {
+      data-tutorial-target={tutorialTarget && `${tutorialTarget}-open`}
+      aria-label={`${triggerLabel} ${name}`} onClick={() => {
         dialog.current.showModal();
         heading.current.focus();
         setOpen(true);
-      }}>{label}</Button>
-    <dialog ref={dialog} className="task-review-dialog file-preview-dialog" aria-labelledby={titleId}
+    }}>{triggerLabel}</Button>
+    <dialog ref={dialog} className={`task-review-dialog file-preview-dialog ${dialogClassName}`} aria-labelledby={titleId}
+      aria-describedby={description ? `${titleId}-description` : undefined}
       onClose={() => { if (!dialog.current.open) setOpen(false); }}>
       <div className="task-review-frame">
         <header className="task-review-header">
-          <h2 id={titleId} ref={heading} tabIndex={-1}>{name}</h2>
+          <div>
+            <h2 id={titleId} ref={heading} tabIndex={-1}>{name}</h2>
+            {description && <p className="file-preview-description" id={`${titleId}-description`}>{description}</p>}
+          </div>
           <IconButton icon="close" label="关闭预览" onClick={() => dialog.current.close()} />
         </header>
-        <div className="file-preview-dialog-view">{open && <RemoteFilePreview key={url} name={name} url={url} />}</div>
+        <div className="file-preview-dialog-view" data-tutorial-target={tutorialTarget && `${tutorialTarget}-preview`}>
+          {open && <RemoteFilePreview key={url} name={name} url={url} />}
+        </div>
         {(download || children) && <footer className="task-review-footer">
           {children}
-          {download && <a href={download}>下载原文件</a>}
+          {download && <a href={download} data-tutorial-target={tutorialTarget && `${tutorialTarget}-download`}>{downloadLabel}</a>}
         </footer>}
+        {tutorialTarget && <div className="workbench-tutorial-slot" data-tutorial-slot />}
       </div>
     </dialog>
   </>;

@@ -1,34 +1,96 @@
 "use client";
 
-import { TaskVersion, taskRequirements, taskValue } from "./task-acceptance";
+import { RevisionComparison, RequestTrace, TaskVersion, measurementSummary, taskRequirements, taskValue } from "./task-acceptance";
 import { templateProfileSummary } from "../lib/cad-template-profile";
 
 export const modificationScopes = {
   selected: "仅选中实体", same_radius: "模型空间内全部同半径圆", current_block: "仅当前图块参照",
 };
 
+function RevisionImpact({ impact }) {
+  const { objects, parents, views, outputs } = impact;
+  const links = Object.entries(parents).filter(([, source]) => source != null);
+  const changes = (label, delta) => <div>
+    <strong>{label}</strong>
+    {Object.entries({ changed: "修改", added: "新增", removed: "移除" }).map(([key, name]) =>
+      delta[key].length > 0 && <div key={key}>{name} {delta[key].length} 项 · {delta[key].join("、")}</div>)}
+    {!Object.values(delta).some(ids => ids.length) && " · 无变化"}
+  </div>;
+  return <details className="task-review-checks" style={{ overflowWrap: "anywhere" }}>
+    <summary>修订影响 · {links.length} 个关联对象</summary>
+    {changes("计划对象", objects)}
+    {views.length > 0 && <div>涉及视图 · {views.join("、")}</div>}
+    {links.length > 0 && <div>引用关系 · {links.map(([id, source]) => source + " → " + id).join("、")}</div>}
+    {outputs ? changes("编译输出（含排版）", outputs) : <div>缺少可比的编译输出</div>}
+    <small>每个关联对象列出一条来源。保存后的实际几何以 DWG 复核为准。</small>
+  </details>;
+}
+
 export default function TaskReviewSummary({ task, currentVersion, children }) {
   const plan = task.plan;
   const modifying = task.kind === "modify";
   const criteria = plan.coverage ?? [];
   const requirements = taskRequirements(plan);
-  const dimensions = requirements.filter(rule => ["dimension", "feature_geometry"].includes(rule.kind));
+  const dimensions = requirements.filter(rule => ["dimension", "feature_geometry", "feature_diameter", "feature_dimension"].includes(rule.kind));
   const dimensionsFromCoverage = criteria.filter(item => typeof item.expected === "string");
   const parameters = task.parameters ?? [];
   const primaryValues = parameters.slice(0, 4).map(row => [row.name, [row.value, row.unit].filter(Boolean).join(" ")]);
   const keyValues = [...primaryValues];
+  if (plan.excelRevision) {
+    const { path, previousSha256, sha256, changes } = plan.excelRevision;
+    keyValues.push(["验收表版本", `${path} · ${previousSha256.slice(0, 10)} → ${sha256.slice(0, 10)}`]);
+    for (const row of changes) {
+      if (row.datum) {
+        const format = values => values.map(x => Number(x.toPrecision(10))).join("、");
+        keyValues.push([`${row.label} · ${row.cell}`, `${row.before} → ${row.after} ${row.unit} · ${row.datum}`]);
+        if (row.added?.length) {
+          keyValues.push(["阵列孔数", `${row.members.length - row.added.length} → ${row.members.length}，新增 ${row.added.join("、")}`]);
+          for (const change of row.textChanges ?? []) keyValues.push(["孔数文字", `${change.before} → ${change.after}`]);
+        }
+        keyValues.push(["各列孔心 X", `${format(row.columnsBefore)} → ${format(row.columnsAfter)} ${row.unit}`]);
+        keyValues.push(["左右孔心边距", `${format(row.marginsBefore)} → ${format(row.marginsAfter)} ${row.unit}`]);
+        continue;
+      }
+      keyValues.push([`${row.label} · ${row.cell}`,
+        `${row.before} → ${row.after} ${row.unit} · 直接绑定 ${row.members.length} 个图元（${row.members.join("、")}）`]);
+    }
+    keyValues.push(["复核提示", "请检查自由文字中的旧尺寸。确认后另存新图，原图保留。"]);
+  }
+  if (plan.featureRevision?.summary) keyValues.push(["联动修改", plan.featureRevision.summary]);
+  for (const slot of plan.slotChanges ?? []) {
+    keyValues.push([`${slot.id} 槽长`, `${slot.before} → ${slot.after} ${plan.unit || ""}`]);
+  }
+  for (const opening of plan.openingChanges ?? []) {
+    keyValues.push([`${opening.name} 洞口宽度`, `${opening.before} → ${opening.after} ${plan.unit || ""}`]);
+    if (opening.marginsAfter) {
+      keyValues.push(["距墙起点、终点", `${opening.marginsBefore.join("、")} → ${opening.marginsAfter.join("、")} ${plan.unit || ""}`]);
+    }
+  }
+  if (plan.holeChanges) {
+    const { count, deltaMm, diameterMm, originalDiametersMm, sections, unit } = plan.holeChanges;
+    keyValues.push([`${count} 个安装孔`, `X ${deltaMm[0]} mm，Y ${deltaMm[1]} mm`]);
+    if (diameterMm != null) keyValues.push(["孔径", `${originalDiametersMm.join(" / ")} → ${diameterMm} mm`]);
+    for (const section of sections) {
+      keyValues.push([`${section.name} 剖切位置`, `${section.axis.toUpperCase()} ${section.station} → ${section.after} ${unit}`]);
+    }
+  }
   for (const item of dimensionsFromCoverage.slice(0, 3)) {
     if (primaryValues.some(([name, value]) => item.source === `${name} ${value}` && item.expected === value)) continue;
     keyValues.push([item.source === item.expected ? "尺寸要求" : item.source, item.expected]);
   }
   if (dimensionsFromCoverage.length === 0) {
     for (const rule of dimensions.slice(0, 3)) {
-      keyValues.push([rule.target || rule.id || "尺寸要求", taskValue(rule.expected)]);
+      const value = ["feature_dimension", "feature_diameter"].includes(rule.kind)
+        ? measurementSummary(rule) : taskValue(rule.expected);
+      keyValues.push([rule.target || rule.id || "尺寸要求", value]);
     }
   }
   if (modifying) {
     for (const row of (plan.rows ?? []).filter(item => item.operation === "radius").slice(0, 3)) {
       keyValues.push([`#${row.handle} 直径`, `${row.before.radius * 2} → ${row.after.radius * 2}`]);
+    }
+    for (const row of (plan.rows ?? []).filter(item => item.operation === "dimension_witnesses").slice(0, 4)) {
+      keyValues.push([`#${row.handle} 尺寸`, `${row.before.measurement} → ${row.after.measurement} ${plan.unit || ""}`]);
     }
   }
   const stages = plan.geometry?.stages ?? [];
@@ -36,22 +98,29 @@ export default function TaskReviewSummary({ task, currentVersion, children }) {
     ? stages.reduce((count, stage) => count + (stage.entity_count ?? 0), 0) : plan.geometry?.entities?.length;
   const viewCount = plan.planV2?.views?.length;
   const template = plan.template;
+  const editCount = modifying ? (task.result?.entities ?? new Set(plan.rows.map(row => row.handle)).size) : 0;
   return <section className="task-review-summary" aria-label="任务核对摘要">
     <TaskVersion task={task} currentVersion={currentVersion} />
     <dl className="task-review-facts" aria-label="任务概况">
       {plan.unit && <div><dt>图纸单位</dt><dd>{plan.unit}</dd></div>}
       {modifying ? <>
-        <div><dt>作用范围</dt><dd>{modificationScopes[plan.scope] || plan.scope || "—"}</dd></div>
-        <div><dt>图元变更</dt><dd>修改 {new Set(plan.rows.map(row => row.handle)).size} 个 · 新增 {plan.calls.length} 个</dd></div>
+        <div><dt>作用范围</dt><dd>{plan.geometryEditGroup ? "成组修改" : (modificationScopes[plan.scope] || plan.scope || "—")}</dd></div>
+        {(editCount > 0 || plan.calls.length > 0) && <div><dt>图元变更</dt><dd>修改 {editCount} 个 · 新增 {plan.calls.length} 个</dd></div>}
+        {(plan.repairDimensionLayout || plan.rows.some(row => row.operation === "dimension_witnesses")) &&
+          <div><dt>标注排版</dt><dd>{plan.repairDimensionLayout ? "核对全图线性尺寸" : "避让本次修改的尺寸"}</dd></div>}
         {plan.source && <div><dt>来源图纸</dt><dd>{plan.source.split(/[\\/]/).at(-1)}</dd></div>}
       </> : <>
         {viewCount > 0 && <div><dt>视图</dt><dd>{viewCount} 个</dd></div>}
         {entityCount > 0 && <div><dt>计划图元</dt><dd>{entityCount} 个</dd></div>}
       </>}
       {task.kind === "create" && <div><dt>图纸模板</dt><dd>{template?.name || "AutoCAD 默认空白图纸"}</dd></div>}
+      {plan.revisionBase && <div><dt>来源图纸</dt><dd>{(plan.revisionBase.published || plan.revisionBase.archive).split(/[\\/]/).at(-1)}</dd></div>}
+      {plan.assemblySource && <div><dt>装配依据</dt><dd>{plan.assemblySource.title}</dd></div>}
       {templateProfileSummary(template?.profile).map(([label, value]) =>
         <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}
     </dl>
+    {plan.revisionCheck && !task.result && <RevisionComparison check={plan.revisionCheck} />}
+    {plan.revisionImpact && <RevisionImpact impact={plan.revisionImpact} />}
     {keyValues.length > 0 && <div className="task-review-key-values">
       <h4>关键参数</h4>
       <dl className="task-review-facts">
@@ -70,6 +139,7 @@ export default function TaskReviewSummary({ task, currentVersion, children }) {
             `${criteria.length || requirements.length ? " · " : ""}默认参数 ${plan.geometry.assumptions.length} 项`}
         </p>
       </div>}
+    <RequestTrace task={task} />
     {children}
   </section>;
 }

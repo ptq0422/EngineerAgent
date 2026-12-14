@@ -117,7 +117,7 @@ export default function CadTemplates({ thread, bind }: { thread: TemplateThread 
   return <section className="template-category" aria-label="AutoCAD 图纸模板">
     <div className="template-binding">
       <Icon name="drawing" />
-      <div><span>本对话 CAD 模板</span><strong>{thread ? selected || defaultName : "请先打开对话"}</strong></div>
+      <div data-tutorial-target="template-current"><span>本对话 CAD 模板</span><strong>{thread ? selected || defaultName : "请先打开对话"}</strong></div>
       {selected && catalog && !catalog.files.includes(selected) && <Badge tone="warning">原件缺失</Badge>}
     </div>
     <div className="template-catalog-layout">
@@ -130,7 +130,8 @@ export default function CadTemplates({ thread, bind }: { thread: TemplateThread 
           }}>上传模板</Button>
         </div>
         <div className="template-search">
-          <input type="search" aria-label="搜索 CAD 模板" placeholder="按名称、图幅或单位搜索" value={query} onChange={event => setQuery(event.target.value)} />
+          <input type="search" aria-label="搜索 CAD 模板" data-tutorial-target="template-search"
+            placeholder="按名称、图幅或单位搜索" value={query} onChange={event => setQuery(event.target.value)} />
           {catalog && <span>{visible.length} 个文件</span>}
         </div>
         {loadError && <div className="resource-feedback error" role="alert">{loadError} <Button size="sm"
@@ -147,7 +148,8 @@ export default function CadTemplates({ thread, bind }: { thread: TemplateThread 
             const metadata = catalog?.profiles.get(name);
             const profile = metadata?.profileErrors.length ? null : metadata?.profile;
             const details = [format(name), profile?.page_size, profile?.unit].filter(value => typeof value === "string" && value);
-            return <li key={name}><button type="button" className="template-file" aria-pressed={inspected === name} onClick={() => browse(name)}>
+            return <li key={name}><button type="button" className="template-file" data-tutorial-target="template-option"
+              aria-pressed={inspected === name} onClick={() => browse(name)}>
               <span className="resource-file-icon"><Icon name="drawing" /></span>
               <span className="resource-file-title"><strong>{name}</strong><small>{details.join(" · ")}</small></span>
               {selected === name && <Badge tone="brand">当前选用</Badge>}
@@ -167,40 +169,43 @@ export default function CadTemplates({ thread, bind }: { thread: TemplateThread 
         </details>
       </section>
       <aside className="resource-surface template-detail" aria-label="CAD 模板档案">
-        <div className="resource-section-head"><h2 ref={detailHeading} tabIndex={-1}>模板详情</h2>
-          {inspected && <Badge tone={item?.profileComplete && !item.profileErrors.length ? "success" : "neutral"}>{missing ? "原件缺失" : profileState(item)}</Badge>}
-        </div>
-        <h3>{inspected || defaultName}</h3>
-        {inspected ? <>
-          {missing ? <p className="resource-feedback">文件已移出模板库。请选择其他模板或恢复默认。</p> : <>
-            <dl className="resource-facts">
-              {templateProfileSummary(validProfile).filter(([label]) => label === "档案名称").map(([label, value]) =>
-                <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}
-              <div><dt>图幅</dt><dd>{profileText(validProfile?.page_size)}</dd></div>
-              <div><dt>档案单位</dt><dd>{profileText(validProfile?.unit)}</dd></div>
-              <div><dt>文件格式</dt><dd>{format(inspected)}{item?.dwgVersion && ` · ${item.dwgVersion}`}</dd></div>
-              {item && <div><dt>文件大小</dt><dd>{(item.size / 1024).toFixed(1)} KB</dd></div>}
-            </dl>
-            {validProfile && <details className="template-profile-details">
-              <summary>查看图层、布局和打印设置</summary>
+        <div className="resource-sticky-content">
+          <div className="resource-section-head"><h2 ref={detailHeading} tabIndex={-1}>模板详情</h2>
+            {inspected && <Badge tone={item?.profileComplete && !item.profileErrors.length ? "success" : "neutral"}>{missing ? "原件缺失" : profileState(item)}</Badge>}
+          </div>
+          <h3>{inspected || defaultName}</h3>
+          {inspected ? <>
+            {missing ? <p className="resource-feedback">文件已移出模板库。请选择其他模板或恢复默认。</p> : <>
               <dl className="resource-facts">
-                {["layers", "layouts", "title_block", "plot"].map(key => {
-                  const value = validProfile[key];
-                  const text = Array.isArray(value) ? value.join("、") : value && typeof value === "object"
-                    ? Object.entries(value).map(([field, entry]) => `${field} ${String(entry)}`).join(" · ") : "";
-                  return <div key={key}><dt>{templateProfileLabel(key)}</dt><dd>{text || "—"}</dd></div>;
-                })}
+                {templateProfileSummary(validProfile).filter(([label]) => label === "档案名称").map(([label, value]) =>
+                  <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}
+                <div><dt>图幅</dt><dd>{profileText(validProfile?.page_size)}</dd></div>
+                <div><dt>档案单位</dt><dd>{profileText(validProfile?.unit)}</dd></div>
+                <div><dt>文件格式</dt><dd>{format(inspected)}{item?.dwgVersion && ` · ${item.dwgVersion}`}</dd></div>
+                {item && <div><dt>文件大小</dt><dd>{(item.size / 1024).toFixed(1)} KB</dd></div>}
               </dl>
-              {item?.missingProfileFields.length > 0 && <p className="resource-muted">待补充 {item.missingProfileFields.map(templateProfileLabel).join("、")}</p>}
-            </details>}
-            {item?.profileErrors.length > 0 && <p className="resource-muted">{item.profileErrors.join(" ")}</p>}
-          </>}
-        </> : <p className="resource-muted">使用默认图纸创建新图，无需上传模板。</p>}
-        <div className="resource-actions">
-          <Button variant="primary" icon="check" disabled={!thread || uploading || missing || selected === inspected || Boolean(inspected && !catalog)}
-            onClick={() => choose(inspected)}>{thread && selected === inspected ? "当前对话已选用" : inspected ? "选用于当前对话" : "恢复默认模板"}</Button>
-          {inspected && catalog?.files.includes(inspected) && <a href={"/api/engineering?" + new URLSearchParams({ kind: "cad-templates", name: inspected })} download>下载模板</a>}
-          {inspected && catalog?.files.includes(inspected) && <ResourceLink href={`/settings?${new URLSearchParams({ template: inspected })}#cad-template-profiles`}>管理档案</ResourceLink>}
+              {validProfile && <details className="template-profile-details">
+                <summary>查看图层、布局和打印设置</summary>
+                <dl className="resource-facts">
+                  {["layers", "layouts", "title_block", "plot"].map(key => {
+                    const value = validProfile[key];
+                    const text = Array.isArray(value) ? value.join("、") : value && typeof value === "object"
+                      ? Object.entries(value).map(([field, entry]) => `${field} ${String(entry)}`).join(" · ") : "";
+                    return <div key={key}><dt>{templateProfileLabel(key)}</dt><dd>{text || "—"}</dd></div>;
+                  })}
+                </dl>
+                {item?.missingProfileFields.length > 0 && <p className="resource-muted">待补充 {item.missingProfileFields.map(templateProfileLabel).join("、")}</p>}
+              </details>}
+              {item?.profileErrors.length > 0 && <p className="resource-muted">{item.profileErrors.join(" ")}</p>}
+            </>}
+          </> : <p className="resource-muted">使用默认图纸创建新图，无需上传模板。</p>}
+          <div className="resource-actions">
+            <Button variant="primary" icon="check" data-tutorial-target="template-bind"
+              disabled={!thread || uploading || missing || selected === inspected || Boolean(inspected && !catalog)}
+              onClick={() => choose(inspected)}>{thread && selected === inspected ? "当前对话已选用" : inspected ? "选用于当前对话" : "恢复默认模板"}</Button>
+            {inspected && catalog?.files.includes(inspected) && <a href={"/api/engineering?" + new URLSearchParams({ kind: "cad-templates", name: inspected })} download>下载模板</a>}
+            {inspected && catalog?.files.includes(inspected) && <ResourceLink href={`/settings?${new URLSearchParams({ template: inspected })}#cad-template-profiles`}>管理档案</ResourceLink>}
+          </div>
         </div>
       </aside>
     </div>

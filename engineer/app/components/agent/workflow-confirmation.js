@@ -2,6 +2,7 @@
 
 import { useId, useRef, useState } from "react";
 import { useAui, useAuiState } from "@assistant-ui/react";
+import { useAttachmentBusy } from "../../lib/chat-context";
 import Button from "../ui/button";
 import IconButton from "../ui/icon-button";
 import Icon from "../ui-icon";
@@ -9,6 +10,7 @@ import Icon from "../ui-icon";
 export default function WorkflowConfirmation({ id, confirmation, legacy }) {
   const aui = useAui();
   const enabled = useAuiState(state => !state.thread.isRunning && state.thread.messages.at(-1)?.id === id);
+  const attachmentBusy = useAttachmentBusy();
   const [submitted, setSubmitted] = useState(false);
   const dialog = useRef(null);
   const heading = useRef(null);
@@ -16,10 +18,11 @@ export default function WorkflowConfirmation({ id, confirmation, legacy }) {
   const groups = confirmation?.groups ?? [{ family: "cad", title: "AutoCAD 二维图纸", questions: legacy.questions }];
   const questionCount = groups.reduce((total, group) => total + group.questions.length, 0);
   const editable = enabled && !submitted;
+  const canSubmit = editable && !attachmentBusy;
 
   function submit(event) {
     event.preventDefault();
-    if (!editable) return;
+    if (!canSubmit) return;
     const data = new FormData(event.currentTarget);
     const answers = groups.flatMap(({ family, title, questions }) => questions.length ? [{
       title,
@@ -46,6 +49,7 @@ export default function WorkflowConfirmation({ id, confirmation, legacy }) {
       <span>{editable ? `${questionCount} 项待确认` : "查看历史"}</span>
       <Icon name="chevron" />
     </button>
+    {confirmation?.notices?.map(notice => <p key={notice} role="status" className="agent-note">{notice}</p>)}
     <dialog className="task-review-dialog" ref={dialog} aria-labelledby={titleId}>
       <form className="task-review-frame" onSubmit={submit}>
         <header className="task-review-header">
@@ -74,7 +78,9 @@ export default function WorkflowConfirmation({ id, confirmation, legacy }) {
           </section>)}
         </div>
         <footer className="task-review-footer">
-          <Button type="submit" variant="primary" icon="check" disabled={!editable}>{editable ? "提交答复" : "确认单已结束"}</Button>
+          <Button type="submit" variant="primary" icon="check" disabled={!canSubmit}>
+            {editable ? (attachmentBusy ? "等待附件处理" : "提交答复") : "确认单已结束"}
+          </Button>
         </footer>
       </form>
     </dialog>

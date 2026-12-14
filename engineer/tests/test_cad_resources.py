@@ -9,6 +9,20 @@ from cad_resources import draw_with_resources, scan_resources, select_resources,
 
 
 class CadResourceTest(unittest.IsolatedAsyncioTestCase):
+    async def test_native_pattern_on_closed_feature_needs_no_pat_file(self):
+        from cad_plan import CadPlanV2, compile_plan, normalize_plan_payload
+
+        plan = CadPlanV2.model_validate(normalize_plan_payload({"features": [{"id": "section", "kind": "rectangle", "geometry": {
+            "origin": [0, 0], "width": 120, "height": 240, "hatch_pattern": "ansi31",
+        }}]}))
+        calls = compile_plan(plan)["calls"]
+        select_resources(scan_resources({}), calls)
+        verify_resources(calls)
+        native = AsyncMock(side_effect=[{"handle": "A"}, {"entities": [{"handle": "B"}]}])
+        self.assertEqual(["A", "B"], await draw_with_resources(None, native, "demo", *calls[0]))
+        self.assertEqual("ANSI31", native.await_args_list[-1].kwargs["pattern"])
+        self.assertNotIn("pattern_file", native.await_args_list[-1].kwargs)
+
     async def test_nested_resources_are_selected_and_used(self):
         with TemporaryDirectory() as folder:
             root = Path(folder)

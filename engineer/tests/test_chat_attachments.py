@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import io
+import json
 import sys
 import tempfile
 import unittest
@@ -21,6 +22,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from agent_backend import ChatAttachment, extract_chat_attachment
 from document_sources import load_visuals, read_visual_sources, source_catalog, workspace_visuals
 from web_visuals import public_target, web_visuals
+from agent_activity import track
+from document_sources import load_parameter_sources
 
 
 class ChatAttachmentTests(unittest.IsolatedAsyncioTestCase):
@@ -62,14 +65,27 @@ class ChatAttachmentTests(unittest.IsolatedAsyncioTestCase):
         images, _ = load_visuals(self.data, self.owner, [UUID(result["attachmentId"])])
         self.assertEqual("插图 1", images[0]["location"])
 
-    async def test_xlsx_keeps_the_worksheet_location(self):
+    async def test_xlsx_keeps_worksheet_and_cell_addresses_through_blank_rows_and_columns(self):
         buffer = io.BytesIO()
         workbook = Workbook()
         workbook.active.title = "规格"
-        workbook.active.append(["孔径", "16 mm"])
+        workbook.active["C4"] = "孔径"
+        workbook.active["E4"] = 16
+        workbook.active["AA9"] = 0
+        workbook.active["E3"] = "数值"
+        workbook.active["F3"] = "单位"
+        workbook.active["F4"] = "mm"
+        workbook.active["E5"] = 4
+        workbook.active["F5"] = "个"
         workbook.save(buffer)
         result = await self.upload("规格.xlsx", buffer.getvalue())
-        self.assertEqual({"name": "规格.xlsx", "content": "[规格]\n孔径 | 16 mm"}, result)
+        self.assertEqual(("规格.xlsx", "[规格]\nE3=数值 | F3=单位\nC4=孔径 | E4=16 | F4=mm\nE5=4 | F5=个\nAA9=0"),
+                         (result["name"], result["content"]))
+        attachment_id = UUID(result["attachmentId"])
+        manifest, = load_parameter_sources(self.data, self.owner, [attachment_id])["上传/规格.xlsx"].values()
+        self.assertEqual({"规格": {"E4": 16, "E5": 4, "AA9": 0}}, manifest["numeric_cells"])
+        self.assertEqual({"规格": {"E4": "mm", "E5": "count"}}, manifest["cell_units"])
+        self.assertEqual(([], []), load_visuals(self.data, self.owner, [attachment_id]))
 
     async def test_scan_without_text_can_be_sent_for_visual_reading(self):
         buffer = io.BytesIO()
@@ -96,6 +112,55 @@ class ChatAttachmentTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(HTTPException) as error:
             await extract_chat_attachment(body)
         self.assertEqual(422, error.exception.status_code)
+
+    async def test_responses_mode_uses_image_inputs_and_reads_output_text(self):
+        def recognize(request):
+            payload = json.loads(request.content)
+            self.assertEqual("/v1/responses", request.url.path)
+            self.assertFalse(payload["store"])
+            self.assertEqual("input_image", payload["input"][0]["content"][-1]["type"])
+            self.assertIn("按视图记录", payload["instructions"])
+            self.assertIn("定性观察", payload["instructions"])
+            self.assertIn("不要按比例推算", payload["instructions"])
+            text = '{"observations":[{"image":1,"detail":"俯视外轮廓左端收窄","evidence":"俯视图左端","status":"observed"}]}'
+            return httpx.Response(200, json={"output": [{"type": "reasoning"}, {
+                "type": "message", "content": [{"type": "output_text", "text": text}],
+            }]})
+
+        session = httpx.AsyncClient(transport=httpx.MockTransport(recognize))
+        config = SimpleNamespace(api_base="http://vision.local/v1", api_key="test", api_mode="responses")
+        with patch("document_sources.model_configs", return_value=(config, SimpleNamespace(model_name="vision"))), \
+             patch("document_sources.httpx.AsyncClient", return_value=session):
+            observations = await read_visual_sources(
+                [{"path": "图纸.pdf", "location": "第 1 页", "image": "test"}], "按图复绘", cad_drawing=True,
+            )
+        self.assertEqual("俯视外轮廓左端收窄", observations[0]["detail"])
+        self.assertEqual("第 1 页", observations[0]["location"])
+
+    async def test_visual_channel_rate_limit_names_the_failure(self):
+        def recognize(request):
+            return httpx.Response(429, json={"error": {"type": "rate_limit_error"}})
+
+        session = httpx.AsyncClient(transport=httpx.MockTransport(recognize))
+        config = SimpleNamespace(api_base="http://vision.local/v1", api_key="test", api_mode="responses")
+        with patch("document_sources.model_configs", return_value=(config, SimpleNamespace(model_name="vision"))), \
+             patch("document_sources.httpx.AsyncClient", return_value=session):
+            with self.assertRaises(HTTPException) as error:
+                await read_visual_sources([{"path": "图纸.pdf", "location": "第 1 页", "image": "test"}], "读尺寸")
+        self.assertEqual(429, error.exception.status_code)
+        self.assertIn("识读被模型通道限流", error.exception.detail)
+
+    async def test_visual_gateway_failure_is_visible_in_activity(self):
+        session = httpx.AsyncClient(transport=httpx.MockTransport(
+            lambda request: httpx.Response(503, json={"error": {"type": "api_error"}})))
+        config = SimpleNamespace(api_base="http://vision.local/v1", api_key="test", api_mode="responses")
+        with patch("document_sources.model_configs", return_value=(config, SimpleNamespace(model_name="vision"))), \
+             patch("document_sources.httpx.AsyncClient", return_value=session), track(self.owner, uuid4()) as events:
+            with self.assertRaises(HTTPException) as error:
+                await read_visual_sources([{"path": "图纸.pdf", "location": "第 1 页", "image": "test"}], "读尺寸")
+        self.assertIn("HTTP 503", error.exception.detail)
+        self.assertEqual("failed", events[0]["status"])
+        self.assertEqual(error.exception.detail, events[0]["detail"])
 
     async def test_rejects_corrupt_document(self):
         with self.assertRaises(HTTPException) as error:

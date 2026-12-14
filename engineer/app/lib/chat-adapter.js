@@ -1,4 +1,5 @@
-// 聊天运行时适配器：把一次对话请求（含工作区上下文、附件和运行状态）收敛成一个生成器。
+import { cadAttachmentIds, messageWithReferences } from "./cad-attachments.mjs";
+// 聊天运行时适配器：把一次对话请求（含工作区上下文、附件、流式增量）收敛成一个生成器。
 // 纯逻辑，不持有状态，所有状态与副作用由调用方通过参数注入。
 import { fileReference } from "../components/reference-chip";
 import { inputLimit, isVisualFile, usableContext } from "./workspace-files";
@@ -22,7 +23,7 @@ function waitForRetry(delay, signal) {
 export function createChatAdapter({
   threadId, selection, settings, references, attachments, folder, picked, resolveFile,
   bindingId, projectBindingId, projectDescription, cadTemplate, activeDwg, webSearch, compactContext, setContextUsage,
-  setDraftReferences, setAttachments, setRun, setActive, setLocal,
+  clearAll, setRun, setActive, setLocal,
   setGeneratedCad, setGeneratedName, rememberDwg, loadFolder,
 }) {
   return {
@@ -31,10 +32,9 @@ export function createChatAdapter({
       const [mode, profileId] = selection.split(":");
       const model = modelChoices(settings).find(item => item.value === selection)?.name;
       const userMessageId = messages.findLast(message => message.role === "user")?.id;
+      const attachmentIds = cadAttachmentIds(messages, attachments);
       let events = [];
       const inputReferences = references.map(({ content, ...reference }) => reference);
-      setDraftReferences([]);
-      setAttachments([]);
       const initial = { id, model, userMessageId, inputReferences, status: "running",
         startedAt: Date.now(), phase: "准备本轮请求", events: [] };
       setRun(initial);
@@ -51,9 +51,11 @@ export function createChatAdapter({
         let context = [];
         if (mode !== "demo" && folder && picked.length) {
           updateRun({ phase: "读取工作区资料" });
-          try { context = await readContext(picked.map(resolveFile).filter(Boolean)); }
+          try { context = await readContext(picked.map(resolveFile).filter(Boolean), abortSignal); }
           catch (error) {
-            const text = error.name === "Error" ? error.message : "无法读取所选文件，请刷新工作区列表。";
+            if (abortSignal.aborted) return;
+            const reason = error instanceof Error && error.message ? error.message : "无法读取所选文件，请刷新工作区列表。";
+            const text = reason + "\n\n附件和引用已保留，可以重新发送。";
             yield { content: [{ type: "text", text }], metadata: { custom: { inputReferences, activity: await finish("failed") } } };
             return;
           }
@@ -62,7 +64,6 @@ export function createChatAdapter({
         const contextBytes = [...context, ...attachmentContext].reduce((total, file) =>
           total + new TextEncoder().encode(file.content).byteLength, 0);
         if (contextBytes > inputLimit) {
-          setAttachments(attachments);
           yield { content: [{ type: "text", text: "所选工作区资料和附件合计超过 48 KB，请减少文件后重试。" }],
             metadata: { custom: { inputReferences, activity: await finish("failed") } } };
           return;
@@ -76,19 +77,22 @@ export function createChatAdapter({
               const text = message.content.filter(part => part.type === "text").map(part => part.text).join("\n");
               if (message.role !== "user") return text;
               const refs = message.id === userMessageId ? inputReferences : messages[index + 1]?.metadata?.custom?.inputReferences;
-              return refs?.length ? `${text}\n\n引用（文件路径与图元句柄）：${JSON.stringify(refs)}` : text;
+              return messageWithReferences(text, refs, message.id === userMessageId ? attachments : []);
             })(),
             cadId: message.metadata?.custom?.cadId,
             ...(message.role === "user" && { requestId: message.id }),
           })), ...((folder || context.length) && { workspace: { enabled: true, files: context } }),
-          attachmentIds: attachments.map(file => file.attachmentId).filter(Boolean),
           visualPaths: references.filter(file => !file.attachmentId && file.path && !file.path.startsWith("上传/") && isVisualFile(file.path))
             .map(file => file.path).slice(0, 8),
+          attachmentIds,
+          visualAttachmentIds: attachments.filter(file => !/\.xlsx$/i.test(file.path)).map(file => file.attachmentId).filter(Boolean),
           activeDwg: activeDwg?.kind === "workspace" ? activeDwg.path : activeDwg?.id,
           threadId, requestId: userMessageId, cadTemplate: cadTemplate || null, workspaceId: bindingId, projectWorkspaceId: projectBindingId,
           projectDescription,
           webSearch, compactContext: compactContext === true }),
         };
+        if (abortSignal.aborted) return;
+        clearAll();
         let data, response;
         // 网关（Cloudflare）源站读超时为 120 秒，短间隔重试只会连续撞同一堵墙，
         // 所以退避拉长到分钟级，让上游有时间恢复。
@@ -106,8 +110,13 @@ export function createChatAdapter({
           try {
             response = await fetch("/api/chat", request);
             if (response.headers.get("content-type")?.includes("application/x-ndjson")) {
+              let partial = "";
               for await (const line of streamLines(response.body)) {
                 const frame = JSON.parse(line);
+                if (frame.delta && !profileId) {
+                  partial += frame.delta;
+                  yield { content: [{ type: "text", text: partial }] };
+                }
                 if (Array.isArray(frame.activity)) {
                   events = frame.activity;
                   updateRun({ events });

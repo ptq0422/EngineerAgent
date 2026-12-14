@@ -104,35 +104,35 @@ export default function KnowledgeLibrary() {
     });
   }
 
-  return <ResourcePage page="library" headingAside={<ResourceLink className="knowledge-manage-link" href="#standards-management">管理规范</ResourceLink>}>
+  return <ResourcePage page="library" tutorial headingAside={<ResourceLink className="knowledge-manage-link" href="#standards-management">管理规范</ResourceLink>}>
     <div className="knowledge-layout">
-      <div className="resource-stack">
-        <section className="resource-surface" aria-labelledby="standards-title">
+      <div className="resource-surface">
+        <section className="resource-group" aria-labelledby="standards-title">
           <div className="resource-section-head"><h2 id="standards-title">CAD 制图规范</h2>
             {files && <span className="resource-muted">{files.length} 份文件</span>}</div>
           <form className="knowledge-search" onSubmit={search}>
-            <input className="resource-field" type="search" aria-label="搜索规范" value={query} maxLength={1500}
+            <input className="resource-field" type="search" aria-label="搜索规范" data-tutorial-target="knowledge-query" value={query} maxLength={1500}
               placeholder="搜索文件名或规范内容" onChange={event => setQuery(event.target.value)} />
-            <Button type="submit" variant="primary" disabled={searching || busy || !term}>
+            <Button type="submit" variant="primary" data-tutorial-target="knowledge-submit" disabled={searching || busy || !term}>
               {searching ? "检索中…" : "检索正文"}
             </Button>
           </form>
           {currentResult && <div className="knowledge-results" aria-label="正文检索结果">
-            <div className="resource-section-head"><h3>正文检索结果</h3>
+            <div className="resource-section-head" data-tutorial-target="knowledge-results"><h3>正文检索结果</h3>
               {currentResult.hits && <span className="resource-muted" role="status">{currentResult.hits.length} 条结果</span>}</div>
             {currentResult.error && <p className="resource-feedback error" role="alert">{currentResult.error}</p>}
             {searching && <p className="resource-muted" role="status">正在检索规范正文…</p>}
             {currentResult.hits?.length === 0 && <EmptyState icon="books" title="没有找到相关正文" />}
-            {currentResult.hits?.map((hit, index) => <article className="knowledge-hit" key={index}>
+            {currentResult.hits?.map((hit, index) => <article className="knowledge-hit" key={index} data-tutorial-target="knowledge-hit">
               <div><h4>{hit.name}</h4>{hit.section && <p className="resource-muted">{hit.section}</p>}</div>
               <a href={fileUrl(hit.name)} aria-label={`下载原文 ${hit.name}`}>下载原文</a>
               <p className="knowledge-excerpt"><SearchExcerpt text={hit.text} query={currentResult.query} /></p>
             </article>)}
           </div>}
         </section>
-        <section className="resource-surface" aria-labelledby="standards-files"
+        <section className="resource-group knowledge-files" aria-labelledby="standards-files"
           hidden={Boolean(currentResult?.hits?.length && files && !visible.length)}>
-          <div className="resource-section-head"><h2 id="standards-files">{term ? "匹配的文件名" : "规范文件"}</h2>
+          <div className="resource-section-head" data-tutorial-target="knowledge-files"><h2 id="standards-files">{term ? "匹配的文件名" : "规范文件"}</h2>
             {term && files && <span className="resource-muted">{visible.length} 份文件</span>}</div>
           {loadError && <div className="resource-feedback error" role="alert">{loadError} <Button size="sm"
             onClick={() => { setLoadError(""); setReload(value => value + 1); }}>重试</Button></div>}
@@ -147,26 +147,28 @@ export default function KnowledgeLibrary() {
         </section>
       </div>
       <aside className="resource-surface knowledge-management" aria-labelledby="standards-management">
-        <h2 id="standards-management" tabIndex={-1}>管理规范</h2>
-        <details className="resource-disclosure" ref={uploadPanel}>
-          <summary>上传规范</summary>
-          <form className="resource-form" onSubmit={upload}>
-            <label>规范文件 <input type="file" name="file" required disabled={!files || busy || searching} /></label>
-            <small>单个文件最大 20 MB。PDF、DOCX、XLSX 和常见文本支持正文检索。</small>
-            <Button type="submit" variant="primary" icon="plus" disabled={!files || busy || searching}>上传文件</Button>
-          </form>
-        </details>
-        <details className="resource-disclosure" ref={managePanel}>
-          <summary>删除规范</summary>
-          {files?.length ? <ul className="resource-file-list">{files.map(name => <li key={name} className="resource-management-row">
-            <span>{name}</span>
-            <Button size="sm" variant="danger" disabled={busy || searching} aria-label={`删除 ${name}`}
-              onClick={() => remove(name)}>删除</Button>
-          </li>)}</ul> : <p className="resource-muted">{files ? "暂无可删除的文件" : "请先加载规范"}</p>}
-        </details>
-        {busy && <p className="resource-muted" role="status">正在更新知识库…</p>}
-        {feedback && <p className="resource-feedback success" role="status">{feedback}</p>}
-        {error && <p className="resource-feedback error" role="alert">{error}</p>}
+        <div className="resource-sticky-content">
+          <div className="resource-section-head"><h2 id="standards-management" tabIndex={-1}>管理规范</h2></div>
+          <details className="resource-disclosure" ref={uploadPanel}>
+            <summary>上传规范</summary>
+            <form className="resource-form" onSubmit={upload}>
+              <label>规范文件 <input type="file" name="file" required disabled={!files || busy || searching} /></label>
+              <small>单个文件最大 20 MB。PDF、DOCX、XLSX 和常见文本支持正文检索。</small>
+              <Button type="submit" variant="primary" icon="plus" disabled={!files || busy || searching}>上传文件</Button>
+            </form>
+          </details>
+          <details className="resource-disclosure" ref={managePanel}>
+            <summary>删除规范</summary>
+            {files?.length ? <ul className="resource-file-list">{files.map(name => <li key={name} className="resource-management-row">
+              <span>{name}</span>
+              <Button size="sm" variant="danger" disabled={busy || searching} aria-label={`删除 ${name}`}
+                onClick={() => remove(name)}>删除</Button>
+            </li>)}</ul> : <p className="resource-muted">{files ? "暂无可删除的文件" : "请先加载规范"}</p>}
+          </details>
+          {busy && <p className="resource-muted" role="status">正在更新知识库…</p>}
+          {feedback && <p className="resource-feedback success" role="status">{feedback}</p>}
+          {error && <p className="resource-feedback error" role="alert">{error}</p>}
+        </div>
       </aside>
     </div>
   </ResourcePage>;

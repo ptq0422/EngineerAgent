@@ -43,6 +43,16 @@ def artifact_filename(title, fallback, extension):
     return name + extension
 
 
+def drawing_title_for_delivery(title):
+    if not title:
+        return title
+    # Workflow status is carried by the task. Keep meaningful qualifiers in the title.
+    stem = re.sub(r"\.dwg\s*$", "", title, flags=re.I).rstrip()
+    stem = re.sub(r"[·・]\s*待确认\s*([）)])$", r"\1", stem)
+    stem = re.sub(r"([（(](?:新建方案|自定方案))\s*待确认([）)])$", r"\1\2", stem)
+    return re.sub(r"[（(]待确认[）)]$", "", stem).rstrip()
+
+
 def _copy(source: Path, directory: Path, name: str) -> Path:
     directory.mkdir(parents=True, exist_ok=True)
     target = directory / name

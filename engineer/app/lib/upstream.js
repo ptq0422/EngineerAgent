@@ -41,8 +41,9 @@ export async function requestUpstream(connection, mode, messages, signal, timeou
     if (type.includes("application/x-ndjson")) {
       for await (const line of streamLines(response.body)) {
         const frame = JSON.parse(line);
-        if (frame.heartbeat) await context.onHeartbeat?.();
         if (Array.isArray(frame.activity)) await context.onActivity?.(frame.activity);
+        if (frame.delta) await context.onDelta?.(frame.delta);
+        if (frame.heartbeat) await context.onHeartbeat?.();
         if (frame.final) return frame.final;
       }
       return { error: "模型输出流提前结束。", retryable: true };

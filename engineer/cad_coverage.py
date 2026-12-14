@@ -8,7 +8,9 @@ from pathlib import Path
 import re
 import subprocess
 
-from cad_geometry_checks import bind_geometry, check_geometry, compiled_geometry, rectangular_vertices
+from cad_geometry_checks import (
+    bind_circle_set, bind_geometry, bind_span, check_geometry, compiled_geometry, rectangular_vertices,
+)
 
 _ACCEPTANCE_LINE = re.compile(r"^\s*(?:[-*]\s+|#{1,6}\s+)?(?:\*\*)?验收(?:要求|条件)?(?:\*\*)?\s*[:：](?:\*\*)?\s*(.*?)\s*$")
 _REQUEST_LINE = re.compile(r"^\s*(?:[-*]\s+)?(?:请\s*)?(?:绘制|画|生成|必须包含|需要)\s*(.+?)\s*[。.]?$")
@@ -24,6 +26,7 @@ _GEOMETRY_PATTERNS = {
     "slot_geometry": (rf"矩形槽\s*{_POINT}\s*({_NUMBER})\s*[×xX]\s*({_NUMBER})", True),
     "rounded_profile": (rf"圆角矩形\s*{_POINT}\s*({_NUMBER})\s*[×xX]\s*({_NUMBER})\s*R\s*({_NUMBER})", True),
     "plate_thickness": (rf"板厚\s*({_NUMBER})", True),
+    "dimension_span": (rf"尺寸\s*{_POINT}\s*(?:至|到|–|—|-)\s*{_POINT}\s*({_NUMBER})", True),
     "dimension_value": (rf"尺寸(?:测量)?值\s*({_NUMBER})", True),
     "slot_projection": (rf"矩形槽\s*{_POINT}\s*隐藏边对齐", False),
 }
@@ -50,6 +53,9 @@ class DrawingCriterion:
     pattern: str | None = None
     values: tuple[float, ...] = ()
     millimeters: bool = False
+    dimensioned: bool = False
+    tolerance: float | None = None
+    tolerance_mm: bool = False
 
 
 def _section_label(label):
@@ -77,6 +83,8 @@ def _parse_criterion(source):
             coordinates = match.groups()[:-1] if has_size else match.groups()
             values = tuple(map(float, coordinates))
             size_index = 2 if kind in {"hole_geometry", "slot_geometry", "slot_projection", "rounded_profile"} else 0
+            if kind == "dimension_span":
+                size_index = 4
             if all(value > 0 for value in values[size_index:]):
                 return DrawingCriterion(source, kind, view=view_kind, section=section, values=values,
                                         millimeters=has_size and bool(match.groups()[-1]))
@@ -93,6 +101,53 @@ def _parse_criterion(source):
     return DrawingCriterion(source, "unrecognized")
 
 
+_BULLET = re.compile(r"^\s*(?:[-*+]\s+|\d+[.、)]\s*|[（(]\d+[）)]\s*)(.+)$")
+_RING_GROUP = re.compile(
+    rf"(?:以|圆心(?:为|在)?\s*)?\s*[(（\[]\s*({_NUMBER})\s*[,，]\s*({_NUMBER})\s*[)）\]]"
+    r"\s*(?:为(?:共同)?圆心)?\s*[,，]?\s*(?:绘制|画)?\s*(?:直径(?:分别)?(?:为)?\s*|(?=[Ø⌀Φφ]))"
+    rf"(?P<sizes>[Ø⌀Φφ]?\s*{_NUMBER}(?:\s*(?:、|,|，|和|及)\s*[Ø⌀Φφ]?\s*{_NUMBER})+)"
+    r"\s*(mm)?\s*(?:的\s*)?(?:(\d+|[二两三四五六七八九十])\s*个)?\s*同心圆", re.I)
+_RING_COUNT = dict(zip("二两三四五六七八九十", (2, 2, 3, 4, 5, 6, 7, 8, 9, 10)))
+
+
+def _circle_requests(message):
+    """Only bind explicit center + diameter lists, without guessing a view from geometry."""
+    clauses = [s for s in re.split(r"[。；;\n]", message)
+               if not re.search(r"示例|例如|举例|假设|不要|无需|不必|不画|取消|删除|改为|改成", s)]
+    matches = [m for s in clauses for m in _RING_GROUP.finditer(s)]
+    if not matches:
+        return
+    message = "。".join(clauses)
+    total = sum(len(re.findall(_NUMBER, m["sizes"])) for m in matches)
+    per_circle = re.search(r"(?:每个圆|逐圆)[^。；;\n]{0,20}?(?:直径尺寸|直径标注|标注直径)", message)
+    counted = re.search(r"标注\s*(\d+|[二两三四五六七八九十])\s*个直径", message)
+    limit = re.search(rf"最大(?:两两)?圆心距\s*(?:不超过|≤|<=)\s*({_NUMBER})\s*(mm)?", message, re.I)
+    native = per_circle or (counted if counted and int(_RING_COUNT.get(counted[1], counted[1])) == total else None)
+    for match in matches:
+        x, y, sizes, mm, count = match.groups()
+        diameters = tuple(sorted(map(float, re.findall(_NUMBER, sizes))))
+        source = match[0].strip()
+        if (min(diameters) <= 0 or len(set(diameters)) != len(diameters)
+                or count and int(_RING_COUNT.get(count, count)) != len(diameters)):
+            yield DrawingCriterion(source, "invalid_circle_set")
+            continue
+        if native:
+            source += "；" + native[0]
+        tolerance = None
+        if limit and len(matches) == 1 and float(limit[1]) >= 0:
+            source += "；" + limit[0]
+            tolerance = float(limit[1])
+        yield DrawingCriterion(source, "circle_set", values=(float(x), float(y), *diameters),
+                               millimeters=bool(mm), dimensioned=bool(native), tolerance=tolerance,
+                               tolerance_mm=bool(tolerance is not None and limit[2]))
+    if len(matches) == 2:
+        span = re.search(rf"标注[^。；;]{{0,30}}?两组中心距\s*(?:为)?\s*({_NUMBER})\s*(mm)?(?![\d.a-z])", message, re.I)
+        if span and float(span[1]) > 0:
+            points = tuple(float(m[i]) for m in matches for i in (1, 2))
+            yield DrawingCriterion(span[0], "dimension_span", values=(*points, float(span[1])),
+                                   millimeters=bool(span[2]))
+
+
 def drawing_criteria(message):
     def clauses(text):
         parts = []
@@ -105,12 +160,26 @@ def drawing_criteria(message):
         return [part for part in parts if part]
 
     lines = message.splitlines()
-    marked = [match[1] for line in lines if (match := _ACCEPTANCE_LINE.fullmatch(line))]
-    if marked:
-        sources = dict.fromkeys(source for line in marked for source in clauses(line))
-        return [_parse_criterion(source) for source in sources or {"验收条目未填写": None}]
+    marked = []
+    in_list = explicit = False
+    for line in lines:
+        if match := _ACCEPTANCE_LINE.fullmatch(line):
+            in_list = explicit = True
+            marked.append(match[1])
+        elif in_list and (bullet := _BULLET.fullmatch(line)):
+            marked.append(bullet[1])
+        elif line.strip():
+            in_list = False
+    if explicit:
+        sources = {}
+        for line in marked:
+            for part in re.split(r"[；;。]", line):
+                rings = list(_circle_requests(part)) if _RING_GROUP.fullmatch(part.strip()) else []
+                for item in rings or [_parse_criterion(s) for s in clauses(part)]:
+                    sources[item.source] = item
+        return list(sources.values()) or [DrawingCriterion("验收条目未填写", "unrecognized")]
 
-    candidates = []
+    candidates = list(_circle_requests(message))
     for line in lines:
         match = _REQUEST_LINE.fullmatch(line)
         if not match:
@@ -119,7 +188,8 @@ def drawing_criteria(message):
         if all(item.kind not in {"unrecognized", "unsupported"} for item in parsed):
             candidates.extend(parsed)
     groups = Counter((item.kind, item.view, item.section, item.pattern, item.values) for item in candidates)
-    return [item for item in candidates if groups[item.kind, item.view, item.section, item.pattern, item.values] == 1]
+    return [item for item in candidates if item.kind in {"circle_set", "invalid_circle_set"}
+            or groups[item.kind, item.view, item.section, item.pattern, item.values] == 1]
 
 
 def _matches_count(actual, count, minimum):
@@ -193,7 +263,7 @@ def check_drawing_coverage(criteria, plan, compiled):
         row = {"id": identifier, "source": criterion.source,
                "expected": criterion.count, "minimum": criterion.minimum, "planned": 0, "status": "planned"}
         checklist.append(row)
-        if criterion.kind in {"unsupported", "unrecognized"}:
+        if criterion.kind in {"unsupported", "unrecognized", "invalid_circle_set"}:
             row["status"] = criterion.kind
             continue
 
@@ -206,8 +276,17 @@ def check_drawing_coverage(criteria, plan, compiled):
             continue
 
         if criterion.values:
-            view = next(view for view in plan.views if view.id == views[0])
-            geometry = bind_geometry(criterion, view, plan, evidence, facts)
+            if criterion.kind in {"circle_set", "dimension_span"}:
+                drawing_views = [v for v in plan.views if v.kind != "sheet" and (not views or v.id in views)]
+                if len(drawing_views) > 1:
+                    row["status"] = "ambiguous_view"
+                    continue
+                view = drawing_views[0] if drawing_views else None
+                binder = bind_circle_set if criterion.kind == "circle_set" else bind_span
+                geometry = binder(criterion, view, plan, compiled, facts)
+            else:
+                view = next(view for view in plan.views if view.id == views[0])
+                geometry = bind_geometry(criterion, view, plan, evidence, facts)
             passed, expected_text, actual_text = check_geometry(geometry, facts)
             row.update(expected=expected_text, planned=actual_text, status="planned" if passed else "geometry_mismatch")
             if passed:
@@ -234,7 +313,8 @@ def check_drawing_coverage(criteria, plan, compiled):
 
 
 def coverage_errors(checklist):
-    descriptions = {"missing_view": "任务单缺少指定视图", "ambiguous_view": "匹配了多个视图，请指明目标视图",
+    descriptions = {"invalid_circle_set": "同心圆数量、直径清单或直径值有冲突，请核对原始要求",
+                    "missing_view": "任务单缺少指定视图", "ambiguous_view": "匹配了多个视图，请指明目标视图",
                     "unsupported": "当前完整性检查未支持核对此类型", "unrecognized": "验收条件无法解析"}
     errors = []
     for row in checklist:
@@ -290,7 +370,8 @@ def verify_saved_coverage(expected, rows, handles_by_id, saved_geometry):
                 continue
             if "layer" in proof and str(entity.get("layer", "")).casefold() != str(proof["layer"]).casefold():
                 continue
-            if "pattern" in proof and str(entity.get("pattern_name", "")).casefold() != proof["pattern"].casefold():
+            # ModelSpace enumeration can expose only IAcadEntity, without the pattern name.
+            if "pattern" in proof and str(saved_geometry.get(handle.upper(), {}).get("pattern", "")).casefold() != proof["pattern"].casefold():
                 continue
             counted.add(handle)
             break

@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { fileReference, referenceKey } from "../components/reference-chip";
 import { isDocumentAttachment, isTextFile } from "../lib/workspace-files";
 
@@ -11,7 +11,7 @@ import { isDocumentAttachment, isTextFile } from "../lib/workspace-files";
 export default function useAttachments({ picked, setPicked, importDwg, archiveAttachment, refreshFolder }) {
   const [draftReferences, setDraftReferences] = useState([]);
   const [attachments, setAttachments] = useState([]);
-  const [busy, setBusy] = useState(false);
+  const [pendingBatches, setPendingBatches] = useState(0);
   const [error, setError] = useState("");
 
   const references = useMemo(
@@ -35,13 +35,13 @@ export default function useAttachments({ picked, setPicked, importDwg, archiveAt
     setDraftReferences([]);
   }
 
-  function clearAll() {
+  const clearAll = useCallback(() => {
     setDraftReferences([]);
     setAttachments([]);
-  }
+  }, []);
 
   async function attachFiles(nextFiles) {
-    setBusy(true);
+    setPendingBatches(count => count + 1);
     setError("");
     const next = [];
     let copied = false;
@@ -90,12 +90,12 @@ export default function useAttachments({ picked, setPicked, importDwg, archiveAt
         });
       }
       if (copied) void refreshFolder();
-      setBusy(false);
+      setPendingBatches(count => count - 1);
     }
   }
 
   return {
-    references, attachments, draftReferences, busy, error,
-    setDraftReferences, setAttachments, addReference, removeReference, clearDrafts, clearAll, attachFiles,
+    references, attachments, draftReferences, busy: pendingBatches > 0, error,
+    addReference, removeReference, clearDrafts, clearAll, attachFiles,
   };
 }

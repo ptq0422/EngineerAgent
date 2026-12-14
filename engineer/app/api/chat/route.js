@@ -33,7 +33,7 @@ export async function POST(request) {
   const emit = frame => writer.write(encoder.encode(JSON.stringify(frame) + "\n"));
   void (async () => {
     try {
-      const result = await chat(request, user, signal, activity => emit({ activity }),
+      const result = await chat(request, user, signal, delta => emit({ delta }), activity => emit({ activity }),
         phase => emit({ phase }), () => emit({ heartbeat: true }));
       await emit({ final: await result.json() });
       await writer.close();
@@ -47,7 +47,7 @@ export async function POST(request) {
   return new Response(readable, { headers });
 }
 
-async function chat(request, user, signal = request.signal, onActivity, onPhase, onHeartbeat) {
+async function chat(request, user, signal = request.signal, onDelta, onActivity, onPhase, onHeartbeat) {
   const body = await request.json().catch(() => null);
   if (!Array.isArray(body?.messages) || !["demo", "model", "agent"].includes(body.mode)) {
     return Response.json({ error: "无效的对话请求。" }, { status: 400 });
@@ -92,9 +92,10 @@ async function chat(request, user, signal = request.signal, onActivity, onPhase,
   }
   const local = Boolean(process.env.ENGINEER_AGENT_URL) && (model || connection.url === process.env.ENGINEER_AGENT_URL);
   const attachmentIds = Array.isArray(body.attachmentIds) ? body.attachmentIds.filter(isId).slice(0, 8) : [];
+  const hasVisualAttachments = Array.isArray(body.visualAttachmentIds) ? body.visualAttachmentIds.some(isId) : attachmentIds.length > 0;
   const visualPaths = Array.isArray(body.visualPaths) ? body.visualPaths
     .filter(path => typeof path === "string" && path.length > 0 && path.length <= 1024).slice(0, 8) : [];
-  if ((attachmentIds.length || visualPaths.length) && !local) {
+  if ((hasVisualAttachments || visualPaths.length) && !local) {
     return respond({ error: "请切换到工程工作台的本地智能体入口后识读 PDF 页面或图片。" }, 422);
   }
   const modelMessages = model && !local ? [{ role: "system", content: `${rules}\n${fileRules}` }, ...messages] :
@@ -123,7 +124,7 @@ async function chat(request, user, signal = request.signal, onActivity, onPhase,
   const result = await requestUpstream(local ? { url: process.env.ENGINEER_AGENT_URL, key: process.env.AGENT_API_KEY } : connection,
     local ? "agent" : body.mode, modelMessages, signal,
     local ? LOCAL_MODEL_RESPONSE_TIMEOUT_MS : model ? 600_000 : 45_000, workspace, local ? user?.id : undefined,
-    { onActivity, onHeartbeat, attachmentIds, visualPaths, activityId: local && isId(body.activityId) ? body.activityId : undefined,
+    { onDelta, onActivity, onHeartbeat, attachmentIds, visualPaths, activityId: local && isId(body.activityId) ? body.activityId : undefined,
       webSearch: local && body.webSearch !== false, compactContext: local && body.compactContext === true,
       modelProfile: preset, threadId: body.threadId, requestId: body.requestId, cadTemplate: body.cadTemplate, modelConfig: local && model ? connection || undefined : undefined, projectDescription, projectPath, workspacePath: workspacePath || workspaceRoot, activeDwg: typeof body.activeDwg === "string" && body.activeDwg.length <= 1500
       ? body.activeDwg : undefined });

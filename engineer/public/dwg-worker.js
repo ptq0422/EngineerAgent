@@ -1,5 +1,8 @@
 import { Dwg_File_Type, LibreDwg } from "/dwg-runtime/dist/libredwg-web.js";
 import { resolveDwgLineType, withLineTypeDashes } from "./dwg-line-types.mjs";
+import { dwgLineweights, withDwgLineweights } from "./dwg-line-weights.mjs";
+import { fitDwgText, modelGeometryViewBox } from "./dwg-text-bounds.mjs";
+import { renderDwgSvg } from "./dwg-svg-text.mjs";
 
 function prepareDimensionGraphics(database) {
   const blocks = database.tables.BLOCK_RECORD.entries;
@@ -30,7 +33,7 @@ function prepareDimensionGraphics(database) {
   return { dimensionHandles, arrows, labels, padding };
 }
 
-function finishDimensionGraphics(svg, { dimensionHandles, arrows, labels, padding }) {
+function finishDimensionGraphics(svg, { dimensionHandles, arrows, labels }) {
   return svg.replace(/<g id="([^"]+)"([^>]*)>/g, (group, handle, attributes) => {
     if (arrows.has(handle)) {
       const color = attributes.match(/\bstroke="([^"]+)"/)?.[1] || "var(--dwg-dimension-color, var(--dwg-default-stroke, #242c38))";
@@ -52,13 +55,6 @@ function finishDimensionGraphics(svg, { dimensionHandles, arrows, labels, paddin
       ? ` transform="rotate(${angle * 180 / Math.PI} ${point.x} ${point.y})"` : "";
     const baseline = [4, 5, 6].includes(label.attachmentPoint) ? ' dominant-baseline="central"' : "";
     return `<g id="${handle}"${attributes}${rotation}${baseline}>`;
-  }).replace(/viewBox="([^"]+)"/, (viewBox, value) => {
-    const [x, y, width, height] = value.split(/\s+/).map(Number);
-    if (![x, y, width, height].every(Number.isFinite)) return viewBox;
-    const edgePadding = Math.max(width, height) * 0.005;
-    const totalPadding = Math.max(padding, edgePadding);
-    if (!totalPadding) return viewBox;
-    return `viewBox="${x - totalPadding} ${y - totalPadding} ${width + 2 * totalPadding} ${height + 2 * totalPadding}"`;
   });
 }
 
@@ -112,26 +108,34 @@ self.onmessage = async ({ data }) => {
     const fields = ["type", "handle", "layer", "colorIndex", "colorName", "lineType", "lineweight",
       "center", "radius", "startPoint", "endPoint", "startAngle", "endAngle",
       "vertices", "numberOfVertices", "position", "insertionPoint", "text", "textHeight", "styleName", "fontName", "bigFontName",
-      "name", "rotation", "elevation", "thickness", "extrusionDirection", "flag", "patternName"];
+      "name", "blockName", "rotation", "elevation", "thickness", "extrusionDirection", "flag", "patternName", "measurement"];
     const hatchGraphics = new Map();
     const lineTypes = new Map();
     const resolveLineType = resolveDwgLineType(database);
+    const lineTypeEntities = new Set(["LINE", "CIRCLE", "ARC", "ELLIPSE", "LWPOLYLINE", "POLYLINE", "SPLINE"]);
+    function recordLineType(entity) {
+      if (!entity.handle || !lineTypeEntities.has(entity.type)) return;
+      const linetype = resolveLineType(entity);
+      lineTypes.set(entity.handle.toUpperCase(), linetype);
+      return linetype.name;
+    }
+    for (const block of database.tables.BLOCK_RECORD.entries) {
+      for (const entity of block.entities) recordLineType(entity);
+    }
     const entities = database.entities.map(entity => {
       const hatch = linearHatchGraphics(entity);
       if (hatch) hatchGraphics.set(entity.handle, hatch);
       const result = Object.fromEntries(fields.filter(field => entity[field] !== undefined).map(field =>
         [field, Array.isArray(entity[field]) ? entity[field].slice(0, 200) : entity[field]]));
       if (hatch) result.hatchOutline = hatch.outline;
-      if (entity.type === "LINE" && entity.handle) {
-        const linetype = resolveLineType(entity);
-        lineTypes.set(entity.handle.toUpperCase(), linetype);
-        result.effectiveLineType = linetype.name;
-      }
+      const linetype = recordLineType(entity);
+      if (linetype) result.effectiveLineType = linetype;
       return result;
     });
     const dimensionGraphics = prepareDimensionGraphics(database);
+    const toSvg = source => renderDwgSvg(source, prepared => reader.dwg_to_svg(prepared));
     // Adapt common CAD screen colors to the light preview canvas.
-    let svg = reader.dwg_to_svg(database)
+    let svg = toSvg(database)
       .replace(/\b(stroke|fill)="rgb\(255,\s*255,\s*255\)"/gi, '$1="var(--dwg-default-stroke, #242c38)"')
       .replace(/\b(stroke|fill)="rgb\(0,\s*255,\s*255\)"/gi, '$1="#007e87"')
       // LibreDWG puts the CAD color on the parent group. Remove that inherited stroke
@@ -147,8 +151,10 @@ self.onmessage = async ({ data }) => {
         const cleaned = style.replace(/(?:^|;)\s*fill\s*:\s*(?:rgb\(0,\s*0,\s*0\)|#000(?:000)?|black)\s*;?/i, "");
         return `${prefix}style="${cleaned}"`;
       });
-    svg = finishDimensionGraphics(svg, dimensionGraphics);
+    const geometryViewBox = modelGeometryViewBox(database, toSvg);
+    svg = fitDwgText(finishDimensionGraphics(svg, dimensionGraphics), database.entities, dimensionGraphics.padding, geometryViewBox);
     svg = withLineTypeDashes(svg, lineTypes);
+    svg = withDwgLineweights(svg, dwgLineweights(database));
     if (hatchGraphics.size) {
       const hatches = [...hatchGraphics.values()];
       svg = svg.replace("</svg>", `<defs>${hatches.map(hatch => hatch.pattern).join("")}</defs><g transform="matrix(1,0,0,-1,0,0)">${hatches.map(hatch => hatch.group).join("")}</g></svg>`);
@@ -173,8 +179,7 @@ self.onmessage = async ({ data }) => {
       self.postMessage({ entities, total: database.entities.length, renderNote: "这张图纸可读取部分属性，当前预览器无法绘制其图元。" });
       return;
     }
-    const viewBox = svg.match(/viewBox="([^"]+)"/)?.[1];
-    self.postMessage({ svg, viewBox, entities, total: database.entities.length });
+    self.postMessage({ svg, entities, total: database.entities.length });
   } catch {
     self.postMessage({ error: "无法解析 DWG，请检查文件是否损坏，或尝试从 CAD 另存为 DWG。" });
   } finally {

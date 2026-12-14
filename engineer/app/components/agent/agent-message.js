@@ -5,7 +5,7 @@ import { fileReference, ReferenceChip } from "../reference-chip";
 import Icon from "../ui-icon";
 import { WebReferences } from "../web-reference";
 import OpenOutput from "../../lib/open-output";
-import { useOpenPreview, useThreadTasks } from "../../lib/chat-context";
+import { useLiveActivity, useOpenPreview, useThreadTasks } from "../../lib/chat-context";
 import ToolCallList from "../tool-call-card";
 import TaskTimeline, { openTaskReview } from "../task-timeline";
 import ArtifactCard from "../artifact-card";
@@ -19,9 +19,11 @@ const unitNames = { mm: "毫米", cm: "厘米", m: "米", in: "英寸", ft: "英
 // 助手消息：工具调用、正文、任务进度、工程产物、来源与校验信息按阅读顺序排列。
 export default function AgentMessage() {
   const open = useOpenPreview();
+  const live = useLiveActivity();
   const { tasks, parameters } = useThreadTasks();
   const { id, metadata, createdAt, content } = useAuiState(state => state.message);
-  const activeReply = useAuiState(state => state.thread.isRunning && state.thread.messages.at(-1)?.id === id);
+  const activeReply = useAuiState(state => Boolean(live?.run) && state.thread.isRunning &&
+    state.thread.messages.at(-1)?.id === id && state.thread.messages.at(-2)?.id === live?.run?.userMessageId);
 
   const { cadId, cadVerification, sources, drawingUnit, savedPath, saveError, outputReceipt,
     savedOutputs, workflowClarification, cadClarification, activity, webSources, webWarning,
@@ -41,6 +43,14 @@ export default function AgentMessage() {
   const ids = engineeringTaskIds?.length ? engineeringTaskIds : engineeringTaskId ? [engineeringTaskId] : [];
   const messageTasks = ids.length ? ids.map(taskId => tasks.find(item => item.id === taskId)).filter(Boolean)
     : cadId ? tasks.filter(item => item.result?.cadId === cadId) : [];
+  const allTasksCompleted = messageTasks.length > 0 && (!ids.length || messageTasks.length === ids.length) &&
+    messageTasks.every(item => item.status === "completed");
+  const staleConfirmation = allTasksCompleted && content.length === 1 && content[0].type === "text" && [
+    "已生成工程任务单，请核对参数、目标和影响范围后点击确认执行。",
+    "已准备 WPS 文档任务单。核对后点击确认执行，完成后可在对话中下载 DOCX。",
+    `已准备 ${messageTasks.length} 项工程任务，按指定顺序确认执行。`,
+    `已准备 ${messageTasks.length} 项工程任务，可分别确认并并行执行。`,
+  ].includes(content[0].text.trim());
   const task = messageTasks.find(item => item.kind === "create" || item.kind === "modify");
   const documents = messageTasks.filter(item => item.kind === "wps" && item.status === "completed");
   const drawingId = task?.kind !== "wps" && task?.status === "completed" ? task.result?.cadId || cadId : cadId;
@@ -68,7 +78,7 @@ export default function AgentMessage() {
 
     {workflowClarification || cadClarification
       ? <WorkflowConfirmation id={id} confirmation={workflowClarification} legacy={cadClarification} />
-      : <div className="agent-text"><MessagePrimitive.Parts components={markdownParts} /></div>}
+      : !staleConfirmation && <div className="agent-text"><MessagePrimitive.Parts components={markdownParts} /></div>}
 
     {failedTask && failurePartialModel && <ArtifactCard kind="sldprt" name={failurePartialFilename || "部分模型.sldprt"}
       meta="已校验的部分成果"
@@ -78,7 +88,7 @@ export default function AgentMessage() {
       <FilePreviewDialog name={verificationName} url={verificationUrl + "&preview=1"} />
     </ArtifactCard>}
 
-    {drawingId && <ArtifactCard name={artifactName} kind="dwg" meta={artifactMeta}
+    {drawingId && <ArtifactCard name={artifactName} kind="dwg" meta={artifactMeta} cadId={drawingId}
       status={oldArtifact ? `旧参数版本 ${artifactVersion}` : undefined}
       onAcceptance={taskArtifact ? () => openTaskReview(task, threadId, "acceptance") : undefined}
       onOpen={() => open("cad", null, drawingId, artifactName)} downloadHref={`/api/cad/${encodeURIComponent(drawingId)}`} />}

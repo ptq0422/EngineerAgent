@@ -1,3 +1,5 @@
+from copy import deepcopy
+from dataclasses import asdict
 import unittest
 
 from cad_coverage import check_drawing_coverage, drawing_criteria
@@ -6,6 +8,79 @@ from cad_plan import normalize_plan
 
 
 class DrawingCoverageTests(unittest.TestCase):
+    def rings(self):
+        return {"unit": "cm", "views": [{"id": "face", "kind": "front", "origin": [45, 80], "scale": 2}],
+                "features": [{"id": key, "kind": "circle", "view": "face",
+                              "geometry": {"center": [1, 3], "radius": r}}
+                             for key, r in (("small", 1), ("big", 2))],
+                "annotations": [{"id": key + "_dia", "kind": "hole_diameter_dimension",
+                                 "inputs": {"feature_refs": [key]}} for key in ("small", "big")]}
+
+    def test_circle_request_catches_missing_diameter_and_wrong_witnesses(self):
+        request = "以 (1,3) 为共同圆心，画直径 40、20 mm 的两个同心圆。每个圆标一个原生直径尺寸。最大两两圆心距不超过 0.01 mm。"
+        criteria = drawing_criteria(request)
+        raw = self.rings()
+        plan, compiled = normalize_plan(None, raw)
+        rows, rules = check_drawing_coverage(criteria, plan, compiled)
+        self.assertEqual(["planned"], [r["status"] for r in rows])
+        spec = rules[0]["expected"]["geometry"]
+        self.assertEqual(0.001, spec["tolerance"])
+        facts = compiled_geometry(compiled["calls"], compiled["call_outputs"])
+        self.assertTrue(check_geometry(spec, facts)[0])
+        for field, value in (("witnesses", [[0, 0], [4, 0]]), ("axis", "x"), ("measurement", 5)):
+            bad = deepcopy(facts)
+            bad["small_dia"][field] = value
+            self.assertFalse(check_geometry(spec, bad)[0])
+        raw["annotations"].pop()
+        rows, rules = check_drawing_coverage(criteria, *normalize_plan(None, raw))
+        self.assertIn("缺少匹配", rows[0]["planned"])
+        self.assertFalse(rules)
+        raw["features"].pop()
+        rows, rules = check_drawing_coverage(criteria, *normalize_plan(None, raw))
+        self.assertIn("缺少 Ø4 圆", rows[0]["planned"])
+        self.assertFalse(rules)
+
+    def test_request_groups_and_distance_survive_unrelated_text(self):
+        request = ("新建图纸。左侧 (45,50) 画 Ø20 和 Ø40 两个同心圆，右侧 (135,50) 画 Ø24 和 Ø48 两个同心圆。"
+                   "标注四个直径和两组中心距 90，原生尺寸。")
+        left, right, span = drawing_criteria(request)
+        self.assertTrue(left.dimensioned and right.dimensioned)
+        self.assertEqual((45, 50, 135, 50, 90), span.values)
+        self.assertEqual([], drawing_criteria("例如 (1,3) 画 Ø20 和 Ø40 两个同心圆。"))
+        self.assertEqual("invalid_circle_set", drawing_criteria("(1,3) 画 Ø20 和 Ø40 三个同心圆。")[0].kind)
+
+    def test_multiline_acceptance_preserves_explicit_unrecognized_clauses(self):
+        criteria = drawing_criteria("验收要求：\n1. 正视图 2 个圆\n- 正视图 尺寸 [1,3] 至 [5,3] 40 mm\n（3）未知项")
+        self.assertEqual(["circle", "dimension_span", "unrecognized"], [item.kind for item in criteria])
+        raw = self.rings()
+        raw["features"].append({"id": "other", "kind": "circle", "view": "face",
+                                "geometry": {"center": [5, 3], "radius": 1}})
+        raw["annotations"].append({"id": "pitch", "kind": "anchored_dimension",
+                                    "inputs": {"anchors": ["other:center", "small:center"]}, "parameters": {"axis": "x"}})
+        plan, compiled = normalize_plan(None, raw)
+        rows, rules = check_drawing_coverage(criteria, plan, compiled)
+        self.assertEqual(["count_mismatch", "planned", "unrecognized"], [r["status"] for r in rows])
+        spec = rules[0]["expected"]["geometry"]
+        facts = compiled_geometry(compiled["calls"], compiled["call_outputs"])
+        facts["pitch"]["witnesses"] = [[55, 90], [47, 90]]
+        self.assertFalse(check_geometry(spec, facts)[0])
+
+    def test_revision_rebinds_original_request_before_delivery(self):
+        from cad_plan_revision import _recompile_revision
+        plan, compiled = normalize_plan(None, self.rings())
+        criteria = drawing_criteria("以 (1,3) 为圆心，画直径 2、4 的两个同心圆。")
+        rows, _ = check_drawing_coverage(criteria, plan, compiled)
+        original = {"geometry": {}, "drawingCriteria": [asdict(c) for c in criteria], "coverage": rows}
+        draft = plan.model_dump(mode="json")
+        draft["views"][0]["origin"] = [60, 10]
+        revised = _recompile_revision(original, {}, draft, "新版")
+        rule, = [r for r in revised["requirements"] if r["kind"] == "request_coverage"]
+        self.assertEqual([60, 10], rule["expected"]["geometry"]["frame"]["origin"])
+        draft["features"][0]["geometry"]["radius"] = 1.25
+        with self.assertRaisesRegex(ValueError, "修订不符合原始验收要求"):
+            _recompile_revision(original, {}, draft, "错误改径")
+
+
     def test_explicit_acceptance_takes_priority_over_drawing_text_and_examples(self):
         criteria = drawing_criteria('绘制 20 个圆孔。\n**验收要求：** A–A 剖视图至少 3 个 ANSI31 填充；俯视图。')
         self.assertEqual([('hatch', 'section', 'A-A', 'ANSI31', 3, True), ('view', 'top', None, None, 1, True)],

@@ -137,7 +137,7 @@ def requests_document(text):
     action = r"写|撰写|编写|起草|整理|编制|制作|创建|新建|生成|输出|导出|发|给|提供|另存|保存|(?:想要|需要)一(?:份|篇|个)|prepare|draft|create|write|export|save"
     deliverable = (
         r"DOCX|Word|WPS\s*(?:文档|文件)|说明书|报告|总结|纪要|手册|计划书|方案书|技术方案|设计方案|施工方案|"
-        r"技术规格书|检验记录|验收记录|核对表|文档|\breport\b|\bminutes\b"
+        r"技术规格书|检验记录|验收记录|复核记录|核验记录|校核记录|核对表|文档|\breport\b|\bminutes\b"
     )
     return bool(re.search(
         rf"(?:{action})[^。！？!?]{{0,60}}(?:{deliverable})"

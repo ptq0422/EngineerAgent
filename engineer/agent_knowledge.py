@@ -42,7 +42,7 @@ def embedder():
     )
 
 
-def sections(path: Path):
+def sections(path: Path, *, cell_addresses=False):
     if path.suffix.lower() == ".pdf":
         with pdfplumber.open(path) as pdf:
             for number, page in enumerate(pdf.pages, 1):
@@ -65,8 +65,12 @@ def sections(path: Path):
         workbook = load_workbook(path, read_only=True, data_only=True)
         try:
             for sheet in workbook.worksheets:
-                rows = (" | ".join(str(cell) for cell in row if cell is not None)
-                        for row in sheet.iter_rows(values_only=True))
+                if cell_addresses:
+                    rows = (" | ".join(f"{cell.coordinate}={cell.value}" for cell in row if cell.value is not None)
+                            for row in sheet.iter_rows())
+                else:
+                    rows = (" | ".join(str(value) for value in row if value is not None)
+                            for row in sheet.iter_rows(values_only=True))
                 yield sheet.title, "\n".join(row for row in rows if row.strip())
         finally:
             workbook.close()
@@ -81,11 +85,11 @@ def validate_office_archive(path: Path):
             raise ValueError("Office 文件超过解压上限")
 
 
-def file_chunks(path: Path):
+def file_chunks(path: Path, *, cell_addresses=False):
     if path.suffix.lower() in {".docx", ".xlsx"}:
         validate_office_archive(path)
     chunks = []
-    for label, text in sections(path):
+    for label, text in sections(path, cell_addresses=cell_addresses):
         text = text.strip()
         for start in range(0, len(text), 550):
             chunk = text[max(0, start - 65):start + 550].strip()

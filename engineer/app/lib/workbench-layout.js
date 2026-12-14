@@ -3,7 +3,7 @@ export const layoutStorageKey = "engineering-chat:layout";
 export const panelLimits = {
   nav: { min: 160, max: 340, fallback: 180 },
   files: { min: 180, max: 420, fallback: 216 },
-  agent: { min: 300, max: 560, fallback: 328 },
+  agent: { min: 300, max: 680, fallback: 420 },
 };
 
 // These functions also run in the document head, before the application hydrates.
@@ -14,8 +14,9 @@ function readLayout(key, limits) {
   const state = { maximized: saved?.maximized === true };
   for (const [panel, { min, max, fallback }] of Object.entries(limits)) {
     const width = saved?.[panel + "Width"];
+    const formerAgentDefault = panel === "agent" && width === 328;
     state[panel] = saved?.[panel] !== false;
-    state[panel + "Width"] = !oldDefaults && Number.isFinite(width) ? Math.min(max, Math.max(min, width)) : fallback;
+    state[panel + "Width"] = !oldDefaults && !formerAgentDefault && Number.isFinite(width) ? Math.min(max, Math.max(min, width)) : fallback;
   }
   return state;
 }

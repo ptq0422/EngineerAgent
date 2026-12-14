@@ -27,6 +27,8 @@ class TaskStore:
         with self.connect() as db:
             db.execute('CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, owner TEXT, thread TEXT, request_key TEXT, document TEXT, UNIQUE(owner,thread,request_key))')
             db.execute('CREATE TABLE IF NOT EXISTS solidworks_deliveries (id TEXT PRIMARY KEY, owner TEXT, thread TEXT, titles TEXT)')
+            db.execute('''CREATE TABLE IF NOT EXISTS cad_requests (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT, thread TEXT, request_key TEXT, document TEXT)''')
             db.execute('CREATE TABLE IF NOT EXISTS parameters (owner TEXT, thread TEXT, version INTEGER, document TEXT, PRIMARY KEY(owner,thread))')
             db.execute('CREATE TABLE IF NOT EXISTS parameter_history (owner TEXT, thread TEXT, version INTEGER, document TEXT, PRIMARY KEY(owner,thread,version))')
             db.execute('CREATE TABLE IF NOT EXISTS bindings (owner TEXT, thread TEXT, kind TEXT, name TEXT, document TEXT, PRIMARY KEY(owner,thread,kind))')
@@ -116,11 +118,33 @@ class TaskStore:
             raise HTTPException(404, '找不到当前用户的工程任务。')
         return json.loads(row['document'])
 
+    @staticmethod
+    def revision_parents(db, owner, thread):
+        # A branch retires only reports on its own parent, never a sibling.
+        rows = db.execute("""SELECT DISTINCT json_extract(document, '$.plan.revisionBase.taskId')
+            FROM tasks WHERE owner=? AND thread=? AND json_extract(document, '$.kind')='create'
+            AND json_extract(document, '$.status')='completed'
+            AND json_extract(document, '$.result.verified')=1""", (str(owner), thread))
+        return {row[0] for row in rows if row[0]}
+
+    def check_report_version(self, owner, thread, source_id, *, db=None):
+        if db is None:
+            with self.connect() as connection:
+                return self.check_report_version(owner, thread, source_id, db=connection)
+        if source_id in self.revision_parents(db, owner, thread):
+            raise HTTPException(409, '来源图纸的修订版已通过验收，请选中新图后重新生成 WPS 验收报告。')
+
     def list(self, owner, thread):
         with self.connect() as db:
             rows = db.execute('SELECT document FROM tasks WHERE owner=? AND thread=? ORDER BY rowid DESC LIMIT 100', (str(owner), thread)).fetchall()
+            tasks = [json.loads(row['document']) for row in rows]
+            if any(task['plan'].get('cadReportSource') for task in tasks):
+                parents = self.revision_parents(db, owner, thread)
+                for task in tasks:
+                    if source := task['plan'].get('cadReportSource'):
+                        task['reportOutdated'] = source['taskId'] in parents
         version = self.parameters(owner, thread)['version']
-        return [{**json.loads(row['document']), 'outdated': json.loads(row['document'])['parameterVersion'] != version} for row in rows]
+        return [{**task, 'outdated': task['parameterVersion'] != version} for task in tasks]
 
     def for_request(self, owner, thread, request_key):
         with self.connect() as db:
@@ -139,6 +163,10 @@ class TaskStore:
             task = json.loads(row['document'])
             previous = task['status']
             mutate(task)
+            # Check inside the same write transaction for confirmation, retry and worker claim.
+            if previous != task['status'] and task['status'] in ('queued', 'executing'):
+                if source := task['plan'].get('cadReportSource'):
+                    self.check_report_version(owner, task['thread'], source['taskId'], db=db)
             timestamp = now()
             task['updatedAt'] = timestamp
             status = task['status']
@@ -206,6 +234,9 @@ class TaskStore:
 
         def apply(row):
             runs = row.setdefault('activityRuns', {})
+            if isinstance(runs, list):
+                runs = {run['id']: run for run in runs if isinstance(run, dict) and isinstance(run.get('id'), str)}
+                row['activityRuns'] = runs
             runs[run_id] = {'id': run_id, 'model': label, 'status': status, 'events': list(events)}
 
         self.change(task['owner'], task['id'], apply)
@@ -328,11 +359,15 @@ class TaskStore:
         pending.replace(destination)
         return record
 
-    def recovered_result(self, task):
+    def recovered_record(self, task):
         path = self.root / (task['id'] + '.result.json')
         if not path.exists():
             return None
         record = json.loads(path.read_text(encoding='utf-8'))
         if not Path(record['file']).is_file() or digest(record['file']) != record['digest']:
             raise HTTPException(409, '已有成果校验失败，不能自动重试。')
-        return record['result']
+        return record
+
+    def recovered_result(self, task):
+        record = self.recovered_record(task)
+        return record['result'] if record else None

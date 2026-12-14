@@ -43,7 +43,7 @@ def component_draft(library, name, calls, unit, unit_code, base, ports, category
     raise HTTPException(409, "组件库中没有可用的文件名。")
 
 
-def _publish(staged, target):
+def publish_component_file(staged, target):
     temporary = None
     try:
         with NamedTemporaryFile(dir=target.parent, suffix=".pending", delete=False) as stream:
@@ -89,7 +89,7 @@ async def create_project_components(plan, data, builder, service, tool):
         published = []
         try:
             for staged, target in prepared:
-                _publish(staged, target)
+                publish_component_file(staged, target)
                 published.append(target)
         except OSError as exc:
             for path in reversed(published):

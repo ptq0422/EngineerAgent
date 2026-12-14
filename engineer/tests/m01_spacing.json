@@ -1,0 +1,214 @@
+[
+  {
+    "id": "both",
+    "route": "excel",
+    "source": "resize",
+    "expect": "rejected",
+    "stage": "rebind",
+    "http": 422,
+    "sha256": "f332991da6aff2f5103c3112422a965ce652a5ad5ee04b3b8cd6f070ef6fe4f5"
+  },
+  {
+    "id": "left",
+    "route": "excel",
+    "source": "resize",
+    "expect": "deliver",
+    "sha256": "f332991da6aff2f5103c3112422a965ce652a5ad5ee04b3b8cd6f070ef6fe4f5",
+    "measurements": {
+      "width": 320,
+      "height": 180,
+      "gap": 110,
+      "pitch": 85,
+      "offset_x": 40,
+      "offset_y": 35,
+      "default_thickness": 15,
+      "d1": 20,
+      "d2": 20,
+      "detail_dim": 20
+    },
+    "circles": {
+      "holes_1": [
+        40,
+        35,
+        10
+      ],
+      "holes_2": [
+        125,
+        35,
+        10
+      ],
+      "holes_3": [
+        210,
+        35,
+        10
+      ],
+      "holes_4": [
+        295,
+        35,
+        10
+      ],
+      "holes_5": [
+        40,
+        145,
+        10
+      ],
+      "holes_6": [
+        125,
+        145,
+        10
+      ],
+      "holes_7": [
+        210,
+        145,
+        10
+      ],
+      "holes_8": [
+        295,
+        145,
+        10
+      ]
+    },
+    "radii": {
+      "bore": 40
+    }
+  },
+  {
+    "id": "right",
+    "route": "excel",
+    "source": "resize",
+    "expect": "deliver",
+    "sha256": "f332991da6aff2f5103c3112422a965ce652a5ad5ee04b3b8cd6f070ef6fe4f5",
+    "measurements": {
+      "width": 320,
+      "height": 180,
+      "gap": 110,
+      "pitch": 85,
+      "offset_x": 25,
+      "offset_y": 35,
+      "default_thickness": 15,
+      "d1": 20,
+      "d2": 20,
+      "detail_dim": 20
+    },
+    "circles": {
+      "holes_1": [
+        25,
+        35,
+        10
+      ],
+      "holes_2": [
+        110,
+        35,
+        10
+      ],
+      "holes_3": [
+        195,
+        35,
+        10
+      ],
+      "holes_4": [
+        280,
+        35,
+        10
+      ],
+      "holes_5": [
+        25,
+        145,
+        10
+      ],
+      "holes_6": [
+        110,
+        145,
+        10
+      ],
+      "holes_7": [
+        195,
+        145,
+        10
+      ],
+      "holes_8": [
+        280,
+        145,
+        10
+      ]
+    },
+    "radii": {
+      "bore": 40
+    }
+  },
+  {
+    "id": "center",
+    "route": "excel",
+    "source": "resize",
+    "expect": "deliver",
+    "sha256": "f332991da6aff2f5103c3112422a965ce652a5ad5ee04b3b8cd6f070ef6fe4f5",
+    "measurements": {
+      "width": 320,
+      "height": 180,
+      "gap": 110,
+      "pitch": 85,
+      "offset_x": 32.5,
+      "offset_y": 35,
+      "default_thickness": 15,
+      "d1": 20,
+      "d2": 20,
+      "detail_dim": 20
+    },
+    "circles": {
+      "holes_1": [
+        32.5,
+        35,
+        10
+      ],
+      "holes_2": [
+        117.5,
+        35,
+        10
+      ],
+      "holes_3": [
+        202.5,
+        35,
+        10
+      ],
+      "holes_4": [
+        287.5,
+        35,
+        10
+      ],
+      "holes_5": [
+        32.5,
+        145,
+        10
+      ],
+      "holes_6": [
+        117.5,
+        145,
+        10
+      ],
+      "holes_7": [
+        202.5,
+        145,
+        10
+      ],
+      "holes_8": [
+        287.5,
+        145,
+        10
+      ]
+    },
+    "radii": {
+      "bore": 40
+    }
+  },
+  {
+    "id": "center-report",
+    "route": "report",
+    "source": "center",
+    "expect": "deliver",
+    "contains": [
+      "相对板宽居中",
+      "左右孔心边距分别为 32.5 和 32.5 mm",
+      "直径尺寸（mm）为 20（#"
+    ]
+  }
+]
