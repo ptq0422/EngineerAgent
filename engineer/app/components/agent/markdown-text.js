@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { Children, useState } from "react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import Button from "../ui/button";
@@ -66,16 +66,52 @@ function joinPunctuation() {
   return visit;
 }
 
+const verdict = /^(.+) · (通过|未通过|未确认|未完成)$/;
+
 function Emphasis({ children }) {
-  const match = typeof children === "string" && children.match(/^(.+) · (通过|未通过|未确认|未完成)$/);
+  const match = typeof children === "string" && children.match(verdict);
   if (!match) return <strong>{children}</strong>;
   const tone = match[2] === "通过" ? "pass" : match[2] === "未通过" ? "fail" : "unknown";
   return <strong className="check-heading">{match[1]} <span className={"check-flag " + tone}>{match[2]}</span></strong>;
 }
 
+// 验收条目：标题与「实测 X，预期 Y」始终可见，明细收在折叠区，点标题才展开。
+// 紧列表里 li 下没有 p 包裹，所以按渲染后的子元素判定，而不是查 hast 结构。
+function CheckItem({ node, children, ...props }) {
+  const items = Children.toArray(children).filter(child => !(typeof child === "string" && !child.trim()));
+  const heading = items.some(child => child?.type === Emphasis
+    && typeof child.props?.children === "string" && verdict.test(child.props.children));
+  const split = items.findIndex(child => child?.type === "ul" || child?.type === "ol");
+  if (!heading || split <= 0) return <li {...props}>{children}</li>;
+  return <li className="check-item" {...props}>
+    <details>
+      <summary>{items.slice(0, split)}</summary>
+      <div className="check-item-detail">{items.slice(split)}</div>
+    </details>
+  </li>;
+}
+
+// 交付摘要由后端用 ```delivery 围栏标出，渲染成卡片而不是散文。
+function DeliveryNote({ text }) {
+  const lines = String(text ?? "").split("\n").map(line => line.trim()).filter(Boolean);
+  if (!lines.length) return null;
+  const [head, ...rest] = lines;
+  return <section className="delivery-note" aria-label="交付摘要">
+    <strong>{head}</strong>
+    {rest.map((line, index) => <p key={index}>{line}</p>)}
+  </section>;
+}
+
+function Pre({ children }) {
+  const language = /^language-(.+)$/.exec(children?.props?.className || "")?.[1];
+  if (language === "delivery") return <DeliveryNote text={children?.props?.children} />;
+  return <CodeBlock>{children}</CodeBlock>;
+}
+
 const components = {
   strong: Emphasis,
-  pre: ({ children }) => <CodeBlock>{children}</CodeBlock>,
+  li: CheckItem,
+  pre: Pre,
   table: ({ node, ...props }) => <div className="markdown-table-scroll" role="region" aria-label="消息表格" tabIndex={0}><table {...props} /></div>,
   a: ({ node, ...props }) => <a {...props} target="_blank" rel="noopener noreferrer" />,
   img: ({ alt }) => alt ? <span>{alt}</span> : null,

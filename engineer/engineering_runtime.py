@@ -251,8 +251,11 @@ def solidworks_completion_text(task):
     primary = primary_solidworks_file(delivery.get("files", []))
     name = f"，主要成果为「{primary.name}」" if primary else ""
     messages = list(filter(None, [
-        delivery_progress_text(task["plan"], "completed"),
-        f"「{title}」已执行 {delivery.get('stepCount', 0)} 个步骤{name}。",
+        # delivery 围栏是给前端的显式标记，让它把交付摘要渲染成卡片而不是散文。
+        "```delivery\n" + "\n".join(filter(None, [
+            delivery_progress_text(task["plan"], "completed"),
+            f"「{title}」已执行 {delivery.get('stepCount', 0)} 个步骤{name}。",
+        ])) + "\n```",
         "### 验收结果",
     ]))
     names = {"bounding_box_mm": "包围盒尺寸（X × Y × Z）", "component_count": "组件实例数",
@@ -299,6 +302,16 @@ def solidworks_completion_text(task):
                     if check.get("tolerance") is not None:
                         detail += f"，允许偏差 ±{check['tolerance']:g}{suffix}"
                 rows.append(f"- **{names.get(key, key)} · {status}**  \n  {detail}。")
+                if key == "no_interference":
+                    # 明细嵌在该检查项下，前端才能把它折叠进这一条。
+                    pairs = interference.get("interferences") or []
+                    for pair in pairs[:10]:
+                        parts = " / ".join(pair.get("components") or []) or "组件未报告"
+                        volume = pair.get("volume_mm3")
+                        rows.append(f"  - 干涉明细 · {parts}"
+                                    + (f"，重叠体积 {volume:g} mm³。" if volume is not None else "。"))
+                    if count is not None and count > min(len(pairs), 10):
+                        rows.append(f"  - 另有 {count - min(len(pairs), 10)} 处干涉未在此展开。")
         elif result.get("status") == "error":
             messages.append(f"**{label} · 未完成**。{result.get('message', '')}")
         else:
@@ -309,13 +322,6 @@ def solidworks_completion_text(task):
                 rows.append(f"- 组件实例数为 {measured['component_count']} 个。")
             if count is not None:
                 rows.append(f"- 装配干涉 {count} 处。")
-        pairs = interference.get("interferences") or []
-        for pair in pairs[:10]:
-            components = " / ".join(pair.get("components") or []) or "组件未报告"
-            volume = pair.get("volume_mm3")
-            rows.append(f"- 干涉明细 · {components}" + (f"，重叠体积 {volume:g} mm³。" if volume is not None else "。"))
-        if count is not None and count > min(len(pairs), 10):
-            rows.append(f"- 另有 {count - min(len(pairs), 10)} 处干涉未在此展开。")
         if rows:
             messages.append("\n".join(rows))
     if any(Path(path).suffix.lower() == ".slddrw" for path in delivery.get("files", [])):
@@ -324,6 +330,8 @@ def solidworks_completion_text(task):
         if not drawing_checks:
             messages.append("工程图已保存，本次没有单独的图纸验收记录。")
         for check in drawing_checks:
+            # 每条检查连同明细拼成一块，明细才会真正嵌在该列表项下供前端折叠。
+            entry = []
             if "assemblyDimensions" in check:
                 labels = {"pattern_x": "孔组横距", "pattern_y": "孔组纵距", "pattern_diameter": "四处圆径",
                           "offset_x": "孔心横向边距", "offset_y": "孔心纵向边距", "base_width": "底板宽度",
@@ -335,52 +343,56 @@ def solidworks_completion_text(task):
                           "span_x": "可见横向跨度", "span_y": "可见纵向跨度"}
                 views = check["assemblyDimensions"]
                 kinds = {d["kind"] for v in views for d in v["measurements"]}
-                messages.append(f"- **装配图标注** · 新增 {sum(v['added'] for v in views)} 项，单位 mm。")
-                if not any(v.get("dimensions_after", v["added"]) for v in views):
-                    messages.append("  - **标注未通过**。未检测到有效尺寸，不可按完整工程图交付。")
+                annotated = any(v.get("dimensions_after", v["added"]) for v in views)
+                entry.append(f"- **装配图标注 · {'通过' if annotated else '未通过'}**  \n"
+                             f"  新增 {sum(v['added'] for v in views)} 项，单位 mm。")
+                if not annotated:
+                    entry.append("  - 未检测到有效尺寸，不可按完整工程图交付。")
                 if any(k.startswith("envelope_") for k in kinds):
-                    messages.append("  - 外形参考尺寸来自出图时的实体极值，模型变更后需重新出图。")
+                    entry.append("  - 外形参考尺寸来自出图时的实体极值，模型变更后需重新出图。")
                 for view in views:
                     measured = "、".join(f"{labels.get(d['kind'], d['kind'])} {d['value_mm']:g}"
                                         for d in view["measurements"])
                     if measured:
-                        messages.append(f"  - {view['view']} · {measured}")
+                        entry.append(f"  - {view['view']} · {measured}")
                     for warning in view["warnings"][:3]:
-                        messages.append(f"  - {view['view']} · {warning}")
+                        entry.append(f"  - {view['view']} · {warning}")
                 missing = [label for label, group in (
                     ("安装孔组", {"pattern_x", "pattern_y", "pattern_diameter"}),
                     ("边距", {"offset_x", "offset_y"}), ("轴端直径", {"shaft_diameter"}),
                     ("中心高", {"axis_height"}), ("中心距", {"axis_pitch"})) if not group <= kinds]
                 if missing:
-                    messages.append("  - 本次未自动确认（如适用）：" + "、".join(missing) + "。")
+                    entry.append("  - 本次未自动确认（如适用）：" + "、".join(missing) + "。")
                 if "shaft_diameter" in kinds and "shaft_extension" not in kinds:
-                    messages.append("  - 未确认轴伸长度。")
+                    entry.append("  - 未确认轴伸长度。")
                 supplement = check.get("supplement") or {}
                 roles = {"end": "端视图", "section": "剖视图", "detail": "局部放大图", "mount": "安装面视图"}
                 for v in supplement.get("views", []):
-                    messages.append(f"  - {v['sheet']} · {roles[v['role']]} {v['name']}")
+                    entry.append(f"  - {v['sheet']} · {roles[v['role']]} {v['name']}")
                 if spec := supplement.get("requirements"):
-                    messages.append(f"  - 技术要求依据《{spec['source']}》。配合公差为{'、'.join(spec.get('fits') or ['待校核'])}。")
-                messages.extend(f"  - 待核对 · {w}" for w in supplement.get("warnings", []))
-                messages.append("  - 可见跨度仅反映所选边界，标注结果不代表装配校核通过。")
-                continue
-            if overlap := check.get("overlap"):
+                    entry.append(f"  - 技术要求依据《{spec['source']}》。配合公差为{'、'.join(spec.get('fits') or ['待校核'])}。")
+                entry.extend(f"  - 待核对 · {w}" for w in supplement.get("warnings", []))
+                entry.append("  - 可见跨度仅反映所选边界，标注结果不代表装配校核通过。")
+            elif overlap := check.get("overlap"):
                 if overlap.get("dimensions") == 0:
-                    messages.append("- **标注重叠 · 未评估**。主图没有可检查的尺寸。")
-                    continue
-                count = overlap.get("overlaps_after", 0)
-                messages.append(f"- **标注重叠 · {'通过' if count == 0 else '未通过'}**。实测 {count} 处，预期 0 处。")
-                findings = (overlap.get("remaining_overlaps") or []) + (overlap.get("annotation_overlaps") or [])
-                for item in findings[:10]:
-                    messages.append(f"  - {item.get('dimension', '')} / {item.get('conflicts_with', '')} ({item.get('kind', '')})")
+                    entry.append("- **标注重叠 · 未确认**  \n  主图没有可检查的尺寸。")
+                else:
+                    count = overlap.get("overlaps_after", 0)
+                    entry.append(f"- **标注重叠 · {'通过' if count == 0 else '未通过'}**  \n"
+                                 f"  实测 {count} 处，预期 0 处。")
+                    findings = (overlap.get("remaining_overlaps") or []) + (overlap.get("annotation_overlaps") or [])
+                    for item in findings[:10]:
+                        entry.append(f"  - {item.get('dimension', '')} / {item.get('conflicts_with', '')} ({item.get('kind', '')})")
             elif check.get("status") == "error":
-                messages.append(f"- **图纸完整性 · 未完成**。{check.get('message', '')}")
+                entry.append(f"- **图纸完整性 · 未完成**  \n  {check.get('message', '')}")
             else:
-                messages.append(f"- **图纸完整性 · {'通过' if check.get('passed') else '未通过'}**。"
-                                f"{check.get('errors', 0)} 项错误，{check.get('warnings', 0)} 项警告。")
+                entry.append(f"- **图纸完整性 · {'通过' if check.get('passed') else '未通过'}**  \n"
+                             f"  {check.get('errors', 0)} 项错误，{check.get('warnings', 0)} 项警告。")
                 for item in (check.get("findings") or [])[:10]:
                     view = f" · {item['view']}" if item.get("view") else ""
-                    messages.append(f"  - {item.get('message', item.get('rule', ''))}{view}")
+                    entry.append(f"  - {item.get('message', item.get('rule', ''))}{view}")
+            if entry:
+                messages.append("\n".join(entry))
     return "\n\n".join(messages)
 
 

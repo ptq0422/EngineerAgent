@@ -1877,3 +1877,22 @@ body { background: var(--surface-page); color: var(--text-primary); }
 .context-meter-popover label { display: grid; gap: 4px; color: var(--text-tertiary); font-size: var(--font-size-2xs); }
 .context-meter-popover input { width: 100%; height: var(--control-height-sm); }
 .context-meter-hint { color: var(--text-quaternary); }
+
+/* 验收条目：标题与摘要常显，明细折叠；交付摘要卡片 */
+.agent-text .message-markdown li.check-item { list-style: none; margin-inline-start: -1.7em; }
+.check-item details { border: 1px solid var(--border-subtle); border-radius: var(--radius-md); background: var(--surface-subtle); }
+.check-item details[open] { border-color: var(--brand-border); background: var(--surface-panel); }
+.check-item summary { padding: 7px 9px; cursor: pointer; list-style: none; }
+.check-item summary::-webkit-details-marker { display: none; }
+.check-item summary::after { content: "详情"; float: right; color: var(--text-quaternary); font-size: var(--font-size-2xs); }
+.check-item details[open] summary::after { content: "收起"; }
+.check-item summary:hover { background: var(--surface-hover); border-radius: var(--radius-md); }
+.check-item summary p { margin: 0; }
+.check-item-detail { padding: 0 9px 7px; border-top: 1px solid var(--border-subtle); }
+.check-item-detail ul { margin: 6px 0 0; padding-left: 1.4em; }
+.check-item-detail li { margin: 2px 0; color: var(--text-secondary); font-size: var(--font-size-sm); }
+.delivery-note { display: grid; gap: 4px; margin: 8px 0; padding: 9px 11px;
+  border: 1px solid var(--border-subtle); border-left: 3px solid var(--brand);
+  border-radius: var(--radius-md); background: var(--surface-subtle); }
+.delivery-note strong { font-size: var(--font-size-sm); color: var(--text-primary); }
+.delivery-note p { margin: 0; color: var(--text-secondary); font-size: var(--font-size-sm); }

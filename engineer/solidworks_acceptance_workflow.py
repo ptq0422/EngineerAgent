@@ -26,7 +26,7 @@ from file_preview import solidworks_document
 
 logger = logging.getLogger(__name__)
 
-COMPONENT_LIMIT = 30
+COMPONENT_LIMIT = 100
 EXPECTATION_LIMIT = 120
 DEFAULT_RELATIVE_TOLERANCE = 0.005
 MASS_KEYS = {"mass_kg": "kg", "volume_mm3": "mm³", "surface_area_mm2": "mm²"}
