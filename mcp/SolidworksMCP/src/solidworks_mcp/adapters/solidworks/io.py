@@ -2777,6 +2777,9 @@ class SolidWorksIOMixin:
             AdapterResult[MassProperties]: Computed mass, volume, area, COM, and inertia.
         """
         adapter = self._adapter(self)
+        # A document opened by an earlier session is active in SolidWorks but
+        # untracked here, so resync before refusing.
+        self._sync_current_model_from_active()
         if not adapter.currentModel:
             return AdapterResult(
                 status=AdapterResultStatus.ERROR, error="No active model"
@@ -4377,6 +4380,9 @@ class SolidWorksIOMixin:
         adapter = self._adapter(self)
         options = _payload_dict(params)
 
+        # Same reason as get_mass_properties: an assembly opened by an earlier
+        # session is active but untracked in this one.
+        self._sync_current_model_from_active()
         if not adapter.currentModel:
             return AdapterResult(
                 status=AdapterResultStatus.ERROR, error="No active model"

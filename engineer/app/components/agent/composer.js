@@ -51,10 +51,12 @@ export default function Composer({ selection, setSelection, settings, folderBusy
           title={webSearch ? "联网搜索已开启，按需搜索" : "开启后按需联网搜索"}
           onClick={() => setWebSearch(enabled => !enabled)} />
       </div>
-      {attachmentRunning
-        ? <ComposerPrimitive.Cancel className="ui-button ui-button--primary composer-send"><Icon name="stop" />停止</ComposerPrimitive.Cancel>
-        : <ComposerPrimitive.Send className="ui-button ui-button--primary composer-send" disabled={disabled || undefined}><Icon name="check" />发送</ComposerPrimitive.Send>}
+      <div className="composer-send-group">
+        <ContextMeter threadId={threadId} usage={contextUsage} onChange={onCompactChange} />
+        {attachmentRunning
+          ? <ComposerPrimitive.Cancel className="ui-button ui-button--primary composer-send"><Icon name="stop" />停止</ComposerPrimitive.Cancel>
+          : <ComposerPrimitive.Send className="ui-button ui-button--primary composer-send" disabled={disabled || undefined}><Icon name="check" />发送</ComposerPrimitive.Send>}
+      </div>
     </div>
-    <ContextMeter threadId={threadId} usage={contextUsage} onChange={onCompactChange} />
   </ComposerPrimitive.Root>;
 }

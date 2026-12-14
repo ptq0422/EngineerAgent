@@ -438,6 +438,9 @@ class SolidWorksDocumentationMixin:
         Returns:
             AdapterResult[Any] | None: ``None`` when allowed, else the error.
         """
+        # A document opened by an earlier session is active in SolidWorks but
+        # untracked here, so resync before refusing.
+        self._sync_current_model_from_active()
         if not self.currentModel:
             return AdapterResult(
                 status=AdapterResultStatus.ERROR, error="No active model"
@@ -921,6 +924,7 @@ class SolidWorksDocumentationMixin:
             AdapterResult[dict[str, Any]]: ``properties`` mapping name to
             ``{"value", "resolved"}``.
         """
+        self._sync_current_model_from_active()
         if not self.currentModel:
             return AdapterResult(
                 status=AdapterResultStatus.ERROR, error="No active model"

@@ -1852,20 +1852,28 @@ body { background: var(--surface-page); color: var(--text-primary); }
 .sw-compare-table .sw-source { color: var(--text-tertiary); font-size: var(--font-size-2xs); }
 .sw-tolerance { display: block; color: var(--text-quaternary); font-size: var(--font-size-2xs); }
 
-/* 上下文状态条：对话框右下角，点击切换压缩，悬浮看具体 token 与构成 */
-.context-meter { display: flex; align-items: center; gap: var(--space-1); justify-content: flex-end; min-width: 0; }
-.context-meter-bar { position: relative; flex: 1; min-width: 0; max-width: 240px; height: 20px; padding: 0;
-  border: 1px solid var(--border-default); border-radius: var(--radius-pill); background: var(--surface-hover);
-  overflow: hidden; cursor: pointer; }
+/* 上下文状态条：发送按钮左侧的小胶囊，悬浮弹出详情、压缩与上限设置 */
+.composer-send-group { display: flex; align-items: center; gap: var(--space-2); flex: none; }
+.context-meter { position: relative; flex: none; }
+.context-meter-pill { position: relative; width: 78px; height: 22px; padding: 0; overflow: hidden;
+  border: 1px solid var(--border-default); border-radius: var(--radius-pill);
+  background: var(--surface-hover); cursor: pointer; }
 .context-meter-fill { position: absolute; inset: 0 auto 0 0; background: var(--brand-soft);
   transition: width var(--transition-base); }
 .context-meter--over .context-meter-fill { background: var(--danger-soft); }
 .context-meter--compact .context-meter-fill { background: var(--success-soft); }
-.context-meter-text { position: relative; display: flex; align-items: center; justify-content: center; gap: 5px;
-  height: 100%; color: var(--text-secondary); font-size: var(--font-size-2xs); font-variant-numeric: tabular-nums; }
-.context-meter-text em { font-style: normal; color: var(--success); }
-.context-meter--over .context-meter-text { color: var(--danger); }
-.context-meter-edit { flex: none; padding: 2px 6px; border: 1px solid var(--border-subtle); border-radius: var(--radius-sm);
-  background: transparent; color: var(--text-tertiary); font-size: var(--font-size-2xs); cursor: pointer; }
-.context-meter-edit:hover { color: var(--brand-strong); border-color: var(--brand-border); }
-.context-meter-limit { flex: none; width: 84px; height: 20px; padding: 0 5px; font-size: var(--font-size-2xs); }
+.context-meter-value { position: relative; display: grid; place-items: center; height: 100%;
+  color: var(--text-secondary); font-size: var(--font-size-2xs); font-variant-numeric: tabular-nums; }
+.context-meter--over .context-meter-value { color: var(--danger); }
+.context-meter-popover { position: absolute; z-index: 20; right: 0; bottom: calc(100% + 8px);
+  display: none; width: 268px; padding: var(--space-3);
+  border: 1px solid var(--border-default); border-radius: var(--radius-md);
+  background: var(--surface-panel); box-shadow: var(--shadow-2, 0 6px 20px rgb(32 40 63 / 14%)); }
+.context-meter:hover .context-meter-popover,
+.context-meter:focus-within .context-meter-popover,
+.context-meter-popover[data-open] { display: grid; gap: var(--space-2); }
+.context-meter-popover strong { font-size: var(--font-size-sm); }
+.context-meter-popover p { margin: 0; color: var(--text-tertiary); font-size: var(--font-size-2xs); }
+.context-meter-popover label { display: grid; gap: 4px; color: var(--text-tertiary); font-size: var(--font-size-2xs); }
+.context-meter-popover input { width: 100%; height: var(--control-height-sm); }
+.context-meter-hint { color: var(--text-quaternary); }

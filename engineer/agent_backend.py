@@ -1973,6 +1973,7 @@ async def chat(body: ChatRequest, *, continuation=None):
                 "总装最终交付默认含装配图和PDF，用户明确排除时除外。复用已保存的总装调用 generate_drawing_package，"
                 "write_model_properties=false。按规格书填写 assembly_spec 的 source、fits 和 instructions，"
                 "不猜配合等级，保留代号大小写，未定项注明待校核。需要内部剖视时设 section_required=true，已知安装面时填 mounting_view。"
+                "装配图上的介绍文字、技术要求与标题栏填写一律用简体中文，来源为英文时译成中文，代号与单位保留原文。"
                 "提交前根据本阶段的目标或实际失败定位需要核对的几何，用读取原任务图工具查缺失信息。"
                 "先阅读已提供的证据和工具定义，只在缺少信息时补查；尽早用 plan_solidworks_operations 提交整份任务单。"
                 "如果提交校验失败，修正后重新提交整份任务单。只使用目录中现有的工具；缺少必要能力时，说明具体阻塞。",
@@ -2067,6 +2068,8 @@ async def chat(body: ChatRequest, *, continuation=None):
         "auto_dimension_view(view='*',scheme='assembly')，再 arrange_dimensions、check_drawing。"
         "核对 measurements 和 warnings，缺项按实测图纸坐标用 add_dimension 补标或明确列出待核项。"
         "配合公差、紧固、润滑和装配间隙等仅按明确依据用 add_note 写技术要求。不要编造或用文字替代尺寸，不导入全部零件加工尺寸。"
+        "图纸上的介绍文字、技术要求、注释、视图标签和标题栏填写一律用简体中文，即使来源资料是英文也要译成中文；"
+        "标准代号、材料牌号、单位和零件代号保留原文与大小写，不翻译。"
         "一个任务可以创建和切换多个零件、装配体及工程图。切除和移动实体前应明确激活相应零件，"
         "并在该零件中核对实体。各文档可在任意已完成的节点用不同的 $output 文件名先保存，"
         "随后引用已保存的零件文件进行装配。可继续修改并保存到同一任务自己创建的文件。"
