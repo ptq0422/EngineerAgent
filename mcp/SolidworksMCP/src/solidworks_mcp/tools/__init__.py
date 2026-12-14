@@ -12,6 +12,8 @@ from .analysis import register_analysis_tools
 from .appearance import register_appearance_tools
 from .assembly import register_assembly_tools
 from .automation import register_automation_tools
+from .batches import register_batch_tools
+from .tool_boundary import ToolRegistrar
 from .bodies import register_body_tools
 from .docs_discovery import register_docs_discovery_tools
 from .drawing import register_drawing_tools
@@ -27,6 +29,7 @@ from .modeling import register_modeling_tools
 from .reference_extras import register_reference_extras_tools
 from .server_admin import register_server_admin_tools
 from .sketching import register_sketching_tools
+from .surfaces import register_surface_tools
 from .template_management import register_template_management_tools
 from .threads import register_thread_tools
 from .topology import register_topology_tools
@@ -46,6 +49,7 @@ async def register_tools(mcp: FastMCP, adapter: Any, config: Any) -> int:
     """
     logger.info("Registering SolidWorks MCP tools...")
 
+    mcp = ToolRegistrar.of(mcp)
     # Register tool categories
     await register_modeling_tools(mcp, adapter, config)
     await register_equation_tools(mcp, adapter, config)
@@ -54,6 +58,7 @@ async def register_tools(mcp: FastMCP, adapter: Any, config: Any) -> int:
     await register_appearance_tools(mcp, adapter, config)
     await register_reference_extras_tools(mcp, adapter, config)
     await register_topology_tools(mcp, adapter, config)
+    await register_surface_tools(mcp, adapter, config)
     await register_assembly_tools(mcp, adapter, config)
     await register_sketching_tools(mcp, adapter, config)
     await register_drawing_tools(mcp, adapter, config)
@@ -71,6 +76,7 @@ async def register_tools(mcp: FastMCP, adapter: Any, config: Any) -> int:
     await register_docs_discovery_tools(mcp, adapter, config)
     await register_server_admin_tools(mcp, adapter, config)
 
+    register_batch_tools(mcp)
     tool_count = len(await mcp.list_tools())
 
     logger.info(f"Registered {tool_count} SolidWorks tools")

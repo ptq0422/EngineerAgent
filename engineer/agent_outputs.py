@@ -65,7 +65,7 @@ def _copy(source: Path, directory: Path, name: str) -> Path:
             temporary.unlink(missing_ok=True)
 
 
-def _receipt(path: Path) -> dict:
+def register_saved_output(path: Path) -> dict:
     result = {"savedPath": str(path)}
     try:
         RECEIPTS.mkdir(parents=True, exist_ok=True)
@@ -83,7 +83,7 @@ async def publish_output(source: Path, setting: str | None, name: str) -> dict:
         target = await asyncio.to_thread(_copy, source, output_directory(setting), name)
     except (OSError, ValueError):
         return {"saveError": "自动保存失败，请检查目录写入权限。可使用文件下载或复制。"}
-    return await asyncio.to_thread(_receipt, target)
+    return await asyncio.to_thread(register_saved_output, target)
 
 
 async def pick_folder(setting: str | None) -> str | None:

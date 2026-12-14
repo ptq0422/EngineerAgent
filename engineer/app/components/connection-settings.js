@@ -15,7 +15,8 @@ function ConnectionForm({ mode, current, onSaved, pending, setPending }) {
     const reset = action === "reset";
     const form = new FormData(event.currentTarget);
     const payload = reset ? { mode, reset, profileId: current.id } : { mode, profileId: current.id, url: form.get("url"),
-      name: form.get("name"), key: form.get("key"), clearKey: form.has("clearKey"), test: action === "test" };
+      name: form.get("name"), key: form.get("key"), clearKey: form.has("clearKey"),
+      test: action === "vision" ? "vision" : action === "test" };
     setError("");
     setPassed(false);
     setPending(action);
@@ -28,7 +29,7 @@ function ConnectionForm({ mode, current, onSaved, pending, setPending }) {
         setError(settings.error || "保存失败，请重试。");
         return;
       }
-      if (action === "test") setPassed(true);
+      if (action === "test" || action === "vision") setPassed(action);
       else onSaved(settings.settings, mode, reset, settings.profileId);
     } catch {
       setError("无法连接本地服务，请重试。");
@@ -57,10 +58,15 @@ function ConnectionForm({ mode, current, onSaved, pending, setPending }) {
     </label>}
     </fieldset>
     {error && <p role="alert" className="settings-error">{error}</p>}
-    {passed && <p role="status" className="settings-notice">连接成功，接口返回了有效回复。</p>}
+    {passed && <p role="status" className="settings-notice">{passed === "vision"
+      ? "图片测试通过。保存后，在对话中选择此模型即可识图。"
+      : "连接成功，接口返回了有效回复。"}</p>}
     <div className="settings-actions">
       <Button variant="primary" type="submit" value="save" disabled={pending}>{pending === "save" ? "正在保存…" : "保存配置"}</Button>
       <button type="submit" value="test" disabled={pending}>{pending === "test" ? "正在测试…" : "测试连接"}</button>
+      {model && <button type="submit" value="vision" disabled={pending}>
+        {pending === "vision" ? "正在识图…" : "测试图片识别"}
+      </button>}
       {current.override && <button type="submit" formNoValidate value="reset" disabled={pending}>清除本次配置</button>}
     </div>
   </form>;

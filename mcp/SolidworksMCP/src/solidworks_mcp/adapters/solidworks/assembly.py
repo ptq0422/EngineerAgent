@@ -14,13 +14,16 @@ from typing import Any, cast
 
 from .. import sw_type_info as _sw_type_info
 from ..base import AdapterResult, AdapterResultStatus
+from ..component_identity import ComponentReference, path_key, resolve_component
 from .com_utils import as_list, dispatch_array, long_array
 from .default_entities import entity_name
 from .features import _null_callout
 from .io import (
+    _active_assembly_inventory,
     _box_from_metres,
     _byref_int,
     _component_names,
+    _component_inventory,
     _doc_type,
     _find_components,
     _resolve_drawing_view,
@@ -381,7 +384,7 @@ class SolidWorksAssemblyMixin:
         )
 
     async def replace_component(
-        self, component: str, file_path: str, all_instances: bool = False
+        self, component: str | ComponentReference, file_path: str, all_instances: bool = False
     ) -> AdapterResult[dict[str, Any]]:
         """Swap a component for another part or assembly file.
 
@@ -395,8 +398,6 @@ class SolidWorksAssemblyMixin:
             names before and after.
         """
         adapter = self._adapter(self)
-        if wrong := _need_assembly(adapter, "replace_component"):
-            return wrong
         if not os.path.isfile(file_path):
             return AdapterResult(
                 status=AdapterResultStatus.ERROR,
@@ -404,32 +405,35 @@ class SolidWorksAssemblyMixin:
             )
 
         def run() -> dict[str, Any]:
-            model = adapter.currentModel
-            assembly = _assembly(adapter)
-            target = _find_components(adapter, assembly, [component])[component]
-            old_file = str(target.GetPathName())
-            before = _component_names(adapter, assembly)
-            model.ClearSelection2(True)
-            _select_components(adapter, [target], 0)
-            done = assembly.ReplaceComponents2(file_path, "", all_instances, 0, True)
-            model.ClearSelection2(True)
-            if not done:
-                raise Exception(f"SolidWorks refused to replace {component}")
-            after = _component_names(adapter, assembly)
-            replaced = {
-                name: str(found.GetPathName())
-                for name, found in _find_components(adapter, assembly, after).items()
-                if os.path.normcase(str(found.GetPathName()))
-                == os.path.normcase(file_path)
-            }
-            if not replaced:
-                raise Exception(f"{component} still uses {old_file}")
+            model, assembly, identity, before = _active_assembly_inventory(adapter)
+            name, old_file, target = resolve_component(component, before, identity)
+            old_key, new_key = path_key(old_file), path_key(file_path)
+            targets = {n for n, p, _ in before if p and path_key(p) == old_key} if all_instances else {name}
+            if old_key == new_key:
+                after = before
+                replaced = {n: p for n, p, _ in before if n in targets}
+            else:
+                model.ClearSelection2(True)
+                try:
+                    _select_components(adapter, [target], 0)
+                    if not assembly.ReplaceComponents2(file_path, "", all_instances, 0, True):
+                        raise RuntimeError(f"SolidWorks refused to replace {name!r} in {identity!r}.")
+                finally:
+                    model.ClearSelection2(True)
+                after = _component_inventory(adapter, assembly)
+                previous_new_names = {n for n, p, _ in before if p and path_key(p) == new_key}
+                replaced = {n: p for n, p, _ in after if p and path_key(p) == new_key and n not in previous_new_names}
+                unchanged = [n for n, p, _ in after if n in targets and p and path_key(p) == old_key]
+                if len(after) != len(before) or unchanged or len(replaced) != len(targets):
+                    raise RuntimeError(f"Assembly {identity!r}: could not verify replacement from {old_file!r} to {file_path!r}. "
+                                       f"Expected {sorted(targets)!r}, still on old path: {unchanged!r}, new matches: {replaced!r}.")
             return {
-                "component": component,
+                "component": name,
                 "file_path": file_path,
                 "replaced": replaced,
-                "components_before": before,
-                "components_after": after,
+                "components_before": [n for n, _, _ in before],
+                "components_after": [n for n, _, _ in after],
+                "instances": [{"name": n, "file_path": p} for n, p in replaced.items()],
             }
 
         return cast(
@@ -439,7 +443,7 @@ class SolidWorksAssemblyMixin:
 
     async def set_component_appearance(
         self,
-        component: str,
+        component: str | ComponentReference,
         visible: bool | None = None,
         transparent: bool | None = None,
     ) -> AdapterResult[dict[str, Any]]:
@@ -454,13 +458,9 @@ class SolidWorksAssemblyMixin:
             after.
         """
         adapter = self._adapter(self)
-        if wrong := _need_assembly(adapter, "set_component_state"):
-            return wrong
-
         def run() -> dict[str, Any]:
-            model = adapter.currentModel
-            assembly = _assembly(adapter)
-            target = _find_components(adapter, assembly, [component])[component]
+            model, assembly, identity, inventory = _active_assembly_inventory(adapter)
+            name, path, target = resolve_component(component, inventory, identity)
             if visible is not None:
                 target.Visible = 1 if visible else 0
             if transparent is not None:
@@ -474,6 +474,8 @@ class SolidWorksAssemblyMixin:
                     f"{component} is still {'hidden' if visible else 'shown'}"
                 )
             return {
+                "component": name,
+                "file_path": path,
                 "visible": shown,
                 "transparent": transparent,
             }

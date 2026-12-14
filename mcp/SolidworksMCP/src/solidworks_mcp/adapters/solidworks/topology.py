@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from typing import Any, cast
 
 from ...exceptions import InputRefused
-from .. import body_rules
+from .. import sw_type_info
 from .. import topology_rules as rules
 from ..base import (
     AdapterResult,
@@ -70,22 +70,13 @@ class TopologyReader:
         self._ids: dict[tuple[str, bytes], str] = {}
 
     def bodies(self, name: str | None = None) -> list[tuple[str, Any]]:
-        """The part's solid bodies by name, or the one named.
-
-        Raises:
-            InputRefused: The document isn't a part, it has no solid body, or
-                none has the name.
-        """
-        measured = self._adapter._measure_bodies()
-        states = [state for state, _ in measured]
-        if not states:
-            raise InputRefused("The part has no solid body; build one first.")
-        wanted = body_rules.resolve_bodies(states, [name]) if name else None
-        found = [
-            (state.name, body)
-            for state, body in measured
-            if wanted is None or state.name in wanted
-        ]
+        """List solid and sheet bodies. An explicit name must resolve uniquely."""
+        part = sw_type_info.flagged(self._adapter.currentModel, "IPartDoc")
+        bodies = [sw_type_info.flagged(body, "IBody2") for body_type in (0, 1)
+                  for body in as_list(part.GetBodies2(body_type, False))]
+        found = [(str(body.Name), body) for body in bodies if name is None or str(body.Name).casefold() == name.casefold()]
+        if name is not None and len(found) != 1:
+            raise InputRefused(f"No unique body for {name!r}. Available: {[str(body.Name) for body in bodies]!r}.")
         return sorted(found, key=lambda pair: pair[0])
 
     def entities(self, kind: str, body: Any) -> list[Any]:
@@ -124,6 +115,8 @@ class TopologyReader:
         """The face's outward normal and curvatures at a point (metres)."""
         surface = self.refs.support("face", face)
         values = as_list(surface.EvaluateAtPoint(*point))
+        if len(values) < 11:
+            raise ValueError("SolidWorks did not return a complete surface sample.")
         return rules.surface_sample(point, values, bool(face.FaceInSurfaceSense()))
 
     # ---- faces ------------------------------------------------------------
@@ -253,30 +246,49 @@ class TopologyReader:
             )
         reply.update(self._convexity(edge, faces))
         middle = [round(c * 1000, 4) + 0.0 for c in edge_at(edge, 0.5)[:3]]
-        feature = self.refs.feature(faces[0])
-        return _Row(edge, (name, feature.GetID(), reply["curve"], middle), reply)
+        feature_id = self.refs.feature(faces[0]).GetID() if faces else 0
+        return _Row(edge, (name, feature_id, reply["curve"], middle), reply)
 
     def _convexity(self, edge: Any, faces: list[Any]) -> dict[str, Any]:
         """Whether an edge is convex, concave or smooth, and its angle."""
         if len(faces) != 2:
             return {}
-        middle = edge_at(edge, 0.5)
-        tangent = rules.edge_tangent(
-            middle[3:6],
-            bool(edge.IsParamReversed()),
-            bool(edge.EdgeInFaceSense(faces[0])),
-        )
-        normals = [self._sample(face, middle[:3]).normal for face in faces]
-        convexity, angle = rules.edge_convexity(normals[0], normals[1], tangent)
-        return {"convexity": convexity, "dihedral_deg": angle}
+        for share in (0.5, 0.35, 0.65):
+            try:
+                sample = edge_at(edge, share)
+                if len(sample) < 6:
+                    continue
+                tangent = rules.edge_tangent(
+                    sample[3:6], bool(edge.IsParamReversed()), bool(edge.EdgeInFaceSense(faces[0])),
+                )
+                normals = []
+                for face in faces:
+                    try:
+                        normals.append(self._sample(face, sample[:3]).normal)
+                    except ValueError:
+                        on_face = as_list(face.GetClosestPointOn(*sample[:3]))[:3]
+                        if len(on_face) != 3:
+                            raise
+                        normals.append(self._sample(face, on_face).normal)
+                convexity, angle = rules.edge_convexity(normals[0], normals[1], tangent)
+                return {"convexity": convexity, "dihedral_deg": angle}
+            except (IndexError, ValueError, ZeroDivisionError):
+                # Loft surfaces may refuse a curvature evaluation on the trim.
+                # Keep the edge addressable and leave its classification unknown.
+                continue
+        return {}
 
     def edge_reply(self, row: _Row) -> dict[str, Any]:
         """The edge's reply entry, with its id and its neighbours' ids."""
+        entity_id = self.entity_id("edge", row.entity)
         reply = {
-            "id": self.entity_id("edge", row.entity),
+            "id": entity_id,
+            "point_mm": self.refs.point_mm(entity_id),
             **row.reply,
             "faces": [self.entity_id("face", f) for f in self._faces_of(row.entity)],
         }
+        if row.order[0]:
+            reply["body"] = row.order[0]
         if reply.get("convexity") == "smooth":
             chain = as_list(row.entity.GetTangentEdges())
             reply["tangent_chain"] = [self.entity_id("edge", e) for e in chain]
@@ -371,7 +383,6 @@ class SolidWorksTopologyMixin:
         """
 
         def read(reader: TopologyReader) -> dict[str, Any]:
-            bodies = reader.bodies()
             if params.face:
                 face = reader.refs.resolve(params.face, "face")
                 edges = [
@@ -379,7 +390,7 @@ class SolidWorksTopologyMixin:
                 ]
                 found = [("", edge) for edge in edges]
             else:
-                found = [(n, e) for n, b in bodies for e in reader.entities("edge", b)]
+                found = [(n, e) for n, b in reader.bodies(params.body) for e in reader.entities("edge", b)]
             rows = [reader.edge(name, edge) for name, edge in found]
             kept = [
                 row
@@ -415,8 +426,11 @@ class SolidWorksTopologyMixin:
                 "GetRayIntersectionsPoints",
                 "GetRayIntersectionsTopology",
             )
+            bodies = reader.bodies()
+            if not bodies:
+                return {"hits": [], "count": 0}
             reader.refs.extension.RayIntersections(
-                dispatch_array([body for _, body in reader.bodies()]),
+                dispatch_array([body for _, body in bodies]),
                 double_array([c / 1000 for c in params.origin]),
                 double_array(direction),
                 rules.RAY_OPTIONS,

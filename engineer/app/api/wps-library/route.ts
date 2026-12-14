@@ -1,7 +1,8 @@
 import { timingSafeEqual } from "node:crypto";
 import { NextRequest } from "next/server";
 import { completeTask, createTask, docxType, downloadTask, getTask, isId, listTemplates, maxDocxBytes, previewTask, uploadTemplate } from "../../lib/wps-library";
-import { localRequest, localUser, scopedAgentError } from "../../lib/local-agent";
+import { LOCAL_MODEL_RESPONSE_TIMEOUT_MS, localRequest, localUser, scopedAgentError } from "../../lib/local-agent";
+import { streamLines } from "../../lib/stream-lines";
 import { cookieName, getConnections, presetModel, resolveConnection } from "../../lib/connections";
 import { resolveWorkspace } from "../../lib/workspace-binding";
 
@@ -93,17 +94,30 @@ export async function POST(request: NextRequest) {
       let preview = false;
       try {
         const result = await fetch(new URL("/wps", agent), {
-          method: "POST", redirect: "error", signal: AbortSignal.timeout(510_000),
-          headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+          method: "POST", redirect: "error", signal: AbortSignal.timeout(LOCAL_MODEL_RESPONSE_TIMEOUT_MS),
+          headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", Accept: "application/x-ndjson" },
           body: JSON.stringify({ activity_id: user && typeof body.activityId === "string" && isId(body.activityId) ? body.activityId : undefined,
             template_title: task.title, template_id: body.templateId, thread_id: body.threadId || "initial", model_profile: preset, model_config_override: model, task_id: task.id, instruction, user_id: user?.id,
             workspace_path: workspacePath, project_path: projectPath, project_description: projectDescription }),
         });
-        const data = await result.json().catch(() => null);
-        if (result.ok && data?.engineeringTask) return (user?.reply ?? respond)({ ...task, engineeringTask: data.engineeringTask, status: "awaiting_confirmation" }, 201);
-        if (!result.ok || data?.verified !== true || !Number.isInteger(data.replacedCount) || data.replacedCount < 1) {
+        let status = result.status;
+        let data;
+        if (result.body && result.headers.get("content-type")?.includes("application/x-ndjson")) {
+          for await (const line of streamLines(result.body)) {
+            const frame = JSON.parse(line);
+            if (frame.final) {
+              data = frame.final;
+              status = frame.status ?? status;
+              break;
+            }
+          }
+        } else {
+          data = await result.json().catch(() => null);
+        }
+        if (status < 400 && data?.engineeringTask) return (user?.reply ?? respond)({ ...task, engineeringTask: data.engineeringTask, status: data.engineeringTask.status }, 201);
+        if (status >= 400 || data?.verified !== true || !Number.isInteger(data.replacedCount) || data.replacedCount < 1) {
           return respond({ error: typeof data?.error === "string" ? data.error : "WPS 生成失败。" },
-            result.status === 422 ? 422 : 502);
+            status === 422 ? 422 : 502);
         }
         savedPath = data.savedPath;
         saveError = data.saveError;

@@ -13,11 +13,16 @@ import ProjectComponentLibrary from "./project-component-library";
 const imageTypes = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg",
   gif: "image/gif", webp: "image/webp", bmp: "image/bmp", avif: "image/avif" };
 
-export function WorkspaceBrowser({ folder, defaultFolder, hasWorkspace, files, limited, picked, setPicked,
+export function WorkspaceBrowser({ folder, defaultFolder, hasWorkspace, files, directory, navigate, picked, setPicked,
   referenced = picked, onReference, open, choose, reset, resetLabel, refresh, busy, folderBusy, note, currentPath, projectBindingId }) {
   const [filter, setFilter] = useState("");
   const query = filter.trim().toLocaleLowerCase();
-  const visible = files.filter(file => file.path.toLocaleLowerCase().includes(query));
+  const visible = files.filter(file => file.name.toLocaleLowerCase().includes(query));
+  const segments = directory.split("/").filter(Boolean);
+  function enter(path) {
+    setFilter("");
+    navigate(path);
+  }
   return <section className="file-browser workspace-panel" id="workspace-files" aria-label="工作区文件">
     <div className="file-tools">
       <strong title={folder ?? defaultFolder ?? undefined}>{folder?.split(/[/\\]/).filter(Boolean).at(-1) ?? "本地工作区"}</strong>
@@ -33,24 +38,32 @@ export function WorkspaceBrowser({ folder, defaultFolder, hasWorkspace, files, l
     <p className="workspace-output-path" title={folder ?? defaultFolder ?? "文档 / EngineerAgent 成果"}>保存位置 <span>{folder ?? defaultFolder ?? "文档 / EngineerAgent 成果"}</span></p>
     {note && <p role="status">{note}</p>}
     {folder ? <>
+      <nav className="workspace-breadcrumb" aria-label="工作区路径">
+        <button type="button" disabled={folderBusy || !directory} onClick={() => enter("")}>工作区</button>
+        {segments.map((part, index) => <span key={index}>
+          <span aria-hidden="true"> / </span>
+          {index === segments.length - 1 ? <strong aria-current="page">{part}</strong>
+            : <button type="button" disabled={folderBusy} onClick={() => enter(segments.slice(0, index + 1).join("/"))}>{part}</button>}
+        </span>)}
+      </nav>
       <div className="file-toolbar">
         <input type="search" aria-label="筛选工作区文件" placeholder="筛选文件" value={filter} onChange={event => setFilter(event.target.value)} />
         <span>文本引用 {picked.length}/{contextCount}</span>
       </div>
-      {limited && <p>文件夹较大，仅列出扫描范围内的文件。可选择更小的子文件夹。</p>}
       {visible.length > 0 ? <ul className="workspace-file-list">
         {visible.map(file => {
+          if (file.kind === "folder") return <li key={file.path}>
+            <button type="button" className="workspace-file-open" disabled={folderBusy} onClick={() => enter(file.path)}>
+              <span className="workspace-file-name"><Icon name="folder" /><span>{file.name}</span></span>
+            </button>
+          </li>;
           const text = isTextFile(file.path);
           const isReferenced = referenced.includes(file.path);
-          const directory = file.path === file.name ? "" : file.path.slice(0, -(file.name.length + 1));
           return <li key={file.path} className={isReferenced ? "workspace-file-referenced" : undefined}>
             <button className="workspace-file-open" title={file.path} aria-label={file.path}
               aria-current={file.path === currentPath ? "true" : undefined} onClick={() => open(file)}>
-              <span className="workspace-file-name"><Icon name={/\.sldprt$/i.test(file.name) ? "block" : /\.dwg$/i.test(file.name) ? "drawing" : "file"} /><span>{file.name}</span></span>
-              {(directory || isReferenced) && <span className="workspace-file-meta">
-                {directory && <small>{directory}</small>}
-                {isReferenced && <small className="workspace-file-reference-state">已引用</small>}
-              </span>}
+              <span className="workspace-file-name"><Icon name={/\.(sldprt|sldasm)$/i.test(file.name) ? "block" : /\.(dwg|slddrw)$/i.test(file.name) ? "drawing" : "file"} /><span>{file.name}</span></span>
+              {isReferenced && <small className="workspace-file-reference-state">已引用</small>}
             </button>
             {text ? <input type="checkbox" aria-label={`发送给模型：${file.path}`}
               disabled={busy || (!picked.includes(file.path) && picked.length >= contextCount)}
@@ -72,7 +85,7 @@ export function WorkspaceBrowser({ folder, defaultFolder, hasWorkspace, files, l
 
 export function LocalFileContent(props) {
   const { entry } = props;
-  if (/\.(?:sldprt|docx|xlsx|pdf)$/i.test(entry.name)) {
+  if (/\.(?:sldprt|sldasm|slddrw|step|stp|docx|xlsx|pdf)$/i.test(entry.name)) {
     return <RemoteFilePreview key={entry.previewUrl} url={entry.previewUrl} name={entry.name} />;
   }
   return <BrowserFileContent {...props} />;

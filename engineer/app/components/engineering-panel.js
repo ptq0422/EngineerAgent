@@ -9,12 +9,14 @@ import OpenOutput from "../lib/open-output";
 import EmptyState from "./ui/empty-state";
 import Button from "./ui/button";
 import IconButton from "./ui/icon-button";
-import ChatActivity from "./chat-activity";
+import ToolCallList from "./tool-call-card";
+import { solidWorksFirstFailure, solidWorksReviewSteps } from "../lib/solidworks-review";
 import { readThreadTasks } from "../hooks/use-thread-tasks";
-import { DocumentRecommendation, WebReferences } from "./web-reference";
+import { WebReferences } from "./web-reference";
 import TaskAcceptance, { hasTaskAcceptance, TaskVersion, taskValue } from "./task-acceptance";
 import TaskReviewSummary, { modificationScopes } from "./task-review-summary";
 import { templateProfileSummary } from "../lib/cad-template-profile";
+import { TaskExecutionTime } from "./engineering-time";
 
 const states = { superseded: "已由新任务接续", awaiting_input: "待补充", awaiting_confirmation: "待确认", queued: "排队中", executing: "执行中", verifying: "校验中", completed: "已完成", failed: "失败", interrupted: "中断待核对" };
 const kinds = { create: "生成图纸", modify: "修改图纸", wps: "生成文档", solidworks: "SolidWorks 零件", solidworks_mcp: "SolidWorks MCP", cad_component: "创建项目组件" };
@@ -31,6 +33,7 @@ const activeStatuses = ["queued", "executing", "verifying"];
 
 function WorkflowSteps({ task }) {
   const stages = task.plan.geometry?.stages || [];
+  const stagedModel = Boolean(task.plan.modelingStage);
   const recoveryEvents = Object.values(task.activityRuns ?? {}).at(-1)?.events ?? [];
   const hasStep = name => recoveryEvents.some(event => event.kind === "step" && event.name === name);
   const operation = {
@@ -43,11 +46,12 @@ function WorkflowSteps({ task }) {
       ["prepare", "创建零件"], ["sketch", "批量绘制草图"], ["extrude", "拉伸实体"],
     ],
     cad_component: [],
-    solidworks_mcp: [
+    solidworks_mcp: stagedModel ? solidWorksReviewSteps(task.plan) : [
       ...(task.plan.inputCheckpoint ? [["_open_checkpoint", "打开上一阶段模型副本"]] : []),
       ...(hasStep("reconnect") ? [["reconnect", "重新连接 SolidWorks"]] : []),
       ...(hasStep("repair_plane") ? [["repair_plane", "核对并修复草图基准面"]] : []),
-      ...(task.plan.operations?.map(step => [step.id, step.tool]) ?? []),
+      ...(task.plan.geometryGuard ? solidWorksReviewSteps(task.plan) :
+        (task.plan.operations?.map(step => [step.id, step.tool]) ?? [])),
     ],
     wps: [["replace", "写入设计章节"]],
   }[task.kind];
@@ -58,26 +62,39 @@ function WorkflowSteps({ task }) {
   const componentSteps = (task.plan.projectComponents || []).map(component =>
     ["component_" + component.component_id, "保存 " + component.name]);
   const execution = task.kind === "cad_component" ? [...componentSteps, ["deliver", "登记组件库"]]
-    : task.kind === "solidworks_mcp" ? [...operation, ["deliver", "保存执行报告"]]
+    : task.kind === "solidworks_mcp" ? (stagedModel ? [...operation, ["_verify_checkpoint", "保存并复验本阶段模型"]]
+      : [...operation, ["deliver", "保存执行报告"]])
     : [...componentSteps, ...operation, ["save", "保存"], ["validate", "校验"], ["deliver", "交付"]];
   const latest = Object.values(task.activityRuns ?? {}).filter(run => run.id !== "planning").at(-1);
   const events = new Map((latest?.events ?? []).filter(event => event.kind === "step").map(event => [event.name, event.status]));
-  const statusLabel = { done: "完成", running: "进行中", failed: "失败", stopped: "中断", waiting: "待执行" };
+  const savedCount = task.progressCheckpoint?.completed ?? task.plan.resumeCheckpoint?.completed ?? 0;
+  const savedSteps = new Set((task.plan.operations ?? []).slice(0, savedCount).map(step => step.id));
+  const statusLabel = { done: "完成", running: "进行中", repairing: "修复中", failed: "失败", stopped: "中断", waiting: "待执行" };
   const statusFor = id => {
     if (task.status === "completed") return id === "deliver" && (task.result?.saveError || task.error) ? "failed" : "done";
+    const node = task.nodeStates?.[id]?.status;
+    if (node === "completed") return "done";
+    if (task.status === "failed" && node === "repairing") return "failed";
+    if (task.status !== "queued" && ["running", "repairing", "failed"].includes(node)) return node;
+    if (savedSteps.has(id)) return "done";
     return task.status === "queued" ? "waiting" : events.get(id) || "waiting";
   };
   return <section aria-label="工作流步骤">
-    <h4>工作流步骤</h4>
-    <ol className="workflow-steps">
+    <h4>{task.plan.taskGraph ? "建模任务图" : stagedModel ? "建模步骤" : "工作流步骤"}</h4>
+    {stagedModel && !operation.length ? <p>这张旧任务单只包含核对操作。可在对话中继续规划实际建模步骤。</p> :
+    <ul className="workflow-steps">
       {[...planned, ...execution].map(([id, label, detail]) => {
         const status = planned.some(([key]) => key === id) ? "done" : statusFor(id);
+        const dependencies = task.plan.taskGraph?.[id];
+        const repair = task.nodeStates?.[id]?.repair;
         return <li key={id} className={`workflow-step ${status}`}>
-          <span>{label}{detail && <small>{detail}</small>}</span>
+          <span>{label}{detail && <small>{detail}</small>}
+            {repair && <small>{repair}</small>}
+            {dependencies?.length > 0 && <small>依赖 {dependencies.join("、")}</small>}</span>
           <span>{status === "running" && <span className="progress-spinner" aria-hidden="true" />}{statusLabel[status]}</span>
         </li>;
       })}
-    </ol>
+    </ul>}
   </section>;
 }
 
@@ -236,18 +253,40 @@ function ResultRow({ task, threadId, currentVersion, onAcceptance }) {
     </div>
     <div className="result-actions"><a className="icon-label" href={fileUrl}>创建记录</a></div>
   </li>;
-  if (task.kind === "solidworks_mcp") return <li className="result-row">
-    <span className="result-icon"><Icon name="block" /></span>
-    <div className="result-description">
-      <strong>{task.plan.outputTitle}</strong>
-      <small>{task.result?.stepCount || 0} 个步骤完成</small>
-      {task.result?.files?.map(path => <small key={path} title={path}>{path}</small>)}
-    </div>
-    <div className="result-actions">
-      <a className="icon-label" href={fileUrl}>执行报告</a>
-      <OpenOutput receipt={task.result?.outputReceipt} />
-    </div>
-  </li>;
+  if (task.kind === "solidworks_mcp") {
+    const primary = task.result?.primaryFile;
+    const files = (task.result?.files || []).map((path, index) => ({ path, index }))
+      .sort((a, b) => Number(b.path === primary) - Number(a.path === primary));
+    return <li className="result-row result-file-group">
+      <header className="result-file-group-header">
+        <span className="result-icon"><Icon name="block" /></span>
+        <div className="result-description">
+          <strong>{task.plan.outputTitle}</strong>
+          <small>{files.length} 个文件 · {task.result?.stepCount || 0} 个步骤完成</small>
+          <TaskExecutionTime task={task} />
+        </div>
+        <div className="result-actions">
+          <a className="icon-label" href={fileUrl + "&report=1"}>执行报告</a>
+          <OpenOutput receipt={task.result?.outputReceipt} />
+        </div>
+      </header>
+      {files.length > 0 && <ul className="result-files" aria-label="成果文件">
+        {files.map(({ path, index }) => {
+          const file = path.split(/[\\/]/).at(-1);
+          const download = fileUrl + "&model=" + index;
+          const previewable = /\.(sldasm|sldprt|slddrw|step|stp|pdf)$/i.test(file);
+          return <li key={path} className="result-file">
+            <Icon name={/\.(sldasm|sldprt)$/i.test(file) ? "block" : /\.slddrw$/i.test(file) ? "drawing" : "file"} />
+            <span className="result-file-name" title={path}>{file}</span>
+            <div className="result-file-actions">
+              {previewable && <FilePreviewDialog name={file} url={download + "&preview=1"} />}
+              <a className="icon-label" href={download} download aria-label={`下载 ${file}`}>下载</a>
+            </div>
+          </li>;
+        })}
+      </ul>}
+    </li>;
+  }
   return <li className="result-row">
     <span className="result-icon"><Icon name={wps ? "file" : solidworks ? "block" : "drawing"} /></span>
     <div className="result-description">
@@ -293,10 +332,10 @@ function Plan({ task, threadId, refresh, currentVersion }) {
   const hatchCount = plan.runtimeOperations?.filter(operation => operation.kind === "hatch").length ?? 0;
   const fileUrl = `/api/tasks?${new URLSearchParams({ thread: threadId, file: task.id })}`;
   const outdated = task.outdated || (task.parameterVersion != null && currentVersion != null && task.parameterVersion !== currentVersion);
-  const waitingForDependency = task.status === "awaiting_confirmation"
+  const waitingForDependency = ["awaiting_confirmation", "queued"].includes(task.status)
     && Boolean(plan.dependsOn) && task.dependencyPending !== false;
-  const canConfirm = task.status === "awaiting_confirmation" && !outdated && !task.pendingWebRecommendation && !waitingForDependency;
-  const canRetry = task.status === "failed" && task.retryable !== false &&
+  const canConfirm = task.status === "awaiting_confirmation" && !outdated && !waitingForDependency;
+  const canRetry = task.kind !== "solidworks_mcp" && task.status === "failed" && task.retryable !== false &&
     task.confirmedRevision === task.revision && !outdated;
   async function run(body) {
     setBusy(true); setError(""); setAgreed(false);
@@ -339,7 +378,7 @@ function Plan({ task, threadId, refresh, currentVersion }) {
   </details>;
   const resources = <>
     {Object.values(task.activityRuns ?? {}).map(activity =>
-      <ChatActivity key={activity.id} run={activity} model={activity.model} label={activity.model} />)}
+      <ToolCallList key={activity.id} run={activity} label={activity.model} />)}
     {plan.template && <section className="task-resources" aria-label="模板来源">
       <h4>模板来源</h4>
       <p>{plan.template.name} · SHA-256 <code title={plan.template.digest}>{plan.template.digest.slice(0, 12)}</code></p>
@@ -380,6 +419,7 @@ function Plan({ task, threadId, refresh, currentVersion }) {
       <h4>SolidWorks 任务目标</h4>
       {plan.modelingStage && <>
         <p>第 {plan.modelingStage.index + 1} / {plan.modelingStage.milestones.length} 阶段</p>
+        {plan.modelingStage.goal && <p>{plan.modelingStage.goal}</p>}
         <ol>{plan.modelingStage.milestones.map((name, index) =>
           <li key={name} aria-current={index === plan.modelingStage.index ? "step" : undefined}>{name}</li>)}</ol>
         {plan.modelingStage.nextQuestions.length > 0 && <>
@@ -389,8 +429,16 @@ function Plan({ task, threadId, refresh, currentVersion }) {
       </>}
       {plan.expectedDocument && <p>目标文档 <code>{plan.expectedDocument}</code></p>}
       {plan.outputNames?.length > 0 && <p>工作区输出 {plan.outputNames.join("、")}</p>}
+      {plan.resumeCheckpoint && <p>沿用已保存的前 {plan.resumeCheckpoint.completed} 步。</p>}
+      {task.progressCheckpoint && task.status === "failed" &&
+        <p>已保存前 {task.progressCheckpoint.completed} 步，最后一步为 <code>{task.progressCheckpoint.lastStep}</code>。</p>}
+      {task.result?.bodyVerifications?.length > 0 && <ul aria-label="实体范围验收">
+        {task.result.bodyVerifications.map(check => <li key={check.step}>
+          {check.step} · 目标实体 {check.targets.join("、")} · 已复核 {check.protected_count} 个受保护实体
+        </li>)}
+      </ul>}
       {task.result?.repairs?.length > 0 && <ul>{task.result.repairs.map(repair =>
-        <li key={repair.step}>{repair.step} 已改用基准面 {repair.plane}，重试成功。</li>)}</ul>}
+        <li key={repair.step}>{repair.step} · {repair.summary || `已改用基准面 ${repair.plane}，重试成功。`}</li>)}</ul>}
 
     </section>}
     {task.kind === "solidworks" && <section aria-label="SolidWorks 建模参数">
@@ -434,22 +482,43 @@ function Plan({ task, threadId, refresh, currentVersion }) {
     </>)}
     {parameterSnapshot}
   </>;
+  const firstFailure = solidWorksFirstFailure(task);
   return <div className="engineering-plan">
-    {outdated && <p className="task-warning">工程参数已更新。请重新规划，再确认新版本。</p>}
-    {waitingForDependency && <p role="status">前置任务完成后，可确认执行此任务。</p>}
+    {firstFailure && <p role="status" className="task-warning">{firstFailure}</p>}
+    {outdated && <p className="task-warning">工程参数已更新，请重新规划。</p>}
+    {waitingForDependency && <p role="status">{task.autoExecute ? "等待前置任务完成，随后自动执行。" : "前置任务完成后，可确认执行此任务。"}</p>}
     {["wps", "solidworks", "solidworks_mcp", "cad_component"].includes(task.kind) ? resources : <TaskReviewSummary task={task} currentVersion={currentVersion}>
       {scope}
       {plan.scope === "same_radius" && <p className="task-warning">同半径匹配可能包含不同用途的孔，请逐项核对位置。匹配范围为模型空间。</p>}
-      {task.pendingWebRecommendation && <details open>
-        <summary>先确认是否收录推荐文档</summary>
-        <DocumentRecommendation reference={plan.webRecommendation} threadId={threadId} />
-      </details>}
       <details className="task-plan-details"><summary>查看详细计划</summary>{resources}</details>
     </TaskReviewSummary>}
     {confirm}
     {task.nextAttempt === "automatic" && <p role="status">首次执行失败，已安排自动重试（1/1）。</p>}
     {task.attempt > 1 && <small>已启动 {task.attempt} 次执行</small>}
-    {task.error && <p role="status" className="task-warning">{task.error}</p>}
+    {task.error && !task.failureNoteInChat && task.error !== firstFailure &&
+      <p role="status" className="task-warning">{task.error}</p>}
+    {task.repairDraft && <details className="task-plan-details">
+      <summary>查看未执行的修复草案</summary>
+      <p>{task.repairDraft.reason}</p>
+      <p>{task.repairDraft.blocked_on}</p>
+      <ul>{task.repairDraft.edits.map(edit => <li key={edit.node}>
+        <details>
+          <summary>{edit.node}{edit.insert_before?.length ? ` · 新增 ${edit.insert_before.length} 个前置操作` : " · 更新操作"}</summary>
+          <pre className="confirmation-scroll">{JSON.stringify(edit, null, 2)}</pre>
+        </details>
+      </li>)}</ul>
+    </details>}
+    {task.verificationFailure?.savedModel && <div className="result-actions">
+      <FilePreviewDialog name={task.verificationFailure.savedModel.path.split(/[\\/]/).at(-1)}
+        label="预览验收副本" url={fileUrl + "&verification=1&preview=1"} download={fileUrl + "&verification=1"} />
+    </div>}
+    {task.kind === "solidworks_mcp" && task.progressCheckpoint &&
+      ["failed", "interrupted", "superseded"].includes(task.status) && <div className="result-actions">
+        <a className="icon-label" href={`/api/tasks?${new URLSearchParams({ thread: threadId, file: task.id, partial: "1" })}`}>
+          下载部分模型
+        </a>
+        <OpenOutput receipt={task.partialResult?.outputReceipt} />
+      </div>}
     {canRetry && <Button variant="primary" icon="refresh" disabled={busy}
       onClick={() => void run({ action: "retry", version: task.attempt ?? 0 })}>{busy ? "提交中…" : "重试"}</Button>}
     <details className="task-history"><summary>执行记录</summary>
@@ -519,7 +588,8 @@ export default function EngineeringPanel({ threadId, kind, refreshKey, onDeliver
   const visible = tasks.filter(task => task.kind in kinds && (!kind || task.kind === kind));
   const pending = visible.filter(task => ["awaiting_confirmation", "queued", "executing", "verifying"].includes(task.status)).length;
   const results = visible.filter(task => task.status === "completed");
-  useEffect(() => { if (pending) setOpened(true); }, [Boolean(pending)]);
+  const requiresAttention = visible.some(task => task.status === "awaiting_confirmation");
+  useEffect(() => { if (requiresAttention) setOpened(true); }, [requiresAttention]);
   useEffect(() => {
     const handler = event => {
       const detail = event.detail;
@@ -554,7 +624,7 @@ export default function EngineeringPanel({ threadId, kind, refreshKey, onDeliver
   return <>
     <details className="engineering-panel" open={opened || Boolean(kind)} onToggle={e => setOpened(e.currentTarget.open)}>
     <summary><span className="task-panel-icon"><Icon name="task" /></span><strong>工程任务</strong>
-      {pending > 0 && <span className="task-count">{pending} 待处理</span>}
+      {pending > 0 && <span className="task-count">{pending} {requiresAttention ? "待处理" : "进行中"}</span>}
       <Icon name="chevron" />
     </summary>
     <div className="engineering-tabs" role="tablist" aria-label="工程任务"
@@ -579,7 +649,10 @@ export default function EngineeringPanel({ threadId, kind, refreshKey, onDeliver
       {visible.map(task => <button type="button" className="engineering-task task-review-trigger"
         aria-haspopup="dialog" key={task.id} onClick={() => setReview({ taskId: task.id, view: "plan" })}>
         <Icon name={task.kind === "wps" ? "file" : task.kind.startsWith("solidworks") ? "block" : "drawing"} />
-        <strong title={task.plan.outputTitle || kinds[task.kind]}>{task.plan.outputTitle || kinds[task.kind]}</strong>
+        <span className="task-list-title">
+          <strong title={task.plan.outputTitle || kinds[task.kind]}>{task.plan.outputTitle || kinds[task.kind]}</strong>
+          <TaskExecutionTime task={task} />
+        </span>
         <span className={`task-status ${task.status}`}>{activeStatuses.includes(task.status) && <span className="progress-spinner" aria-hidden="true" />}{states[task.status]}</span>
         <Icon name="chevron" />
       </button>)}

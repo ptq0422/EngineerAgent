@@ -5,8 +5,8 @@ from copy import deepcopy
 
 from cad_geometry_checks import rounded_rectangle_geometry
 from cad_plan_contract import (
-    MAX_PLAN_FEATURES, CadPlanV2, _CENTERLINE_KINDS, _DIMENSION_KINDS,
-    _TEXT_KIND_BY_ROLE, _as_list, _finite_point, _reference_list,
+    MAX_PLAN_FEATURES, CadPlanV2, _CENTERLINE_KINDS, _CIRCLE_FEATURE_KINDS, _DIMENSION_KINDS,
+    _TEXT_KINDS, _TEXT_KIND_BY_ROLE, _as_list, _finite_point, _reference_list,
 )
 
 
@@ -173,13 +173,42 @@ def _normalize_features(data, warnings):
     return features
 
 
-def _normalize_operations(data, features, feature_ids, warnings):
+def _sheet_text(raw, *, infer=True):
+    parameters = raw.get("parameters") or {}
+    inputs = raw.get("inputs") or {}
+    kind = str(raw.get("kind", "")).casefold()
+    if inputs.get("coordinate_space") == "sheet" or parameters.get("coordinate_space") == "sheet":
+        return True
+    role = parameters.get("role")
+    return (infer and kind in _TEXT_KINDS and not inputs.get("view")
+            and (_TEXT_KIND_BY_ROLE.get(role, kind) if isinstance(role, str) else kind) in {"technical_note", "title_block"})
+
+
+def _referenced_strings(value):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, list):
+        for item in value:
+            yield from _referenced_strings(item)
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from _referenced_strings(item)
+
+
+def _normalize_operations(data, features, feature_ids, warnings, sheet_view):
     operations = []
-    for raw in [*data.get("operations", []), *data.get("annotations", [])]:
+    raw_operations = [*data.get("operations", []), *data.get("annotations", [])]
+    output_references = set(_referenced_strings(data.get("requirements", [])))
+    for raw in raw_operations:
+        output_references.update(_referenced_strings([raw.get("inputs"), raw.get("depends_on")]))
+    for raw in raw_operations:
         item = dict(raw)
         kind = str(item.get("kind", "")).casefold()
         inputs = dict(item.get("inputs") or {})
         parameters = dict(item.get("parameters") or {})
+        description = parameters.pop("description", None)
+        if isinstance(description, str) and description:
+            data.setdefault("presentation", {}).setdefault("operation_descriptions", {})[item["id"]] = description
         targets = _as_list(inputs.get("targets"))
         if targets:
             refs = []
@@ -193,6 +222,12 @@ def _normalize_operations(data, features, feature_ids, warnings):
             "aligned": "aligned_dimension", "rotated": "rotated_dimension", "angular": "angular_dimension",
             "radial": "radial_dimension", "diametric": "diametric_dimension",
         }
+        if kind == "linear_dimension":
+            points = parameters.get("points") or inputs.get("points")
+            if (not isinstance(points, list) or len(points) != 3 or not all(map(_finite_point, points))
+                    or (points[0][0] != points[1][0] and points[0][1] != points[1][1])):
+                raise ValueError(f"尺寸 {item['id']} 请用 aligned_dimension，或用 rotated_dimension 指定测量方向。")
+            item["kind"] = kind = "aligned_dimension"
         if kind in kind_aliases:
             item["kind"] = kind_aliases[kind]
             kind = item["kind"]
@@ -221,11 +256,20 @@ def _normalize_operations(data, features, feature_ids, warnings):
             inputs.pop("outline", None)
         if kind in {"text", "view_label", "technical_note", "title_block"}:
             inputs.pop("arrow", None)
-            coordinate_space = inputs.pop("coordinate_space", None)
-            if coordinate_space == "sheet":
-                inputs.setdefault("view", "sheet_space")
+            inputs.pop("coordinate_space", None)
+            parameters.pop("coordinate_space", None)
+            if sheet_view and _sheet_text(raw):
+                inputs.setdefault("view", sheet_view)
         if kind in {"hidden_line", "hidden_lines"} and "segments" in parameters:
-            parameters["lines"] = parameters.pop("segments")
+            segments = parameters.pop("segments")
+            lines = [
+                {"start": segment[0], "end": segment[1]}
+                if isinstance(segment, (list, tuple)) and len(segment) == 2 else segment
+                for segment in segments
+            ] if isinstance(segments, list) else segments
+            if "lines" in parameters and parameters["lines"] != lines:
+                raise ValueError(f"隐藏线操作 {item['id']} 的 lines 与 segments 不一致。")
+            parameters["lines"] = lines
             warnings.append(f"操作 {item.get('id', '')} 的 segments 已归一化为 lines。")
         if kind == "cutting_line":
             item["kind"] = "section_mark"
@@ -319,7 +363,49 @@ def _normalize_operations(data, features, feature_ids, warnings):
                 inputs = {"features": [ref for ref in expanded_refs if ref in feature_ids]}
                 parameters = {}
                 warnings.append(f"操作 {item.get('id', '')} 的中心线引用已保留为依赖；未生成未验证的轴线。")
+        outputs = item.get("outputs")
+        if kind in _CENTERLINE_KINDS and isinstance(outputs, list) and outputs and all(isinstance(output, str) for output in outputs):
+            segments = parameters.get("segments")
+            count = len(segments) if isinstance(segments, list) and segments else 2 * len(_as_list(inputs.get("feature_refs")))
+            if len(outputs) != count and not output_references.intersection(outputs):
+                item["outputs"] = []
+                warnings.append(f"中心线 {item['id']} 生成 {count} 条线段，逐段输出编号由编译器生成。")
         if kind in _DIMENSION_KINDS:
+            input_points = inputs.get("points")
+            if input_points is not None:
+                if "points" in parameters and parameters["points"] != input_points:
+                    raise ValueError(f"尺寸 {item['id']} 的 inputs.points 与 parameters.points 不一致。")
+                parameters.setdefault("points", input_points)
+            dimension_type = parameters.pop("type", None)
+            if dimension_type:
+                if ("kind" in parameters and parameters["kind"] != dimension_type
+                        or kind != "dimension" and kind != f"{dimension_type}_dimension"):
+                    raise ValueError(f"尺寸 {item['id']} 的标注类型不一致。")
+                parameters.setdefault("kind", dimension_type)
+            display_label = parameters.pop("label", None)
+            display_text = parameters.pop("text", None)
+            if display_label is not None or display_text is not None:
+                warnings.append(f"尺寸 {item['id']} 使用 AutoCAD 根据几何点计算的测量值。")
+            dimension_kind = parameters.get("kind", kind.removesuffix("_dimension"))
+            points = parameters.get("points")
+            if dimension_kind in {"radial", "diametric"} and (points is None or
+                    isinstance(points, list) and len(points) == 1 and _finite_point(points[0])):
+                candidates = []
+                for feature in features:
+                    if feature["kind"].casefold() not in _CIRCLE_FEATURE_KINDS or (
+                            inputs.get("view") and feature.get("view") != inputs["view"]):
+                        continue
+                    shape = feature["geometry"]
+                    center = shape.get("center") or (shape.get("points") or [None])[0]
+                    radius = shape.get("radius")
+                    if (_finite_point(center) and _finite_point([radius, 0]) and radius > 0
+                            and (feature["id"] in refs if refs else points and center == points[0])):
+                        candidates.append((center, radius))
+                if len(candidates) == 1:
+                    (x, y), radius = candidates[0]
+                    parameters["points"] = [[x - radius if dimension_kind == "diametric" else x, y], [x + radius, y]]
+                elif refs or points:
+                    raise ValueError(f"尺寸 {item['id']} 无法唯一匹配本视图的圆，请引用一个圆形特征或提供两个有效测量点。")
             inputs = {key: value for key, value in inputs.items() if key == "view"}
             points = parameters.get("points")
             if not isinstance(points, list) or any(not _finite_point(point) for point in points):
@@ -449,23 +535,28 @@ def normalize_plan_payload(value, warnings=None):
         data["coordinate_system"] = coordinates
         warnings.append("坐标系标签已保留，单位轴已归一化为默认二维图纸坐标。")
     source_operations = [*data.get("operations", []), *data.get("annotations", [])]
-    if any((raw.get("inputs") or {}).get("coordinate_space") == "sheet"
-            or (raw.get("parameters") or {}).get("coordinate_space") == "sheet"
-            for raw in source_operations):
-        if not any(view.get("coordinate_space") == "sheet" for view in data.get("views", [])):
-            data.setdefault("views", []).append({"id": "sheet_space", "kind": "sheet", "coordinate_space": "sheet"})
-            warnings.append("图纸坐标文字已绑定到自动补充的 sheet_space 视图，坐标值保持不变。")
+    sheet_view = None
+    if any(_sheet_text(raw, infer=bool(data.get("views"))) for raw in source_operations):
+        views = data.setdefault("views", [])
+        sheet_view = next((view["id"] for view in views if view.get("coordinate_space") == "sheet"), None)
+        if not sheet_view:
+            used = {view.get("id") for view in views}
+            sheet_view = "sheet_space"
+            while sheet_view in used:
+                sheet_view += "_"
+            views.append({"id": sheet_view, "kind": "sheet", "coordinate_space": "sheet"})
+            warnings.append("未绑定视图的图纸级说明和标题使用图纸坐标，保持原标注位置。")
     features = _normalize_features(data, warnings)
     data["features"] = features
     feature_ids = {item.get("id") for item in features}
     view_ids = [view.get("id") for view in data.get("views", []) if isinstance(view, dict) and view.get("id")]
     if len(view_ids) > 1:
-        default_view = view_ids[0]
+        default_view = next((view_id for view_id in view_ids if view_id != sheet_view), view_ids[0])
         for item in features:
             if not item.get("view"):
                 item["view"] = default_view
 
-    operations = _normalize_operations(data, features, feature_ids, warnings)
+    operations = _normalize_operations(data, features, feature_ids, warnings, sheet_view)
     data["operations"] = operations
     data["annotations"] = []
 

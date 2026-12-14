@@ -1,21 +1,45 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { useAuiState } from "@assistant-ui/react";
 import { workspaceRequest } from "../lib/local-workspace";
+import { useRunningThreads } from "../lib/chat-context";
 import Icon from "./ui-icon";
 import Button from "./ui/button";
 
+const THREAD_PAGE_SIZE = 5;
+
 export function ProjectSidebar({ state, switchThread, newThread, edit, remove, restored }) {
-  const disabled = useAuiState(value => value.thread.isRunning) || !restored;
-  const rows = projectId => state.list.filter(item => (item.projectId ?? null) === projectId).map(item => <div className="thread-row" key={item.id}>
-    <button className="thread-name" aria-current={item.id === state.current ? "page" : undefined}
-      disabled={disabled} onClick={() => switchThread(item.id)} title={item.title || item.name}>{item.title || item.name}</button>
-    <button className="thread-icon" aria-label={`设置对话：${item.title || item.name}`} title="对话设置" disabled={disabled}
-      onClick={() => edit({ thread: item })}><Icon name="more" /></button>
-    <button className="thread-icon delete-thread" aria-label={`删除对话：${item.title || item.name}`} title="删除本地对话"
-      disabled={disabled} onClick={() => remove(item)}><Icon name="close" /></button>
-  </div>);
+  const disabled = !restored;
+  const runningThreads = useRunningThreads();
+  const [expanded, setExpanded] = useState({});
+  const rows = projectId => {
+    const groupKey = projectId ?? "solo";
+    const items = state.list.filter(item => (item.projectId ?? null) === projectId)
+      .slice()
+      .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0) ||
+        ((b.id === state.current) - (a.id === state.current)) ||
+        state.list.indexOf(b) - state.list.indexOf(a));
+    const open = Boolean(expanded[groupKey]);
+    const visible = open ? items : items.slice(0, THREAD_PAGE_SIZE);
+    return <>
+      {visible.map(item => {
+        const running = runningThreads.includes(item.id);
+        return <div className="thread-row" key={item.id}>
+          <button className="thread-name" aria-current={item.id === state.current ? "page" : undefined}
+            disabled={disabled} onClick={() => switchThread(item.id)} title={item.title || item.name}>{item.title || item.name}</button>
+          {running && <span className="progress-spinner thread-spinner" role="status" aria-label="对话运行中" title="对话运行中" />}
+          <button className="thread-icon" aria-label={`设置对话：${item.title || item.name}`} title="对话设置" disabled={disabled}
+            onClick={() => edit({ thread: item })}><Icon name="more" /></button>
+          <button className="thread-icon delete-thread" aria-label={`删除对话：${item.title || item.name}`} title="删除本地对话"
+            disabled={disabled || running} onClick={() => remove(item)}><Icon name="close" /></button>
+        </div>;
+      })}
+      {items.length > THREAD_PAGE_SIZE && <button className="thread-expand" aria-expanded={open}
+        onClick={() => setExpanded(previous => ({ ...previous, [groupKey]: !open }))}>
+        <Icon name="chevron" />{open ? "收起" : `展开全部 ${items.length} 个对话`}
+      </button>}
+    </>;
+  };
   return <aside className="conversation-sidebar workspace-panel" aria-label="项目和对话">
     <div className="conversation-heading"><h2>项目和对话</h2>
       <Button variant="secondary" size="sm" icon="plus" onClick={() => newThread(null)} disabled={disabled}>新对话</Button>

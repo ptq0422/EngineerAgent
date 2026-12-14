@@ -3,25 +3,31 @@
 from __future__ import annotations
 
 import math
+import ntpath
 import os
 import shutil
+from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
 from ...utils.sw_dependencies import dependency_paths
+from ...utils.document_identity import matches_document
 from .. import sw_type_info as _sw_type_info
 from ..base import AdapterResult, AdapterResultStatus, MassProperties, SolidWorksModel
+from ..component_identity import ComponentReference, is_full_path, resolve_component
 from . import default_entities
-from .com_utils import SAVE_AS_COPY, SAVE_AS_CURRENT_VERSION, string_array
+from .com_utils import SAVE_AS_COPY, SAVE_AS_CURRENT_VERSION, as_list, double_array, selection_count, string_array
 from .configurations import (
     SPECIFY_CONFIGURATION,
     THIS_CONFIGURATION,
     configuration_scope,
 )
 from .configurations import _names as _configuration_names
+from .configurations import _active as _active_configuration
 from .face_selection import mate_entity_label
+from .drawing_visibility import prepare_drawing_output
 
 try:
     import pythoncom
@@ -182,25 +188,12 @@ def _first(payload: dict[str, Any], *keys: str, default: Any = None) -> Any:
     return default
 
 
-def _view_names(adapter: Any, drawing: Any) -> list[str]:
-    """Return the drawing's view names, excluding sheet formats.
-
-    ``CreateDrawViewFromModelView3`` returns ``None`` for a model SolidWorks
-    could not resolve, and ``Create3rdAngleViews2`` returns a bare boolean, so
-    the view list is the ground truth for whether views were really added.
-
-    Args:
-        adapter: A connected ``PyWin32Adapter``.
-        drawing: The drawing document, flagged for ``IDrawingDoc``.
-
-    Returns:
-        list[str]: View names in sheet order.
-    """
+def _drawing_view_items(adapter: Any, drawing: Any) -> Iterator[tuple[str, Any]]:
+    """Enumerate views in sheet order, resolving only GetName2 on each dispatch."""
     sheets = adapter._attempt(lambda: drawing.GetViews(), default=None)
     if not isinstance(sheets, (list, tuple)):
-        return []
+        return
 
-    names: list[str] = []
     for sheet in sheets:
         views = sheet if isinstance(sheet, (list, tuple)) else [sheet]
         for index, view in enumerate(views):
@@ -208,13 +201,18 @@ def _view_names(adapter: Any, drawing: Any) -> list[str]:
             # the sheet itself, not a drawing view.
             if index == 0 and isinstance(sheet, (list, tuple)):
                 continue
-            wrapped = _as_com(adapter, view, "IView")
+            wrapped = adapter._attempt(lambda v=view: _dynamic.Dispatch(v), default=None)
             if wrapped is None:
                 continue
+            _sw_type_info.flag_members(wrapped, "GetName2")
             name = adapter._attempt(lambda w=wrapped: w.GetName2(), default=None)
             if name:
-                names.append(str(name))
-    return names
+                yield str(name), wrapped
+
+
+def _view_names(adapter: Any, drawing: Any) -> list[str]:
+    """Return the drawing's view names, excluding sheet formats."""
+    return [name for name, _ in _drawing_view_items(adapter, drawing)]
 
 
 def _sheet_reading(adapter: Any, drawing: Any) -> tuple[Any, list[float] | None]:
@@ -464,13 +462,16 @@ def _byref_bstr() -> Any:
     )
 
 
-def _find_components(adapter: Any, assembly: Any, names: list[str]) -> dict[str, Any]:
+def _find_components(
+    adapter: Any, assembly: Any, names: list[str], *, members: tuple[str, ...] = ()
+) -> dict[str, Any]:
     """The named top-level components of ``assembly``, as ``IComponent2``.
 
     Args:
         adapter: The connected adapter.
         assembly: The ``IAssemblyDoc`` dispatch.
         names: Instance names, e.g. ``["bracket-1", "pin-1"]``.
+        members: Only flag these methods for the matching components, when supplied.
 
     Returns:
         dict[str, Any]: Name to wrapped component, one per name.
@@ -484,25 +485,25 @@ def _find_components(adapter: Any, assembly: Any, names: list[str]) -> dict[str,
         raise Exception("Could not read the assembly's components")
 
     found: dict[str, Any] = {}
+    available = []
+    requested = set(names)
     for component in components:
-        wrapped = _as_com(adapter, component, "IComponent2")
+        wrapped = adapter._attempt(lambda c=component: _dynamic.Dispatch(c), default=None)
         if wrapped is None:
             continue
         name = adapter._attempt(lambda w=wrapped: w.Name2, default=None)
-        if name and str(name) in names:
-            found[str(name)] = wrapped
+        if name:
+            name = str(name)
+            available.append(name)
+            if name in requested:
+                if members:
+                    _sw_type_info.flag_members(wrapped, *members)
+                else:
+                    _sw_type_info.flag_methods(wrapped, "IComponent2")
+                found[name] = wrapped
 
     missing = [n for n in names if n not in found]
     if missing:
-        available = [
-            str(
-                adapter._attempt(
-                    lambda c=c: _as_com(adapter, c, "IComponent2").Name2,
-                    default="?",
-                )
-            )
-            for c in components
-        ]
         raise Exception(
             f"Component(s) not found: {', '.join(missing)}. "
             f"The assembly holds: {', '.join(available)}."
@@ -530,6 +531,28 @@ def _component_state(adapter: Any, component: Any) -> dict[str, Any]:
             lambda: bool(component.IsEnvelope()), default=None
         ),
     }
+
+
+def _apply_component_state(model, assembly, target, before, fixed, flexible, selection):
+    def select():
+        model.ClearSelection2(True)
+        if not target.Select4(False, selection, False):
+            raise ValueError("Could not select the component.")
+
+    if fixed is not None and fixed != before["fixed"]:
+        select()
+        (assembly.FixComponent if fixed else assembly.UnfixComponent)()
+    if flexible is not None and flexible != before["flexible"]:
+        if any(before[key] is None for key in ("suppression", "visible", "exclude_from_bom", "envelope")):
+            raise ValueError("Could not read the settings needed to change solving without affecting other properties.")
+        select()
+        config = before["referenced_configuration"] or ""
+        applied = assembly.CompConfigProperties5(
+            before["suppression"], int(flexible), before["visible"], bool(config),
+            config, before["exclude_from_bom"], before["envelope"],
+        )
+        if not applied:
+            raise ValueError("SolidWorks refused to change the solving mode; only a sub-assembly can be flexible.")
 
 
 def _select_component_face(
@@ -752,7 +775,7 @@ def _interference_details(adapter: Any, interferences: Any) -> list[dict[str, An
     return details
 
 
-def _component_pairs(adapter: Any, assembly: Any) -> list[tuple[str, Any]]:
+def _component_pairs(adapter: Any, assembly: Any, *, require_readable: bool = False) -> list[tuple[str, Any]]:
     """Return an assembly's top-level components as ``(name, dispatch)``.
 
     Args:
@@ -766,6 +789,8 @@ def _component_pairs(adapter: Any, assembly: Any) -> list[tuple[str, Any]]:
     """
     components = adapter._attempt(lambda: assembly.GetComponents(True), default=None)
     if not isinstance(components, (list, tuple)):
+        if require_readable:
+            raise ValueError("Could not read the current assembly's component inventory.")
         return []
 
     pairs: list[tuple[str, Any]] = []
@@ -779,6 +804,24 @@ def _component_pairs(adapter: Any, assembly: Any) -> list[tuple[str, Any]]:
             name = adapter._attempt(lambda c=wrapped: c.GetPathName(), default=None)
         pairs.append((str(name) if name else "<unnamed>", wrapped))
     return pairs
+
+
+def _component_inventory(adapter: Any, assembly: Any) -> list[tuple[str, str, Any]]:
+    rows = []
+    for name, component in _component_pairs(adapter, assembly, require_readable=True):
+        path = adapter._attempt(lambda: adapter._get_attr_or_call(component, "GetPathName")) if component is not None else None
+        rows.append(("" if name == "<unnamed>" or is_full_path(name) else name, str(path or ""), component))
+    return rows
+
+
+def _active_assembly_inventory(adapter: Any) -> tuple[Any, Any, str, list[tuple[str, str, Any]]]:
+    sync = getattr(adapter, "_sync_current_model_from_active", None)
+    model = sync() if callable(sync) else adapter.currentModel
+    if model is None or _doc_type(adapter) != 2:
+        raise ValueError("The active SolidWorks document is not an assembly.")
+    assembly = _sw_type_info.flagged(model, "IAssemblyDoc")
+    identity = adapter._get_attr_or_call(model, "GetPathName") or adapter._get_attr_or_call(model, "GetTitle") or "(unknown assembly)"
+    return model, assembly, identity, _component_inventory(adapter, assembly)
 
 
 def _component_names(adapter: Any, assembly: Any) -> list[str]:
@@ -797,7 +840,7 @@ def _component_names(adapter: Any, assembly: Any) -> list[str]:
     return [name for name, _ in _component_pairs(adapter, assembly)]
 
 
-def _as_com(adapter: Any, obj: Any, interface: str) -> Any:
+def _as_com(adapter: Any, obj: Any, interface: str, *, members: tuple[str, ...] = ()) -> Any:
     """Wrap a raw dispatch and flag its methods for an interface.
 
     Objects handed back inside arrays (``GetViews`` and friends) arrive as raw
@@ -808,6 +851,7 @@ def _as_com(adapter: Any, obj: Any, interface: str) -> Any:
         adapter: A connected ``PyWin32Adapter``.
         obj: The raw dispatch.
         interface: Interface name, e.g. ``"IView"``.
+        members: Flag only these methods when the caller knows which it needs.
 
     Returns:
         Any: The wrapped, flagged object, or ``None``.
@@ -815,9 +859,12 @@ def _as_com(adapter: Any, obj: Any, interface: str) -> Any:
     wrapped = adapter._attempt(lambda: _dynamic.Dispatch(obj), default=None)
     if wrapped is None:
         return None
-    adapter._attempt(
-        lambda: _sw_type_info.flag_methods(wrapped, interface), default=None
-    )
+    if members:
+        _sw_type_info.flag_members(wrapped, *members)
+    else:
+        adapter._attempt(
+            lambda: _sw_type_info.flag_methods(wrapped, interface), default=None
+        )
     return wrapped
 
 
@@ -1067,20 +1114,9 @@ def _resolve_drawing_view(adapter: Any, drawing: Any, view_name: str) -> Any:
     target = str(view_name or "").strip().lower()
     if not target:
         return None
-    sheets = adapter._attempt(lambda: drawing.GetViews(), default=None)
-    if not isinstance(sheets, (list, tuple)):
-        return None
-    for sheet in sheets:
-        views = sheet if isinstance(sheet, (list, tuple)) else [sheet]
-        for index, view in enumerate(views):
-            if index == 0 and isinstance(sheet, (list, tuple)):
-                continue
-            wrapped = _as_com(adapter, view, "IView")
-            if wrapped is None:
-                continue
-            name = adapter._attempt(lambda w=wrapped: w.GetName2(), default=None)
-            if name and str(name).lower() == target:
-                return wrapped
+    for name, view in _drawing_view_items(adapter, drawing):
+        if name.lower() == target:
+            return _sw_type_info.flagged(view, "IView")
     return None
 
 
@@ -1102,6 +1138,10 @@ def _coerce_dispatch_sequence(raw: Any) -> list[Any]:
     if isinstance(raw, (list, tuple)):
         return [d for d in raw if d is not None]
     return [raw]
+
+
+def _same_document_path(first: str | None, second: str | None) -> bool:
+    return bool(first and second) and ntpath.normcase(ntpath.normpath(first)) == ntpath.normcase(ntpath.normpath(second))
 
 
 def _describe_open_document(
@@ -1134,10 +1174,10 @@ def _describe_open_document(
         int(type_raw) if isinstance(type_raw, (int, float)) else -1, "Unknown"
     )
     is_active = False
-    if title and active_title:
-        is_active = str(title) == str(active_title)
-    elif path and active_path:
-        is_active = str(path).lower() == str(active_path).lower()
+    if active_path:
+        is_active = _same_document_path(path, active_path)
+    elif not path and title and active_title:
+        is_active = title == active_title
     return {
         "title": str(title) if title else None,
         "path": str(path) if path else "",
@@ -1152,6 +1192,38 @@ def _open_documents(adapter: Any) -> list[dict[str, Any]]:
         adapter._attempt(lambda: adapter.swApp.GetDocuments(), default=None)
     )
     return [_describe_open_document(adapter, d, None, None) for d in docs]
+
+
+def _load_document_by_path(adapter: Any, path: str, doc_type: int) -> tuple[Any, bool]:
+    """Return the matching document, opening it silently only when absent."""
+    app = adapter.swApp
+
+    def matches(doc):
+        name = adapter._attempt(lambda: adapter._get_attr_or_call(doc, "GetPathName"), default=None)
+        return _same_document_path(name, path)
+
+    loaded = adapter._attempt(lambda: app.GetOpenDocumentByName(path), default=None)
+    if loaded is not None and matches(loaded):
+        return loaded, True
+    documents = _coerce_dispatch_sequence(adapter._attempt(lambda: app.GetDocuments(), default=None))
+    for doc in documents:
+        if matches(doc):
+            return doc, True
+    errors, warnings = _byref_int(), _byref_int()
+    opened, load_error = adapter._attempt_with_error(lambda: app.OpenDoc6(path, doc_type, 1, "", errors, warnings))
+    if opened is None:
+        open_paths = [adapter._attempt(lambda d=doc: adapter._get_attr_or_call(d, "GetPathName"), default=None)
+                      for doc in documents]
+        same_names = [item for item in open_paths
+                      if item and ntpath.basename(item).casefold() == ntpath.basename(path).casefold()]
+        raise RuntimeError(
+            f"Could not load {path!r}: OpenDoc6 errors={errors.value}, warnings={warnings.value}, "
+            f"COM error={load_error!r}, same-named open files={same_names!r}."
+        )
+    if not matches(opened):
+        actual = adapter._get_attr_or_call(opened, "GetPathName")
+        raise RuntimeError(f"OpenDoc6 returned {actual!r}, expected {path!r}.")
+    return opened, False
 
 
 def _close_new_unsaved_assemblies(
@@ -1265,7 +1337,7 @@ def _solid_bodies(adapter: Any, part: Any) -> list[Any] | None:
     return [_as_com(adapter, body, "IBody2") or body for body in items if body]
 
 
-def _extreme_point_box(adapter: Any, bodies: list[Any]) -> dict[str, Any] | None:
+def _extreme_point_box(adapter: Any, bodies: list[Any], *, contacts=None) -> dict[str, Any] | None:
     """Tight bounding box from each body's six extreme points.
 
     ``GetPartBox`` can be loose on curved faces; ``GetExtremePoint`` returns
@@ -1293,6 +1365,9 @@ def _extreme_point_box(adapter: Any, bodies: list[Any]) -> dict[str, Any] | None
             value = out[axis].value
             if not found or not isinstance(value, (int, float)):
                 return None
+            if contacts is not None and ((axis, bool(is_max)) not in contacts or
+                    (value - contacts[axis, bool(is_max)][axis]) * (1 if is_max else -1) > 0):
+                contacts[axis, bool(is_max)] = tuple(float(v.value) for v in out)
             if is_max:
                 high[axis] = max(high[axis], float(value))
             else:
@@ -1363,73 +1438,76 @@ def _sub_features(adapter: Any, parent: Any) -> list[Any]:
         list[Any]: The sub-features in tree order.
     """
     children: list[Any] = []
-    child = adapter._attempt(lambda: parent.GetFirstSubFeature(), default=None)
+    child = parent.GetFirstSubFeature()
     while child is not None and len(children) < 10000:
         adapter._attempt(
             lambda c=child: _sw_type_info.flag_members(c, *_FEATURE_WALK_MEMBERS),
             default=0,
         )
         children.append(child)
-        child = adapter._attempt(lambda c=child: c.GetNextSubFeature(), default=None)
+        child = child.GetNextSubFeature()
+    if child is not None:
+        raise RuntimeError("SolidWorks sub-feature traversal did not terminate.")
     return children
 
 
-def _count_mates(adapter: Any, mate_group: Any) -> int:
-    """Count the unsuppressed mates under the assembly's mate group.
-
-    Mates are sub-features whose type name starts with ``Mate``; a mate
-    folder (any ``...Folder`` type) is entered one level deep.
-
-    Args:
-        adapter: A connected ``PyWin32Adapter``.
-        mate_group: The ``MateGroup`` feature.
-
-    Returns:
-        int: The number of unsuppressed mates.
-    """
-    count = 0
+def _mate_group_features(adapter: Any, mate_group: Any) -> dict[str, Any] | None:
+    """Read the named mates, including suppressed ones, in the active assembly."""
+    found = {}
     for child in _sub_features(adapter, mate_group):
-        kind = str(adapter._attempt(lambda c=child: c.GetTypeName2(), default="") or "")
+        kind = str(child.GetTypeName2() or "")
         members = _sub_features(adapter, child) if kind.endswith("Folder") else [child]
         for mate in members:
-            mate_kind = str(
-                adapter._attempt(lambda m=mate: m.GetTypeName2(), default="") or ""
-            )
-            suppressed = adapter._attempt(
-                lambda m=mate: m.IsSuppressed(), default=False
-            )
-            if mate_kind.startswith("Mate") and not suppressed:
-                count += 1
-    return count
+            mate_kind = str(mate.GetTypeName2() or "")
+            if mate_kind.startswith("Mate"):
+                name = mate.Name
+                if not isinstance(name, str) or not name or name in found:
+                    return None
+                found[name] = mate
+    return found
+
+
+def _assembly_mate_features(adapter: Any, model: Any) -> dict[str, Any] | None:
+    """Read the mate inventory, or None when it could not be identified."""
+    def read():
+        feature = model.FirstFeature()
+        if feature is None:
+            return None
+        for _ in range(10000):
+            if feature is None:
+                return {}
+            _sw_type_info.flag_members(feature, *_FEATURE_WALK_MEMBERS)
+            if feature.GetTypeName2() == "MateGroup":
+                return _mate_group_features(adapter, feature)
+            feature = feature.GetNextFeature()
+        return None
+
+    return adapter._attempt(read, default=None)
 
 
 def _assembly_mate_count(adapter: Any, model: Any) -> int | None:
-    """Find the ``MateGroup`` feature and count its mates.
+    mates = _assembly_mate_features(adapter, model)
+    return (sum(not adapter._attempt(lambda m=mate: m.IsSuppressed(), default=False) for mate in mates.values())
+            if mates is not None else None)
 
-    Args:
-        adapter: A connected ``PyWin32Adapter``.
-        model: The active assembly ``IModelDoc2``.
 
-    Returns:
-        int | None: The mate count (``0`` when there is no mate group), or
-        ``None`` when the feature tree could not be read.
-    """
-    feature = adapter._attempt(lambda: model.FirstFeature(), default=None)
-    if feature is None:
-        return None
-    guard = 0
-    while feature is not None and guard < 10000:
-        guard += 1
-        adapter._attempt(
-            lambda f=feature: _sw_type_info.flag_members(f, *_FEATURE_WALK_MEMBERS),
-            default=0,
-        )
-        if adapter._attempt(lambda f=feature: f.GetTypeName2(), default="") == (
-            "MateGroup"
-        ):
-            return _count_mates(adapter, feature)
-        feature = adapter._attempt(lambda f=feature: f.GetNextFeature(), default=None)
-    return 0
+def _remove_rejected_mate(adapter: Any, model: Any, before: dict[str, Any], after: dict[str, Any]) -> bool:
+    added = after.keys() - before.keys()
+    if not before.keys() <= after.keys() or len(added) > 1:
+        return False
+    if not added:
+        return True
+    feature = _as_com(adapter, after[next(iter(added))], "IFeature")
+    model.ClearSelection2(True)
+    try:
+        if feature is None or not feature.Select2(False, 0) or selection_count(adapter, model) != 1:
+            return False
+        if not model.Extension.DeleteSelection2(0):
+            return False
+        restored = _assembly_mate_features(adapter, model)
+        return restored is not None and restored.keys() == before.keys()
+    finally:
+        model.ClearSelection2(True)
 
 
 class SolidWorksIOMixin:
@@ -1522,6 +1600,15 @@ class SolidWorksIOMixin:
             raise Exception(f"Template not found: {path}")
         return path
 
+    def _activate_new_model(self, model: Any) -> str:
+        adapter = self._adapter(self)
+        title = self._read_model_title(model)
+        if getattr(adapter, "_background_instance", False):
+            activated = adapter.swApp.ActivateDoc3(title, False, 0, _byref_int())
+            if activated is None or self._read_model_title(activated) != title:
+                raise RuntimeError(f"Could not activate hidden document {title!r}")
+        return title
+
     def _read_model_title(self, model: Any) -> str:
         """Read a model title regardless of COM exposing method or property.
 
@@ -1576,7 +1663,7 @@ class SolidWorksIOMixin:
             adapter.currentModel = active_model
         return adapter.currentModel
 
-    async def open_model(self, file_path: str) -> AdapterResult[SolidWorksModel]:
+    async def open_model(self, file_path: str, *, read_only: bool = False) -> AdapterResult[SolidWorksModel]:
         """Open a SolidWorks model file and set it as active on the adapter.
 
         Args:
@@ -1619,9 +1706,21 @@ class SolidWorksIOMixin:
             else:
                 errors = 0
                 warnings = 0
-            model = app.OpenDoc6(resolved_path, doc_type, 1, "", errors, warnings)
+            already_open = adapter._attempt(lambda: app.GetOpenDocumentByName(resolved_path), default=None)
+            if already_open is not None and not _same_document_path(
+                adapter._get_attr_or_call(already_open, "GetPathName"), resolved_path
+            ):
+                already_open = None
+            options = 1 | (2 if read_only else 0)  # swOpenDocOptions_Silent | swOpenDocOptions_ReadOnly
+            model = already_open if already_open is not None else app.OpenDoc6(resolved_path, doc_type, options, "", errors, warnings)
             if not model:
-                raise Exception(f"Failed to open model: {resolved_path}")
+                code = getattr(errors, "value", errors)
+                if isinstance(code, int) and code & _SAME_TITLE_ALREADY_OPEN:
+                    raise RuntimeError(f"SolidWorks error {code}: A document with the same title as {resolved_path!r} "
+                                       "is already open at a different path. Use a uniquely named working copy.")
+                raise RuntimeError(f"Failed to open model: {resolved_path} (SolidWorks error {code})")
+            if not _same_document_path(adapter._get_attr_or_call(model, "GetPathName"), resolved_path):
+                raise RuntimeError(f"SolidWorks opened a different path than the requested file: {resolved_path}")
 
             adapter._attempt(
                 lambda: _sw_type_info.flag_doc(model, int(doc_type)), default=0
@@ -1635,16 +1734,19 @@ class SolidWorksIOMixin:
             # focused window active. Without this, get_model_info and every
             # later tool call (exports especially) target the wrong document
             # (issue #91). ActivateDoc3 takes the titlebar name, not the path.
-            if title:
-                activated = adapter._attempt(
-                    lambda: app.ActivateDoc3(title, False, 0, _byref_int())
-                )
-                if activated is not None:
-                    adapter._attempt(
-                        lambda: _sw_type_info.flag_doc(activated, int(doc_type)),
-                        default=0,
-                    )
-                    adapter.currentModel = activated
+            active = app.ActiveDoc
+            if active is None or not _same_document_path(adapter._get_attr_or_call(active, "GetPathName"), resolved_path):
+                activate_error = _byref_int()
+                app.ActivateDoc3(resolved_path, False, 0, activate_error)
+                active = app.ActiveDoc
+                if title and (active is None or not _same_document_path(
+                    adapter._get_attr_or_call(active, "GetPathName"), resolved_path
+                )):
+                    app.ActivateDoc3(title, False, 0, activate_error)
+                    active = app.ActiveDoc
+                if active is None or not _same_document_path(adapter._get_attr_or_call(active, "GetPathName"), resolved_path):
+                    raise RuntimeError(f"SolidWorks did not activate {resolved_path!r} (activation error {activate_error.value}).")
+            adapter.currentModel = model
             # The configuration SolidWorks opened, or None: never an assumed
             # "Default". IConfiguration.Name is a property, not a method.
             active_config = adapter._attempt(lambda: model.GetActiveConfiguration())
@@ -1664,6 +1766,7 @@ class SolidWorksIOMixin:
                 is_active=True,
                 configuration=config,
                 properties={
+                    **({"was_open": already_open is not None} if read_only else {}),
                     "last_modified": (
                         model.GetSaveTime()
                         if callable(getattr(model, "GetSaveTime", None))
@@ -1676,6 +1779,30 @@ class SolidWorksIOMixin:
             AdapterResult[SolidWorksModel],
             adapter._handle_com_operation("open_model", _open),
         )
+
+    async def open_models(self, file_paths: list[str]) -> AdapterResult[dict[str, Any]]:
+        """Load documents by full path and report every request without activating each window."""
+        adapter = self._adapter(self)
+        types = {".sldprt": 1, ".sldasm": 2, ".slddrw": 3}
+
+        def _open_many():
+            rows = []
+            for requested in file_paths:
+                path = os.path.abspath(requested)
+                row = {"file_path": path}
+                try:
+                    doc_type = types.get(Path(path).suffix.lower())
+                    if not doc_type or not os.path.isfile(path):
+                        raise ValueError(f"Expected an existing SolidWorks file: {path}")
+                    model, reused = _load_document_by_path(adapter, path, doc_type)
+                    row.update(status="success", reused=reused, title=self._read_model_title(model))
+                except Exception as exc:
+                    row.update(status="error", error=str(exc))
+                rows.append(row)
+            self._sync_current_model_from_active()
+            return {"models": rows, "opened": sum(row["status"] == "success" and not row["reused"] for row in rows)}
+
+        return cast(AdapterResult[dict[str, Any]], adapter._handle_com_operation("open_models", _open_many))
 
     async def close_model(self, save: bool = False) -> AdapterResult[None]:
         """Close the current SolidWorks model and optionally save first.
@@ -1801,7 +1928,7 @@ class SolidWorksIOMixin:
 
             adapter._attempt(lambda: _sw_type_info.flag_doc(model, 1), default=0)
             adapter.currentModel = model
-            title = self._read_model_title(model)
+            title = self._activate_new_model(model)
             properties: dict[str, Any] = {"created": datetime.now().isoformat()}
             if unit_token is not None:
                 # A units failure must not lose the part that was just made;
@@ -1878,7 +2005,7 @@ class SolidWorksIOMixin:
 
             adapter._attempt(lambda: _sw_type_info.flag_doc(model, 2), default=0)
             adapter.currentModel = model
-            title = self._read_model_title(model)
+            title = self._activate_new_model(model)
             return SolidWorksModel(
                 path="",
                 name=title,
@@ -1960,7 +2087,9 @@ class SolidWorksIOMixin:
 
             adapter._attempt(lambda: _sw_type_info.flag_doc(model, 3), default=0)
             adapter.currentModel = model
-            title = self._read_model_title(model)
+            title = self._activate_new_model(model)
+            if not explicit:
+                _apply_unit_system(adapter, model, "mm")
             return SolidWorksModel(
                 path="",
                 name=title,
@@ -2043,13 +2172,19 @@ class SolidWorksIOMixin:
 
         def _set() -> dict[str, Any]:
             """Set the dimension value."""
+            from .rebuild_diagnostics import explain
+            from .rebuild_inspector import collect_rebuild_issues
+
             option, names, array = configuration_scope(adapter, configurations)
-            dimension = adapter.currentModel.Parameter(name)
+            model = adapter.currentModel
+            dimension = model.Parameter(name)
             if not dimension:
                 raise Exception(f"Dimension '{name}' not found")
             old_m = adapter._attempt(lambda: dimension.SystemValue, default=None)
 
             value_m = value / 1000.0
+            if not math.isfinite(value_m):
+                raise ValueError("Dimension value must be finite.")
             if (
                 option == THIS_CONFIGURATION
                 and names
@@ -2061,31 +2196,110 @@ class SolidWorksIOMixin:
                 # the active one, as an explicit list does.
                 # Fixed in 2.2.0 (#266).
                 option, array = SPECIFY_CONFIGURATION, string_array(names)
-            if option == THIS_CONFIGURATION:
-                # SetValue3 has gen_py parameter mapping issues on SW 2025.
-                # SystemValue (in meters) is reliable.
-                adapter._attempt(
-                    lambda: setattr(dimension, "SystemValue", value_m),
-                    default=None,
-                )
-            else:
-                status = dimension.SetSystemValue3(value_m, option, array)
-                if status != 0:  # swSetValue_Successful
-                    raise Exception(
-                        f"SetSystemValue3 refused {name} in {', '.join(names)} "
-                        f"(swSetValueReturnStatus_e {status})."
-                    )
 
-            # Rebuild: try EditRebuild3 first, fall back to ForceRebuild3
-            rebuilt = adapter._attempt(
-                lambda: adapter.currentModel.EditRebuild3(), default=None
-            )
-            if rebuilt is None:
-                rebuilt = adapter._attempt(
-                    lambda: adapter.currentModel.ForceRebuild3(True), default=None
-                )
-            if rebuilt is None:
-                raise Exception("Failed to set dimension")
+            def write(current, scope=option, targets=array, target_names=names):
+                if scope == THIS_CONFIGURATION:
+                    dimension.SystemValue = current
+                else:
+                    status = model.Parameter(name).SetSystemValue3(current, scope, targets)
+                    if status != 0:  # swSetValue_Successful
+                        raise RuntimeError(
+                            f"SetSystemValue3 refused {name} in {', '.join(target_names)} "
+                            f"(swSetValueReturnStatus_e {status})."
+                        )
+
+            def readback(target):
+                actual = adapter._attempt(lambda: model.Parameter(name).SystemValue, default=None)
+                return isinstance(actual, (int, float)) and math.isclose(actual, target, rel_tol=1e-8, abs_tol=1e-9)
+
+            def rebuild():
+                return (adapter._attempt(lambda: model.EditRebuild3(), default=False)
+                        or adapter._attempt(lambda: model.ForceRebuild3(False), default=False))
+
+            def rebuild_problem(target):
+                issues = [explain(issue) for issue in collect_rebuild_issues(adapter, model) if not issue.is_warning]
+                causes = "; ".join(f"{issue['feature']}: {issue['description']}" for issue in issues[:5])
+                message = f"Model failed to rebuild after setting '{name}' to {target * 1000:g} mm."
+                return f"{message} {causes}" if causes else message
+
+            previous_by_config = {}
+            if configurations != "this":
+                original = _active_configuration(adapter)
+                if not original or not names:
+                    raise RuntimeError("Could not identify the active and target configurations before editing.")
+
+                def activate(target):
+                    if (_active_configuration(adapter) != target
+                            and (not model.ShowConfiguration2(target) or _active_configuration(adapter) != target)):
+                        raise RuntimeError(f"SolidWorks could not activate configuration '{target}'.")
+
+                # GetSystemValue3 has returned zero for an inactive configuration after a
+                # successful change. Snapshot the live value in each configuration instead.
+                try:
+                    for target in dict.fromkeys(names):
+                        activate(target)
+                        previous = adapter._attempt(lambda: model.Parameter(name).SystemValue, default=None)
+                        if not isinstance(previous, (int, float)) or not math.isfinite(previous):
+                            raise RuntimeError(f"Could not snapshot dimension '{name}' in configuration '{target}'.")
+                        previous_by_config[target] = previous
+                finally:
+                    activate(original)
+
+                def verify(target, expected):
+                    activate(target)
+                    if not rebuild():
+                        raise RuntimeError(f"Configuration '{target}': {rebuild_problem(expected)}")
+                    if not readback(expected):
+                        raise RuntimeError(f"Configuration '{target}' did not retain {expected * 1000:g} mm for '{name}'.")
+
+                try:
+                    write(value_m)
+                    for target in previous_by_config:
+                        verify(target, value_m)
+                    activate(original)
+                except Exception as exc:
+                    rollback_errors = []
+                    for target, previous in previous_by_config.items():
+                        try:
+                            write(previous, SPECIFY_CONFIGURATION, string_array([target]), [target])
+                        except Exception as rollback:
+                            rollback_errors.append(f"{target}: {rollback}")
+                    for target, previous in previous_by_config.items():
+                        try:
+                            verify(target, previous)
+                        except Exception as rollback:
+                            rollback_errors.append(f"{target}: {rollback}")
+                    try:
+                        activate(original)
+                    except Exception as rollback:
+                        rollback_errors.append(str(rollback))
+                    outcome = ("Previous dimensions and rebuilds were restored in all target configurations."
+                               if not rollback_errors else f"Rollback could not be verified: {'; '.join(rollback_errors)}")
+                    raise RuntimeError(f"{exc} {outcome}") from exc
+                return {
+                    "configurations": names,
+                    "old_value": round(old_m * 1000.0, 6) if isinstance(old_m, (int, float)) else None,
+                    "old_values_by_configuration": {key: round(old * 1000, 6) for key, old in previous_by_config.items()},
+                    "new_value": value,
+                }
+
+            write(value_m)
+            if not rebuild():
+                problem = rebuild_problem(value_m)
+            elif not readback(value_m):
+                problem = f"SolidWorks did not retain the requested {value:g} mm for '{name}'."
+            else:
+                problem = None
+            if problem:
+                if isinstance(old_m, (int, float)) and math.isfinite(old_m):
+                    try:
+                        write(old_m)
+                        restored = rebuild() and readback(old_m)
+                    except Exception:
+                        restored = False
+                    problem += (" The previous dimension and model rebuild were restored." if restored
+                                else " The previous dimension or rebuild could not be verified after rollback.")
+                raise RuntimeError(problem)
             return {
                 "configurations": names,
                 "old_value": (
@@ -2143,104 +2357,44 @@ class SolidWorksIOMixin:
             adapter._handle_com_operation("set_units", _apply),
         )
 
-    async def save_file(self, file_path: str | None = None) -> AdapterResult[None]:
-        """Save the active model to its current path or to a new file path.
-
-        Args:
-            file_path: Optional target path for Save As.
-
-        Returns:
-            AdapterResult[None]: Result of the save operation.
-        """
+    async def save_file(self, file_path: str | None = None, *, expected_document: str | None = None) -> AdapterResult[dict[str, Any]]:
+        """Save one bound document and report its identity before and after the write."""
         adapter = self._adapter(self)
-        if not adapter.currentModel:
-            return AdapterResult(
-                status=AdapterResultStatus.ERROR, error="No active model"
-            )
 
-        def _save() -> None:
-            """Save the model."""
-            if file_path:
-                resolved_path = os.path.abspath(file_path)
-                directory = os.path.dirname(resolved_path)
-                if directory:
-                    os.makedirs(directory, exist_ok=True)
-
-                current_path = adapter._attempt(
-                    lambda: adapter._get_attr_or_call(
-                        adapter.currentModel, "GetPathName"
-                    ),
-                    default="",
-                )
-                same_file = bool(current_path) and os.path.normcase(
-                    os.path.abspath(str(current_path))
-                ) == os.path.normcase(resolved_path)
-
-                if same_file:
-                    # Saving a document over its own path is a plain Save.
-                    # It used to fall through to the Save-As branch below, which
-                    # closed the document and deleted the file before calling
-                    # SaveAs3 on the now-closed doc. That wrote an empty part and
-                    # lost the geometry.
-                    save_result = adapter._attempt(
-                        lambda: adapter.currentModel.Save3(1, None, None)
-                    )
-                    if save_result is None:
-                        save_fn = getattr(adapter.currentModel, "Save", None)
-                        if callable(save_fn):
-                            save_fn()
-                    if not os.path.exists(resolved_path):
-                        raise Exception(f"File not written after save: {resolved_path}")
-                    return
-
-                # A *different* document may be holding the target path open.
-                # Close that one by name only - never the document being saved.
-                if adapter.swApp:
-                    adapter._attempt(
-                        lambda: adapter.swApp.CloseDoc(os.path.basename(resolved_path))
-                    )
-
-                # Deliberately no os.remove here: SaveAs3 overwrites, and
-                # deleting first meant a failed save destroyed the old file too.
-                # No option flags: File > Save As, the open document becomes
-                # the new file (save_copy is the copy).
-                save_as3_result = adapter.currentModel.SaveAs3(
-                    resolved_path, SAVE_AS_CURRENT_VERSION, 0
-                )
-                if not self._is_success(save_as3_result):
-                    save_as = getattr(adapter.currentModel, "SaveAs", None)
-                    if callable(save_as):
-                        fallback_result = save_as(resolved_path)
-                        if not self._is_success(fallback_result):
-                            raise Exception(f"Failed to save as: {resolved_path}")
-                    else:
-                        raise Exception(f"Failed to save as: {resolved_path}")
-
-                if not os.path.exists(resolved_path):
-                    raise Exception(f"File not written after save: {resolved_path}")
-                return
-
-            save_result = adapter._attempt(
-                lambda: adapter.currentModel.Save3(1, None, None)
-            )
-            if save_result is None:
-                save_fn = getattr(adapter.currentModel, "Save", None)
-                if callable(save_fn):
-                    save_result = save_fn()
-                else:
-                    raise Exception("Failed to save file")
-
-            if self._is_success(save_result):
-                return
-
-            path_attr = getattr(adapter.currentModel, "GetPathName", "")
-            model_path = path_attr() if callable(path_attr) else path_attr
-            if model_path and os.path.exists(model_path):
-                return
-            raise Exception("Failed to save file")
+        def _save() -> dict[str, Any]:
+            model = self._sync_current_model_from_active()
+            if model is None:
+                raise RuntimeError("No active model")
+            before_path = adapter._get_attr_or_call(model, "GetPathName") or ""
+            before = before_path or adapter._get_attr_or_call(model, "GetTitle")
+            if expected_document:
+                if not matches_document(expected_document, before_path, before):
+                    raise ValueError(f"The expected source document is {expected_document!r}, but the active document is {before!r}.")
+            if not file_path and not before_path:
+                raise ValueError("An unsaved document needs a target file path.")
+            target = os.path.abspath(file_path or before_path)
+            if _same_document_path(before_path, target):
+                prepare_drawing_output(adapter, model)
+                result = adapter._attempt(lambda: model.Save3(1, _byref_int(), _byref_int()))
+                if result is None and callable(getattr(model, "Save", None)):
+                    result = model.Save()
+            else:
+                if any(_same_document_path(doc["path"], target) for doc in _open_documents(adapter)):
+                    raise ValueError(f"Another open document already uses the target path: {target}")
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                prepare_drawing_output(adapter, model)
+                result = model.SaveAs3(target, SAVE_AS_CURRENT_VERSION, 0)
+            if not self._is_success(result):
+                raise RuntimeError(f"SolidWorks did not confirm saving to {target} (returned {result!r}).")
+            after = adapter._get_attr_or_call(model, "GetPathName")
+            if not _same_document_path(after, target):
+                raise RuntimeError(f"The saved document path is {after!r}, expected {target!r}.")
+            if not os.path.isfile(target) or not os.path.getsize(target):
+                raise RuntimeError(f"No usable file was written at {target}.")
+            return {"source_document": before, "saved_document_path": after}
 
         return cast(
-            AdapterResult[None],
+            AdapterResult[dict[str, Any]],
             adapter._handle_com_operation("save_file", _save),
         )
 
@@ -2284,21 +2438,35 @@ class SolidWorksIOMixin:
             )
 
         def _copy() -> dict[str, Any]:
+            if adapter.swApp.ActiveDoc is None or self._sync_current_model_from_active() is None:
+                raise RuntimeError("No active model")
             before = _path()
             if before and _same(before, resolved):
                 raise ValueError(
                     f"{resolved} is the open document's own path; save it with "
                     "save_file, or give the copy another path."
                 )
+            if any(_same_document_path(doc["path"], resolved) for doc in _open_documents(adapter)):
+                raise ValueError(f"Another open document already uses the target path: {resolved}")
             os.makedirs(os.path.dirname(resolved) or ".", exist_ok=True)
+            prepare_drawing_output(adapter, adapter.currentModel)
             returned = adapter.currentModel.SaveAs3(
                 resolved, SAVE_AS_CURRENT_VERSION, SAVE_AS_COPY
             )
-            if not os.path.exists(resolved):
-                raise Exception(
-                    f"No copy was written at {resolved} (SaveAs3 returned {returned})."
-                )
+            if not os.path.isfile(resolved) or not os.path.getsize(resolved):
+                errors, warnings = _byref_int(), _byref_int()
+                if resolved.lower().endswith(".sldprt") and _path() == before:
+                    from .features import _null_callout
+
+                    ext = _sw_type_info.flagged(adapter.currentModel.Extension, "IModelDocExtension")
+                    ext.SaveAs(resolved, SAVE_AS_CURRENT_VERSION, SAVE_AS_COPY | 1,
+                               _null_callout(), errors, warnings)
+                if not os.path.isfile(resolved) or not os.path.getsize(resolved):
+                    raise RuntimeError(f"No copy was written at {resolved} (SaveAs3 returned {returned}; "
+                                       f"SaveAs errors={errors.value}, warnings={warnings.value}).")
             after = _path()
+            if before != after and not (before and after and _same(before, after)):
+                raise RuntimeError(f"Source document path changed while saving a copy: {before!r} -> {after!r}.")
             return {
                 "file_path": resolved,
                 "current_path": after or None,
@@ -2428,6 +2596,7 @@ class SolidWorksIOMixin:
                 "configuration": config_name,
                 "is_dirty": is_dirty,
                 "feature_count": feature_count,
+                "sketch_active": adapter._attempt(lambda: adapter.currentModel.SketchManager.ActiveSketch is not None),
                 "rebuild_status": rebuild_status,
             }
 
@@ -2436,7 +2605,7 @@ class SolidWorksIOMixin:
             adapter._handle_com_operation("get_model_info", _get_info),
         )
 
-    async def list_open_documents(self) -> AdapterResult[list[dict[str, Any]]]:
+    async def list_open_documents(self, active_only: bool = False) -> AdapterResult[list[dict[str, Any]]]:
         """Enumerate every document currently open in SolidWorks.
 
         Read-only: uses ``ISldWorks::GetDocuments`` and does not touch the
@@ -2457,12 +2626,20 @@ class SolidWorksIOMixin:
         def _list() -> list[dict[str, Any]]:
             app = adapter.swApp
 
-            docs = _coerce_dispatch_sequence(
-                adapter._attempt(lambda: app.GetDocuments(), default=None)
-            )
-            active = adapter._attempt(
-                lambda: getattr(app, "ActiveDoc", None), default=None
-            )
+            if active_only:
+                active = app.ActiveDoc
+                if active is None:
+                    return []
+                title = adapter._get_attr_or_call(active, "GetTitle")
+                path = adapter._get_attr_or_call(active, "GetPathName")
+                if not title and not path:
+                    raise LookupError("Could not identify the active SolidWorks document")
+                doc_type = adapter._get_attr_or_call(active, "GetType")
+                return [{"title": title, "path": path or "", "is_active": True,
+                         "type": _DOC_TYPE_NAMES.get(doc_type, "Unknown")}]
+
+            docs = _coerce_dispatch_sequence(app.GetDocuments())
+            active = app.ActiveDoc
             active_title = (
                 adapter._attempt(
                     lambda: adapter._get_attr_or_call(active, "GetTitle"), default=None
@@ -2493,15 +2670,14 @@ class SolidWorksIOMixin:
     ) -> AdapterResult[dict[str, Any]]:
         """Make an already-open document the active one.
 
-        Matches ``title_or_path`` against the open documents by exact title,
-        by full path, or by file name (all case-insensitive), then calls
+        Matches saved documents by full path and unsaved documents by exact
+        title (case-insensitive), then calls
         ``ISldWorks::ActivateDoc3`` and updates the adapter's tracked
         ``currentModel``. The resulting ``ActiveDoc`` is read back and a
         mismatch is reported as an error.
 
         Args:
-            title_or_path: A window title (``"bracket.SLDPRT"``), a full path,
-                or a bare file name of a document that is already open.
+            title_or_path: A full path or an unsaved document's window title.
 
         Returns:
             AdapterResult[dict[str, Any]]: ``activated`` (the title switched
@@ -2523,91 +2699,29 @@ class SolidWorksIOMixin:
         def _activate() -> dict[str, Any]:
             app = adapter.swApp
 
-            docs = _coerce_dispatch_sequence(
-                adapter._attempt(lambda: app.GetDocuments(), default=None)
-            )
-            needle = target.lower()
-            match: Any = None
-            match_title: str | None = None
-            open_titles: list[str] = []
-            for doc in docs:
-                title = adapter._attempt(
-                    lambda d=doc: adapter._get_attr_or_call(d, "GetTitle"),
-                    default=None,
-                )
-                path = adapter._attempt(
-                    lambda d=doc: adapter._get_attr_or_call(d, "GetPathName"),
-                    default=None,
-                )
-                if title:
-                    open_titles.append(str(title))
-                candidates = {
-                    str(title).lower() if title else "",
-                    str(path).lower() if path else "",
-                    Path(str(path)).name.lower() if path else "",
-                }
-                candidates.discard("")
-                if needle in candidates:
-                    match = doc
-                    match_title = str(title) if title else None
-                    break
+            docs = _open_documents(adapter)
+            matches = [doc for doc in docs if matches_document(target, doc["path"], doc["title"])]
+            if len(matches) != 1 or not matches[0]["title"]:
+                raise ValueError(f"Cannot identify one open document for {target!r}. Use its full path.")
+            match = matches[0]
 
-            if match is None:
-                raise Exception(
-                    f"No open document matches {target!r}. Open: "
-                    + (", ".join(open_titles) or "none")
-                )
-            if not match_title:
-                match_title = adapter._attempt(
-                    lambda: adapter._get_attr_or_call(match, "GetTitle"), default=None
-                )
-            if not match_title:
-                raise Exception(
-                    "Matched an open document but could not read its title to "
-                    "activate it"
-                )
+            def active_matches() -> bool:
+                active = getattr(app, "ActiveDoc", None)
+                if active is None:
+                    return False
+                path = adapter._get_attr_or_call(active, "GetPathName")
+                return matches_document(match["path"] or match["title"], path, adapter._get_attr_or_call(active, "GetTitle"))
 
-            activated = adapter._attempt(
-                lambda: app.ActivateDoc3(match_title, False, 0, _byref_int()),
-                default=None,
-            )
-            model = activated or adapter._attempt(
-                lambda: getattr(app, "ActiveDoc", None), default=None
-            )
-            if model is not None:
-                type_raw = adapter._attempt(
-                    lambda: adapter._get_attr_or_call(model, "GetType"), default=1
-                )
-                adapter._attempt(
-                    lambda: _sw_type_info.flag_doc(
-                        model,
-                        int(type_raw) if isinstance(type_raw, (int, float)) else 1,
-                    ),
-                    default=0,
-                )
-                adapter.currentModel = model
-
-            active_after = adapter._attempt(
-                lambda: getattr(app, "ActiveDoc", None), default=None
-            )
-            now_title = (
-                adapter._attempt(
-                    lambda: adapter._get_attr_or_call(active_after, "GetTitle"),
-                    default=None,
-                )
-                if active_after is not None
-                else None
-            )
-            if now_title is None:
-                verified: bool | None = None
-            else:
-                verified = str(now_title) == str(match_title)
-                if not verified:
-                    raise Exception(
-                        f"Requested {match_title!r} but ActiveDoc is "
-                        f"{now_title!r} after ActivateDoc3; activation did not take."
-                    )
-            return {"activated": str(match_title), "verified": verified}
+            if not active_matches():
+                if match["path"]:
+                    adapter._attempt(lambda: app.ActivateDoc3(match["path"], False, 0, _byref_int()))
+                same_titles = sum((doc["title"] or "").casefold() == match["title"].casefold() for doc in docs)
+                if not active_matches() and same_titles == 1:
+                    adapter._attempt(lambda: app.ActivateDoc3(match["title"], False, 0, _byref_int()))
+            if not active_matches():
+                raise RuntimeError(f"SolidWorks did not activate the requested document {target!r}.")
+            self._sync_current_model_from_active()
+            return {"activated": match["title"], "path": match["path"], "verified": True}
 
         return cast(
             AdapterResult[dict[str, Any]],
@@ -2761,22 +2875,12 @@ class SolidWorksIOMixin:
             ``SolidWorksAdapter.get_model_geometry_summary``.
         """
         adapter = self._adapter(self)
-        if not adapter.currentModel:
-            return AdapterResult(
-                status=AdapterResultStatus.ERROR, error="No active model"
-            )
-        doc_type = _doc_type(adapter)
-        if doc_type not in (1, 2):
-            return AdapterResult(
-                status=AdapterResultStatus.ERROR,
-                error=(
-                    "get_model_geometry_summary needs an active part or assembly "
-                    f"(active document type is {doc_type!r})"
-                ),
-            )
 
         def _summarise() -> dict[str, Any]:
-            model = adapter.currentModel
+            model = self._sync_current_model_from_active()
+            doc_type = _doc_type(adapter)
+            if doc_type not in (1, 2):
+                raise ValueError("get_model_geometry_summary needs an active part or assembly.")
             summary: dict[str, Any] = {}
             if doc_type == 1:
                 part = _sw_type_info.flagged(model, "IPartDoc")
@@ -2796,10 +2900,18 @@ class SolidWorksIOMixin:
             else:
                 assembly = _sw_type_info.flagged(model, "IAssemblyDoc")
                 summary["volume_mm3"] = _model_volume_mm3(adapter, model)
-                box = _box_from_metres(
-                    adapter._attempt(lambda: assembly.GetBox(0), default=None),
-                    "assembly_box",
-                )
+                box = None
+                try:
+                    entries = adapter._list_assembly_bodies(model, include_volume=False)["bodies"]
+                    if entries:
+                        boxes = [row["bounding_box_mm"] for row in entries]
+                        low = [min(box["min"][axis] for box in boxes) for axis in range(3)]
+                        high = [max(box["max"][axis] for box in boxes) for axis in range(3)]
+                        box = {"min": low, "max": high,
+                               "size": [round(b - a, 4) for a, b in zip(low, high, strict=True)],
+                               "method": "assembly_body_extreme_points"}
+                except Exception as error:
+                    summary["bounding_box_error"] = str(error)
                 summary["document_type"] = "assembly"
                 summary["solid_body_count"] = None
                 summary["component_count"] = len(_component_names(adapter, assembly))
@@ -2942,8 +3054,8 @@ class SolidWorksIOMixin:
         made this look unimplementable until the ``save_file`` bug that was
         writing empty parts got fixed.
 
-        Success is confirmed by the assembly's component count going up, since
-        ``AddComponent*`` gives no usable failure signal.
+        Reuse a loaded document with the requested full path. After insertion,
+        confirm that one new component references that path.
 
         Args:
             file_path (str): Absolute path to the ``.sldprt`` or ``.sldasm``.
@@ -2988,41 +3100,37 @@ class SolidWorksIOMixin:
             )
 
         def _insert() -> dict[str, Any]:
-            assembly = _sw_type_info.flagged(adapter.currentModel, "IAssemblyDoc")
+            model = adapter.currentModel
+            assembly = _sw_type_info.flagged(model, "IAssemblyDoc")
             before = _component_names(adapter, assembly)
 
-            # The document has to be loaded before it can be inserted, and the
-            # errors/warnings out-parameters must be byref VARIANTs: with
-            # pythoncom.Missing OpenDoc6 returns None and the part stays
-            # unloaded, after which every AddComponent overload does nothing.
             app = adapter.swApp
-            opened = adapter._attempt(
-                lambda: app.OpenDoc6(
-                    path,
-                    2 if path.lower().endswith(".sldasm") else 1,
-                    1,
-                    "",
-                    _byref_int(),
-                    _byref_int(),
-                ),
-                default=None,
-            )
-            if not opened:
-                raise Exception(
-                    f"Could not load '{file_path}' - OpenDoc6 returned nothing."
-                )
+            _load_document_by_path(adapter, path, 2 if path.lower().endswith(".sldasm") else 1)
 
-            title = adapter._attempt(
-                lambda: _sw_type_info.flagged(
-                    adapter.currentModel, "IModelDoc2"
-                ).GetTitle(),
-                default=None,
-            )
-            if title:
-                adapter._attempt(
-                    lambda: app.ActivateDoc3(title, False, 0, _byref_int()),
-                    default=None,
-                )
+            assembly_path = adapter._get_attr_or_call(model, "GetPathName")
+            title = adapter._get_attr_or_call(model, "GetTitle")
+
+            def assembly_is_active() -> bool:
+                active = getattr(app, "ActiveDoc", None)
+                if active is None:
+                    return False
+                active_path = adapter._get_attr_or_call(active, "GetPathName")
+                if assembly_path:
+                    return _same_document_path(active_path, assembly_path)
+                return not active_path and title == adapter._get_attr_or_call(active, "GetTitle")
+
+            if not assembly_is_active():
+                if not title:
+                    raise RuntimeError("Could not identify the target assembly before inserting the component.")
+                if assembly_path:
+                    adapter._attempt(lambda: app.ActivateDoc3(assembly_path, False, 0, _byref_int()))
+                if not assembly_is_active():
+                    matches = [doc for doc in _open_documents(adapter)
+                               if (doc["title"] or "").casefold() == title.casefold()]
+                    if len(matches) == 1:
+                        adapter._attempt(lambda: app.ActivateDoc3(title, False, 0, _byref_int()))
+                if not assembly_is_active():
+                    raise RuntimeError("Could not restore the target assembly before inserting the component.")
 
             component = adapter._attempt(
                 lambda: assembly.AddComponent4(
@@ -3030,7 +3138,7 @@ class SolidWorksIOMixin:
                 ),
                 default=None,
             )
-            if component is None:
+            if component is None and _component_names(adapter, assembly) == before:
                 component = adapter._attempt(
                     lambda: assembly.AddComponent5(
                         path,
@@ -3047,7 +3155,8 @@ class SolidWorksIOMixin:
 
             adapter._attempt(lambda: assembly.EditRebuild3(), default=None)
 
-            after = _component_names(adapter, assembly)
+            after = _component_pairs(adapter, assembly)
+            added = [(name, instance) for name, instance in after if name not in before]
             if len(after) <= len(before):
                 raise Exception(
                     f"Component was not inserted - the assembly still has "
@@ -3055,10 +3164,15 @@ class SolidWorksIOMixin:
                     f"part with no solid geometry: SolidWorks refuses those "
                     f"silently. Check '{file_path}' opens with a body."
                 )
+            if len(after) != len(before) + 1 or len(added) != 1:
+                raise RuntimeError(f"Could not identify a single new component after inserting {path!r}.")
 
-            added = [n for n in after if n not in before]
+            added_name, instance = added[0]
+            actual_path = adapter._attempt(lambda: adapter._get_attr_or_call(instance, "GetPathName"), default=None)
+            if not _same_document_path(actual_path, path):
+                raise RuntimeError(f"Inserted component {added_name!r} references {actual_path!r}, expected {path!r}.")
             return {
-                "component": added[-1] if added else after[-1],
+                "component": added_name,
                 "file_path": path,
                 "position": {"x": x, "y": y, "z": z},
                 "components_before": len(before),
@@ -3070,10 +3184,57 @@ class SolidWorksIOMixin:
             adapter._handle_com_operation("insert_component", _insert),
         )
 
+    async def insert_components(self, components: list[dict[str, Any]]) -> AdapterResult[dict[str, Any]]:
+        """Insert a batch via one AddComponents3 call and identify each new component."""
+        adapter = self._adapter(self)
+
+        def _insert_many():
+            model = self._sync_current_model_from_active()
+            if model is None or _doc_type(adapter) != 2:
+                raise ValueError("insert_components requires an active assembly.")
+            assembly = _sw_type_info.flagged(model, "IAssemblyDoc")
+            paths = [os.path.abspath(row["file_path"]) for row in components]
+            for path in paths:
+                if Path(path).suffix.casefold() not in {".sldprt", ".sldasm"} or not os.path.isfile(path):
+                    raise ValueError(f"Expected an existing part or assembly: {path}")
+            positions = [tuple(float(row[axis]) for axis in ("x", "y", "z")) for row in components]
+            transforms = []
+            for x, y, z in positions:
+                transforms.extend([1., 0., 0., 0., 1., 0., 0., 0., 1., x / 1000, y / 1000, z / 1000, 1., 0., 0., 0.])
+            before = set(_component_names(adapter, assembly))
+            _, com_error = adapter._attempt_with_error(lambda: assembly.AddComponents3(
+                string_array(paths), double_array(transforms), string_array([""] * len(paths))
+            ))
+            available = []
+            after = _component_pairs(adapter, assembly)
+            for name, component in after:
+                if name in before or component is None:
+                    continue
+                actual_path = adapter._attempt(lambda: adapter._get_attr_or_call(component, "GetPathName"), default=None)
+                transform = adapter._attempt(lambda: component.Transform2.ArrayData, default=None)
+                translation = tuple(float(v) * 1000 for v in transform[9:12]) if isinstance(transform, (tuple, list)) and len(transform) >= 12 else None
+                available.append((name, actual_path, translation))
+            rows = []
+            for path, position in zip(paths, positions, strict=True):
+                matching = [index for index, (_, actual, _) in enumerate(available) if _same_document_path(actual, path)]
+                placed = next((index for index in matching if available[index][2] is not None
+                               and all(abs(a - b) <= 1e-3 for a, b in zip(available[index][2], position, strict=True))), None)
+                if placed is None:
+                    rows.append({"file_path": path, "status": "error", "error": "Could not confirm a new instance at the requested path and position."})
+                    continue
+                name, actual_path, _ = available.pop(placed)
+                rows.append({"file_path": actual_path, "component": name, "status": "success",
+                             "position": dict(zip(("x", "y", "z"), position, strict=True))})
+            return {"components": rows, "components_before": len(before), "components_after": len(after),
+                    "unmatched_components": [name for name, _, _ in available],
+                    **({"com_error": str(com_error)} if com_error is not None else {})}
+
+        return cast(AdapterResult[dict[str, Any]], adapter._handle_com_operation("insert_components", _insert_many))
+
     async def add_mate(
         self,
-        component_a: str,
-        component_b: str,
+        component_a: str | ComponentReference,
+        component_b: str | ComponentReference,
         entity_a: str = "Front Plane",
         entity_b: str = "Front Plane",
         mate_type: str = "coincident",
@@ -3124,12 +3285,6 @@ class SolidWorksIOMixin:
             await adapter.add_mate("plate-1", "plate-2")
         """
         adapter = self._adapter(self)
-        if _doc_type(adapter) != 2:
-            return AdapterResult(
-                status=AdapterResultStatus.ERROR,
-                error="add_mate requires an assembly document",
-            )
-
         mate_key = str(mate_type).strip().lower()
         if mate_key not in _MATE_TYPES:
             return AdapterResult(
@@ -3149,21 +3304,21 @@ class SolidWorksIOMixin:
                 ),
             )
 
-        def _mate() -> dict[str, Any]:
-            import math
+        def _create_mate() -> dict[str, Any]:
+            from .rebuild_inspector import collect_rebuild_issues
 
-            model = adapter.currentModel
-            assembly = _sw_type_info.flagged(model, "IAssemblyDoc")
-
-            wanted = {component_a: entity_a, component_b: entity_b}
-            faces = {component_a: face_a, component_b: face_b}
-            found = _find_components(adapter, assembly, [component_a, component_b])
+            model, assembly, identity, inventory = _active_assembly_inventory(adapter)
+            first = resolve_component(component_a, inventory, identity)
+            second = resolve_component(component_b, inventory, identity)
+            names = [first[0], second[0]]
+            if names[0] == names[1]:
+                raise ValueError(f"Both mate references resolve to {names[0]!r} in {identity!r}.")
+            mates_before = _assembly_mate_features(adapter, model)
 
             adapter._attempt(lambda: model.ClearSelection2(True), default=None)
-            for index, component_name in enumerate((component_a, component_b)):
-                wrapped = found[component_name]
-                entity_name = wanted[component_name]
-                point = faces[component_name]
+            for index, ((component_name, _, wrapped), entity_name, point) in enumerate(
+                zip((first, second), (entity_a, entity_b), (face_a, face_b))
+            ):
                 if point is not None:
                     _select_component_face(
                         adapter, model, wrapped, component_name, point, index > 0
@@ -3221,21 +3376,37 @@ class SolidWorksIOMixin:
                 ),
                 default=None,
             )
-            adapter._attempt(lambda: model.EditRebuild3(), default=None)
-
             error_status = getattr(status, "value", None)
+            model.ClearSelection2(True)
+            rejected = mate is None or error_status not in (None, 1)
+            rebuilt = (adapter._attempt(lambda: model.EditRebuild3(), default=False)
+                       or adapter._attempt(lambda: model.ForceRebuild3(False), default=False)) if not rejected else False
+            issues = collect_rebuild_issues(adapter, model) if not rejected else []
+            errors = [issue.feature for issue in issues if not issue.is_warning]
             # swAddMateError_e reports 1 for success on this build (measured:
             # a mate that demonstrably moved a component returned 1).
-            if mate is None or (error_status not in (None, 1)):
-                reason = (
-                    _MATE_ERRORS.get(error_status)
-                    if isinstance(error_status, int)
-                    else None
-                ) or "Check the two entities can actually satisfy this mate type."
-                raise Exception(
-                    f"SolidWorks rejected the {mate_key} mate "
-                    f"(error status {error_status!r}). {reason}"
-                )
+            if rejected or not rebuilt or errors:
+                if rejected:
+                    reason = _MATE_ERRORS.get(error_status) or "Check that the selected entities can satisfy this mate."
+                    if error_status == 5 and mate_key != "concentric":
+                        reason = "The mate conflicts with existing constraints. Check the selected entities and earlier mates."
+                    message = f"SolidWorks rejected the {mate_key} mate (error status {error_status!r}). {reason}"
+                else:
+                    message = "SolidWorks did not rebuild the assembly after adding the mate."
+                    if errors:
+                        message += " Failing features: " + ", ".join(errors[:5]) + "."
+                mates_after = _assembly_mate_features(adapter, model)
+                removed = (mates_before is not None and mates_after is not None
+                           and adapter._attempt(lambda: _remove_rejected_mate(adapter, model, mates_before, mates_after), False))
+                if not removed:
+                    raise RuntimeError(f"{message} The rejected mate could not be isolated and removed safely.")
+                restored = (adapter._attempt(lambda: model.ForceRebuild3(False), default=False)
+                            and not any(not issue.is_warning for issue in collect_rebuild_issues(adapter, model)))
+                positions = _component_transforms(adapter, assembly)
+                same_positions = set(names) <= transforms_before.keys() and transforms_before == positions
+                if restored and same_positions:
+                    raise RuntimeError(f"{message} The previous mates and component placements were restored.")
+                raise RuntimeError(f"{message} The prior mate list was restored. Rebuild or placement could not be verified.")
 
             transforms_after = _component_transforms(adapter, assembly)
             moved = sorted(
@@ -3250,7 +3421,8 @@ class SolidWorksIOMixin:
             return {
                 "mate_type": mate_key,
                 "alignment": align_key,
-                "components": [component_a, component_b],
+                "components": names,
+                "component_paths": [first[1], second[1]],
                 "entities": [
                     mate_entity_label(entity_a, face_a),
                     mate_entity_label(entity_b, face_b),
@@ -3261,6 +3433,12 @@ class SolidWorksIOMixin:
                 "geometry_moved": bool(moved) if comparable else None,
             }
 
+        def _mate() -> dict[str, Any]:
+            try:
+                return _create_mate()
+            finally:
+                adapter._attempt(lambda: adapter.currentModel.ClearSelection2(True), default=None)
+
         return cast(
             AdapterResult[dict[str, Any]],
             adapter._handle_com_operation("add_mate", _mate),
@@ -3268,7 +3446,7 @@ class SolidWorksIOMixin:
 
     async def set_component_state(
         self,
-        component: str,
+        component: str | ComponentReference,
         fixed: bool | None = None,
         flexible: bool | None = None,
     ) -> AdapterResult[dict[str, Any]]:
@@ -3290,11 +3468,6 @@ class SolidWorksIOMixin:
             AdapterResult[dict[str, Any]]: The state before and after.
         """
         adapter = self._adapter(self)
-        if _doc_type(adapter) != 2:
-            return AdapterResult(
-                status=AdapterResultStatus.ERROR,
-                error="set_component_state requires an assembly document",
-            )
         if fixed is None and flexible is None:
             return AdapterResult(
                 status=AdapterResultStatus.ERROR,
@@ -3302,48 +3475,16 @@ class SolidWorksIOMixin:
             )
 
         def _state() -> dict[str, Any]:
-            model = adapter.currentModel
-            assembly = _sw_type_info.flagged(model, "IAssemblyDoc")
-            target = _find_components(adapter, assembly, [component])[component]
+            model, assembly, identity, inventory = _active_assembly_inventory(adapter)
+            name, path, target = resolve_component(component, inventory, identity)
             before = _component_state(adapter, target)
             sel_mgr = _sw_type_info.flagged(model.SelectionManager, "ISelectionMgr")
 
-            def select() -> None:
+            try:
+                _apply_component_state(model, assembly, target, before, fixed, flexible,
+                                       sel_mgr.CreateSelectData())
+            finally:
                 adapter._attempt(lambda: model.ClearSelection2(True), default=None)
-                data = adapter._attempt(
-                    lambda: sel_mgr.CreateSelectData(), default=None
-                )
-                if not adapter._attempt(
-                    lambda: target.Select4(False, data, False), default=False
-                ):
-                    raise Exception(f"Failed to select {component}")
-
-            if fixed is not None:
-                select()
-                call = assembly.FixComponent if fixed else assembly.UnfixComponent
-                adapter._attempt(call, default=None)
-            if flexible is not None:
-                select()
-                config = before["referenced_configuration"] or ""
-                applied = adapter._attempt(
-                    lambda: assembly.CompConfigProperties5(
-                        before["suppression"],
-                        1 if flexible else 0,  # swComponentSolvingOption_e
-                        bool(before["visible"]),
-                        bool(config),
-                        config,
-                        bool(before["exclude_from_bom"]),
-                        bool(before["envelope"]),
-                    ),
-                    default=False,
-                )
-                if not applied:
-                    raise Exception(
-                        f"SolidWorks refused to make {component} "
-                        f"{'flexible' if flexible else 'rigid'}; only a "
-                        "sub-assembly can be flexible."
-                    )
-            adapter._attempt(lambda: model.ClearSelection2(True), default=None)
             adapter._attempt(lambda: model.EditRebuild3(), default=None)
             after = _component_state(adapter, target)
             if fixed is not None and after["fixed"] is not fixed:
@@ -3351,14 +3492,64 @@ class SolidWorksIOMixin:
                     f"{component} is still {'floating' if fixed else 'fixed'} "
                     "after the change."
                 )
-            return {"component": component, "before": before, "after": after}
+            return {"component": name, "file_path": path, "before": before, "after": after}
 
         return cast(
             AdapterResult[dict[str, Any]],
             adapter._handle_com_operation("set_component_state", _state),
         )
 
-    async def list_components(self) -> AdapterResult[list[str]]:
+    async def set_component_states(self, components: list[dict[str, Any]]) -> AdapterResult[dict[str, Any]]:
+        """Resolve each component once and verify the changes after one rebuild."""
+        adapter = self._adapter(self)
+        if _doc_type(adapter) != 2:
+            return AdapterResult(status=AdapterResultStatus.ERROR,
+                                 error="set_component_states requires an assembly document")
+
+        def update_states():
+            model = adapter.currentModel
+            assembly = _sw_type_info.flagged(model, "IAssemblyDoc")
+            names = [row["component"] for row in components]
+            targets = _find_components(adapter, assembly, names, members=(
+                "IsFixed", "GetSuppression2", "IsEnvelope", "Select4",
+            ))
+            before = {name: _component_state(adapter, targets[name]) for name in names}
+            edits = [row for row in components if any(
+                row.get(key) is not None and row[key] != before[row["component"]][key]
+                for key in ("fixed", "flexible")
+            )]
+            errors = {}
+            if edits:
+                selection_manager = model.SelectionManager
+                _sw_type_info.flag_members(selection_manager, "CreateSelectData")
+                selection = selection_manager.CreateSelectData()
+                try:
+                    for row in edits:
+                        name = row["component"]
+                        try:
+                            _apply_component_state(model, assembly, targets[name], before[name],
+                                                   row.get("fixed"), row.get("flexible"), selection)
+                        except ValueError as exc:
+                            errors[name] = str(exc)
+                finally:
+                    adapter._attempt(lambda: model.ClearSelection2(True), default=None)
+                model.EditRebuild3()
+
+            rows = []
+            for row in components:
+                name = row["component"]
+                after = _component_state(adapter, targets[name]) if edits else before[name]
+                error = errors.get(name)
+                if not error and any(row.get(key) is not None and row[key] is not after[key]
+                                     for key in ("fixed", "flexible")):
+                    error = "SolidWorks did not confirm the requested component state."
+                rows.append({"component": name, "before": before[name], "after": after,
+                             "status": "error" if error else "success", "error": error})
+            return {"components": rows}
+
+        return adapter._handle_com_operation("set_component_states", update_states)
+
+    async def list_components(self) -> AdapterResult[dict[str, Any]]:
         """List the top-level components of the active assembly.
 
         Returns:
@@ -3366,26 +3557,13 @@ class SolidWorksIOMixin:
             active document is not an assembly.
         """
         adapter = self._adapter(self)
-        if not adapter.currentModel:
-            return AdapterResult(
-                status=AdapterResultStatus.ERROR, error="No active model"
-            )
-        doc_type = _doc_type(adapter)
-        if doc_type != 2:
-            return AdapterResult(
-                status=AdapterResultStatus.ERROR,
-                error=(
-                    "list_components requires an assembly document "
-                    f"(active document type is {doc_type!r}, expected 2)"
-                ),
-            )
-
-        def _list() -> list[str]:
-            assembly = _sw_type_info.flagged(adapter.currentModel, "IAssemblyDoc")
-            return _component_names(adapter, assembly)
+        def _list() -> dict[str, Any]:
+            _, _, identity, inventory = _active_assembly_inventory(adapter)
+            return {"components": [name for name, _, _ in inventory], "assembly_path": identity,
+                    "instances": [{"name": name, "file_path": path or None} for name, path, _ in inventory]}
 
         return cast(
-            AdapterResult[list[str]],
+            AdapterResult[dict[str, Any]],
             adapter._handle_com_operation("list_components", _list),
         )
 
@@ -3725,8 +3903,17 @@ class SolidWorksIOMixin:
                     "geometry and opens on its own."
                 )
 
+            from .assembly_dimensions import dimension_assembly
+
+            if path.lower().endswith(".sldasm"):
+                dimensions = dimension_assembly(adapter, {
+                    n: v for n, v in _drawing_view_items(adapter, drawing) if n in added
+                })
+            else:
+                dimensions = adapter._import_dimensions(None, True, only_views=added)
             return {
                 "views": added,
+                "dimensions": dimensions,
                 "model_path": path,
                 "projection": "third_angle" if third_angle else "first_angle",
                 "views_before": len(before),

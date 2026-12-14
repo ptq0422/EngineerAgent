@@ -180,6 +180,17 @@ class SetSheetScaleInput(CompatInput):
     denominator: float = Field(gt=0, description="e.g. 2 for 1:2")
 
 
+class AssemblySpec(CompatInput):
+    """Drawing requirements transcribed from the user's design specification."""
+
+    source: str = Field(min_length=1, max_length=100, description="Specification title and section")
+    fits: list[str] = Field(default_factory=list, description="Interface and exact fit codes, preserving case. Mark pending fits as pending.")
+    instructions: list[str] = Field(default_factory=list, description="Assembly requirements from the source, one per line")
+    section_required: bool = Field(default=False, description="Expose internal assembly interfaces through shaft axes")
+    mounting_view: Literal["front", "back", "left", "right", "top", "bottom"] | None = Field(
+        default=None, description="Direction facing the mounting surface, if specified")
+
+
 class GenerateDrawingPackageInput(CompatInput):
     """Input schema for the standard A3 drawing generator.
 
@@ -225,6 +236,7 @@ class GenerateDrawingPackageInput(CompatInput):
         description="Extra note lines (material, process, connections); 3-7 lines in total",
     )
     include_isometric: bool = Field(default=True, description="Add an isometric view")
+    assembly_spec: AssemblySpec | None = Field(default=None, description="Assembly drawing requirements from the design specification. Never infer fit grades.")
     write_model_properties: bool = Field(
         default=True,
         description="Write Description/Material/Weight into the model so the title block shows them, and save it",
@@ -363,9 +375,10 @@ async def register_drawing_automation_tools(
 
         Use it on an assembly drawing after placing a view of the assembly (see
         `list_drawing_views` for view names). Needs: an open, active drawing with a view
-        of an assembly. Changes: adds a BOM table to the sheet. Returns: `data` with
-        `view`, `bom_type`, `template` and `row_count`. An unknown view is `not_found`
-        and the message lists the views.
+        of an assembly. The tool measures the table, then relocates it if needed.
+        If there is no clear area on the current sheet, it adds a dedicated BOM
+        sheet. Returns `data` with `row_count`, `table_box_mm`, `sheet_name`,
+        `moved_onto_sheet` and `dedicated_sheet` in addition to the BOM details.
 
         Args:
             input_data: The table. `view_name` (a view of an assembly) is
@@ -514,8 +527,11 @@ async def register_drawing_automation_tools(
 
         It opens a new drawing with an A3 ISO frame and fills the title block (title,
         number, material, weight, drawn by, date, revision). It places front, plan, side
-        and isometric views at one standard scale, shows the model dimensions once in
-        tidy rows, and adds view captions and a NOTES block. Then it checks nothing
+        and isometric views at one standard scale. Parts import model dimensions.
+        Assemblies measure visible spans, rectangular patterns, shaft interfaces
+        and controls. Projected envelope references need regeneration after changes.
+        Review dimensions.views[].measurements and warnings for missing requirements.
+        It adds view captions and a NOTES block. Then it checks nothing
         overlaps. Use it instead of the step-by-step drawing tools when you want the
         whole drawing. Needs: the model file on disk. Changes: saves
         `<drawing_number>.SLDDRW` and a PDF, replacing files of those names, and by
@@ -557,6 +573,7 @@ async def register_drawing_automation_tools(
             input_data.write_model_properties,
             input_data.title_block_text_height_mm,
             input_data.include_bom,
+            input_data.assembly_spec.model_dump() if input_data.assembly_spec else None,
         )
         require_success(
             result, context="Failed to create the standard drawing", with_data=True
@@ -565,6 +582,8 @@ async def register_drawing_automation_tools(
         return {
             "status": "success",
             "message": (
+                "Drawing saved for review only: no verified dimensions. Supplement before delivery."
+                if (data.get("dimension_check") or {}).get("passed") is False else
                 f"Created {data.get('drawing_path')} at {data.get('scale')} "
                 f"with PDF {data.get('pdf_path')}"
             ),

@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import io
 import sys
@@ -5,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 from uuid import UUID, uuid4
 
 import httpx
@@ -18,7 +19,8 @@ from starlette.exceptions import HTTPException
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from agent_backend import ChatAttachment, extract_chat_attachment
-from document_sources import load_visuals, read_visual_sources, source_catalog
+from document_sources import load_visuals, read_visual_sources, source_catalog, workspace_visuals
+from web_visuals import public_target, web_visuals
 
 
 class ChatAttachmentTests(unittest.IsolatedAsyncioTestCase):
@@ -99,6 +101,41 @@ class ChatAttachmentTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(HTTPException) as error:
             await self.upload("scan.pdf", b"fixture")
         self.assertEqual(422, error.exception.status_code)
+
+    async def test_workspace_image_reads_scoped_relative_path(self):
+        workspace = self.data / "workspace"
+        images = workspace / "reference"
+        images.mkdir(parents=True)
+        Image.new("RGB", (50, 30), "blue").save(images / "shape.png")
+        Image.new("RGB", (50, 30), "red").save(self.data / "outside.png")
+        files, notices = workspace_visuals(workspace, ["reference/shape.png", "../outside.png"])
+        self.assertEqual(["reference/shape.png"], [file["path"] for file in files])
+        self.assertEqual(1, len(notices))
+        self.assertTrue(base64.b64decode(files[0]["image"]).startswith(b"\xff\xd8"))
+
+    async def test_web_image_uses_public_address_and_resolves_relative_source(self):
+        picture = io.BytesIO()
+        Image.new("RGB", (50, 30), "blue").save(picture, format="PNG")
+        url = "https://example.com/manual/index.html"
+        def upstream(request):
+            self.assertEqual("93.184.215.14", request.url.host)
+            self.assertEqual("example.com", request.headers["host"])
+            self.assertEqual("example.com", request.extensions["sni_hostname"])
+            if request.url.path == "/manual/index.html":
+                return httpx.Response(200, headers={"Content-Type": "text/html"},
+                                      text='<img src="figures/layout.png" alt="Controller layout">')
+            self.assertEqual("/manual/figures/layout.png", request.url.path)
+            return httpx.Response(200, headers={"Content-Type": "image/png"}, content=picture.getvalue())
+        session = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+        loop = asyncio.get_running_loop()
+        getaddrinfo = AsyncMock(return_value=[(2, 1, 6, "", ("93.184.215.14", 443))])
+        with patch.object(loop, "getaddrinfo", getaddrinfo), patch("web_visuals.httpx.AsyncClient", return_value=session):
+            images, notices = await web_visuals(url)
+        self.assertEqual([], notices)
+        self.assertEqual(("Controller layout", url, "https://example.com/manual/figures/layout.png"),
+                         (images[0]["location"], images[0]["path"], images[0]["image_url"]))
+        with self.assertRaises(ValueError):
+            await public_target("https://127.0.0.1/private")
 
 
 if __name__ == "__main__":

@@ -24,6 +24,17 @@ if (-not $Python) {
     }
 }
 $Python = (Resolve-Path -LiteralPath $Python).Path
+$wpsProject = Join-Path $PSScriptRoot 'mcp/WpsMCP'
+$wpsPython = Join-Path $wpsProject '.venv/Scripts/python.exe'
+if (-not (Test-Path -LiteralPath $wpsPython -PathType Leaf)) {
+    $uv = Get-Command -Name uv -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($uv) {
+        & $uv.Source --directory $wpsProject sync --locked --python 3.13
+        if ($LASTEXITCODE -ne 0) { Write-Warning 'WpsMCP dependency installation failed. See the uv output above.' }
+    } else {
+        Write-Warning 'WpsMCP is missing its Python environment. Install uv to restore it.'
+    }
+}
 $nodeExe = (Get-Command -Name $Node -CommandType Application | Select-Object -First 1).Source
 $launcher = Join-Path $engineer 'workbench_launcher.py'
 $statusPath = Join-Path $engineer '.data/workbench-startup.json'

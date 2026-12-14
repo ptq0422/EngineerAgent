@@ -24,16 +24,6 @@ function forward(path: string, build: (body: Record<string, any>, userId: string
   };
 }
 
-const webReference: ActionHandler = async (context) => {
-  const { body, request } = context;
-  if (typeof body.referenceId !== "string" || !/^[0-9a-f]{32}$/.test(body.referenceId) ||
-      typeof body.add !== "boolean") return invalid();
-  const user = localUser(request);
-  const result = await callLocalAgent("/web-reference",
-    { user_id: user.id, reference_id: body.referenceId, add: body.add }, request.signal);
-  return user.reply(result.data, result.status);
-};
-
 const deleteStandard: ActionHandler = async ({ body }) => {
   if (typeof body.name !== "string" || !accepted("cad", body.name)) return invalid();
   const path = resolve(directory("cad")!, body.name);
@@ -134,7 +124,6 @@ const cadResourceLibrary: ActionHandler = async ({ body, request }) => {
 };
 
 export const ACTIONS: Record<string, ActionHandler> = {
-  "web-reference": webReference,
   "delete-standard": deleteStandard,
   "cad-template-profile": saveTemplateProfile,
   "preferences": setPreferences,

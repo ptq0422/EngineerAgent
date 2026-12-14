@@ -1,22 +1,24 @@
 "use client";
 
 import { MessagePrimitive, ThreadPrimitive, useAui, useAuiState } from "@assistant-ui/react";
+import { useEffect, useRef } from "react";
 import { ReferenceChip, referenceKey } from "../reference-chip";
 import Icon from "../ui-icon";
-import { useLiveActivity, useOpenPreview } from "../../lib/chat-context";
+import { useLiveActivity, useOpenPreview, useThreadTasks } from "../../lib/chat-context";
 import AgentMessage from "./agent-message";
 import { markdownParts } from "./markdown-text";
+import { MessageTime } from "../engineering-time";
 
 // 用户消息：正文 + 本条消息实际携带的引用（来自下一条助手消息的回落记录）。
 function UserMessage() {
   const open = useOpenPreview();
   const live = useLiveActivity();
-  const { id } = useAuiState(state => state.message);
+  const { id, createdAt } = useAuiState(state => state.message);
   const savedReferences = useAuiState(state => state.thread.messages[
     state.thread.messages.findIndex(message => message.id === id) + 1]?.metadata?.custom?.inputReferences);
   const inputReferences = savedReferences ?? (live?.run?.userMessageId === id ? live.run.inputReferences : undefined);
   return <MessagePrimitive.Root className="message user">
-    <strong>你</strong>
+    <header className="user-message-head"><strong>你</strong><MessageTime value={createdAt} /></header>
     {inputReferences?.length > 0 && <div className="reference-list">
       {inputReferences.map(reference => <ReferenceChip key={referenceKey(reference)} reference={reference}
         onOpen={reference.cadId ? () => open("cad", null, reference.cadId) : reference.path ? () => open(null, reference.path) : undefined} />)}
@@ -25,10 +27,42 @@ function UserMessage() {
   </MessagePrimitive.Root>;
 }
 
+function FailureConversationNotes() {
+  const aui = useAui();
+  const { conversationNotes } = useThreadTasks();
+  const messages = useAuiState(state => state.thread.messages);
+  const running = useAuiState(state => state.thread.isRunning);
+  const appended = useRef(new Set());
+
+  useEffect(() => {
+    if (running || !conversationNotes?.length) return;
+    const seen = new Set(messages.map(message => message.metadata?.custom?.progressNoteId ?? message.metadata?.custom?.failureNoteId));
+    const historyCutoff = messages.length >= 100 ? new Date(messages[0].createdAt).getTime() : 0;
+    const next = conversationNotes.find(note => note.status === "ready" && note.text &&
+      !seen.has(note.id) && !appended.current.has(note.id) && new Date(note.createdAt).getTime() >= historyCutoff);
+    if (!next) return;
+
+    appended.current.add(next.id);
+    aui.thread().append({
+      role: "assistant",
+      startRun: false,
+      content: [{ type: "text", text: next.text }],
+      createdAt: new Date(next.createdAt),
+      metadata: { custom: next.kind === "progress" ? { progressNoteId: next.id } : { failureNoteId: next.id, failureTaskId: next.taskId, failureAttempt: next.attempt,
+        failureModel: next.model, failurePartialModel: next.hasPartialModel, failurePartialFilename: next.partialFilename,
+        engineeringTaskId: next.repairTaskId } },
+    });
+  }, [aui, conversationNotes, messages, running]);
+
+  const pending = conversationNotes?.filter(note => note.status === "pending");
+  return pending?.length
+    ? <p className="agent-note" role="status">模型正在整理建模失败说明…</p>
+    : null;
+}
+
 // 消息列表：独立滚动，空态给出可直接发送的起点。
 export default function MessageList({ prompts, selection, folderBusy }) {
   const aui = useAui();
-  const running = useAuiState(state => state.thread.isRunning);
   return <ThreadPrimitive.Viewport className="messages">
     <ThreadPrimitive.Empty>
       <div className="welcome">
@@ -42,6 +76,6 @@ export default function MessageList({ prompts, selection, folderBusy }) {
       </div>
     </ThreadPrimitive.Empty>
     <ThreadPrimitive.Messages components={{ UserMessage, AssistantMessage: AgentMessage }} />
-    {running && <p className="pending chat-progress" role="status"><span className="progress-spinner" aria-hidden="true" />处理中</p>}
+    <FailureConversationNotes />
   </ThreadPrimitive.Viewport>;
 }

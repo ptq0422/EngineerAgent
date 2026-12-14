@@ -215,7 +215,7 @@ async def plan_template_document(body, *, root, store, run_react):
     async def update_template(replacements, output_title=None):
         nonlocal planned_task
         if planned_task:
-            return {"status": "awaiting_confirmation", "task_id": planned_task["id"]}
+            return {"status": "planned"}
         try:
             edits = Replacements.model_validate({"replacements": replacements}).replacements
             bound_replacements = []
@@ -242,22 +242,23 @@ async def plan_template_document(body, *, root, store, run_react):
         payload["outputTitle"] = output_title if isinstance(output_title, str) else None
         payload["projectSources"] = [{key: source[key] for key in ("id", "path", "section")} for source in sources]
         payload["projectScoped"] = bool(body.project_path or body.workspace_path)
-        planned_task = store.create(body.user_id, body.thread_id, "wps:" + str(body.task_id), "wps", payload, parameters=parameter_snapshot)
-        return {"task_id": planned_task["id"], "status": "awaiting_confirmation", "message": "等待用户核对文字替换表，尚未写入文档。"}
+        planned_task = payload
+        return {"status": "planned"}
 
     try:
         reply = await run_react(
             json.dumps({"instruction": body.instruction, "project_description": body.project_description,
                         "engineering_parameters": parameter_snapshot, "project_sources": sources}, ensure_ascii=False), WPS_PROMPT,
             ability(read_template, "只读查看当前 DOCX 模板的章节、正文和表格文字。", NoInputs),
-            ability(update_template, "保存分章设计文档任务单，待用户确认后才执行。", Replacements),
-            max_iterations=7,
+            ability(update_template, "提交分章设计文档任务单供后台自动执行。", Replacements),
         )
     except HTTPException:
         if planned_task is None:
             raise
     if planned_task:
-        return {"engineeringTask": planned_task, "text": "设计文档任务单已就绪，等待核对章节内容和资料来源。"}
+        task = store.create(body.user_id, body.thread_id, "wps:" + str(body.task_id), "wps",
+                            planned_task, status="queued", parameters=parameter_snapshot)
+        return {"engineeringTask": task, "text": "设计文档任务单已提交，将自动生成。"}
     raise HTTPException(422, reply)
 
 

@@ -54,10 +54,11 @@ def views_on_sheet(report: dict[str, Any]) -> list[Finding]:
 
 def views_dimensioned(report: dict[str, Any]) -> list[Finding]:
     """Every view but isometrics and details has a dimension."""
+    empty = not any(v.get("dimensions") for v in report.get("views", []))
     return [
         {
             "rule": "view_not_dimensioned",
-            "severity": "warning",
+            "severity": "error" if empty else "warning",
             "view": view["name"],
             "message": f"View '{view['name']}' has no dimensions; use "
             "insert_model_dimensions, auto_dimension_view or add_dimension.",

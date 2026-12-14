@@ -2,6 +2,8 @@ import { NextResponse } from "next/server";
 import { cookieName, getConnections, modelProfiles, saveConnection } from "../../lib/connections";
 import { requestUpstream } from "../../lib/upstream";
 
+const blueSample = "iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAIAAADYYG7QAAAAY0lEQVR4nM3OMQEAMAyAMIZ/z91fAyUK8mAokRiJkRiJkRiJkRiJkRiJkRiJkRiJkRiJkRiJkRiJkRiJkRiJkRiJkRiJkRiJkRiJkRiJkRiJkRiJkRiJkRiJkRiJkRiJ8TqwfUfjAV+0enjUAAAAAElFTkSuQmCC";
+
 export async function GET(request) {
   const agent = process.env.ENGINEER_AGENT_URL;
   let health;
@@ -50,11 +52,18 @@ export async function POST(request) {
     }
     value = { url: url.href, key, ...(mode === "model" ? { name } : {}) };
   }
-  if (body.test === true) {
+  if (body.test === true || (mode === "model" && body.test === "vision")) {
     if (!value) return Response.json({ error: "请先填写连接配置。" }, { status: 400 });
-    const result = await requestUpstream(value, mode,
-      [{ role: "user", content: "这是一条连接测试。请只回复 OK。" }], request.signal, 15_000);
+    const vision = body.test === "vision";
+    const content = vision ? [
+      { type: "text", text: "What is the dominant color of the image? Reply with only one English color word." },
+      { type: "image_url", image_url: { url: "data:image/png;base64," + blueSample } },
+    ] : "这是一条连接测试。请只回复 OK。";
+    const result = await requestUpstream(value, mode, [{ role: "user", content }], request.signal, vision ? 60_000 : 15_000);
     if (result.error) return Response.json({ error: result.error }, { status: 502 });
+    if (vision && !/^(?:["'`*\s]*blue["'`*.!\s]*|蓝色[。\s]*)$/i.test(result.text.trim())) {
+      return Response.json({ error: "接口返回了文字，但未正确识别测试图片。请核对模型 ID 及该接口是否接受 image_url 图片输入。" }, { status: 422 });
+    }
     return Response.json({ ok: true });
   }
   let saved;

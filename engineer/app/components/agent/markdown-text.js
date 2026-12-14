@@ -39,7 +39,42 @@ function removeEmptyLists() {
   return prune;
 }
 
+// Repair Markdown soft breaks before punctuation without touching code, URLs or math.
+function joinPunctuation() {
+  const leading = /^[\s]*([。，、！？；：）】》”’…]+)/u;
+  function visit(node) {
+    if (!node.children) return;
+    const children = [];
+    for (const child of node.children) {
+      visit(child);
+      if (child.type === "text") {
+        child.value = child.value.replace(/[ \t]*\n[ \t]*(?=[。，、！？；：）】》”’…])/gu, "");
+        if (leading.test(child.value) && children.at(-1)?.type === "break") children.pop();
+      }
+      const previous = children.at(-1);
+      const first = child.type === "paragraph" && child.children[0];
+      const match = first?.type === "text" && first.value.match(leading);
+      if (match && previous?.type === "paragraph") {
+        previous.children.push({type: "text", value: match[1]});
+        first.value = first.value.slice(match[0].length).trimStart();
+        if (!first.value && child.children.length === 1) continue;
+      }
+      children.push(child);
+    }
+    node.children = children;
+  }
+  return visit;
+}
+
+function Emphasis({ children }) {
+  const match = typeof children === "string" && children.match(/^(.+) · (通过|未通过|未确认|未完成)$/);
+  if (!match) return <strong>{children}</strong>;
+  const tone = match[2] === "通过" ? "pass" : match[2] === "未通过" ? "fail" : "unknown";
+  return <strong className="check-heading">{match[1]} <span className={"check-flag " + tone}>{match[2]}</span></strong>;
+}
+
 const components = {
+  strong: Emphasis,
   pre: ({ children }) => <CodeBlock>{children}</CodeBlock>,
   table: ({ node, ...props }) => <div className="markdown-table-scroll" role="region" aria-label="消息表格" tabIndex={0}><table {...props} /></div>,
   a: ({ node, ...props }) => <a {...props} target="_blank" rel="noopener noreferrer" />,
@@ -49,5 +84,5 @@ const components = {
 export const markdownParts = { Text: MarkdownText };
 
 function MarkdownText({ text }) {
-  return <div className="message-markdown"><Markdown remarkPlugins={[remarkGfm, removeEmptyLists]} components={components} skipHtml>{text}</Markdown></div>;
+  return <div lang="zh-CN" className="message-markdown"><Markdown remarkPlugins={[remarkGfm, removeEmptyLists, joinPunctuation]} components={components} skipHtml>{text}</Markdown></div>;
 }

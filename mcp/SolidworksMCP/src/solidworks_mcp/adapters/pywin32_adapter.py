@@ -26,6 +26,7 @@ from .base import (
 )
 from .entity_ids import EntityIdRegistry
 from .solidworks import (
+    SolidWorksAcceptanceMixin,
     SolidWorksAppearanceMixin,
     SolidWorksAssemblyMixin,
     SolidWorksBodiesMixin,
@@ -53,9 +54,11 @@ from .solidworks import (
 )
 from .solidworks.com_utils import SAVE_AS_COPY, SAVE_AS_CURRENT_VERSION
 from .solidworks.dialog_watch import DialogWatch, waited_message
+from .solidworks.drawing_visibility import prepare_drawing_output
 from .solidworks.feature_walk import walk_feature_tree
 from .solidworks.features import _null_callout, _select_feature_by_name
 from .solidworks.io import _byref_int
+from .solidworks.surfaces import SolidWorksSurfacesMixin
 
 try:
     import pythoncom
@@ -368,6 +371,12 @@ class _ComSessionCoordinator:
             Sets ``adapter.swApp`` to the acquired COM object.
         """
         self._adapter.swApp = None
+        if _headless_requested() and os.getenv("ENGINEER_SW_INSTANCE"):
+            from .background import acquire
+            app = await acquire()
+            self._adapter.swApp = app
+            self._adapter._background_instance = True
+            return app
         last_error: Exception | None = None
         # Force late binding (dynamic.Dispatch) — the gen_py wrapper provides
         # method-name lookup for flag_methods but early-bound dispatches
@@ -492,7 +501,16 @@ class _ComSessionCoordinator:
                 lambda: sw_type_info.flag_methods(app, "ISldWorks"), default=0
             )
             await self.wait_for_server_ready(app)
-            app.Visible = not _headless_requested()
+            if _headless_requested():
+                app.UserControlBackground = True
+                app.Visible = False
+                for kind in (1, 2, 3):
+                    app.DocumentVisible(False, kind)
+                self._adapter._background_instance = True
+                if app.Visible:
+                    raise SolidWorksMCPError("SolidWorks did not enter background mode")
+            else:
+                app.Visible = True
             self.set_automation_preferences(app, interactive=False)
         except Exception as exc:
             self._adapter.swApp = None
@@ -1733,6 +1751,8 @@ class _FeatureSelectionService:
 
 
 class PyWin32Adapter(
+    SolidWorksAcceptanceMixin,
+    SolidWorksSurfacesMixin,
     SolidWorksDrawingSheetsMixin,
     SolidWorksThreadsMixin,
     SolidWorksAppearanceMixin,
@@ -2051,11 +2071,13 @@ class PyWin32Adapter(
                 execution_time=0.0,
             )
         start_time = time.time()
+        logger.debug("COM {} started", operation_name)
 
         try:
             result = operation_func(*operation_args, **operation_kwargs)
             execution_time = time.time() - start_time
             self.update_metrics(execution_time, True)
+            logger.debug("COM {} succeeded in {:.3f}s", operation_name, execution_time)
             return AdapterResult(
                 status=AdapterResultStatus.SUCCESS,
                 data=result,
@@ -2114,7 +2136,8 @@ class PyWin32Adapter(
         """
         try:
             return operation()
-        except Exception:
+        except Exception as exc:
+            logger.debug("COM probe {} failed: {!r}", getattr(operation, "__qualname__", type(operation).__name__), exc)
             return default
 
     def _attempt_with_error(
@@ -2131,6 +2154,7 @@ class PyWin32Adapter(
         try:
             return operation(), None
         except Exception as exc:
+            logger.debug("COM probe {} failed: {!r}", getattr(operation, "__qualname__", type(operation).__name__), exc)
             return None, exc
 
     def _get_attr_or_call(self, obj: Any, attr_name: str) -> Any:
@@ -2473,6 +2497,27 @@ class PyWin32Adapter(
 
         return self._handle_com_operation("export_image", _screenshot_operation)
 
+    @contextlib.contextmanager
+    def _assembly_stl_options(self, target_doc: Any):
+        if self._get_attr_or_call(target_doc, "GetType") != self.constants["swDocASSEMBLY"]:
+            yield
+            return
+        app = self.swApp
+        # swUserPreferenceToggle_e values from swconst.tlb.
+        options = {72: True, 73: False, 70: False, 191: False}
+        previous = {option: bool(app.GetUserPreferenceToggle(option)) for option in options}
+        try:
+            for option, enabled in options.items():
+                if previous[option] != enabled:
+                    app.SetUserPreferenceToggle(option, enabled)
+                    if bool(app.GetUserPreferenceToggle(option)) != enabled:
+                        raise RuntimeError(f"SolidWorks refused assembly STL export preference {option}.")
+            yield
+        finally:
+            for option, enabled in previous.items():
+                if enabled != options[option]:
+                    self._attempt(lambda key=option, value=enabled: app.SetUserPreferenceToggle(key, value))
+
     def _prepare_stl_export_data(self) -> Any | None:
         """Prepare ISTLExportData for STL export with merged bodies option.
 
@@ -2591,11 +2636,6 @@ class PyWin32Adapter(
             Exception: If the operation cannot be completed.
             RuntimeError: No active SolidWorks document for export.
         """
-        if not self.currentModel:
-            return AdapterResult(
-                status=AdapterResultStatus.ERROR, error="No active model"
-            )
-
         def _export_operation() -> dict[str, str] | None:
             """Build internal export operation.
 
@@ -2633,6 +2673,11 @@ class PyWin32Adapter(
             target_doc = (
                 getattr(self.swApp, "ActiveDoc", None) if self.swApp else None
             ) or self.currentModel
+            if not target_doc:
+                raise RuntimeError("No active model")
+
+            if format_lower in {"pdf", "dwg", "jpg"}:
+                prepare_drawing_output(self, target_doc)
 
             # ----------------------------------------------------------------
             # STL export: use Extension.SaveAs2 + ISTLExportData
@@ -2648,13 +2693,12 @@ class PyWin32Adapter(
                 if ext is None:
                     raise RuntimeError("No Extension object available for STL export")
 
-                stl_data = self._prepare_stl_export_data()
-                if self._save_stl_with_extension(ext, stl_data, resolved_path):
-                    return None
-                # SaveAs2 wrote nothing: SaveAs3 writes the file without the
-                # STL options, so the reply says they weren't applied.
-                self._save_stl_with_fallback(target_doc, resolved_path)
-                return {"warning": STL_OPTIONS_NOT_APPLIED}
+                with self._assembly_stl_options(target_doc):
+                    stl_data = self._prepare_stl_export_data()
+                    if self._save_stl_with_extension(ext, stl_data, resolved_path):
+                        return None
+                    self._save_stl_with_fallback(target_doc, resolved_path)
+                    return {"warning": STL_OPTIONS_NOT_APPLIED}
 
             # ----------------------------------------------------------------
             # All other formats — classic SaveAs3 path.

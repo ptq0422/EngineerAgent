@@ -2,6 +2,9 @@
 
 import Icon from "./ui-icon";
 import { hasTaskAcceptance } from "./task-acceptance";
+import { solidWorksFirstFailure, solidWorksReviewSteps } from "../lib/solidworks-review";
+import { TaskExecutionTime } from "./engineering-time";
+import { designProgress } from "../lib/design-progress";
 
 // 任务状态文案与任务面板保持一致，避免同一状态出现两种说法。
 const statusLabels = {
@@ -74,7 +77,9 @@ export function buildTaskSteps(task) {
     analyze: task.kind === "modify" ? `影响 ${new Set(rows.map(row => row.handle)).size} 个实体`
       : task.kind === "wps" ? (documentSections.length ? `${documentSections.length} 个章节` : `${replacements.length} 处文本替换`)
       : entities.length ? `${entities.length} 个图元${unit}` : "已整理任务单",
-    generate: componentOnly ? (plan.projectComponents?.length || 0) + " 个组件" : nativeTools ? (task.dependencyPending ? "等待前置任务完成" : (plan.operations?.length ?? 0) + " 个 MCP 步骤")
+    generate: componentOnly ? (plan.projectComponents?.length || 0) + " 个组件" : nativeTools ? (task.dependencyPending ? "等待前置任务完成" :
+      plan.modelingStage ? plan.modelingStage.goal || plan.modelingStage.milestones[plan.modelingStage.index] ||
+        (solidWorksReviewSteps(plan).length + " 项建模操作") : (plan.operations?.length ?? 0) + " 个 MCP 步骤")
       : stages.length ? `${stages.length} 个阶段 · ${stageEntities} 个图元`
       : task.kind === "modify" ? `修改 ${new Set(rows.map(row => row.handle)).size} 个实体`
       : task.dependencyPending ? "等待前置任务完成"
@@ -82,7 +87,7 @@ export function buildTaskSteps(task) {
     verify: componentOnly ? "核对 DWG 块定义和项目库登记" : nativeTools ? "核对工具执行结果与声明的输出" : task.kind === "wps" ? "核对保存后的文档" : solidworks ? "重开零件并核对几何" : `图层与图纸结构检查${unit}`,
     export: exported
       ? (task.result?.filename || (task.kind === "wps" ? "文档已就绪" : "输出文件已就绪"))
-      : (componentOnly ? "保存至 compenent" : nativeTools ? "保存执行报告" : task.kind === "wps" ? "完成后导出文档" : solidworks ? "完成后保存 SLDPRT" : "完成后导出 DWG"),
+      : (componentOnly ? "保存至 compenent" : nativeTools ? (plan.modelingStage ? "保存本阶段 SLDPRT" : "保存执行报告") : task.kind === "wps" ? "完成后导出文档" : solidworks ? "完成后保存 SLDPRT" : "完成后导出 DWG"),
   };
 
   return steps.map((step, index) => ({
@@ -116,6 +121,8 @@ export default function TaskTimeline({ task, threadId, afterArtifact }) {
   const items = buildTaskSteps(task);
   const done = items.filter(item => item.status === "done").length;
   const completed = task.status === "completed";
+  const progress = task.kind === "solidworks_mcp" && task.plan?.operations?.length ? designProgress(task) : null;
+  const firstFailure = solidWorksFirstFailure(task);
   const current = items.find(item => item.status === "failed" || item.status === "running");
   const timeline =
     <ol className="task-steps">
@@ -141,7 +148,7 @@ export default function TaskTimeline({ task, threadId, afterArtifact }) {
         <strong title={task.plan?.outputTitle || kindLabels[task.kind]}>
           {completed && afterArtifact ? "工程任务" : task.plan?.outputTitle || kindLabels[task.kind] || "工程任务"}
         </strong>
-        <small>{done} / {items.length} 步完成</small>
+        <small>{progress ? `${progress.done} / ${progress.total} 项完成 · ${progress.percent}%` : `${done} / ${items.length} 步完成`}</small>
       </div>
       <button type="button" className="task-timeline-link" aria-haspopup="dialog"
         onClick={() => openTaskReview(task, threadId)}>
@@ -151,12 +158,15 @@ export default function TaskTimeline({ task, threadId, afterArtifact }) {
         {statusLabels[task.status] || task.status}
       </span>
     </header>
-    {completed ? <details className="task-timeline-details">
+    {progress && <div className="design-track" aria-hidden="true"><span style={{width: progress.percent + "%"}} /></div>}
+    <TaskExecutionTime task={task} details />
+    {firstFailure && <p className="task-timeline-error" role="status">{firstFailure}</p>}
+    {completed || progress ? <details className="task-timeline-details">
       <summary>查看执行过程</summary>
       {timeline}
     </details> : timeline}
-    {(task.error || (!completed && hasTaskAcceptance(task))) && <div className="task-timeline-error">
-      {task.error && <p role="status">{task.error}</p>}
+    {((task.error && !task.failureNoteInChat) || (!completed && hasTaskAcceptance(task))) && <div className="task-timeline-error">
+      {task.error && !task.failureNoteInChat && task.error !== firstFailure && <p role="status">{task.error}</p>}
       {!completed && hasTaskAcceptance(task) && <button type="button" className="task-timeline-link"
         aria-haspopup="dialog" onClick={() => openTaskReview(task, threadId, "acceptance")}>查看验收</button>}
     </div>}

@@ -51,6 +51,10 @@ class SaveFileInput(CompatInput):
         default=False,
         description="Replace a file already at file_path. Off by default.",
     )
+    expected_document: str | None = Field(
+        default=None,
+        description="Optional source document identity before saving: full path, or window title for an unsaved document.",
+    )
 
 
 #: The file extension each document type saves to.
@@ -281,14 +285,12 @@ class ActivateDocumentInput(CompatInput):
     """Input schema for activating an already-open document.
 
     Attributes:
-        title_or_path (str): Window title, full path, or file name of a
-            document that is already open in SolidWorks.
+        title_or_path (str): Full path of an open saved document or title of an unsaved one.
     """
 
     title_or_path: str = Field(
         description=(
-            "Window title (e.g. 'bracket.SLDPRT'), full path, or bare file "
-            "name of a document that is already open"
+            "Full path of an already-open saved document, or window title of an unsaved document"
         )
     )
 
@@ -697,7 +699,10 @@ async def register_file_management_tools(
         target = input_data.file_path
         if target is not None:
             target = await _checked_new_path(target, overwrite=input_data.overwrite)
-        result = await adapter.save_file(target)
+        if input_data.expected_document:
+            result = await adapter.save_file(target, expected_document=input_data.expected_document)
+        else:
+            result = await adapter.save_file(target)
         require_success(result, "Failed to save file")
         return {
             "status": "success",
@@ -758,6 +763,7 @@ async def register_file_management_tools(
                 "message": f"File saved as: {input_data.file_path}",
                 "file_path": input_data.file_path,
                 "format": input_data.format_type,
+                "data": result.data,
                 "execution_time": result.execution_time,
             }
 
@@ -1218,6 +1224,7 @@ async def register_file_management_tools(
                 "status": "success",
                 "message": f"Part saved as: {file_path}",
                 "file_path": file_path,
+                "data": result.data,
                 "execution_time": result.execution_time,
             }
         else:
@@ -1227,6 +1234,7 @@ async def register_file_management_tools(
             return {
                 "status": "success",
                 "message": "Part saved successfully",
+                "data": result.data,
                 "execution_time": result.execution_time,
             }
 
@@ -1276,6 +1284,7 @@ async def register_file_management_tools(
                 "status": "success",
                 "message": f"Assembly saved as: {file_path}",
                 "file_path": file_path,
+                "data": result.data,
                 "execution_time": result.execution_time,
             }
         else:
@@ -1285,6 +1294,7 @@ async def register_file_management_tools(
             return {
                 "status": "success",
                 "message": "Assembly saved successfully",
+                "data": result.data,
                 "execution_time": result.execution_time,
             }
 
@@ -1380,21 +1390,24 @@ async def register_file_management_tools(
         return report
 
     @mcp.tool()
-    async def list_open_documents() -> dict[str, Any]:
+    async def list_open_documents(active_only: bool = False) -> dict[str, Any]:
         """List every document open in SolidWorks and say which one is active.
 
         Use it before `activate_document`, or when tool calls seem to act on the wrong
         document. Needs: SolidWorks running. Read-only. Returns: `documents` (each with
-        `title`, `path`, `type` and `is_active`) and `count`.
+        `title`, `path`, `type` and `is_active`) and `count`. With `active_only`,
+        checks the current document without enumerating all open documents.
         """
-        result = await adapter.list_open_documents()
+        result = await (adapter.list_open_documents(active_only=True) if active_only
+                        else adapter.list_open_documents())
         require_success(result, context="Failed to list open documents")
         docs = result.data if isinstance(result.data, list) else []
         active = next((d.get("title") for d in docs if d.get("is_active")), None)
+        scope = "returned" if active_only else "open"
         return {
             "status": "success",
             "message": (
-                f"{len(docs)} document(s) open"
+                f"{len(docs)} document(s) {scope}"
                 + (f"; active: {active}" if active else "")
             ),
             "documents": docs,
@@ -1408,10 +1421,10 @@ async def register_file_management_tools(
     ) -> dict[str, Any]:
         """Make an already-open document the active one, so the next tools act on it.
 
-        Match it by window title, full path or file name (not case-sensitive); see
+        Match saved documents by full path, and unsaved documents by window title; see
         `list_open_documents`. To open a file that isn't open yet, use `open_model`.
         Needs: the document open in SolidWorks. Changes: the active document. Returns:
-        `data` with `activated` (the title) and `verified` (read back from SolidWorks;
+        `data` with `path` (use for saved documents), `activated` (the title) and `verified` (read back from SolidWorks;
         null when it couldn't be read). No match is an error that lists the open
         documents.
 

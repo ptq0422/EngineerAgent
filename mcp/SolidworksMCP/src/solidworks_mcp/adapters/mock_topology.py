@@ -227,10 +227,14 @@ class MockTopologyMixin:
         """Mock: the box bodies' edges. As the real adapter's."""
 
         def read() -> dict[str, Any]:
+            bodies = self._solid_bodies()
+            if params.body:
+                names = body_rules.resolve_bodies(bodies, [params.body])
+                bodies = [body for body in bodies if body.name in names]
             face = self._place_by_id(params.face, "face") if params.face else None
             places = [
                 place
-                for body in self._solid_bodies()
+                for body in bodies
                 for place in _places(body, "edge")
                 if face is None or face in place.faces()
                 if params.curve in (None, "line")
@@ -244,6 +248,7 @@ class MockTopologyMixin:
                 edges.append(
                     {
                         "id": self._identify(listing, place),
+                        "body": place.body.name,
                         "curve": "line",
                         "length_mm": math.dist(start, end),
                         "closed": False,

@@ -39,11 +39,13 @@ from ..base import (
 from ..body_rules import BodyState
 from .com_utils import as_list, dispatch_array, string_array
 from .features import _delete_feature_impl
+from .io import _byref_variant, _extreme_point_box
 
 #: ``swBodyType_e.swSolidBody``.
 _SOLID_BODY = 0
 #: ``swDocumentTypes_e.swDocPART``.
 _PART = 1
+_ASSEMBLY = 2
 #: ``swBodyOperationType_e`` for each combine.
 _COMBINE_CODES = {"add": 15903, "subtract": 15902, "common": 15901}
 #: The selection marks the probes found.
@@ -111,44 +113,91 @@ class SolidWorksBodiesMixin:
             )
         return measured
 
+    def _list_assembly_bodies(self, model: Any, *, include_volume: bool = True, contacts=None) -> dict[str, Any]:
+        """Measure component instances in the active assembly coordinate system."""
+        adapter: Any = self
+        assembly = sw_type_info.flagged(model, "IAssemblyDoc")
+        bodies = []
+        for item in as_list(assembly.GetComponents(False)):
+            component = sw_type_info.flagged(item, "IComponent2")
+            if adapter._get_attr_or_call(component, "IsSuppressed"):
+                continue
+            path = adapter._get_attr_or_call(component, "GetPathName") or ""
+            if path.casefold().endswith(".sldasm") or as_list(component.GetChildren()):
+                continue
+            name = str(component.Name2)
+            raw_bodies = component.GetBodies3(_SOLID_BODY, _byref_variant())
+            if raw_bodies is None and not adapter._get_attr_or_call(component, "GetModelDoc2"):
+                raise RuntimeError(f"Component '{name}' has no readable bodies. Check its referenced file and load state.")
+            transform = component.Transform2
+            for index, item_body in enumerate(as_list(raw_bodies), 1):
+                body = sw_type_info.flagged(item_body, "IBody2")
+                body_name = str(body.Name or f"Body{index}")
+                positioned = sw_type_info.flagged(adapter._get_attr_or_call(body, "Copy"), "IBody2")
+                if not positioned or transform is None or not positioned.ApplyTransform(transform):
+                    raise RuntimeError(f"Could not place body '{body_name}' of '{name}' in the assembly.")
+                box = _extreme_point_box(adapter, [positioned], contacts=contacts)
+                if box is None:
+                    raise RuntimeError(f"Could not measure body '{body_name}' of '{name}'.")
+                box.pop("method")
+                bodies.append({
+                    "name": f"{name}/{body_name}", "component": name, "body_name": body_name,
+                    "bounding_box_mm": box,
+                })
+                if include_volume:
+                    props = as_list(positioned.GetMassProperties(1.0))
+                    if len(props) < 4:
+                        raise RuntimeError(f"Could not measure the volume of body '{body_name}' of '{name}'.")
+                    bodies[-1]["volume_mm3"] = round(float(props[3]) * 1e9, 3)
+        data = {"bodies": bodies, "count": len(bodies), "coordinate_system": "assembly"}
+        if include_volume:
+            data["total_volume_mm3"] = round(sum(row["volume_mm3"] for row in bodies), 3)
+        return data
+
     async def list_bodies(self) -> AdapterResult[dict[str, Any]]:
-        """The active part's solid bodies: name, volume and box.
+        """The active part or assembly's solid bodies: name, volume and box.
 
         Returns:
             AdapterResult[dict[str, Any]]: As :func:`body_rules.listing`.
         """
         adapter: Any = self
-        if not adapter.currentModel:
+        if not adapter.currentModel and not getattr(adapter, "swApp", None):
             return AdapterResult(
                 status=AdapterResultStatus.ERROR, error="No active model"
             )
+        def read():
+            sync = getattr(adapter, "_sync_current_model_from_active", None)
+            model = sync() if callable(sync) else adapter.currentModel
+            if adapter._get_attr_or_call(model, "GetType") == _ASSEMBLY:
+                return self._list_assembly_bodies(model)
+            return rules.listing([state for state, _ in self._measure_bodies()])
+
         return cast(
             AdapterResult[dict[str, Any]],
-            adapter._handle_com_operation(
-                "list_bodies",
-                lambda: rules.listing([state for state, _ in self._measure_bodies()]),
-            ),
+            adapter._handle_com_operation("list_bodies", read),
         )
 
-    def _select_bodies(self, bodies: list[Any], mark: int) -> None:
-        """Select bodies with a selection mark, replacing the selection.
+    def _select_bodies(self, bodies: list[Any], mark: int, *, append: bool = False) -> None:
+        """Select bodies with a selection mark.
 
         Args:
             bodies: ``IBody2`` dispatches.
             mark: The mark the feature reads them by.
+            append: Preserve an existing selection, such as the cut sketch.
 
         Raises:
             RuntimeError: SolidWorks refused to select one.
         """
         adapter: Any = self
         model = adapter.currentModel
-        adapter._attempt(lambda: model.ClearSelection2(True))
+        if not append:
+            adapter._attempt(lambda: model.ClearSelection2(True))
         manager = sw_type_info.flagged(model.SelectionManager, "ISelectionMgr")
         for index, body in enumerate(bodies):
             data = manager.CreateSelectData()
             data.Mark = mark
             if not adapter._attempt(
-                lambda b=body, d=data, i=index: b.Select2(i > 0, d)
+                lambda b=body, d=data, i=index: b.Select2(append or i > 0, d)
             ):
                 raise RuntimeError("SolidWorks would not select a body.")
 

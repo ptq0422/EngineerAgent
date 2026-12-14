@@ -20,6 +20,7 @@ from ..adapters.base import (
     SweepParameters,
 )
 from ..adapters.entity_ids import Pick
+from ..adapters.component_identity import ComponentReference
 from .entity_picks import id_field, pick, require_one_pick
 from .input_compat import CompatInput
 from .tool_boundary import (
@@ -71,6 +72,21 @@ async def _read_summary(adapter: Any) -> AdapterResult[dict[str, Any]] | None:
         return None
     result: AdapterResult[dict[str, Any]] = await reader()
     return result
+
+
+async def _feature_state(adapter: Any, reply: dict, *, bodies: bool = False) -> dict:
+    """A read failure after a committed feature must never trigger a second write."""
+    try:
+        info = await adapter.get_model_info()
+        if info.is_success and info.data:
+            reply["model_info"] = info.data
+            if bodies:
+                measured = await adapter.list_bodies()
+                if measured.is_success:
+                    reply["body_report"] = measured.data
+    except Exception as exc:
+        reply["readback_warning"] = str(exc)
+    return reply
 
 
 def _box_size(summary: dict[str, Any]) -> Any:
@@ -147,6 +163,11 @@ class OpenModelInput(BaseModel):
     file_path: str = Field(
         description="Full path to the SolidWorks file (.sldprt, .sldasm, .slddrw)"
     )
+    read_only: bool = Field(default=False, description="Open the saved document read-only for inspection.")
+
+
+class OpenModelsInput(BaseModel):
+    file_paths: list[str] = Field(min_length=1, description="Full paths to existing SolidWorks documents")
 
 
 class CreatePartInput(CompatInput):
@@ -216,7 +237,7 @@ class CreateExtrusionInput(CompatInput):
     )
     depth: float = Field(description="Extrusion depth in millimeters")
     reverse: bool | None = Field(default=None, description="Reverse direction alias")
-    draft_angle: float = Field(default=0.0, description="Draft angle in degrees")
+    draft_angle: float = Field(default=0.0, gt=-90, lt=90, description="Direction 1 draft in degrees, positive inward, negative outward, zero disabled")
     reverse_direction: bool = Field(
         default=False, description="Reverse extrusion direction"
     )
@@ -477,15 +498,29 @@ class CreateLoftInput(BaseModel):
         start_tangent (str | None): The start tangent value.
     """
 
-    profiles: list[str] = Field(description="List of profile names or IDs")
+    profiles: list[str] = Field(
+        min_length=2, description=(
+            "Actual names of distinct closed planar sketches in section order. "
+            "For parallel sections use separate planes with a nonzero offset; "
+            "moving a contour in sketch XY does not separate the sections. "
+            "Use the name returned by exit_sketch after naming each sketch."
+        )
+    )
     guide_curves: list[str] | None = Field(
-        default=None, description="List of guide curve names or IDs"
+        default=None, description="Optional actual curve names or IDs; each guide must intersect every section"
     )
     start_tangent: str | None = Field(
         default=None, description="Start tangent condition"
     )
     end_tangent: str | None = Field(default=None, description="End tangent condition")
     merge_result: bool = Field(default=True, description="Merge with existing geometry")
+
+    @model_validator(mode="after")
+    def require_distinct_profiles(self):
+        names = [profile.split("@", 1)[0].strip().casefold() for profile in self.profiles]
+        if not all(names) or len(names) != len(set(names)):
+            raise ValueError("Loft profiles must be distinct, nonempty sketch names in section order.")
+        return self
 
 
 class GetDimensionInput(CompatInput):
@@ -622,7 +657,10 @@ class CreateCutExtrudeInput(CompatInput):
     """
 
     depth: float = Field(description="Cut depth in millimeters")
-    draft_angle: float = Field(default=0.0, description="Draft angle in degrees")
+    bodies: list[str] | None = Field(
+        default=None, min_length=1, description="Exact solid body names from list_bodies to limit the cut to.",
+    )
+    draft_angle: float = Field(default=0.0, gt=-90, lt=90, description="Direction 1 draft in degrees, positive inward, negative outward, zero disabled")
     reverse_direction: bool = Field(
         default=False,
         description=(
@@ -677,21 +715,23 @@ class AddFilletInput(CompatInput):
     edge_names: list[str] = Field(
         default_factory=list,
         description=(
-            "Edges (or faces) to fillet. Accepts an id from list_edges "
+            "Flat list of selector strings, never the edges array of objects. Accepts an id from list_edges "
             "('E7') or list_faces (every edge round it), a topology name (e.g. "
-            "'Edge<1>'), a coordinate hint in metres ('x,y,z') to select the "
-            "nearest edge, or 'face:x,y,z' to select a whole face — which "
+            "'Edge<1>'), or explicit millimetre coordinates 'edge_mm:x,y,z' "
+            "for an edge and 'face_mm:x,y,z' for a face. Legacy 'x,y,z' "
+            "and 'face:x,y,z' use metres, even in a millimetre document. "
+            "A face at Y=14 mm is 'face_mm:0,14,0' or 'face:0,0.014,0'. "
+            "Selecting the face "
             "fillets every edge bounding it in one call. Prefer 'face:' over "
             "a coordinate on an edge that sits exactly on a shared boundary "
             "between two faces (e.g. a hole rim flush with a flat face): the "
             "nearest-edge match there can silently resolve to a different, "
             "unrelated edge. Leave empty to use whatever is *currently "
             "selected* in the live SolidWorks UI (e.g. entities read back "
-            "via get_selected_entities and left selected) without touching "
-            "the selection — this is the most reliable option when the user "
-            "has hand-picked specific edges, since it never round-trips "
-            "through coordinates. Falls back to filleting all edges only if "
-            "nothing at all is selected."
+            "via get_selected_entities). With no selection an empty list fails. "
+            "For unattended work specify edge IDs. On lofts, use list_edges "
+            "to identify the intended sharp rims and exclude smooth joins and seams. "
+            "A face target expands to its entire boundary, which may include unsuitable edges."
         ),
     )
 
@@ -730,21 +770,22 @@ class AddChamferInput(CompatInput):
     edge_names: list[str] = Field(
         default_factory=list,
         description=(
-            "Edges (or faces) to chamfer. Accepts an id from list_edges "
+            "Flat list of selector strings, never the edges array of objects. Accepts an id from list_edges "
             "('E7') or list_faces (every edge round it), a topology name (e.g. "
-            "'Edge<1>'), a coordinate hint in metres ('x,y,z') to select the "
-            "nearest edge, or 'face:x,y,z' to select a whole face — which "
+            "'Edge<1>'), or explicit millimetre coordinates 'edge_mm:x,y,z' "
+            "for an edge and 'face_mm:x,y,z' for a face. Legacy 'x,y,z' "
+            "and 'face:x,y,z' use metres, even in a millimetre document. "
+            "A face at Y=14 mm is 'face_mm:0,14,0' or 'face:0,0.014,0'. "
+            "Selecting the face "
             "chamfers every edge bounding it in one call. Prefer 'face:' over "
             "a coordinate on an edge that sits exactly on a shared boundary "
             "between two faces (e.g. a hole rim flush with a flat face): the "
             "nearest-edge match there can silently resolve to a different, "
             "unrelated edge. Leave empty to use whatever is *currently "
             "selected* in the live SolidWorks UI (e.g. entities read back "
-            "via get_selected_entities and left selected) without touching "
-            "the selection — this is the most reliable option when the user "
-            "has hand-picked specific edges, since it never round-trips "
-            "through coordinates. Falls back to chamfering all edges only if "
-            "nothing at all is selected."
+            "via get_selected_entities). With no selection an empty list fails. "
+            "For unattended work specify the intended sharp edges from list_edges "
+            "and exclude smooth joins and seams."
         ),
     )
 
@@ -807,6 +848,17 @@ class InsertComponentInput(CompatInput):
     def model_post_init(self, __context: Any) -> None:
         if not self.file_path.strip():
             raise ValueError("file_path is required")
+
+
+class BatchComponentInput(BaseModel):
+    file_path: str = Field(min_length=1, description="Full path to the part or sub-assembly")
+    x: float = Field(default=0.0, allow_inf_nan=False, description="Component origin X in the assembly, mm")
+    y: float = Field(default=0.0, allow_inf_nan=False, description="Component origin Y in the assembly, mm")
+    z: float = Field(default=0.0, allow_inf_nan=False, description="Component origin Z in the assembly, mm")
+
+
+class InsertComponentsInput(BaseModel):
+    components: list[BatchComponentInput] = Field(min_length=1)
 
 
 class DeleteFeatureInput(CompatInput):
@@ -965,10 +1017,10 @@ class AddMateInput(CompatInput):
         angle (float): Angle in degrees for an angle mate.
     """
 
-    component_a: str = Field(
-        description="First component instance name, as reported by list_components"
+    component_a: str | ComponentReference = Field(
+        description="First component by exact instance name, full path, or both in an object"
     )
-    component_b: str = Field(description="Second component instance name")
+    component_b: str | ComponentReference = Field(description="Second component by exact instance name, full path, or both in an object")
     entity_a: str | None = Field(
         default=None,
         description=(
@@ -1020,7 +1072,8 @@ class AddMateInput(CompatInput):
     angle: float = Field(default=0.0, description="Angle in degrees, for an angle mate")
 
     def model_post_init(self, __context: Any) -> None:
-        if not self.component_a.strip() or not self.component_b.strip():
+        if any(isinstance(reference, str) and not reference.strip()
+               for reference in (self.component_a, self.component_b)):
             raise ValueError("component_a and component_b are required")
         for side in ("a", "b"):
             entity, face = (
@@ -1042,8 +1095,8 @@ class SetComponentStateInput(CompatInput):
         flexible (bool | None): True flexible, False rigid.
     """
 
-    component: str = Field(
-        description="Component instance name, as reported by list_components"
+    component: str | ComponentReference = Field(
+        description="Component by exact instance name, full path, or both in an object"
     )
     fixed: bool | None = Field(
         default=None,
@@ -1069,13 +1122,30 @@ class SetComponentStateInput(CompatInput):
     )
 
     def model_post_init(self, __context: Any) -> None:
-        if not self.component.strip():
+        if isinstance(self.component, str) and not self.component.strip():
             raise ValueError("component is required")
         if all(
             v is None
             for v in (self.fixed, self.flexible, self.visible, self.transparent)
         ):
             raise ValueError("give fixed, flexible, visible or transparent")
+
+
+class ComponentStateChange(CompatInput):
+    component: str = Field(min_length=1, description="Exact assembly component instance name")
+    fixed: bool | None = Field(default=None, description="True fixes the component; false floats it")
+    flexible: bool | None = Field(default=None, description="True makes a sub-assembly flexible; false makes it rigid")
+
+
+class SetComponentStatesInput(CompatInput):
+    components: list[ComponentStateChange] = Field(
+        min_length=1, description="Unique component instances. Omit both state fields to read one instance."
+    )
+
+    def model_post_init(self, __context: Any) -> None:
+        names = [row.component for row in self.components]
+        if any(not name.strip() for name in names) or len(set(names)) != len(names):
+            raise ValueError("provide non-empty, unique component names")
 
 
 class CreateReferencePlaneInput(CompatInput):
@@ -1736,7 +1806,8 @@ async def register_modeling_tools(
             dict[str, Any]: The opened document.
         """
         input_data = normalize_input(input_data, OpenModelInput)
-        result = await adapter.open_model(input_data.file_path)
+        options = {"read_only": True} if input_data.read_only else {}
+        result = await adapter.open_model(input_data.file_path, **options)
 
         require_success(result, context="Failed to open model")
         model = result.data
@@ -1744,6 +1815,7 @@ async def register_modeling_tools(
         model_type = _result_value(model, "type", default="Part")
         path = _result_value(model, "path", "file_path", default=input_data.file_path)
         configuration = _result_value(model, "configuration", default="Default")
+        properties = _result_value(model, "properties", default={}) or {}
         return {
             "status": "success",
             "message": f"Opened {model_type}: {title}",
@@ -1753,9 +1825,25 @@ async def register_modeling_tools(
                 "type": model_type,
                 "path": path,
                 "configuration": configuration,
+                **({"was_open": properties.get("was_open", False)} if input_data.read_only else {}),
             },
             "execution_time": result.execution_time,
         }
+
+    @mcp.tool()
+    async def open_models(input_data: OpenModelsInput) -> dict[str, Any]:
+        """Open several existing files in one call, reusing exact paths already loaded.
+
+        Returns ordered `models` with `file_path`, `status`, `reused` and
+        `title` or `error`. Activate a specific document before editing it.
+        """
+        require_capability(adapter, "open_models", "Active adapter can't batch-open documents")
+        result = await adapter.open_models(input_data.file_paths)
+        require_success(result, context="Failed to batch-open models")
+        data = result.data or {}
+        ok = all(row["status"] == "success" for row in data["models"])
+        return {"status": "success" if ok else "error", **data,
+                "message": "Model loading complete" if ok else "Some models could not be opened"}
 
     @mcp.tool()
     async def create_part(input_data: CreatePartInput) -> dict[str, Any]:
@@ -1974,7 +2062,7 @@ async def register_modeling_tools(
             "extrusion": extrusion,
             "execution_time": result.execution_time,
         }
-        return _attach_measured_change(reply, before, after)
+        return await _feature_state(adapter, _attach_measured_change(reply, before, after))
 
     @mcp.tool()
     async def create_revolve(input_data: CreateRevolveInput) -> dict[str, Any]:
@@ -2103,6 +2191,8 @@ async def register_modeling_tools(
             "dimension_update": {
                 "name": input_data.name,
                 "old_value": _result_value(payload, "old_value"),
+                **({"old_values_by_configuration": payload["old_values_by_configuration"]}
+                   if isinstance(payload, dict) and "old_values_by_configuration" in payload else {}),
                 "new_value": _result_value(
                     payload, "new_value", default=input_data.value
                 ),
@@ -2160,7 +2250,8 @@ async def register_modeling_tools(
         Args:
             input_data: The cut. `depth` (mm) is required; `sketch_name`,
                 `end_condition` (Blind, ThroughAll, ThroughAllBoth),
-                `both_directions`, `reverse_direction` and `draft_angle` have
+                `bodies` selects which solid bodies can be cut. `both_directions`,
+                `reverse_direction` and `draft_angle` have
                 defaults.
 
         Returns:
@@ -2176,9 +2267,10 @@ async def register_modeling_tools(
             thin_thickness=None,
             end_condition=input_data.end_condition,
             merge_result=False,
-            feature_scope=False,
-            auto_select=True,
+            feature_scope=bool(input_data.bodies),
+            auto_select=not input_data.bodies,
             sketch_name=input_data.sketch_name,
+            scope_bodies=input_data.bodies or [],
         )
         before = await _read_summary(adapter)
         result = await adapter.create_cut_extrude(params)
@@ -2211,16 +2303,21 @@ async def register_modeling_tools(
             },
             "execution_time": result.execution_time,
         }
-        return _attach_measured_change(reply, before, after)
+        return await _feature_state(adapter, _attach_measured_change(reply, before, after), bodies=True)
 
     @mcp.tool()
     async def add_fillet(input_data: AddFilletInput) -> dict[str, Any]:
         """Round edges of the active part with a constant-radius fillet.
 
         Name the edges by id from `list_edges` ("E7"; a face's id does all its edges), a
-        point "x,y,z" (metres), "face:x,y,z" for every edge of a face, or "Edge<1>"; or leave `edge_names` empty to use the current selection (e.g.
-        from `select_face_edges`). A fillet that leaves the volume unchanged is an
-        error. Needs: an open part with a solid body. Changes: adds a Fillet feature.
+        point "edge_mm:x,y,z" or "face_mm:x,y,z" (mm), or "Edge<1>". Legacy
+        "x,y,z" and "face:x,y,z" take metres; a face pick includes every bounding edge.
+        Leave `edge_names` empty to use the current selection (e.g.
+        from `select_face_edges`). An empty selection is an error. If SolidWorks
+        returns success but the feature tree does not grow, the fillet was not
+        created. Check the explicit edge group and its local geometry before
+        retrying. A different radius is a design change. Needs: an open part
+        with a solid body. Changes: adds a Fillet feature.
         Returns: `fillet` with `name`, `radius` and `edges`.
 
         Args:
@@ -2252,7 +2349,9 @@ async def register_modeling_tools(
         """Bevel edges of the active part with a chamfer: `distance` along one face at `angle` (45 by default).
 
         Name the edges by id from `list_edges` ("E7"; a face's id does all its edges), a
-        point "x,y,z" (metres), "face:x,y,z" for every edge of a face, or "Edge<1>"; or leave `edge_names` empty to use the current selection (e.g.
+        point "edge_mm:x,y,z" or "face_mm:x,y,z" (mm), or "Edge<1>". Legacy
+        "x,y,z" and "face:x,y,z" take metres; a face pick includes every bounding edge.
+        Leave `edge_names` empty to use the current selection (e.g.
         from `select_face_edges`). At 45 degrees both legs equal `distance`; at another
         angle, `flip` swaps which face `distance` is measured on. Needs: an open part
         with a solid body. Changes: adds a Chamfer feature. Returns: `chamfer` with
@@ -2432,9 +2531,13 @@ async def register_modeling_tools(
         """Loft a solid through two or more closed profile sketches, in order (Insert > Boss/Base > Loft).
 
         Use it for shapes that change section, such as a wing or a transition duct. Put
-        each profile on its own plane (see `create_reference_plane`). Needs: an open
-        part with the profile sketches. Changes: adds a Loft feature. Returns: `loft`
-        with `name`, `profiles` and `guide_curves`.
+        each profile on its own plane (see `create_reference_plane`) and exit sketch editing
+        after each profile. For closed splines, start each spline at the corresponding
+        side of its section and keep the same point order around each contour. If used,
+        each guide curve must intersect every profile. Needs: an open part with the
+        profile sketches. Changes: adds a Loft feature. Returns: `loft`
+        with `name`, `profiles` and `guide_curves`. In a task sequence use
+        `<step_id>#/loft/name` to pass the created name to another tool.
 
         Args:
             input_data: The loft. `profiles` (sketch names, in order) is required;
@@ -2495,6 +2598,24 @@ async def register_modeling_tools(
             "component": data,
             "execution_time": result.execution_time,
         }
+
+    @mcp.tool()
+    async def insert_components(input_data: InsertComponentsInput) -> dict[str, Any]:
+        """Insert several parts or sub-assemblies in the active assembly with AddComponents3.
+
+        Each item gives an exact file path and an origin translation in mm.
+        Supports multiple instances of one file. Returns an ordered array of
+        components with the confirmed path, instance name and position or an
+        error, plus component counts and any unmatched inserted instances.
+        A partial batch can leave components in the assembly.
+        """
+        require_capability(adapter, "insert_components", "Active adapter can't batch-insert components")
+        result = await adapter.insert_components([row.model_dump() for row in input_data.components])
+        require_success(result, context="Failed to batch-insert components")
+        data = result.data or {}
+        ok = all(row["status"] == "success" for row in data["components"]) and not data["unmatched_components"] and not data.get("com_error")
+        return {"status": "success" if ok else "error", **data,
+                "message": "Inserted and verified all components" if ok else "Some component insertions could not be confirmed"}
 
     @mcp.tool()
     async def add_mate(input_data: AddMateInput) -> dict[str, Any]:
@@ -2569,7 +2690,7 @@ async def register_modeling_tools(
             dict[str, Any]: The state before and after.
         """
         input_data = normalize_input(input_data, SetComponentStateInput)
-        data: dict[str, Any] = {"component": input_data.component}
+        data: dict[str, Any] = {}
         words = []
         execution_time = 0.0
         if input_data.fixed is not None or input_data.flexible is not None:
@@ -2595,7 +2716,8 @@ async def register_modeling_tools(
             )
             require_success(shown, context="Failed to set the component state")
             appearance = shown.data or {}
-            data = {**data, "appearance": appearance}
+            data = {**data, **{key: appearance[key] for key in ("component", "file_path") if key in appearance},
+                    "appearance": appearance}
             execution_time += shown.execution_time or 0.0
             if input_data.visible is not None:
                 words.append("shown" if appearance.get("visible") else "hidden")
@@ -2603,9 +2725,32 @@ async def register_modeling_tools(
                 words.append("transparent" if input_data.transparent else "opaque")
         return {
             "status": "success",
-            "message": f"{input_data.component} is now {' and '.join(words)}",
+            "message": f"{data.get('component', input_data.component)} is now {' and '.join(words)}",
             "state": data,
             "execution_time": execution_time,
+        }
+
+    @mcp.tool()
+    async def set_component_states(input_data: SetComponentStatesInput) -> dict[str, Any]:
+        """Read or apply fixed/flexible states for multiple instances in one assembly.
+
+        Pass exact instance names from insert_components. Resolves the names once,
+        applies requested changes, rebuilds once when needed and returns in input order.
+        Each components entry carries component, before, after, status and error.
+        The reply reports an error when any requested state remains unconfirmed.
+        """
+        require_capability(adapter, "set_component_states", "Active adapter can't batch component states")
+        inputs = normalize_input(input_data, SetComponentStatesInput)
+        result = await adapter.set_component_states([row.model_dump() for row in inputs.components])
+        require_success(result, context="Failed to process component states", with_data=True)
+        rows = result.data["components"]
+        failed = [row["component"] for row in rows if row["status"] != "success"]
+        return {
+            "status": "error" if failed else "success",
+            "message": ("Component state was not confirmed for: " + ", ".join(failed)
+                        if failed else f"Verified state of {len(rows)} component(s)"),
+            "components": rows,
+            "execution_time": result.execution_time,
         }
 
     @mcp.tool()
@@ -2613,15 +2758,19 @@ async def register_modeling_tools(
         """List the top-level components of the active assembly by instance name, e.g. "bracket-1".
 
         Use it before `add_mate`, which takes these names. Needs: an open, active
-        assembly. Read-only. Returns: `components` (instance names).
+        assembly. Returns `components` (instance names) and `instances` (exact names
+        and referenced file paths), together with the current `assembly_path`.
         """
         result = await adapter.list_components()
         require_success(result, context="Failed to list components")
-        components = result.data if isinstance(result.data, list) else []
+        inventory = result.data if isinstance(result.data, dict) else {}
+        components = inventory.get("components", result.data if isinstance(result.data, list) else [])
         return {
             "status": "success",
             "message": f"{len(components)} component(s) in the assembly",
             "components": components,
+            "instances": inventory.get("instances", []),
+            "assembly_path": inventory.get("assembly_path"),
             "execution_time": result.execution_time,
         }
 
@@ -3011,7 +3160,8 @@ async def register_modeling_tools(
         `volume_after` and `volume_change` (mm³, negative for a cut).
 
         Args:
-            input_data: The mirror. `features` (at least one name) and
+            input_data: The mirror. `features` (at least one name, e.g. a
+                create_loft result's `loft.name`), and
                 `mirror_plane` (e.g. "Right Plane") are required; `merge` and
                 `mirror_bodies` are on.
 

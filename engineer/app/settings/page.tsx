@@ -5,7 +5,6 @@ import ResourcePage from "../components/resource-page";
 import { ResourceLink } from "../components/workbench-navigation";
 import Button from "../components/ui/button";
 import Icon from "../components/ui-icon";
-import { recommendationPreference } from "../components/web-reference";
 import { engineering } from "../lib/engineering-client";
 import CadResourceSettings from "./cad-resources";
 
@@ -28,8 +27,6 @@ function PreferenceSettings() {
   const [unitFeedback, setUnitFeedback] = useState<Feedback | null>(null);
   const [folderWorking, setFolderWorking] = useState(false);
   const [folderFeedback, setFolderFeedback] = useState<Feedback | null>(null);
-  const [recommendDocuments, setRecommendDocuments] = useState<boolean | null>(null);
-  const [searchFeedback, setSearchFeedback] = useState<Feedback | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -41,10 +38,6 @@ function PreferenceSettings() {
     return () => { active = false; };
   }, [reload]);
 
-  useEffect(() => {
-    try { setRecommendDocuments(localStorage.getItem(recommendationPreference) !== "off"); }
-    catch { setSearchFeedback({ message: "无法读取此浏览器的联网搜索偏好。", error: true }); }
-  }, []);
 
   async function saveUnit() {
     if (!unit) return;
@@ -74,13 +67,6 @@ function PreferenceSettings() {
     finally { setFolderWorking(false); }
   }
 
-  function changeRecommendation(enabled: boolean) {
-    try {
-      localStorage.setItem(recommendationPreference, enabled ? "on" : "off");
-      setRecommendDocuments(enabled);
-      setSearchFeedback({ message: enabled ? "已开启官方专业文档推荐" : "已关闭官方专业文档推荐" });
-    } catch { setSearchFeedback({ message: "无法保存此浏览器的联网搜索偏好。", error: true }); }
-  }
 
   return <>
     <div className="settings-grid">
@@ -118,10 +104,7 @@ function PreferenceSettings() {
       </section>
       <section className="resource-surface settings-wide" id="web-search">
         <h2><Icon name="web" />联网搜索</h2>
-        <p className="resource-muted">对话开启联网后，符合条件的官方技术文档会提供预览，由你确认是否加入知识库。</p>
-        <label className="settings-checkbox"><input type="checkbox" checked={recommendDocuments === true}
-          disabled={recommendDocuments === null} onChange={event => changeRecommendation(event.target.checked)} /> 推荐官方专业文档</label>
-        <Status feedback={searchFeedback} />
+        <p className="resource-muted">对话开启联网后，搜索摘要和查阅的正文会保存到当前工作区的「联网资料」文件夹。</p>
       </section>
     </div>
   </>;

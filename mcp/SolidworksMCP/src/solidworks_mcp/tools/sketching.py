@@ -5,13 +5,13 @@ lines, circles, rectangles, arcs, and constraints.
 """
 
 import math
-from pathlib import PureWindowsPath
 from typing import Annotated, Any, Literal, TypeVar
 
 from fastmcp import FastMCP
 from pydantic import BaseModel, Field, model_validator
 
 from ..adapters.base import SolidWorksAdapter
+from ..utils.document_identity import matches_document
 from .entity_picks import id_field, pick, require_one_pick
 from .input_compat import CompatInput
 from .tool_boundary import (
@@ -292,6 +292,42 @@ class AddSplineInput(BaseModel):
     points: list[dict[str, float]] = Field(
         description="List of spline control points with x, y coordinates"
     )
+    natural_ends: bool = Field(
+        default=False, description="Use the natural-end spline solver, keeping all interpolation points."
+    )
+    closed: bool = Field(default=False, description="Connect the spline back to its first point.")
+
+
+class AddEquationCurveInput(CompatInput):
+    x_expression: str | None = Field(default=None, description="X(t) for a parametric curve. Omit for explicit Y(x).")
+    y_expression: str = Field(description="Y(t) or Y(x), expression only without the 'y=' prefix.")
+    z_expression: str | None = Field(default=None, description="Z(t) for an active 3D sketch only.")
+    range_start: str | float = Field(description="Start value or native SolidWorks range expression, for example '0'.")
+    range_end: str | float = Field(description="End value or native SolidWorks range expression, for example 'pi/2'.")
+    lock_start: bool = Field(default=False, description="Lock the start point of the curve.")
+    lock_end: bool = Field(default=False, description="Lock the end point of the curve.")
+
+    @model_validator(mode="after")
+    def validate_equation(self):
+        self.x_expression = self.x_expression.strip() if self.x_expression else None
+        self.y_expression = self.y_expression.strip()
+        self.z_expression = self.z_expression.strip() if self.z_expression else None
+        if not self.y_expression or (self.z_expression and not self.x_expression):
+            raise ValueError("A Y expression is required; a 3D curve also requires X and Z expressions.")
+        numbers = []
+        for bound in (self.range_start, self.range_end):
+            if isinstance(bound, str) and not bound.strip():
+                raise ValueError("Curve range expressions cannot be empty.")
+            try:
+                number = float(bound)
+            except ValueError:
+                continue  # SolidWorks evaluates expressions such as pi/2.
+            if not math.isfinite(number):
+                raise ValueError("Numeric curve bounds must be finite.")
+            numbers.append(number)
+        if len(numbers) == 2 and numbers[0] >= numbers[1]:
+            raise ValueError("The curve start must be smaller than its end.")
+        return self
 
 
 class AddDimensionInput(BaseModel):
@@ -822,19 +858,14 @@ async def register_sketching_tools(
         input_data = normalize_input(input_data, AddCirclesInput)
         active_result = await adapter.get_model_info()
         active = active_result.data or {}
-        expected = PureWindowsPath(input_data.document)
         path = active.get("path")
         title = active.get("title")
-        document_matches = (
-            PureWindowsPath(path) == expected if path and expected.is_absolute()
-            else not path and title and not expected.is_absolute()
-            and PureWindowsPath(title).stem.casefold() == expected.stem.casefold()
-        )
-        if not active_result.is_success or not document_matches:
+        if not active_result.is_success or not matches_document(input_data.document, path, title):
             return {
                 "status": "error",
                 "error_type": "active_document_changed",
-                "message": "The expected document is no longer active.",
+                "message": (f"Expected document {input_data.document!r} does not match active document {(path or title)!r}. "
+                            "Use the complete path for a saved document, or its title if unsaved."),
             }
         circles = []
         for circle in input_data.circles:
@@ -939,6 +970,12 @@ async def register_sketching_tools(
             name = current
             if renamed.is_success:
                 name = (renamed.data or {}).get("new_name") or wanted
+            elif "feature not found" in str(renamed.error).casefold():
+                reply["warning"] = (
+                    f"Sketch '{current}' no longer exists after exit. SolidWorks can discard empty sketches. "
+                    "Create a sketch with a construction entity for coordinate conversion, or convert while it is open."
+                )
+                return reply
             else:
                 reply["warning"] = (
                     f"The sketch keeps SolidWorks' name '{current}': it could "
@@ -1063,7 +1100,14 @@ async def register_sketching_tools(
         Returns:
             dict[str, Any]: The spline added.
         """
-        result = await adapter.add_spline(input_data.points)
+        options = {"natural_ends": True} if input_data.natural_ends else {}
+        points = input_data.points
+        if input_data.closed:
+            if len({(p.get("x"), p.get("y")) for p in points}) < 3:
+                raise ValueError("A closed spline requires at least three distinct interpolation points.")
+            if points[0] != points[-1]:
+                points = [*points, points[0]]
+        result = await adapter.add_spline(points, **options)
 
         require_success(result, context="Failed to add spline")
         spline_id = result.data
@@ -1074,9 +1118,28 @@ async def register_sketching_tools(
                 "id": spline_id,
                 "control_points": input_data.points,
                 "point_count": len(input_data.points),
+                "natural_ends": input_data.natural_ends,
             },
             "execution_time": result.execution_time,
         }
+
+    @mcp.tool()
+    async def add_equation_curve(input_data: AddEquationCurveInput) -> dict[str, Any]:
+        """Create a native, editable SolidWorks equation-driven curve in the active sketch.
+
+        Use explicit Y(x) in a plane sketch, or supply X(t), Y(t) with optional
+        Z(t) when the active sketch is 3D. Equations and range expressions use
+        SolidWorks syntax and the document's length units; trig uses radians.
+        For example in a millimetre document, x_expression "20*(cos(t)+t*sin(t))"
+        and y_expression "20*(sin(t)-t*cos(t))" with range 0 to 0.6 form an involute.
+        Returns curve.id for later sketch operations, the native equations,
+        resolved limits and endpoints_mm when the sketch points can be read.
+        """
+        parameters = normalize_input(input_data, AddEquationCurveInput).model_dump()
+        result = await adapter.add_equation_curve(parameters)
+        require_success(result, context="Failed to create equation-driven curve")
+        return {"status": "success", "message": "Added an equation-driven sketch curve",
+                "curve": result.data, "execution_time": result.execution_time}
 
     @mcp.tool()
     async def add_centerline(input_data: AddLineInput) -> dict[str, Any]:

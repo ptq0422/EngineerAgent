@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import re
 from functools import wraps
 from contextvars import ContextVar
 from uuid import uuid4
@@ -18,6 +19,8 @@ from agent_activity import activity
 
 logger = logging.getLogger(__name__)
 TEXT_STREAM = ContextVar("text_stream", default=None)
+DEFAULT_REACT_ITERATIONS = 20
+EXTENDED_REACT_ITERATIONS = 30
 
 
 class NoInputs(BaseModel):
@@ -25,8 +28,35 @@ class NoInputs(BaseModel):
 
 
 class ReActIterationLimit(HTTPException):
-    def __init__(self):
-        super().__init__(502, "模型在工具调用轮次上限内未完成请求。")
+    def __init__(self, max_iterations=DEFAULT_REACT_ITERATIONS):
+        super().__init__(502, f"模型达到 {max_iterations} 轮工具调用上限，未完成请求。")
+
+
+class ModelTemporarilyUnavailable(HTTPException):
+    def __init__(self, model):
+        super().__init__(503, f"模型 {model} 的上游服务暂时不可用。")
+
+
+def temporary_model_failure(error):
+    seen = set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        if (isinstance(error, (ConnectionError, TimeoutError))
+                or type(error).__name__ in {"APIConnectionError", "APITimeoutError", "ConnectError",
+                                           "ReadTimeout", "RemoteProtocolError"}
+                or re.search(r"\b(?:APIConnectionError|APITimeoutError)\b|\bConnection error\.", str(error), re.I)):
+            return True
+        if getattr(error, "status_code", None) in {408, 429, 500, 502, 503, 504}:
+            return True
+        if re.search(r"(?:Error code:|API returned error)\s*(?:408|429|500|502|503|504)\b", str(error), re.I):
+            return True
+        # Some gateways wrap a transient upstream failure in a generic HTTP 400.
+        if re.search(r"(?:Error code:|API returned error)\s*400\b", str(error), re.I) and re.search(
+            r"""['"]message['"]\s*:\s*['"]Upstream request failed[.'"]""", str(error), re.I
+        ):
+            return True
+        error = error.__cause__ or error.__context__ or getattr(error, "cause", None)
+    return False
 
 
 def ability(function, description, parameters):
@@ -36,6 +66,11 @@ def ability(function, description, parameters):
             result = await function(*args, **kwargs)
             if isinstance(result, dict) and result.get("error"):
                 event["status"] = "failed"
+                if function.__name__ in {"plan_solidworks_operations", "revise_solidworks_operations"}:
+                    event["detail"] = str(result["error"])[:600]
+            elif isinstance(result, dict) and result.get("status") == "skipped":
+                event["status"] = "skipped"
+                event["detail"] = result.get("message")
             return result
 
     return LocalFunction(
@@ -47,7 +82,7 @@ def ability(function, description, parameters):
     )
 
 
-async def run_react(query, instructions, *tools, max_iterations=4):
+async def run_react(query, instructions, *tools, max_iterations=DEFAULT_REACT_ITERATIONS):
     selected = REQUEST_MODEL.get()
     model_name = selected if isinstance(selected, str) else DEFAULT_MODEL
     try:
@@ -78,25 +113,28 @@ async def run_react(query, instructions, *tools, max_iterations=4):
                     answer = await Runner.run_agent(agent, inputs)
                 else:
                     async for chunk in Runner.run_agent_streaming(agent, inputs):
+                        # Only forward public response text from the provider.
                         if chunk.type == "llm_output" and chunk.payload.get("content"):
                             await sink({"delta": chunk.payload["content"]})
                         elif chunk.type == "answer":
                             answer = chunk.payload
                 output = answer.get("output")
                 if answer.get("truncated_by_max_iterations") or output == "Max iterations reached without completion":
-                    raise ReActIterationLimit()
+                    raise ReActIterationLimit(max_iterations)
                 if not isinstance(output, str) or not output.strip():
-                    raise RuntimeError("ReActAgent returned no text")
+                    raise ModelTemporarilyUnavailable(request.model_name)
         return output.strip()
     except TimeoutError as exc:
         raise HTTPException(504, "智能体响应超时，请先检查成果再重试。") from exc
-    except ReActIterationLimit:
+    except (ReActIterationLimit, ModelTemporarilyUnavailable):
         raise
     except Exception as exc:
         logger.error("ReAct request failed for %s (%s)", request.model_name, type(exc).__name__)
         detail = str(exc)
         if "no_available_channel" in detail or "No available channel" in detail:
-            raise HTTPException(503, f"模型 {request.model_name} 当前没有可用通道，请切换模型或稍后重试。CAD 尚未执行。") from exc
+            raise ModelTemporarilyUnavailable(request.model_name) from exc
+        if temporary_model_failure(exc):
+            raise ModelTemporarilyUnavailable(request.model_name) from exc
         raise HTTPException(502, f"模型 {request.model_name} 未能完成请求，请检查服务端日志。") from exc
     finally:
         for tool_id in registered:

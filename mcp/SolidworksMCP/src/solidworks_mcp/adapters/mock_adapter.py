@@ -47,6 +47,8 @@ from .solidworks.features import _AXIS_PLANE_PAIRS
 from .solidworks.hole_library import HoleSizeError, describe, sample_library
 from .solidworks.io import _normalise_unit_system as _normalise_mock_unit_system
 from .solidworks.sketch import RELATION_NAME_MAP
+from ..utils.document_identity import matches_document
+from .component_identity import ComponentReference, path_key, resolve_component
 
 #: Orientations the mock accepts for a drawing view. Kept in step with
 #: ``_NAMED_VIEWS`` in ``adapters/solidworks/io.py`` by a test — the two lists
@@ -234,6 +236,7 @@ class MockSolidWorksAdapter(
         # Assembly components inserted via insert_component, keyed by
         # insertion order. See insert_component/list_components/add_mate.
         self._components: list[str] = []
+        self._component_files: dict[str, str] = {}
         # Mates added via add_mate, in order, so the geometry summary can
         # report a mate count without real geometry.
         self._mates: list[dict[str, Any]] = []
@@ -387,7 +390,7 @@ class MockSolidWorksAdapter(
             },
         )
 
-    async def open_model(self, file_path: str) -> AdapterResult[SolidWorksModel]:
+    async def open_model(self, file_path: str, *, read_only: bool = False) -> AdapterResult[SolidWorksModel]:
         """Mock opening a SolidWorks model.
 
         Args:
@@ -1697,7 +1700,7 @@ class MockSolidWorksAdapter(
         )
 
     async def save_file(
-        self, file_path: str | None = None
+        self, file_path: str | None = None, *, expected_document: str | None = None
     ) -> AdapterResult[dict[str, Any]]:
         """Legacy compatibility save operation for tests.
 
@@ -1712,6 +1715,10 @@ class MockSolidWorksAdapter(
                 status=AdapterResultStatus.ERROR,
                 error="No active model",
             )
+        model = self._current_model
+        identity = model.path or model.name
+        if expected_document and not matches_document(expected_document, model.path, model.name):
+            return AdapterResult(status=AdapterResultStatus.ERROR, error="The expected document is no longer active.")
         await asyncio.sleep(0.02)
         self._operation_count += 1
         resolved_path = file_path or self._current_model.path
@@ -1776,6 +1783,16 @@ class MockSolidWorksAdapter(
             execution_time=self._delays["sketch_operation"] / 2,
         )
 
+    async def add_equation_curve(self, parameters: dict[str, Any]) -> AdapterResult[dict[str, Any]]:
+        if not self._current_sketch:
+            return AdapterResult(status=AdapterResultStatus.ERROR, error="No active sketch")
+        self._operation_count += 1
+        spline_id = f"Spline_{self._operation_count}"
+        self._sketch_entity_ids.add(spline_id)
+        return AdapterResult(status=AdapterResultStatus.SUCCESS, data={
+            **parameters, "id": spline_id, "endpoints_mm": None, "native_verified": False,
+        })
+
     async def add_centerline(
         self, x1: float, y1: float, x2: float, y2: float
     ) -> AdapterResult[str]:
@@ -1807,7 +1824,7 @@ class MockSolidWorksAdapter(
             execution_time=self._delays["sketch_operation"] / 2,
         )
 
-    async def add_spline(self, points: list[dict[str, float]]) -> AdapterResult[str]:
+    async def add_spline(self, points: list[dict[str, float]], natural_ends: bool = False) -> AdapterResult[str]:
         """Mock adding a NURBS spline through the supplied points.
 
         Args:
@@ -2325,7 +2342,7 @@ class MockSolidWorksAdapter(
         )
 
     async def replace_component(
-        self, component: str, file_path: str, all_instances: bool = False
+        self, component: str | ComponentReference, file_path: str, all_instances: bool = False
     ) -> AdapterResult[dict[str, Any]]:
         """Mock replacing: the component now uses ``file_path``.
 
@@ -2340,19 +2357,26 @@ class MockSolidWorksAdapter(
         """
         if error := self._no_assembly("replace_component"):
             return error
+        try:
+            component, old_file, _ = self._resolve_mock_component(component)
+        except ValueError as exc:
+            return AdapterResult(status=AdapterResultStatus.ERROR, error=str(exc))
+        names = [name for name in self._components if path_key(self._component_files.get(name, "")) == path_key(old_file)] if all_instances else [component]
+        self._component_files.update({name: file_path for name in names})
         self._operation_count += 1
         return AdapterResult(
             status=AdapterResultStatus.SUCCESS,
             data={
                 "component": component,
                 "file_path": file_path,
-                "replaced": {component: file_path},
+                "replaced": {name: file_path for name in names},
+                "instances": [{"name": name, "file_path": file_path} for name in names],
             },
         )
 
     async def set_component_appearance(
         self,
-        component: str,
+        component: str | ComponentReference,
         visible: bool | None = None,
         transparent: bool | None = None,
     ) -> AdapterResult[dict[str, Any]]:
@@ -2368,9 +2392,15 @@ class MockSolidWorksAdapter(
         """
         if error := self._no_assembly("set_component_state"):
             return error
+        try:
+            name, path, _ = self._resolve_mock_component(component)
+        except ValueError as exc:
+            return AdapterResult(status=AdapterResultStatus.ERROR, error=str(exc))
         return AdapterResult(
             status=AdapterResultStatus.SUCCESS,
             data={
+                "component": name,
+                "file_path": path,
                 "visible": True if visible is None else visible,
                 "transparent": transparent,
             },
@@ -3130,7 +3160,7 @@ class MockSolidWorksAdapter(
             execution_time=0.1,
         )
 
-    async def list_open_documents(self) -> AdapterResult[list[dict[str, Any]]]:
+    async def list_open_documents(self, active_only: bool = False) -> AdapterResult[list[dict[str, Any]]]:
         """Mock enumerating the currently open documents.
 
         Returns every model the mock has created or opened this session, with
@@ -3157,6 +3187,7 @@ class MockSolidWorksAdapter(
                 "is_active": model.path == active_path,
             }
             for model in self._models.values()
+            if not active_only or model is self._current_model
         ]
         return AdapterResult(
             status=AdapterResultStatus.SUCCESS, data=docs, execution_time=0.05
@@ -3168,8 +3199,7 @@ class MockSolidWorksAdapter(
         """Mock making an already-open document active.
 
         Args:
-            title_or_path (str): Title, full path, or file name of an open
-                document.
+            title_or_path (str): Full path of a saved document or title of an unsaved one.
 
         Returns:
             AdapterResult[dict[str, Any]]: The result produced by the operation.
@@ -3185,29 +3215,20 @@ class MockSolidWorksAdapter(
                 status=AdapterResultStatus.ERROR, error="title_or_path is required"
             )
 
-        needle = target.lower()
-        match = None
-        for model in self._models.values():
-            names = {
-                model.name.lower(),
-                model.path.lower(),
-                model.path.rsplit("/", 1)[-1].lower(),
-            }
-            if needle in names:
-                match = model
-                break
-        if match is None:
+        matches = [model for model in self._models.values() if matches_document(target, model.path, model.name)]
+        if len(matches) != 1:
             open_titles = ", ".join(m.name for m in self._models.values()) or "none"
             return AdapterResult(
                 status=AdapterResultStatus.ERROR,
-                error=f"No open document matches {target!r}. Open: {open_titles}",
+                error=f"Cannot identify one open document for {target!r}. Use its full path. Open: {open_titles}",
             )
 
+        match = matches[0]
         self._current_model = match
         self._operation_count += 1
         return AdapterResult(
             status=AdapterResultStatus.SUCCESS,
-            data={"activated": match.name, "verified": True},
+            data={"activated": match.name, "path": match.path, "verified": True},
             execution_time=0.05,
         )
 
@@ -3232,6 +3253,7 @@ class MockSolidWorksAdapter(
         self._operation_count += 1
 
         self._components.append(f"component-{len(self._components) + 1}")
+        self._component_files[self._components[-1]] = file_path
 
         return AdapterResult(
             status=AdapterResultStatus.SUCCESS,
@@ -3245,7 +3267,12 @@ class MockSolidWorksAdapter(
             execution_time=self._delays["model_operation"],
         )
 
-    async def list_components(self) -> AdapterResult[list[str]]:
+    def _resolve_mock_component(self, reference: str | ComponentReference):
+        model = self._model_in_use()
+        return resolve_component(reference, [(name, self._component_files.get(name, ""), None) for name in self._components],
+                                 model.path or model.name)
+
+    async def list_components(self) -> AdapterResult[dict[str, Any]]:
         """Mock listing the top-level components of the active assembly.
 
         Returns:
@@ -3254,9 +3281,80 @@ class MockSolidWorksAdapter(
         await asyncio.sleep(self._delays["model_operation"] / 2)
         self._operation_count += 1
 
+        model = self._model_in_use()
         return AdapterResult(
             status=AdapterResultStatus.SUCCESS,
-            data=list(self._components),
+            data={"components": list(self._components), "assembly_path": model.path or model.name,
+                  "instances": [{"name": name, "file_path": self._component_files.get(name)} for name in self._components]},
+            execution_time=self._delays["model_operation"] / 2,
+        )
+
+    async def inspect_component(
+        self,
+        component: str | ComponentReference,
+        include_mass: bool = True,
+        include_properties: bool = True,
+        include_dimensions: bool = True,
+    ) -> AdapterResult[dict[str, Any]]:
+        """Mock inspecting one named component of the active assembly.
+
+        Resolves the instance the same way the live adapter does (unique
+        match against the tracked inventory), then reports plausible fake
+        sections. The mock has no geometry, so mass and bounding box are
+        ``None`` ("not determinable") rather than invented measurements;
+        dimensions and properties come from this session's tracked state.
+
+        Args:
+            component (str | ComponentReference): Instance name or full path.
+            include_mass (bool): Also report mass properties. Defaults to True.
+            include_properties (bool): Also report custom properties. Defaults to True.
+            include_dimensions (bool): Also report dimensions. Defaults to True.
+
+        Returns:
+            AdapterResult[dict[str, Any]]: The result produced by the operation.
+        """
+        guard = self._mock_doc_error({"Assembly"}, "inspect_component")
+        if guard is not None:
+            return guard
+        await asyncio.sleep(self._delays["model_operation"] / 2)
+        self._operation_count += 1
+
+        try:
+            name, path, _target = self._resolve_mock_component(component)
+        except ValueError as exc:
+            return AdapterResult(status=AdapterResultStatus.ERROR, error=str(exc))
+
+        dimensions = None
+        if include_dimensions:
+            dimensions = [
+                {
+                    "full_name": full_name,
+                    "feature": full_name.split("@", 1)[1] if "@" in full_name else "",
+                    "value": value,
+                    "system_value": value / 1000.0,
+                    "read_only": False,
+                    "value_mm": value,
+                }
+                for full_name, value in self._dimensions.items()
+            ]
+        properties = None
+        if include_properties:
+            store = getattr(self, "_custom_properties", {})
+            props = store.get((path, ""), {})
+            properties = {k: {"value": v, "resolved": v} for k, v in props.items()}
+
+        return AdapterResult(
+            status=AdapterResultStatus.SUCCESS,
+            data={
+                "name": name,
+                "file_path": path,
+                "title": name,
+                "doc_path": path,
+                "mass": None,
+                "properties": properties,
+                "dimensions": dimensions,
+                "bounding_box_mm": None,
+            },
             execution_time=self._delays["model_operation"] / 2,
         )
 
@@ -3847,7 +3945,7 @@ class MockSolidWorksAdapter(
 
     async def set_component_state(
         self,
-        component: str,
+        component: str | ComponentReference,
         fixed: bool | None = None,
         flexible: bool | None = None,
     ) -> AdapterResult[dict[str, Any]]:
@@ -3868,6 +3966,10 @@ class MockSolidWorksAdapter(
                 status=AdapterResultStatus.ERROR,
                 error="Nothing to change: give fixed, flexible or both.",
             )
+        try:
+            component, path, _ = self._resolve_mock_component(component)
+        except ValueError as exc:
+            return AdapterResult(status=AdapterResultStatus.ERROR, error=str(exc))
         states = self._component_states
         before = dict(states.get(component, {"fixed": False, "flexible": False}))
         after = dict(before)
@@ -3878,13 +3980,30 @@ class MockSolidWorksAdapter(
         states[component] = after
         return AdapterResult(
             status=AdapterResultStatus.SUCCESS,
-            data={"component": component, "before": before, "after": after},
+            data={"component": component, "file_path": path, "before": before, "after": after},
         )
+
+    async def set_component_states(self, components: list[dict[str, Any]]) -> AdapterResult[dict[str, Any]]:
+        rows = []
+        for row in components:
+            name = row["component"]
+            fixed, flexible = row.get("fixed"), row.get("flexible")
+            if fixed is None and flexible is None:
+                state = dict(self._component_states.get(name, {"fixed": False, "flexible": False}))
+                data = {"component": name, "before": state, "after": dict(state)}
+            else:
+                result = await self.set_component_state(name, fixed, flexible)
+                if not result.is_success:
+                    rows.append({"component": name, "status": "error", "error": result.error})
+                    continue
+                data = result.data
+            rows.append({**data, "status": "success", "error": None})
+        return AdapterResult(status=AdapterResultStatus.SUCCESS, data={"components": rows})
 
     async def add_mate(
         self,
-        component_a: str,
-        component_b: str,
+        component_a: str | ComponentReference,
+        component_b: str | ComponentReference,
         entity_a: str = "Front Plane",
         entity_b: str = "Front Plane",
         mate_type: str = "coincident",
@@ -3917,6 +4036,16 @@ class MockSolidWorksAdapter(
         """
         from .solidworks.face_selection import mate_entity_label
 
+        if error := self._no_assembly("add_mate"):
+            return error
+        try:
+            component_a, path_a, _ = self._resolve_mock_component(component_a)
+            component_b, path_b, _ = self._resolve_mock_component(component_b)
+        except ValueError as exc:
+            return AdapterResult(status=AdapterResultStatus.ERROR, error=str(exc))
+        if component_a == component_b:
+            return AdapterResult(status=AdapterResultStatus.ERROR, error=f"Both mate references resolve to {component_a!r}.")
+
         known_mate_types = {
             "coincident",
             "concentric",
@@ -3947,6 +4076,7 @@ class MockSolidWorksAdapter(
                 "mate_type": mate_type,
                 "alignment": alignment,
                 "components": [component_a, component_b],
+                "component_paths": [path_a, path_b],
                 "entities": [
                     mate_entity_label(entity_a, face_a),
                     mate_entity_label(entity_b, face_b),
@@ -5216,6 +5346,7 @@ class MockSolidWorksAdapter(
         write_model_properties: bool = True,
         title_block_text_height_mm: float | None = None,
         include_bom: bool = False,
+        assembly_spec: dict[str, Any] | None = None,
     ) -> AdapterResult[dict[str, Any]]:
         """Mock standard A3 drawing: validates inputs, writes nothing to disk."""
         if not os.path.isfile(model_path):

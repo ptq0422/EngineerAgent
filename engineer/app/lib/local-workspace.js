@@ -8,8 +8,8 @@ export function conversationScope(state, threadId = state?.current) {
   return { thread, project, binding: thread?.binding ?? project?.binding };
 }
 
-export async function workspaceRequest(action, binding, thread) {
-  const query = new URLSearchParams({ action: "workspace", ...(binding && { binding }), ...(thread && { thread }) });
+export async function workspaceRequest(action, binding, thread, directory) {
+  const query = new URLSearchParams({ action: "workspace", ...(binding && { binding }), ...(thread && { thread }), ...(directory && { directory }) });
   const response = await fetch(action ? "/api/engineering" : `/api/engineering?${query}`, action ? {
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ action, binding, ...(action === "output-folder" && { folder: "" }) }),
@@ -22,20 +22,19 @@ export async function workspaceRequest(action, binding, thread) {
   return data;
 }
 
-export function workspaceEntries({ files, workspaceId }, binding, thread) {
-  return files.map(entry => {
-    const query = new URLSearchParams({ action: "workspace", file: entry.path, workspaceId, ...(binding && { binding }), ...(thread && { thread }) });
-    const url = `/api/engineering?${query}`;
-    return {
-      ...entry,
-      previewUrl: url + "&preview=1",
-      async getFile(signal) {
-        const response = await fetch(url, { signal });
-        if (!response.ok) throw new Error("无法读取工作区文件，请刷新列表后重试。");
-        return new File([await response.blob()], entry.name);
-      },
-    };
-  });
+export function workspaceEntry(path, workspaceId, binding, thread) {
+  const query = new URLSearchParams({ action: "workspace", file: path, workspaceId, ...(binding && { binding }), ...(thread && { thread }) });
+  const url = `/api/engineering?${query}`;
+  const name = path.split("/").at(-1);
+  return {
+    name, path, kind: "file",
+    previewUrl: url + "&preview=1",
+    async getFile(signal) {
+      const response = await fetch(url, { signal });
+      if (!response.ok) throw new Error("无法读取工作区文件，请刷新列表后重试。");
+      return new File([await response.blob()], name);
+    },
+  };
 }
 
 export async function readContext(entries) {

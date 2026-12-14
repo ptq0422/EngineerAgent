@@ -43,6 +43,7 @@ from .base import (
     SweepParameters,
     ThreadParameters,
 )
+from .component_identity import ComponentReference
 from .entity_ids import Pick
 
 T = TypeVar("T")
@@ -515,7 +516,7 @@ class ConnectionPoolAdapter(SolidWorksAdapter):
 
     # Model operations
 
-    async def open_model(self, file_path: str) -> AdapterResult[SolidWorksModel]:
+    async def open_model(self, file_path: str, *, read_only: bool = False) -> AdapterResult[SolidWorksModel]:
         """Open model using pool.
 
         Args:
@@ -524,9 +525,16 @@ class ConnectionPoolAdapter(SolidWorksAdapter):
         Returns:
             AdapterResult[SolidWorksModel]: The result produced by the operation.
         """
+        options = {"read_only": True} if read_only else {}
         return await self._execute_with_pool(
-            "open_model", lambda adapter: adapter.open_model(file_path)
+            "open_model", lambda adapter: adapter.open_model(file_path, **options)
         )
+
+    async def surface_operation(self, action, arguments):
+        return await self._execute_with_pool(action, lambda adapter: adapter.surface_operation(action, arguments))
+
+    async def open_models(self, file_paths: list[str]) -> AdapterResult[dict[str, Any]]:
+        return await self._execute_with_pool("open_models", lambda adapter: adapter.open_models(file_paths))
 
     async def close_model(self, save: bool = False) -> AdapterResult[None]:
         """Close model using pool.
@@ -541,7 +549,7 @@ class ConnectionPoolAdapter(SolidWorksAdapter):
             "close_model", lambda adapter: adapter.close_model(save)
         )
 
-    async def save_file(self, file_path: str | None = None) -> AdapterResult[None]:
+    async def save_file(self, file_path: str | None = None, *, expected_document: str | None = None) -> AdapterResult[dict[str, Any]]:
         """Save model using pool.
 
         Args:
@@ -550,8 +558,9 @@ class ConnectionPoolAdapter(SolidWorksAdapter):
         Returns:
             AdapterResult[None]: The result produced by the operation.
         """
+        options = {"expected_document": expected_document} if expected_document else {}
         return await self._execute_with_pool(
-            "save_file", lambda adapter: adapter.save_file(file_path)
+            "save_file", lambda adapter: adapter.save_file(file_path, **options)
         )
 
     # Added in 2.2.0 (#276).
@@ -1457,7 +1466,7 @@ class ConnectionPoolAdapter(SolidWorksAdapter):
             ),
         )
 
-    async def add_spline(self, points: list[dict[str, float]]) -> AdapterResult[str]:
+    async def add_spline(self, points: list[dict[str, float]], natural_ends: bool = False) -> AdapterResult[str]:
         """Add spline using pool.
 
         Args:
@@ -1466,8 +1475,12 @@ class ConnectionPoolAdapter(SolidWorksAdapter):
         Returns:
             AdapterResult[str]: The result produced by the operation.
         """
+        options = {"natural_ends": True} if natural_ends else {}
+        return await self._execute_with_pool("add_spline", lambda adapter: adapter.add_spline(points, **options))
+
+    async def add_equation_curve(self, parameters: dict[str, Any]) -> AdapterResult[dict[str, Any]]:
         return await self._execute_with_pool(
-            "add_spline", lambda adapter: adapter.add_spline(points)
+            "add_equation_curve", lambda adapter: adapter.add_equation_curve(parameters)
         )
 
     async def add_polygon(
@@ -1667,7 +1680,7 @@ class ConnectionPoolAdapter(SolidWorksAdapter):
         )
 
     async def replace_component(
-        self, component: str, file_path: str, all_instances: bool = False
+        self, component: str | ComponentReference, file_path: str, all_instances: bool = False
     ) -> AdapterResult[dict[str, Any]]:
         """Swap a component for another part or assembly file, using pool."""
         return await self._execute_with_pool(
@@ -1690,7 +1703,7 @@ class ConnectionPoolAdapter(SolidWorksAdapter):
 
     async def set_component_appearance(
         self,
-        component: str,
+        component: str | ComponentReference,
         visible: bool | None = None,
         transparent: bool | None = None,
     ) -> AdapterResult[dict[str, Any]]:
@@ -1997,7 +2010,7 @@ class ConnectionPoolAdapter(SolidWorksAdapter):
             "set_units", lambda adapter: adapter.set_units(unit_system)
         )
 
-    async def list_open_documents(self) -> AdapterResult[list[dict[str, Any]]]:
+    async def list_open_documents(self, active_only: bool = False) -> AdapterResult[list[dict[str, Any]]]:
         """List open documents using pool.
 
         Returns:
@@ -2005,7 +2018,8 @@ class ConnectionPoolAdapter(SolidWorksAdapter):
             operation.
         """
         return await self._execute_with_pool(
-            "list_open_documents", lambda adapter: adapter.list_open_documents()
+            "list_open_documents",
+            lambda adapter: adapter.list_open_documents(**({"active_only": True} if active_only else {})),
         )
 
     async def activate_document(
@@ -2046,7 +2060,7 @@ class ConnectionPoolAdapter(SolidWorksAdapter):
             lambda adapter: adapter.insert_component(file_path, x, y, z),
         )
 
-    async def list_components(self) -> AdapterResult[list[str]]:
+    async def list_components(self) -> AdapterResult[dict[str, Any]]:
         """List components using pool.
 
         Returns:
@@ -2334,7 +2348,7 @@ class ConnectionPoolAdapter(SolidWorksAdapter):
 
     async def set_component_state(
         self,
-        component: str,
+        component: str | ComponentReference,
         fixed: bool | None = None,
         flexible: bool | None = None,
     ) -> AdapterResult[dict[str, Any]]:
@@ -2344,10 +2358,17 @@ class ConnectionPoolAdapter(SolidWorksAdapter):
             lambda adapter: adapter.set_component_state(component, fixed, flexible),
         )
 
+    async def set_component_states(self, components: list[dict[str, Any]]) -> AdapterResult[dict[str, Any]]:
+        return await self._execute_with_pool(
+            "set_component_states", lambda adapter: adapter.set_component_states(components))
+
+    async def insert_components(self, components: list[dict[str, Any]]) -> AdapterResult[dict[str, Any]]:
+        return await self._execute_with_pool("insert_components", lambda adapter: adapter.insert_components(components))
+
     async def add_mate(
         self,
-        component_a: str,
-        component_b: str,
+        component_a: str | ComponentReference,
+        component_b: str | ComponentReference,
         entity_a: str = "Front Plane",
         entity_b: str = "Front Plane",
         mate_type: str = "coincident",
@@ -2590,6 +2611,7 @@ class ConnectionPoolAdapter(SolidWorksAdapter):
         write_model_properties: bool = True,
         title_block_text_height_mm: float | None = None,
         include_bom: bool = False,
+        assembly_spec: dict[str, Any] | None = None,
     ) -> AdapterResult[dict[str, Any]]:
         """Create a complete standard A3 drawing using pool."""
         return await self._execute_with_pool(
@@ -2609,6 +2631,7 @@ class ConnectionPoolAdapter(SolidWorksAdapter):
                 write_model_properties,
                 title_block_text_height_mm,
                 include_bom,
+                assembly_spec,
             ),
         )
 

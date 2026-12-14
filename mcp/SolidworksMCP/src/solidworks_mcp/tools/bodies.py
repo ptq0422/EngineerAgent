@@ -190,13 +190,15 @@ async def register_body_tools(
 
     @mcp.tool()
     async def list_bodies() -> dict[str, Any]:
-        """List the active part's solid bodies by name, with each one's volume and bounding box.
+        """List the active part or assembly's solid bodies, volumes and bounding boxes.
 
         Use it before any body tool (`combine_bodies`, `split_body`,
         `move_copy_body`, `delete_bodies`, `scale_body`, `save_body_as_part`):
         they take these names. A part gets several bodies from
         `create_extrusion` with `merge_result: false`, a split or a copy.
-        Needs: an open part. Read-only. Returns: `bodies`, each with `name`,
+        Needs: an open part or assembly. Read-only. Assembly boxes use the root
+        assembly coordinates, and entries also carry `component` and `body_name`.
+        Only part results supply names for body editing tools. Returns: `bodies`, each with `name`,
         `volume_mm3` and `bounding_box_mm` (`min`, `max`, `size`), `count` and
         `total_volume_mm3`.
         """

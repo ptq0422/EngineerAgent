@@ -233,7 +233,8 @@ async def register_engineering_data_tools(
         after the `@` (`D1@Plane1` under `Plane1`, never also under a cut sketched on
         that plane). Needs: an open part or assembly. Read-only. Returns: `data`, one
         entry per dimension with `full_name`, `feature`, `value` (document units),
-        `system_value` (metres or radians) and `read_only`.
+        `system_value` (metres or radians), `read_only`, and `value_mm` or `value_deg`
+        for a length or angle.
 
         Args:
             input_data: Nothing is required: give `feature_name` to list the

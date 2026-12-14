@@ -3,8 +3,8 @@
 import { useEffect, useState } from "react";
 import Icon from "./ui-icon";
 
-const statusLabels = { running: "进行中", done: "已完成", failed: "失败", stopped: "已停止" };
-const kindLabels = { model: "模型", tool: "工具", mcp: "MCP" };
+const statusLabels = { running: "进行中", done: "已完成", failed: "失败", stopped: "已停止", skipped: "已跳过" };
+const kindLabels = { model: "模型", tool: "工具", mcp: "MCP", step: "阶段" };
 
 export const toolNames = {
   clarify_cad: "整理待确认事项",
@@ -13,6 +13,9 @@ export const toolNames = {
   create_wps_document: "规划 WPS 文档",
   create_document_report: "规划 Word 核对表",
   create_drawing: "规划图纸生成",
+  search_online: "联网搜索",
+  archive_web_document: "读取并保存网页正文",
+  inspect_web_images: "识读联网来源图片",
   modify_drawing: "规划图纸修改",
   search_standards: "查询工程规范",
   search_components: "搜索图块组件",
@@ -23,6 +26,43 @@ export const toolNames = {
   drawing_save: "保存图纸",
   open_output: "在桌面软件中打开成果",
   open_model: "打开 SolidWorks 模型",
+  open_models: "批量打开 SolidWorks 模型",
+  insert_components: "批量插入装配组件",
+  _final_model_check: "测量最终模型",
+  _open_checkpoint: "准备上一阶段模型副本",
+  _verify_checkpoint: "重新打开并验证阶段成果",
+  _verify_rebuild: "核对 SolidWorks 特征重建状态",
+  _save_progress: "保存当前建模进度",
+  _deliver_partial: "交付已保存的部分模型",
+  _restore_progress: "从中途保存点恢复模型",
+  _recover_connection: "连接中断后从保存点续跑",
+  _resolve_face_point: "核对坐标指定的目标面",
+  _verify_body_targets: "核对目标实体与保护范围",
+  _verify_body_changes: "验收目标及非目标实体",
+  _restore_saved_document: "按路径恢复已保存文档的焦点",
+  _discard_unverified_model: "任务失败后清理工作副本",
+  _repair_operation: "分析调用错误并修复参数",
+  _verify_repair_geometry: "从保存点核对修复目标",
+  submit_repair: "校验修复建议",
+  _agent_repair_attempt: "诊断并修订失败节点",
+  read_repair_context: "读取建模修复上下文",
+  read_solidworks_logs: "读取 MCP 与 COM 日志",
+  submit_node_repair: "整批校验节点修订",
+  cannot_repair: "记录无法继续的原因",
+  inspect_solidworks_stage: "检查上一阶段模型",
+  find_solidworks_tools: "核对 SolidWorks 工具参数",
+  search_workspace_files: "检索工作区文件",
+  inspect_workspace_images: "识读工作区图片",
+  manage_workspace_files: "管理工作区文件",
+  plan_solidworks_operations: "整理建模任务单",
+  revise_solidworks_operations: "修订建模节点",
+  list_features: "读取模型特征树",
+  list_bodies: "读取逐实体包络",
+  list_model_dimensions: "读取模型尺寸",
+  reconnect: "重新连接 SolidWorks",
+  repair_plane: "核对并修复草图基准面",
+  save_file: "保存模型",
+  deliver: "发布成果",
   drawing_close: "关闭图纸",
   entity_find: "查找图元",
   entity_inspect: "读取图元属性",
@@ -52,7 +92,7 @@ export function ToolCallCard({ event }) {
     <span className="tool-call-name" title={event.name}>{toolLabel(event)}</span>
     <span className="tool-call-meta">
       <small>{kindLabels[event.kind] || event.kind}</small>
-      <small className={event.status === "running" ? "tool-call-running" : undefined}>
+      <small title={event.detail} className={event.status === "running" ? "tool-call-running" : undefined}>
         {event.status === "running" && <span className="progress-spinner" aria-hidden="true" />}
         {statusLabels[event.status] || event.status}
         {duration && ` · ${duration}s`}
@@ -66,15 +106,19 @@ export async function fetchChatActivity(id, signal) {
   if (response.ok) return (await response.json()).events;
 }
 
-// 一轮运行的工具调用记录。运行中自动展开并轮询，结束后收起为一行摘要。
-export default function ToolCallList({ run, model, setRun, label }) {
+export default function ToolCallList({ run, model, setRun, label, progress = false }) {
   const id = run?.id;
   const running = run?.status === "running";
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(progress);
+  const [now, setNow] = useState(() => Date.now());
 
-  useEffect(() => { if (running) setOpen(true); }, [running]);
   useEffect(() => {
-    if (!id || !running || !run.poll) return;
+    if (!running || !progress) return;
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [id, running, progress]);
+  useEffect(() => {
+    if (!id || !running || !run.poll || !setRun) return;
     const controller = new AbortController();
     let timer;
     async function refresh() {
@@ -96,19 +140,28 @@ export default function ToolCallList({ run, model, setRun, label }) {
   if (run?.status === "done" && events.length === 0) return null;
   const actualModel = events.find(event => event.kind === "model")?.name;
   const active = events.findLast(event => event.kind !== "model" && event.status === "running");
-  const summary = running && active ? toolLabel(active) : statusLabels[run?.status] || "";
+  const modelRunning = events.some(event => event.kind === "model" && event.status === "running");
+  const summary = running ? active ? toolLabel(active) : modelRunning ? "模型正在处理请求" : run?.phase || "等待下一步进度"
+    : statusLabels[run?.status] || "";
+  const elapsed = progress && run?.startedAt ? Math.max(0, Math.floor((now - run.startedAt) / 1000)) : null;
 
-  return <details className="tool-calls" open={open} onToggle={event => setOpen(event.currentTarget.open)}>
+  return <details className={progress ? "tool-calls tool-calls-progress" : "tool-calls"}
+    open={open} onToggle={event => setOpen(event.currentTarget.open)}>
     <summary>
-      <Icon name="task" />
+      {running && progress ? <span className="progress-spinner" aria-hidden="true" /> : <Icon name="task" />}
       <span className="tool-calls-title" title={actualModel || model}>
-        {label && actualModel ? `${label} · ${actualModel}` : actualModel || model || "运行记录"}
+        {label && (actualModel || (progress && model)) ? `${label} · ${actualModel || model}` : label || actualModel || model || "运行记录"}
       </span>
       {run && <small className={running ? "activity-running" : ""} aria-live="polite">{summary}</small>}
-      <span className="tool-calls-count">{events.length}</span>
+      {elapsed !== null ? <span className="tool-calls-count" aria-label="已用时间">{elapsed} 秒</span>
+        : <span className="tool-calls-count">{events.length}</span>}
+      <span className="tool-calls-chevron" aria-hidden="true"><Icon name="chevron" /></span>
+      {running && progress && <span className="design-track indeterminate activity-progress" role="progressbar" aria-label={summary}>
+        <span />
+      </span>}
     </summary>
     {!events.length
-      ? <p className="tool-calls-empty">{running ? "正在连接，等待运行记录…" : run ? "本轮未收到工具记录。" : "发送消息后可查看本轮模型与工具调用。"}</p>
-      : <ol className="tool-call-list">{events.map(event => <ToolCallCard key={event.id} event={event} />)}</ol>}
+      ? <p className="tool-calls-empty">{running ? summary + "，有新进度时会自动更新。" : "本轮未收到工具记录。"}</p>
+      : <ul className="tool-call-list" aria-label="执行记录">{events.map(event => <ToolCallCard key={event.id} event={event} />)}</ul>}
   </details>;
 }

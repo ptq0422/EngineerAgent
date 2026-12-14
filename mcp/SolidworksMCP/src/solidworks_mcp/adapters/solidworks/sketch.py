@@ -9,7 +9,7 @@ from typing import Any, cast
 
 from .. import sw_type_info as _sw_type_info
 from ..base import AdapterResult, AdapterResultStatus
-from .com_utils import as_list, double_array
+from .com_utils import as_list, dispatch_array, double_array, selection_count
 from .com_utils import flag as _flag_members
 from .default_entities import entity_name
 from .features import _null_callout
@@ -145,8 +145,11 @@ class SolidWorksSketchMixin:
             self, center_x, center_y, start_x, start_y, end_x, end_y, kind, through
         )
 
-    async def add_spline(self, points: list[dict[str, float]]) -> AdapterResult[str]:
-        return _add_spline_impl(self, points)
+    async def add_spline(self, points: list[dict[str, float]], natural_ends: bool = False) -> AdapterResult[str]:
+        return _add_spline_impl(self, points, natural_ends)
+
+    async def add_equation_curve(self, parameters: dict[str, Any]) -> AdapterResult[dict[str, Any]]:
+        return _add_equation_curve_impl(self, parameters)
 
     async def add_centerline(
         self, x1: float, y1: float, x2: float, y2: float
@@ -600,6 +603,81 @@ def _add_circle_impl(
     )
 
 
+def _rectangle_matches(adapter: Any, segments: list[Any], sides: list[Any]) -> bool:
+    remaining = list(sides)
+    for segment in segments:
+        if segment.ConstructionGeometry:
+            continue
+        _flag_members(adapter, segment, "GetStartPoint2", "GetEndPoint2")
+        start, end = segment.GetStartPoint2(), segment.GetEndPoint2()
+        a, b = (start.X, start.Y, start.Z), (end.X, end.Y, end.Z)
+        for index, (u, v) in enumerate(remaining):
+            if ((math.dist(a, u) <= 1e-8 and math.dist(b, v) <= 1e-8)
+                    or (math.dist(a, v) <= 1e-8 and math.dist(b, u) <= 1e-8)):
+                remaining.pop(index)
+                break
+        else:
+            return False
+    return not remaining
+
+
+def _delete_sketch_segments(adapter: Any, segments: list[Any], label: str = "inaccurate rectangle") -> None:
+    if not segments:
+        return
+    model = adapter.currentModel
+    model.ClearSelection2(True)
+    try:
+        data = _select_data(adapter)
+        for segment in segments:
+            _flag_members(adapter, segment, "Select4")
+            if not segment.Select4(True, data):
+                raise RuntimeError(f"Could not isolate the {label} for removal.")
+        if selection_count(adapter, model) != len(segments) or not model.Extension.DeleteSelection2(0):
+            raise RuntimeError(f"Could not remove the {label}; the sketch needs inspection.")
+    finally:
+        model.ClearSelection2(True)
+
+
+def _retry_native_rectangle(adapter: Any, manager: Any, corners: list[Any], center: Any) -> list[Any]:
+    name = "Create3PointCenterRectangle" if center is not None else "Create3PointCornerRectangle"
+    _flag_members(adapter, manager, name)
+    create = getattr(manager, name, None)
+    if not callable(create):
+        return []
+    if center is None:
+        lines = as_list(create(*corners[0], *corners[1], *corners[2]))
+    else:
+        edge_midpoint = (center[0], corners[2][1], 0.0)
+        lines = as_list(create(*center, *edge_midpoint, *corners[2]))
+    if not lines:
+        raise RuntimeError("SolidWorks did not confirm the replacement rectangle; inspect the sketch before retrying.")
+    return lines
+
+
+def _constrain_rectangle_lines(adapter: Any, manager: Any, lines: list[Any]) -> None:
+    relmgr = manager.ActiveSketch.RelationManager
+    _flag_members(adapter, relmgr, "AddRelation")
+
+    def constrain(relation, *entities):
+        if not relmgr.AddRelation(dispatch_array(list(entities)), RELATION_NAME_MAP[relation]):
+            raise RuntimeError(f"Could not restore the rectangle's {relation} relation.")
+
+    endpoints = []
+    for line in lines:
+        _flag_members(adapter, line, "GetStartPoint2", "GetEndPoint2")
+        endpoints.append((line.GetStartPoint2(), line.GetEndPoint2()))
+    for index, line in enumerate(lines[:4]):
+        constrain("horizontal" if index % 2 == 0 else "vertical", line)
+        end, start = endpoints[index][1], endpoints[(index + 1) % 4][0]
+        if end != start:
+            constrain("coincident", end, start)
+    for diagonal, (start_index, end_index) in zip(endpoints[4:], ((0, 2), (1, 3))):
+        for point, index in zip(diagonal, (start_index, end_index)):
+            corner = endpoints[index][0]
+            if point != corner:
+                constrain("coincident", point, corner)
+
+
 def _add_rectangle_impl(
     adapter: Any,
     x1: float,
@@ -648,15 +726,60 @@ def _add_rectangle_impl(
         Raises:
             Exception: If ``CreateCornerRectangle`` returns ``None``.
         """
-        create = (
-            adapter.currentSketchManager.CreateCenterRectangle
-            if from_center
-            else adapter.currentSketchManager.CreateCornerRectangle
-        )
-        lines = create(x1 / 1000.0, y1 / 1000.0, 0, x2 / 1000.0, y2 / 1000.0, 0)
+        manager = adapter.currentSketchManager
+        left, right = sorted(((2 * x1 - x2 if from_center else x1) / 1000.0, x2 / 1000.0))
+        bottom, top = sorted(((2 * y1 - y2 if from_center else y1) / 1000.0, y2 / 1000.0))
+        if not all(map(math.isfinite, (left, right, bottom, top))) or left == right or bottom == top:
+            raise ValueError("Rectangle requires finite coordinates with positive width and height.")
+        corners = [(left, bottom, 0.0), (right, bottom, 0.0), (right, top, 0.0), (left, top, 0.0)]
+        sides = list(zip(corners, corners[1:] + corners[:1]))
+        create = manager.CreateCenterRectangle if from_center else manager.CreateCornerRectangle
+        lines = as_list(create(x1 / 1000.0, y1 / 1000.0, 0, x2 / 1000.0, y2 / 1000.0, 0))
         if not lines:
-            raise Exception("Failed to create rectangle")
-        entity_id = cast(str, adapter._register_sketch_entity("Rectangle", lines))
+            raise RuntimeError("Failed to create rectangle.")
+        try:
+            matches = _rectangle_matches(adapter, lines, sides)
+        except Exception:
+            _delete_sketch_segments(adapter, lines)
+            raise
+        if not matches:
+            # SolidWorks can return a square here even when given distinct side lengths.
+            _delete_sketch_segments(adapter, lines)
+            center = (x1 / 1000.0, y1 / 1000.0, 0.0) if from_center else None
+            lines = _retry_native_rectangle(adapter, manager, corners, center)
+            if lines:
+                try:
+                    matches = _rectangle_matches(adapter, lines, sides)
+                except Exception:
+                    _delete_sketch_segments(adapter, lines)
+                    raise
+                if not matches:
+                    _delete_sketch_segments(adapter, lines)
+        if not matches:
+            lines = []
+            previous = manager.AddToDB
+            try:
+                manager.AddToDB = True
+                for start, end in sides:
+                    segment = manager.CreateLine(*start, *end)
+                    if not segment:
+                        raise RuntimeError("Failed to recreate a rectangle edge.")
+                    lines.append(segment)
+                if from_center:
+                    for start, end in ((corners[0], corners[2]), (corners[1], corners[3])):
+                        segment = manager.CreateCenterLine(*start, *end)
+                        if not segment:
+                            raise RuntimeError("Failed to recreate a rectangle construction diagonal.")
+                        lines.append(segment)
+                _constrain_rectangle_lines(adapter, manager, lines)
+                if not _rectangle_matches(adapter, lines, sides):
+                    raise RuntimeError("Recreated rectangle still does not match the requested coordinates.")
+            except Exception:
+                _delete_sketch_segments(adapter, lines)
+                raise
+            finally:
+                manager.AddToDB = previous
+        entity_id = cast(str, adapter._register_sketch_entity("Rectangle", tuple(lines)))
         # Like polygons, rectangles register as a SAFEARRAY tuple of segment
         # handles — no single dispatch ``GetCenterPoint`` to recover the
         # geometric centre from later. Stash it now so the rectangle ID is a
@@ -758,11 +881,11 @@ def _add_arc_impl(
 
 
 def _add_spline_impl(
-    adapter: Any, points: list[dict[str, float]]
+    adapter: Any, points: list[dict[str, float]], natural_ends: bool = False
 ) -> AdapterResult[str]:
     """Add a NURBS spline through the supplied control points.
 
-    Calls ``SketchManager.CreateSpline2(points, simulateNaturalEnds=False)``
+    Calls ``SketchManager.CreateSpline2(points, simulateNaturalEnds)``
     with a flattened XYZ coordinate list. Each point dict must contain
     ``"x"`` and ``"y"`` keys; the Z component is forced to ``0``.
 
@@ -821,7 +944,7 @@ def _add_spline_impl(
         else:
             points_arg = spline_points
 
-        spline = adapter.currentSketchManager.CreateSpline2(points_arg, False)
+        spline = adapter.currentSketchManager.CreateSpline2(points_arg, natural_ends)
         if not spline:
             raise Exception("Failed to create spline")
 
@@ -848,6 +971,77 @@ def _add_spline_impl(
         AdapterResult[str],
         adapter._handle_com_operation("add_spline", _spline_operation),
     )
+
+
+def _add_equation_curve_impl(adapter: Any, parameters: dict[str, Any]) -> AdapterResult[dict[str, Any]]:
+    """Create an editable equation-driven spline and read its native parameters back."""
+    manager = adapter.currentSketchManager
+    if manager is None:
+        return AdapterResult(status=AdapterResultStatus.ERROR, error="No active sketch")
+
+    def create() -> dict[str, Any]:
+        import pythoncom
+        from win32com.client import VARIANT, dynamic
+
+        sketch = manager.ActiveSketch
+        if sketch is None:
+            raise ValueError("Open a sketch before creating an equation-driven curve.")
+        _flag_members(adapter, sketch, "Is3D", "GetSketchSegments")
+        x = parameters.get("x_expression") or ""
+        z = parameters.get("z_expression") or ""
+        if bool(sketch.Is3D()) != bool(z):
+            raise ValueError("Provide a Z expression in a 3D sketch. Leave it empty in a plane sketch.")
+        _flag_members(adapter, manager, "CreateEquationSpline2")
+        spline = manager.CreateEquationSpline2(
+            x, parameters["y_expression"], z, str(parameters["range_start"]), str(parameters["range_end"]),
+            False, 0.0, 0.0, 0.0, parameters.get("lock_start", False), parameters.get("lock_end", False),
+        )
+        if spline is None:
+            raise ValueError("SolidWorks did not create an equation-driven curve. Check the expressions and range.")
+
+        _flag_members(adapter, spline, "GetID", "GetEquationParameters2", "GetPoints2")
+        identifier = spline.GetID()
+        segment = None
+        for raw_segment in reversed(as_list(sketch.GetSketchSegments())):
+            candidate = dynamic.Dispatch(raw_segment)
+            _flag_members(adapter, candidate, "GetID")
+            if candidate.GetID() == identifier:
+                segment = candidate
+                break
+        if segment is None:
+            raise RuntimeError("The equation-driven curve was created but its sketch segment could not be identified.")
+
+        try:
+            value_types = (
+                [pythoncom.VT_BSTR] * 3 + [pythoncom.VT_R8] * 2 + [pythoncom.VT_BOOL]
+                + [pythoncom.VT_R8] * 3 + [pythoncom.VT_BOOL] * 2
+            )
+            outputs = [VARIANT(pythoncom.VT_BYREF | kind, "" if kind == pythoncom.VT_BSTR else 0)
+                       for kind in value_types]
+            if not spline.GetEquationParameters2(*outputs):
+                raise RuntimeError("SolidWorks could not read back the equation-driven curve.")
+            x_read, y_read, z_read, start, end, _, _, _, _, lock_start, lock_end = [out.value for out in outputs]
+            if not y_read or bool(x_read) != bool(x) or bool(z_read) != bool(z) or not start < end:
+                raise RuntimeError("The returned equation or parameter range did not match the requested curve type.")
+        except Exception:
+            _delete_sketch_segments(adapter, [segment], "unverified equation-driven curve")
+            raise
+
+        points = as_list(adapter._attempt(spline.GetPoints2, default=None))
+        endpoints = None
+        if len(points) >= 2:
+            start_xyz = adapter._attempt(lambda: adapter._point_xyz(dynamic.Dispatch(points[0])), default=None)
+            end_xyz = adapter._attempt(lambda: adapter._point_xyz(dynamic.Dispatch(points[-1])), default=None)
+            if start_xyz is not None and end_xyz is not None:
+                endpoints = [[coordinate * 1000 for coordinate in point] for point in (start_xyz, end_xyz)]
+        return {
+            "id": adapter._register_sketch_entity("Spline", segment),
+            "x_expression": x_read or None, "y_expression": y_read, "z_expression": z_read or None,
+            "range_start": start, "range_end": end, "lock_start": bool(lock_start), "lock_end": bool(lock_end),
+            "endpoints_mm": endpoints, "native_verified": True,
+        }
+
+    return adapter._handle_com_operation("add_equation_curve", create)
 
 
 def _add_centerline_impl(

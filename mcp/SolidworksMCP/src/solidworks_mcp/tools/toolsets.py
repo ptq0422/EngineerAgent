@@ -18,6 +18,7 @@ TOOLSETS: dict[str, frozenset[str]] = {
     "core": frozenset(
         {
             "modeling",
+            "batches",
             "equations",
             "bodies",
             "threads",

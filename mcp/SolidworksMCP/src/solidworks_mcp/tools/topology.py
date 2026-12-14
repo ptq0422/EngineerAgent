@@ -68,8 +68,10 @@ class ListEdgesInput(CompatInput):
     """
 
     face: str | None = Field(
-        default=None, min_length=2, description="A face's id: only its edges"
+        default=None, pattern=r"^F[1-9]\d*$",
+        description="A face ID from list_faces in this document, such as F3. Use face or body. Point selectors are not accepted.",
     )
+    body: str | None = Field(default=None, min_length=1, description="Only this solid body's name from list_bodies; use body or face")
     curve: Literal["line", "circle", "ellipse", "other"] | None = Field(
         default=None, description="Only this type of edge"
     )
@@ -212,11 +214,13 @@ async def register_topology_tools(
 
         Use it to pick edges by what they are: `convexity` `convex` for outside
         edges, `concave` for inside corners, `curve` `circle` for rims. Needs:
-        an open part. Read-only. Returns: `edges`, each with `id`, `curve`,
-        `length_mm`, `closed`, `start_mm` and `end_mm`, `faces` (the ids it
+        an open part. Scope by `body` or `face` when picking a rim. Returns
+        flat `edge_ids` for a complete listing and detailed `edges`, each with `id`, `curve`,
+        `length_mm`, `closed`, `point_mm` on the edge, `start_mm` and `end_mm`, `faces` (the ids it
         joins), `convexity`, `dihedral_deg` (the angle inside the material),
         a line's `direction`, a circle's `center_mm`, `axis`, `radius_mm` and
-        `angle_deg`, and a smooth edge's `tangent_chain`.
+        `angle_deg`, and a smooth edge's `tangent_chain`. Convexity is omitted
+        when the adjoining surfaces cannot be measured at the edge.
 
         Args:
             input_data: Optional filters and `limit`.
@@ -225,12 +229,17 @@ async def register_topology_tools(
             dict[str, Any]: The edges and `count`.
         """
         input_data = normalize_input(input_data or {}, ListEdgesInput)
+        if input_data.body and input_data.face:
+            raise ValueError("Use either body or face to scope list_edges.")
         require_capability(adapter, "list_edges", "Active adapter can't list edges")
         result = await adapter.list_edges(
             ListEdgesParameters(**input_data.model_dump())
         )
         require_success(result, "Failed to list the edges")
-        return _reply(result, "edge")
+        reply = _reply(result, "edge")
+        if not reply.get("truncated"):
+            reply["edge_ids"] = [edge["id"] for edge in reply.get("edges", [])]
+        return reply
 
     @mcp.tool()
     async def list_ray_hits(input_data: ListRayHitsInput) -> dict[str, Any]:

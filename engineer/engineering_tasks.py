@@ -26,6 +26,7 @@ class TaskStore:
         self.path = self.root / 'tasks.sqlite3'
         with self.connect() as db:
             db.execute('CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, owner TEXT, thread TEXT, request_key TEXT, document TEXT, UNIQUE(owner,thread,request_key))')
+            db.execute('CREATE TABLE IF NOT EXISTS solidworks_deliveries (id TEXT PRIMARY KEY, owner TEXT, thread TEXT, titles TEXT)')
             db.execute('CREATE TABLE IF NOT EXISTS parameters (owner TEXT, thread TEXT, version INTEGER, document TEXT, PRIMARY KEY(owner,thread))')
             db.execute('CREATE TABLE IF NOT EXISTS parameter_history (owner TEXT, thread TEXT, version INTEGER, document TEXT, PRIMARY KEY(owner,thread,version))')
             db.execute('CREATE TABLE IF NOT EXISTS bindings (owner TEXT, thread TEXT, kind TEXT, name TEXT, document TEXT, PRIMARY KEY(owner,thread,kind))')
@@ -61,7 +62,7 @@ class TaskStore:
         with self.connect() as db:
             return self._create(db, owner, thread, request_key, kind, plan, status, params)
 
-    def create_batch(self, owner, thread, plans, parameters):
+    def create_batch(self, owner, thread, plans, parameters, *, auto_execute=False, conversation_intro=""):
         """Publish a complete planning pass atomically, resolving dependencies on replay."""
         created = {}
         with self.connect() as db:
@@ -69,20 +70,35 @@ class TaskStore:
             for key, kind, plan, preceding in plans:
                 if preceding:
                     plan = {**plan, 'dependsOn': created[preceding]['id']}
-                created[key] = self._create(db, owner, thread, key, kind, plan, 'awaiting_confirmation', parameters)
+                status = 'queued' if auto_execute else 'awaiting_confirmation'
+                created[key] = self._create(db, owner, thread, key, kind, plan, status, parameters,
+                                            conversation_intro=conversation_intro if not created else "")
         return list(created.values())
 
-    def _create(self, db, owner, thread, request_key, kind, plan, status, params):
+    def _create(self, db, owner, thread, request_key, kind, plan, status, params, *, conversation_intro=""):
+        delivery = None
+        if kind == 'solidworks_mcp' and plan.get('deliveryProgress'):
+            progress = plan['deliveryProgress']
+            plan = {**plan, 'autoAdvance': True}
+            if not plan.get('deliveryId'):
+                plan['deliveryId'] = str(uuid4())
+                delivery = (plan['deliveryId'], str(owner), thread, json.dumps(progress['titles'], ensure_ascii=False))
         task = dict(id=str(uuid4()), owner=str(owner), thread=thread, kind=kind, status=status,
                     revision=1, createdAt=now(), updatedAt=now(), parameterVersion=params['version'],
                     parameters=params['rows'], plan=plan, result=None, error=None, events=[])
         task['events'].append({'at': now(), 'status': status})
+        if conversation_intro:
+            task['conversationIntro'] = conversation_intro
+        if status == 'queued':
+            task.update(confirmedRevision=task['revision'], confirmedAt=now(), autoExecute=True)
         inserted = db.execute('INSERT OR IGNORE INTO tasks VALUES (?,?,?,?,?)',
                               (task['id'], str(owner), thread, request_key, json.dumps(task, ensure_ascii=False))).rowcount
         if not inserted:
             row = db.execute('SELECT document FROM tasks WHERE owner=? AND thread=? AND request_key=?',
                              (str(owner), thread, request_key)).fetchone()
             return json.loads(row['document'])
+        if delivery:
+            db.execute('INSERT INTO solidworks_deliveries VALUES (?,?,?,?)', delivery)
         if kind != 'clarification':
             previous = db.execute('SELECT id,document FROM tasks WHERE owner=? AND thread=?', (str(owner), thread)).fetchall()
             for item in previous:
@@ -123,9 +139,22 @@ class TaskStore:
             task = json.loads(row['document'])
             previous = task['status']
             mutate(task)
-            task['updatedAt'] = now()
-            if task['status'] != previous:
-                task['events'].append({'at': now(), 'status': task['status']})
+            timestamp = now()
+            task['updatedAt'] = timestamp
+            status = task['status']
+            if status != previous:
+                task['events'].append({'at': timestamp, 'status': status})
+                if status == 'executing':
+                    task.setdefault('executionAttempts', []).append({
+                        'attempt': task.get('attempt', 0), 'startedAt': timestamp,
+                    })
+                if previous in {'executing', 'verifying'} and status not in {'executing', 'verifying'}:
+                    attempts = task.get('executionAttempts') or []
+                    if attempts and not attempts[-1].get('finishedAt'):
+                        latest = attempts[-1]
+                        elapsed = datetime.fromisoformat(timestamp) - datetime.fromisoformat(latest['startedAt'])
+                        latest.update(finishedAt=timestamp, status=status,
+                                      durationMs=max(0, round(elapsed.total_seconds() * 1000)))
             db.execute('UPDATE tasks SET document=? WHERE id=?', (json.dumps(task, ensure_ascii=False), task_id))
         return task
 
@@ -200,6 +229,68 @@ class TaskStore:
         with self.connect() as db:
             rows = db.execute('SELECT document FROM tasks').fetchall()
         return [json.loads(row['document']) for row in rows if json.loads(row['document'])['status'] in ('queued', 'executing', 'verifying')]
+
+    def queued_dependents(self, task):
+        with self.connect() as db:
+            rows = db.execute("""
+                SELECT document FROM tasks WHERE owner=? AND thread=?
+                  AND json_extract(document, '$.status')='queued'
+                  AND json_extract(document, '$.plan.dependsOn')=?
+            """, (task['owner'], task['thread'], task['id'])).fetchall()
+        return [json.loads(row['document']) for row in rows]
+
+    def pending_failure_notes(self):
+        with self.connect() as db:
+            rows = db.execute("""SELECT document FROM tasks
+                WHERE EXISTS (SELECT 1 FROM json_each(document, '$.failureNotes')
+                              WHERE json_extract(value, '$.status') = 'pending')""").fetchall()
+        return [json.loads(row['document']) for row in rows]
+
+    def pending_solidworks_continuations(self):
+        with self.connect() as db:
+            rows = db.execute("""SELECT document FROM tasks
+                WHERE json_extract(document, '$.continuation.status')='planning'""").fetchall()
+        return [json.loads(row['document']) for row in rows]
+
+    def completed_solidworks_stages_to_advance(self):
+        with self.connect() as db:
+            rows = db.execute("""SELECT document FROM tasks
+                WHERE json_extract(document, '$.kind')='solidworks_mcp'
+                  AND json_extract(document, '$.status')='completed'
+                  AND json_extract(document, '$.error') IS NULL
+                  AND json_extract(document, '$.plan.autoAdvance')=1
+                  AND json_extract(document, '$.continuation') IS NULL
+                  AND json_extract(document, '$.plan.deliveryProgress.current')
+                    < json_array_length(document, '$.plan.deliveryProgress.titles')""").fetchall()
+        return [json.loads(row['document']) for row in rows]
+
+    def queue_solidworks_continuation(self, source, plan):
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            parent = source['plan']
+            if delivery_id := parent.get('deliveryId'):
+                delivery = db.execute('SELECT titles FROM solidworks_deliveries WHERE id=? AND owner=? AND thread=?',
+                                      (delivery_id, source['owner'], source['thread'])).fetchone()
+                if not delivery:
+                    raise HTTPException(409, '找不到原设计阶段计划。')
+                current = parent['deliveryProgress']['current'] + int(source['status'] == 'completed')
+                plan = {**plan, 'deliveryId': delivery_id, 'autoAdvance': True,
+                        'deliveryProgress': {'titles': json.loads(delivery['titles']), 'current': current}}
+            task = self._create(db, source['owner'], source['thread'], f"solidworks:continue:{source['id']}",
+                                'solidworks_mcp', plan, 'queued',
+                                {'version': source['parameterVersion'], 'rows': source['parameters']})
+            rows = db.execute("""SELECT id,document FROM tasks WHERE owner=? AND thread=? AND (id=? OR
+                (? AND json_extract(document, '$.status')='queued' AND json_extract(document, '$.plan.dependsOn')=?))""",
+                (source['owner'], source['thread'], source['id'], source['status'] != 'completed', source['id'])).fetchall()
+            for item in rows:
+                row = json.loads(item['document'])
+                if row['id'] == source['id']:
+                    row['continuation'] = {'status': 'queued', 'taskId': task['id']}
+                else:
+                    row['plan']['dependsOn'] = task['id']
+                row['updatedAt'] = now()
+                db.execute('UPDATE tasks SET document=? WHERE id=?', (json.dumps(row, ensure_ascii=False), row['id']))
+        return task
 
     def pin(self, source):
         """Content-addressed template snapshot, shared by plans but never edited."""

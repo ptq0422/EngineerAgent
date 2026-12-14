@@ -14,8 +14,9 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
+from .component_identity import ComponentReference
 from .entity_ids import Pick
 
 
@@ -236,6 +237,7 @@ class ExtrusionParameters(BaseModel):
     feature_scope: bool = False
     auto_select: bool = True
     sketch_name: str | None = None
+    scope_bodies: list[str] = Field(default_factory=list)
 
 
 class RevolveParameters(BaseModel):
@@ -426,6 +428,7 @@ class ListEdgesParameters(BaseModel):
     """
 
     face: str | None = None
+    body: str | None = None
     curve: str | None = None
     convexity: str | None = None
     limit: int = 200
@@ -691,7 +694,7 @@ class SolidWorksAdapter(ABC):
 
     # Model Operations
     @abstractmethod
-    async def open_model(self, file_path: str) -> AdapterResult[SolidWorksModel]:
+    async def open_model(self, file_path: str, *, read_only: bool = False) -> AdapterResult[SolidWorksModel]:
         """Open a SolidWorks model (part, assembly, or drawing).
 
         Args:
@@ -714,7 +717,7 @@ class SolidWorksAdapter(ABC):
         """
         pass
 
-    async def save_file(self, file_path: str | None = None) -> AdapterResult[Any]:
+    async def save_file(self, file_path: str | None = None, *, expected_document: str | None = None) -> AdapterResult[Any]:
         """Save the active model to the existing path or the provided path.
 
         Args:
@@ -1458,7 +1461,7 @@ class SolidWorksAdapter(ABC):
             error="add_arc is not implemented by this adapter",
         )
 
-    async def add_spline(self, points: list[dict[str, float]]) -> AdapterResult[str]:
+    async def add_spline(self, points: list[dict[str, float]], natural_ends: bool = False) -> AdapterResult[str]:
         """Add a spline through the provided points.
 
         Args:
@@ -1471,6 +1474,10 @@ class SolidWorksAdapter(ABC):
             status=AdapterResultStatus.ERROR,
             error="add_spline is not implemented by this adapter",
         )
+
+    async def add_equation_curve(self, parameters: dict[str, Any]) -> AdapterResult[dict[str, Any]]:
+        return AdapterResult(status=AdapterResultStatus.ERROR,
+                             error="add_equation_curve is not implemented by this adapter")
 
     async def add_centerline(
         self, x1: float, y1: float, x2: float, y2: float
@@ -1772,7 +1779,7 @@ class SolidWorksAdapter(ABC):
         )
 
     async def replace_component(
-        self, component: str, file_path: str, all_instances: bool = False
+        self, component: str | ComponentReference, file_path: str, all_instances: bool = False
     ) -> AdapterResult[dict[str, Any]]:
         """Swap a component for another part or assembly file.
 
@@ -1809,7 +1816,7 @@ class SolidWorksAdapter(ABC):
 
     async def set_component_appearance(
         self,
-        component: str,
+        component: str | ComponentReference,
         visible: bool | None = None,
         transparent: bool | None = None,
     ) -> AdapterResult[dict[str, Any]]:
@@ -2574,7 +2581,10 @@ class SolidWorksAdapter(ABC):
             error="insert_component is not implemented by this adapter",
         )
 
-    async def list_components(self) -> AdapterResult[list[str]]:
+    async def surface_operation(self, action: str, arguments: dict[str, Any]) -> AdapterResult[dict[str, Any]]:
+        return AdapterResult(status=AdapterResultStatus.ERROR, error=f"{action} requires the native SolidWorks adapter.")
+
+    async def list_components(self) -> AdapterResult[dict[str, Any]]:
         """List the top-level components of the active assembly.
 
         Returns:
@@ -2640,7 +2650,7 @@ class SolidWorksAdapter(ABC):
 
     async def set_component_state(
         self,
-        component: str,
+        component: str | ComponentReference,
         fixed: bool | None = None,
         flexible: bool | None = None,
     ) -> AdapterResult[dict[str, Any]]:
@@ -2661,8 +2671,8 @@ class SolidWorksAdapter(ABC):
 
     async def add_mate(
         self,
-        component_a: str,
-        component_b: str,
+        component_a: str | ComponentReference,
+        component_b: str | ComponentReference,
         entity_a: str = "Front Plane",
         entity_b: str = "Front Plane",
         mate_type: str = "coincident",
@@ -3024,7 +3034,7 @@ class SolidWorksAdapter(ABC):
             error="set_units is not implemented by this adapter",
         )
 
-    async def list_open_documents(self) -> AdapterResult[list[dict[str, Any]]]:
+    async def list_open_documents(self, active_only: bool = False) -> AdapterResult[list[dict[str, Any]]]:
         """Enumerate every document currently open in SolidWorks.
 
         Returns:
@@ -3405,6 +3415,7 @@ class SolidWorksAdapter(ABC):
         write_model_properties: bool = True,
         title_block_text_height_mm: float | None = None,
         include_bom: bool = False,
+        assembly_spec: dict[str, Any] | None = None,
     ) -> AdapterResult[dict[str, Any]]:
         """Create a complete standard A3 drawing.
 

@@ -347,6 +347,7 @@ class ToolRegistrar:
         requirements: Mapping[str, Requirement] = REQUIREMENTS,
     ) -> None:
         self._mcp = mcp
+        self.native_calls: dict[str, Callable[..., Awaitable[dict[str, Any]]]] = {}
         self._classifier = classifier
         self._hints = hints
         self._levels = levels
@@ -411,7 +412,9 @@ class ToolRegistrar:
 
     def _wrap(self, fn: Callable[..., Awaitable[dict[str, Any]]], name: str) -> Any:
         """The tool inside the boundary, with its level's success warning."""
-        return tool_boundary(fn, self._classifier, self._support(name).warning())
+        wrapped = tool_boundary(fn, self._classifier, self._support(name).warning())
+        self.native_calls[name] = wrapped
+        return wrapped
 
     @classmethod
     def of(cls, mcp: Any) -> ToolRegistrar:

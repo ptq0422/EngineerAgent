@@ -3,12 +3,16 @@
 import asyncio
 import base64
 import io
+import json
 import logging
 import shutil
+import subprocess
+from contextlib import asynccontextmanager
 from itertools import islice
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Lock
+from urllib.parse import quote
 from uuid import uuid4
 from zipfile import BadZipFile
 
@@ -27,7 +31,11 @@ from starlette.responses import JSONResponse, Response
 from agent_knowledge import validate_office_archive
 
 logger = logging.getLogger(__name__)
-LIMITS = {"docx": 20_000_000, "xlsx": 20_000_000, "pdf": 50_000_000, "sldprt": 50_000_000}
+SOLIDWORKS_DOCUMENTS = {"sldprt", "sldasm", "slddrw"}
+SOLIDWORKS_REFERENCED_DOCUMENTS = {"sldasm", "slddrw"}
+STEP_FORMATS = {"step", "stp"}
+LIMITS = {"docx": 20_000_000, "xlsx": 20_000_000, "pdf": 50_000_000,
+          **dict.fromkeys(SOLIDWORKS_DOCUMENTS | STEP_FORMATS, 50_000_000)}
 WORKSHEET_ROWS = 200
 WORKSHEET_COLUMNS = 40
 PDFIUM_LOCK = Lock()  # PDFium cannot run simultaneously across threads.
@@ -129,44 +137,142 @@ def office_preview(path, kind, sheet):
         raise HTTPException(422, "无法预览此 Office 文件。文件可能已损坏、加密或超出解压上限。") from exc
 
 
-async def solidworks_mesh(path, service, tool):
+@asynccontextmanager
+async def solidworks_document(path, service, tool):
+    """Make `path` the active SolidWorks document, then restore what was active.
+
+    Yields ``(call, opened, directory)``: a tool wrapper that raises on a failed
+    COM call, the document actually opened (a temporary copy for parts and
+    drawings' sources, the original for referenced documents) and a scratch
+    directory that lives until the block exits.
+    """
+    kind = path.suffix.lower().removeprefix(".")
     with TemporaryDirectory(prefix="engineer-preview-", ignore_cleanup_errors=True) as directory:
-        preview = Path(directory) / f"preview-{uuid4().hex}.sldprt"
-        mesh = preview.with_suffix(".stl")
-        await asyncio.to_thread(shutil.copyfile, path, preview)
+        in_place = kind in SOLIDWORKS_REFERENCED_DOCUMENTS
+        opened = path.resolve() if in_place else Path(directory) / f"preview-{uuid4().hex}{path.suffix}"
+        if not in_place:
+            await asyncio.to_thread(shutil.copyfile, path, opened)
         async with service("solidworks") as client:
             async def call(name, **params):
                 result = await tool(client, name, **({"input_data": params} if params else {}))
                 if result.get("status") == "error" or result.get("success") is False or result.get("error"):
-                    raise HTTPException(502, f"SolidWorks {name}：{result.get('message') or result.get('error') or '预览操作失败'}")
+                    raise HTTPException(502, f"SolidWorks {name}：{result.get('message') or result.get('error') or '操作失败'}")
                 return result
 
-            async def active():
-                docs = (await call("list_open_documents"))["documents"]
-                return next((doc for doc in docs if doc.get("is_active")), {})
+            def is_opened(document):
+                return bool(document.get("path") and Path(document["path"]) == opened)
 
-            def is_temporary(document):
-                return bool(document.get("path") and Path(document["path"]) == preview)
+            async def documents():
+                return (await call("list_open_documents"))["documents"]
 
-            previous = await active()
+            def active(docs):
+                selected = [doc for doc in docs if doc.get("is_active")]
+                return selected[0] if len(selected) == 1 else {}
+
+            before = await documents()
+            previous = active(before)
+            already_open = any(is_opened(doc) for doc in before)
             try:
-                await call("open_model", file_path=str(preview))
-                if not is_temporary(await active()):
-                    raise HTTPException(409, "SolidWorks 活动文档已切换，请重试预览。")
-                await call("export_stl", file_path=str(mesh))
+                if not already_open:
+                    await call("open_model", file_path=str(opened))
+                elif not is_opened(previous):
+                    await call("activate_document", title_or_path=str(opened))
+                if not is_opened(active(await documents())):
+                    raise HTTPException(409, "SolidWorks 活动文档已切换，请重试。")
+                yield call, opened, Path(directory)
             finally:
                 try:
-                    if is_temporary(await active()):
-                        await call("close_model", save=False)
-                        if title := previous.get("path") or previous.get("title"):
-                            await call("activate_document", title_or_path=title)
+                    if is_opened(active(await documents())):
+                        if not already_open:
+                            await call("close_model", save=False)
+                        if not is_opened(previous):
+                            if title := previous.get("path") or previous.get("title"):
+                                current = active(await documents()) if not already_open else {}
+                                if (current.get("path") or current.get("title")) != title:
+                                    await call("activate_document", title_or_path=title)
                 except HTTPException:
-                    logger.warning("Could not restore prior SolidWorks document after preview", exc_info=True)
-        if not mesh.exists() or mesh.stat().st_size <= 84:
-            raise HTTPException(422, "此零件没有可导出的实体网格。")
-        if mesh.stat().st_size > LIMITS["sldprt"]:
-            raise HTTPException(413, "零件网格超过 50 MB 预览上限。")
-        return await asyncio.to_thread(mesh.read_bytes)
+                    logger.warning("Could not restore prior SolidWorks document", exc_info=True)
+
+
+def glb_has_geometry(path):
+    """Whether a GLB actually carries mesh data.
+
+    SolidWorks' glTF exporter writes named nodes with empty meshes and a
+    zero-length buffer when the document has no tessellation yet, which a
+    viewer cannot show. Reading the JSON chunk's accessors tells that apart
+    from a usable export.
+    """
+    with path.open("rb") as stream:
+        header = stream.read(20)
+        if len(header) < 20 or header[:4] != b"glTF":
+            return False
+        chunk = stream.read(int.from_bytes(header[12:16], "little"))
+    try:
+        scene = json.loads(chunk.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return False
+    return bool(scene.get("accessors")) and any(mesh.get("primitives") for mesh in scene.get("meshes", []))
+
+
+async def solidworks_preview(path, service, tool, kind, index):
+    drawing = kind == "slddrw"
+    async with solidworks_document(path, service, tool) as (call, _opened, directory):
+        if drawing:
+            converted = directory / "preview.pdf"
+            await call("export_pdf", file_path=str(converted))
+        else:
+            # STL first: it resolves lightweight components and builds the
+            # tessellation the glTF exporter needs, and it is also the fallback.
+            converted = directory / "preview.stl"
+            await call("export_stl", file_path=str(converted))
+            mesh = "stl"
+            glb = directory / "preview.glb"
+            try:
+                await call("export_glb", file_path=str(glb))
+                if await asyncio.to_thread(glb_has_geometry, glb):
+                    mesh, converted = "glb", glb
+                else:
+                    logger.warning("GLB preview export carried no geometry, keeping STL")
+            except HTTPException:
+                logger.warning("GLB preview export failed, keeping STL", exc_info=True)
+        if not converted.is_file() or converted.stat().st_size <= 84:
+            raise HTTPException(422, "没有可预览的工程图页面。" if drawing else
+                                "没有可导出的实体网格。请检查模型及引用零件是否可用。")
+        if converted.stat().st_size > LIMITS[kind]:
+            raise HTTPException(413, "转换后的预览超过 50 MB 上限。")
+        if drawing:
+            return JSONResponse(await asyncio.to_thread(pdf_preview, converted, index))
+        return Response(await asyncio.to_thread(converted.read_bytes),
+                        media_type="model/gltf-binary" if mesh == "glb" else "model/stl",
+                        headers={"X-SW-Mesh": mesh, "X-SW-Source": quote(str(path.resolve()))})
+
+
+async def step_preview(path):
+    with TemporaryDirectory(prefix="engineer-step-preview-") as directory:
+        output = Path(directory) / "preview.stl"
+        try:
+            process = await asyncio.create_subprocess_exec(
+                "node", str(Path(__file__).with_name("read-step-preview.mjs")), str(path), str(output),
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except OSError as exc:
+            raise HTTPException(503, "无法启动 STEP 预览转换器。") from exc
+        try:
+            _, stderr = await asyncio.wait_for(process.communicate(), timeout=60)
+        except (TimeoutError, asyncio.CancelledError) as exc:
+            if process.returncode is None:
+                process.kill()
+            await process.wait()
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            raise HTTPException(504, "STEP 三维预览转换超时。") from exc
+        if process.returncode == 3:
+            raise HTTPException(413, "STEP 预览网格超过 50 MB 上限。")
+        if process.returncode or not output.is_file():
+            logger.warning("STEP mesh conversion failed: %s", stderr.decode(errors="replace").strip()[:1000])
+            raise HTTPException(422, "此 STEP 文件无法生成三维预览。")
+        return Response(await asyncio.to_thread(output.read_bytes), media_type="model/stl")
 
 
 async def render_preview(path, service, tool, index=0):
@@ -177,8 +283,12 @@ async def render_preview(path, service, tool, index=0):
         raise HTTPException(404, "找不到预览文件。")
     if path.stat().st_size > LIMITS[kind]:
         raise HTTPException(413, f"文件超过 {LIMITS[kind] // 1_000_000} MB 预览上限。")
-    if kind == "sldprt":
-        return Response(await solidworks_mesh(path, service, tool), media_type="model/stl")
+    if kind in STEP_FORMATS:
+        return await step_preview(path)
+    if kind in SOLIDWORKS_DOCUMENTS:
+        from engineering_runtime import QUEUES
+        async with QUEUES["solidworks"]:
+            return await solidworks_preview(path, service, tool, kind, index)
     if kind == "pdf":
         return JSONResponse(await asyncio.to_thread(pdf_preview, path, index))
     return JSONResponse(await asyncio.to_thread(office_preview, path, kind, index))
@@ -192,6 +302,13 @@ async def uploaded_preview(request, service, tool):
         index = int(request.query_params.get("index", "0"))
     except ValueError as exc:
         raise HTTPException(422, "预览页或工作表序号无效。") from exc
+    if kind in SOLIDWORKS_DOCUMENTS:
+        payload = await request.json()
+        source = payload.get("path") if isinstance(payload, dict) else None
+        path = Path(source) if isinstance(source, str) else Path()
+        if not path.is_absolute() or path.suffix.casefold() != f".{kind}":
+            raise HTTPException(422, "请从工作区选择 SolidWorks 零件、装配体或工程图。")
+        return await render_preview(path, service, tool, index)
     with TemporaryDirectory(prefix="engineer-source-") as directory:
         file = Path(directory) / f"source.{kind}"
         size = 0

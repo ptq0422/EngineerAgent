@@ -1,5 +1,6 @@
 """Grouped SolidWorks mixins for the PyWin32 adapter."""
 
+from .acceptance import SolidWorksAcceptanceMixin
 from .appearance import SolidWorksAppearanceMixin
 from .assembly import SolidWorksAssemblyMixin
 from .bodies import SolidWorksBodiesMixin
@@ -24,6 +25,7 @@ from .threads import SolidWorksThreadsMixin
 from .topology import SolidWorksTopologyMixin
 
 __all__ = [
+    "SolidWorksAcceptanceMixin",
     "SolidWorksAppearanceMixin",
     "SolidWorksEntityIdsMixin",
     "SolidWorksTopologyMixin",

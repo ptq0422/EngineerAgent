@@ -292,12 +292,12 @@ class AutoDimensionViewInput(CompatInput):
 
     Attributes:
         view (str): The view's name.
-        scheme (str): baseline or chain.
+        scheme (str): baseline, chain or assembly.
     """
 
-    view: str = Field(description="View name, from list_drawing_views")
-    scheme: Literal["baseline", "chain"] = Field(
-        default="baseline", description="baseline or chain, both directions"
+    view: str = Field(description="View name or '*' for assembly views on the current sheet")
+    scheme: Literal["baseline", "chain", "assembly"] = Field(
+        default="baseline", description="assembly for interface dimensions, baseline/chain for parts"
     )
 
 
@@ -698,7 +698,12 @@ async def register_drawing_tools(
 
     @mcp.tool()
     async def auto_dimension_view(input_data: AutoDimensionViewInput) -> dict[str, Any]:
-        """Dimension one drawing view with SolidWorks' auto-dimension (baseline or chain).
+        """For assemblies use scheme='assembly', view='*' before arrange_dimensions.
+
+        Assembly mode measures visible spans, rectangular hole patterns, shaft ends
+        and center distances. Inspect data.views[].measurements and warnings even
+        on success. Existing dimensioned views are preserved. Supplement missing
+        requirements using add_dimension. For parts use baseline or chain.
 
         It adds reference dimensions measured from the view's edges; prefer
         `insert_model_dimensions`, which shows the model's own (driving) dimensions, and
@@ -735,7 +740,7 @@ async def register_drawing_tools(
         """Check the active drawing is complete before exporting it: views, dimensions, title block, BOM.
 
         Read-only. Findings: `view_off_sheet` (error), `view_not_dimensioned`
-        (warning; isometric and detail views excepted), `title_block_field_empty`
+        (error if all dimensions are missing, otherwise warning; isometrics and details excepted), `title_block_field_empty`
         (warning: title, drawn by, revision), `dangling_annotation` (error) and
         `bom_missing` (warning, an assembly with no BOM). Each names the tool that
         fixes it. It checks completeness, not a drafting standard. Needs: an open,
@@ -775,7 +780,8 @@ async def register_drawing_tools(
         `create_drawing_view`, and to create and save a complete drawing from a model
         file, use `generate_drawing_package`. Views are laid out in `projection`
         (third-angle by default). Needs: an open, active drawing and the model file on
-        disk. Changes: adds three views to the sheet. Returns: `data` with `views` (the
+        disk. Changes: adds three views and default dimensions. Inspect `dimensions`
+        and call arrange_dimensions before export. Returns: `data` with `views` (the
         names added), `model_path`, `projection` and the view counts.
 
         Args:

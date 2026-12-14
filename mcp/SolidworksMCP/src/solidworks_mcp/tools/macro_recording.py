@@ -212,7 +212,11 @@ async def register_macro_recording_tools(
     mcp = with_tool_boundary(mcp)
     tool_count = 0
 
-    @mcp.tool()
+    @mcp.tool(description=(
+        f"Run a SolidWorks macro (.swp or .swb). VBA source mode: {getattr(config, 'allow_vba_source', 'off')}. "
+        "With mode off, vba_source is unavailable. Enabled source must be Windows-1252 text. "
+        "Prefer native model and assembly tools for planned operations."
+    ))
     async def execute_macro(input_data: MacroPlaybackInput) -> dict[str, Any]:
         """Run a SolidWorks macro (.swp, or legacy .swb), or VBA source text, in the running SolidWorks, calling its `main` procedure.
 

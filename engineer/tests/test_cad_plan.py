@@ -6,6 +6,38 @@ from cad_plan import CadPlanV2, compile_plan, legacy_to_plan, normalize_plan
 
 
 class CadPlanTests(unittest.TestCase):
+    def test_multiview_plan_normalizes_centerline_ids_notes_and_measured_dimensions(self):
+        plan, compiled = normalize_plan(None, {
+            "views": [{"id": "front", "kind": "front", "origin": [0, 0]},
+                      {"id": "side", "kind": "right", "direction": "right", "origin": [80, 0]}],
+            "features": [
+                {"id": "hole1", "kind": "hole", "view": "front", "geometry": {"center": [10, 20], "radius": 3}},
+                {"id": "hole2", "kind": "hole", "view": "front", "geometry": {"center": [30, 20], "radius": 4}},
+            ],
+            "operations": [
+                {"id": "axes", "kind": "centerline", "inputs": {"view": "front", "feature_refs": ["hole1", "hole2"]},
+                 "outputs": ["one_group_label"]},
+                {"id": "dia", "kind": "dimension", "inputs": {"view": "front", "points": [[30, 20]]},
+                 "parameters": {"type": "diametric", "label": "diameter based on the model"}},
+                {"id": "width", "kind": "linear_dimension", "inputs": {"view": "front"},
+                 "parameters": {"points": [[0, 0], [40, 0], [20, -5]], "text": "40"}},
+                {"id": "hidden", "kind": "hidden_line", "inputs": {"view": "side"},
+                 "parameters": {"segments": [[[0, 20], [10, 20]]], "description": "Projected bore"}},
+                {"id": "note", "kind": "text", "parameters": {"role": "note", "content": "Check",
+                                                             "insertion_point": [40, -10], "height": 3}},
+            ],
+        })
+        outputs = dict(zip(compiled["call_outputs"], compiled["calls"], strict=True))
+        self.assertEqual(["axes.hole1.x", "axes.hole1.y", "axes.hole2.x", "axes.hole2.y"],
+                         [name for name in outputs if name.startswith("axes.")])
+        self.assertEqual([[26, 20], [34, 20]], outputs["dia"][1]["points"])
+        self.assertEqual("diametric", outputs["dia"][1]["kind"])
+        self.assertEqual("aligned", outputs["width"][1]["kind"])
+        self.assertEqual([80, 20], outputs["hidden.line_1"][1]["start"])
+        self.assertEqual("Projected bore", plan.presentation["operation_descriptions"]["hidden"])
+        self.assertEqual([40, -10], outputs["note"][1]["insertion_point"])
+        self.assertEqual("sheet_space", next(op for op in plan.operations if op.id == "note").inputs["view"])
+
     def test_v2_compiles_feature_outputs_and_runtime_hatch(self):
         plan = CadPlanV2.model_validate({
             "plan_version": 2,

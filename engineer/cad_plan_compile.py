@@ -381,7 +381,7 @@ def compile_plan(plan: CadPlanV2):
         elif kind in _DIMENSION_KINDS:
             if len(operation.outputs) > 1:
                 raise ValueError(f"尺寸操作 {operation.id} 最多只能声明一个 output。")
-            annotation_kind = parameters.pop("kind", kind.removesuffix("_dimension") or "aligned")
+            annotation_kind = parameters.pop("kind", "aligned" if kind == "dimension" else kind.removesuffix("_dimension"))
             points = parameters.pop("points", None)
             expected_points = {"aligned": 3, "rotated": 3, "angular": 4, "radial": 2, "diametric": 2}
             if annotation_kind not in expected_points or not isinstance(points, list) or len(points) != expected_points[annotation_kind] or not all(_finite_point(point) for point in points):

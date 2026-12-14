@@ -12,10 +12,12 @@ via ``pythoncom.LoadTypeLib``), not from memory. Live behaviour is covered by
 from __future__ import annotations
 
 import os
+from time import perf_counter
 from typing import TYPE_CHECKING, Any, cast
 
 import defusedxml.ElementTree as ET
 from defusedxml import DefusedXmlException
+from loguru import logger
 
 from ...exceptions import InputRefused
 from ..base import AdapterResult, AdapterResultStatus
@@ -25,8 +27,9 @@ from .features import _null_callout, _parse_edge_spec, _select_edge_by_coord
 from .io import (
     _as_com,
     _byref_bstr,
+    _dimension_reading,
     _doc_type,
-    _resolve_drawing_view,
+    _drawing_view_items,
     _sw_type_info,
     _view_names,
 )
@@ -461,7 +464,8 @@ class SolidWorksDocumentationMixin:
     ) -> AdapterResult[list[dict[str, Any]]]:
         """List every dimension in the active part or assembly, once each.
 
-        Reads the features with the same two-pass walk as ``list_features``
+        Looks up an explicitly named feature directly when possible. A full
+        listing reads the features with the same two-pass walk as ``list_features``
         (:func:`~.feature_walk.walk_feature_tree`), skips folder rows, and
         reads each feature's ``GetFirstDisplayDimension`` chain. SolidWorks
         can show one dimension under several features (a plane's offset under
@@ -484,25 +488,25 @@ class SolidWorksDocumentationMixin:
         target = (feature_name or "").strip().lower()
 
         def _list() -> list[dict[str, Any]]:
-            dims: list[dict[str, Any]] = []
             seen: set[str] = set()
-            for item in walk_feature_tree(self, self.currentModel):
-                if _is_folder(item.type_name):
-                    continue
-                for row in self._read_display_dimensions(item.feature, item.name):
-                    full_name = row["full_name"]
-                    if full_name is not None:
-                        if full_name in seen:
-                            continue
-                        seen.add(full_name)
-                    dims.append(row)
             if target:
-                dims = [d for d in dims if d["feature"].lower() == target]
-                if not dims:
-                    raise LookupError(
-                        f"No dimensions found on feature {feature_name!r}; list "
-                        "the feature tree with list_features for exact names"
-                    )
+                feature = self._attempt(
+                    lambda: self.currentModel.FeatureByName(feature_name.strip()), default=None
+                )
+                if feature is not None:
+                    name = str(getattr(feature, "Name", feature_name))
+                    if rows := self._read_display_dimensions(feature, name, seen, target):
+                        return rows
+
+            dims: list[dict[str, Any]] = []
+            for item in walk_feature_tree(self, self.currentModel):
+                if not _is_folder(item.type_name):
+                    dims.extend(self._read_display_dimensions(item.feature, item.name, seen, target))
+            if target and not dims:
+                raise LookupError(
+                    f"No dimensions found on feature {feature_name!r}; list "
+                    "the feature tree with list_features for exact names"
+                )
             return dims
 
         return cast(
@@ -511,7 +515,7 @@ class SolidWorksDocumentationMixin:
         )
 
     def _read_display_dimensions(
-        self, feature: Any, feature_name: str
+        self, feature: Any, feature_name: str, seen: set[str], target: str
     ) -> list[dict[str, Any]]:
         """Read one feature's display dimensions.
 
@@ -519,6 +523,8 @@ class SolidWorksDocumentationMixin:
             feature: The ``IFeature`` dispatch.
             feature_name: Its name, used as ``feature`` when a dimension's
                 full name can't be read.
+            seen: Dimension names already read across features.
+            target: Lowercase owner name, or an empty string for all owners.
 
         Returns:
             list[dict[str, Any]]: One row per dimension SolidWorks lists under
@@ -536,19 +542,32 @@ class SolidWorksDocumentationMixin:
                 full_name = _strip_document_suffix(
                     self._attempt(lambda d=dim: d.FullName, default=None)
                 )
-                rows.append(
-                    {
+                owner = _owning_feature(full_name) or feature_name
+                if (not target or owner.lower() == target) and full_name not in seen:
+                    if full_name is not None:
+                        seen.add(full_name)
+                    system_value = self._attempt(
+                        lambda d=dim: d.SystemValue, default=None
+                    )
+                    row: dict[str, Any] = {
                         "full_name": full_name,
-                        "feature": _owning_feature(full_name) or feature_name,
+                        "feature": owner,
                         "value": self._attempt(lambda d=dim: d.Value, default=None),
-                        "system_value": self._attempt(
-                            lambda d=dim: d.SystemValue, default=None
-                        ),
+                        "system_value": system_value,
                         "read_only": bool(
                             self._attempt(lambda d=dim: d.ReadOnly, default=False)
                         ),
                     }
-                )
+                    if system_value is not None:
+                        reading = _dimension_reading(
+                            self._attempt(lambda d=dim: d.GetType(), default=None),
+                            float(system_value),
+                        )
+                        if reading["units"] == "mm":
+                            row["value_mm"] = reading["value"]
+                        elif reading["units"] == "deg":
+                            row["value_deg"] = reading["value"]
+                    rows.append(row)
             display = self._attempt(
                 lambda d=display: feat.GetNextDisplayDimension(d), default=None
             )
@@ -1079,7 +1098,7 @@ class SolidWorksDocumentationMixin:
             bool: Whether the view's orientation name is pictorial.
         """
         name = str(self._attempt(lambda: view.GetOrientationName(), default="") or "")
-        return any(k in name.lower() for k in ("isometric", "dimetric", "trimetric"))
+        return any(k in name.lower() for k in ("isometric", "dimetric", "trimetric", "等轴测", "二等角", "三等角"))
 
     def _delete_display_dimension(self, model: Any, an: Any) -> bool:
         """Delete one drawing dimension.
@@ -1115,7 +1134,7 @@ class SolidWorksDocumentationMixin:
         """
         specific = self._attempt(lambda: an.GetSpecificAnnotation(), default=None)
         disp = (
-            _as_com(self, specific, "IDisplayDimension")
+            _as_com(self, specific, "IDisplayDimension", members=("GetNameForSelection",))
             if specific is not None
             else None
         )
@@ -1151,7 +1170,8 @@ class SolidWorksDocumentationMixin:
         guard = 0
         while ann is not None and guard < 2000:
             guard += 1
-            an = _sw_type_info.flagged(ann, "IAnnotation")
+            an = ann
+            _sw_type_info.flag_members(an, "GetType", "GetSpecificAnnotation", "GetNext3")
             if self._attempt(lambda a=an: a.GetType(), default=None) == (
                 _SW_ANNOTATION_DISPLAY_DIMENSION
             ):
@@ -1160,20 +1180,33 @@ class SolidWorksDocumentationMixin:
                 )
                 name = None
                 if specific is not None:
-                    disp = _sw_type_info.flagged(specific, "IDisplayDimension")
+                    disp = specific
+                    _sw_type_info.flag_members(disp, "GetDimension2")
                     dim = self._attempt(lambda d=disp: d.GetDimension2(0), default=None)
                     if dim is not None:
                         name = _strip_document_suffix(
                             self._attempt(
-                                lambda d=dim: (
-                                    _sw_type_info.flagged(d, "IDimension").FullName
-                                ),
+                                lambda d=dim: d.FullName,
                                 default=None,
                             )
                         )
                 found.append((an, name))
             ann = self._attempt(lambda a=an: a.GetNext3(), default=None)
         return found
+
+    def _dimension_call(
+        self, operation: str, view: str | None, call: Callable[[], Any], *, probe: bool = True
+    ) -> Any:
+        target = f" [{view}]" if view else ""
+        started = perf_counter()
+        logger.debug("Drawing dimensions {}{} started", operation, target)
+        try:
+            return self._attempt(call, default=None) if probe else call()
+        finally:
+            logger.debug(
+                "Drawing dimensions {}{} ended in {:.3f}s",
+                operation, target, perf_counter() - started,
+            )
 
     def _import_dimensions(
         self,
@@ -1199,12 +1232,16 @@ class SolidWorksDocumentationMixin:
         """
         model = self.currentModel
         drawing = _sw_type_info.flagged(model, "IDrawingDoc")
-        all_names = _view_names(self, drawing)
+        views = dict(_drawing_view_items(self, drawing))
+        all_names = list(views)
         if view_name and view_name not in all_names:
             raise LookupError(
                 f"No view named {view_name!r}. Views: {', '.join(all_names) or 'none'}"
             )
-        views = {n: _resolve_drawing_view(self, drawing, n) for n in all_names}
+        for view in views.values():
+            _sw_type_info.flag_members(
+                view, "GetOrientationName", "GetDisplayDimensionCount", "GetFirstAnnotation3"
+            )
         skipped = (
             [] if view_name else [n for n, v in views.items() if self._pictorial(v)]
         )
@@ -1232,7 +1269,7 @@ class SolidWorksDocumentationMixin:
         method = "insert_model_annotations"
         imported: dict[str, list[tuple[Any, str | None]]] = {}
         for name in names:
-            self._attempt(lambda n=name: drawing.ActivateView(n), default=None)
+            self._dimension_call("ActivateView", name, lambda: drawing.ActivateView(name))
             self._attempt(lambda: model.ClearSelection2(True), default=None)
             self._attempt(
                 lambda n=name: model.Extension.SelectByID2(
@@ -1240,14 +1277,17 @@ class SolidWorksDocumentationMixin:
                 ),
                 default=None,
             )
-            self._attempt(
+            self._dimension_call(
+                "InsertModelAnnotations3", name,
                 lambda: drawing.InsertModelAnnotations3(
                     _SW_IMPORT_FROM_ENTIRE_MODEL, types, False, False, False, False
                 ),
-                default=None,
             )
             self._attempt(lambda: model.ClearSelection2(True), default=None)
-            imported[name] = self._dimension_annotations(views[name])
+            imported[name] = self._dimension_call(
+                "Read view dimension annotations", name,
+                lambda: self._dimension_annotations(views[name]), probe=False,
+            )
         # Each dimension stays in the view that took the most dimensions: the
         # one that shows the sketch's true shape (a sketch on the Top plane is
         # dimensioned in the plan, not projected edge-on into the front view,
@@ -1261,7 +1301,7 @@ class SolidWorksDocumentationMixin:
                 elif dim_name:
                     shown.add(dim_name)
         self._attempt(lambda: model.ClearSelection2(True), default=None)
-        self._attempt(lambda: model.EditRebuild3(), default=None)
+        self._dimension_call("EditRebuild3 after import", None, lambda: model.EditRebuild3())
 
         autodim_status: Any = None
         if not shown and all(self._view_dimension_count(views[n]) == 0 for n in names):
@@ -1282,7 +1322,8 @@ class SolidWorksDocumentationMixin:
                     ),
                     default=None,
                 )
-                autodim_status = self._attempt(
+                autodim_status = self._dimension_call(
+                    "AutoDimension", name,
                     lambda: drawing.AutoDimension(
                         _SW_AUTODIM_ENTITIES_ALL,
                         _SW_AUTODIM_SCHEME_BASELINE,
@@ -1290,10 +1331,11 @@ class SolidWorksDocumentationMixin:
                         _SW_AUTODIM_SCHEME_BASELINE,
                         _SW_AUTODIM_VERTICAL_LEFT,
                     ),
-                    default=None,
                 )
             self._attempt(lambda: model.ClearSelection2(True), default=None)
-            self._attempt(lambda: model.EditRebuild3(), default=None)
+            self._dimension_call(
+                "EditRebuild3 after AutoDimension", None, lambda: model.EditRebuild3()
+            )
 
         per_view: list[dict[str, Any]] = []
         for name in names:
@@ -1389,9 +1431,13 @@ class SolidWorksDocumentationMixin:
         ann = self._attempt(lambda: view.GetFirstAnnotation3(), default=None)
         index = 0
         while ann is not None and index < 2000:
-            an = _sw_type_info.flagged(ann, "IAnnotation")
+            an = ann
+            _sw_type_info.flag_members(an, "GetType", "GetNext3")
             kind = self._attempt(lambda a=an: a.GetType(), default=None)
             if kind == _SW_ANNOTATION_DISPLAY_DIMENSION:
+                _sw_type_info.flag_members(
+                    an, "GetPosition", "GetDisplayData", "GetSpecificAnnotation", "SetPosition"
+                )
                 geometry = self._dimension_geometry(
                     an, f"{view_name}#{index}", view_name
                 )
@@ -1417,7 +1463,12 @@ class SolidWorksDocumentationMixin:
         data = self._attempt(lambda: an.GetDisplayData(), default=None)
         if not isinstance(position, (list, tuple)) or data is None:
             return None
-        dd = _sw_type_info.flagged(data, "IDisplayData")
+        dd = data
+        _sw_type_info.flag_members(
+            dd, "GetTextCount", "GetTextPositionAtIndex", "GetTextAtIndex",
+            "GetTextHeightAtIndex", "GetTextInBoxWidthAtIndex", "GetTextAngleAtIndex",
+            "GetLineCount", "GetLineAtIndex3",
+        )
         boxes: list[tuple[float, float, float, float]] = []
         for i in range(int(self._attempt(lambda: dd.GetTextCount(), default=0) or 0)):
             pos = self._attempt(lambda i=i: dd.GetTextPositionAtIndex(i), default=None)
@@ -1506,15 +1557,21 @@ class SolidWorksDocumentationMixin:
         outlines: dict[str, tuple[float, float, float, float]] = {}
         annotations: dict[str, Any] = {}
         geometries: list[Any] = []
+        views = dict(_drawing_view_items(self, drawing))
         for name in names:
-            view = _resolve_drawing_view(self, drawing, name)
+            view = views.get(name)
             if view is None:
                 continue
+            _sw_type_info.flag_members(view, "GetOutline", "GetFirstAnnotation3")
             outline = self._attempt(lambda v=view: v.GetOutline(), default=None)
             if isinstance(outline, (list, tuple)) and len(outline) >= 4:
                 left, bottom, right, top = (float(c) for c in outline[:4])
                 outlines[name] = (left, bottom, right, top)
-            for an, geometry in self._read_view_dimensions(view, name):
+            view_dimensions = self._dimension_call(
+                "Read view dimension geometry", name,
+                lambda: self._read_view_dimensions(view, name), probe=False,
+            )
+            for an, geometry in view_dimensions:
                 annotations[geometry.key] = an
                 geometries.append(geometry)
         return outlines, geometries, annotations
@@ -1584,8 +1641,8 @@ class SolidWorksDocumentationMixin:
             applied = self._apply_moves(geometries, annotations, moves, movable)
             moved += applied
             self._attempt(lambda: model.ClearSelection2(True), default=None)
-            self._attempt(lambda: model.EditRebuild3(), default=None)
-            self._attempt(lambda: model.GraphicsRedraw2(), default=None)
+            self._dimension_call("EditRebuild3 after layout", None, lambda: model.EditRebuild3())
+            self._dimension_call("GraphicsRedraw2 after layout", None, lambda: model.GraphicsRedraw2())
             outlines, geometries, annotations = self._collect_layout(drawing, all_views)
             _layout.attach_boxes(geometries, attached or {})
             after = _layout.find_overlaps(geometries, outlines, sheet, obstacles)

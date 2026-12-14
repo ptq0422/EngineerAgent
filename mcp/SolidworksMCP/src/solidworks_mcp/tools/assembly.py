@@ -14,6 +14,7 @@ from fastmcp import FastMCP
 from pydantic import Field, model_validator
 
 from ..adapters.base import SolidWorksAdapter
+from ..adapters.component_identity import ComponentReference
 from .input_compat import CompatInput
 from .tool_boundary import (
     normalize_input,
@@ -140,7 +141,7 @@ class ReplaceComponentInput(CompatInput):
         all_instances (bool): Every instance of the same file.
     """
 
-    component: ComponentName = Field(description="The instance name, e.g. 'pin-1'")
+    component: ComponentName | ComponentReference = Field(description="Source by exact instance name, full path, or both in an object")
     file_path: str = Field(
         min_length=1, description="The .sldprt or .sldasm to put in its place"
     )

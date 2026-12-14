@@ -42,13 +42,15 @@ from dataclasses import dataclass, field
 from datetime import date as _date
 from typing import TYPE_CHECKING, Any, cast
 
+from loguru import logger
+
 from ..base import AdapterResult, AdapterResultStatus
 from . import default_entities as _default_entities
 from . import dimension_layout as _layout
 from .com_utils import double_array as _double_array
 from .feature_walk import walk_feature_tree
 from .features import _null_callout
-from .io import _as_com, _resolve_drawing_view, _sw_type_info, _view_names
+from .io import _SW_DWG_TEMPLATE_NONE, _as_com, _drawing_view_items, _resolve_drawing_view, _sw_type_info, _view_names
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -181,27 +183,22 @@ def shift_into(box: Box, area: Box) -> Box | None:
     return (box[0] + dx, box[1] + dy, box[2] + dx, box[3] + dy)
 
 
-# Added in 2.2.0 (#262).
-def bom_target(box: Box | None, sheet: Box | None) -> Box | None:
-    """Where a BOM the format's anchor placed should go instead, if anywhere.
-
-    Inside the border (``BORDER_INSET`` in from the sheet's edge) when it
-    fits there; else, if it runs off the sheet, just onto the sheet.
-
-    Returns:
-        Box | None: The box to place it at; ``None`` when it is already
-        inside the border, is on the sheet and too large for the border, or
-        can't be measured.
-    """
-    if not box or not sheet:
+def free_bom_box(box: Box, area: Box, obstacles: list[Box]) -> Box | None:
+    clamped = shift_into(box, area)
+    if clamped is None:
         return None
-    framed = _grow(sheet, -BORDER_INSET)
-    if _layout.inside(box, _grow(framed, 1e-6)):
-        return None
-    target = shift_into(box, framed)
-    if target is None and not _layout.inside(box, _grow(sheet, 1e-6)):
-        target = shift_into(box, sheet)
-    return target
+    width, height = box[2] - box[0], box[3] - box[1]
+    xs = {clamped[0], area[0], area[2] - width}
+    ys = {clamped[1], area[1], area[3] - height}
+    for left, bottom, right, top in obstacles:
+        xs.update((left - width, right))
+        ys.update((bottom - height, top))
+    candidates = ((x, y, x + width, y + height) for x in xs for y in ys)
+    return min((candidate for candidate in candidates
+                if _layout.inside(candidate, _grow(area, 1e-7))
+                and not any(_layout.box_overlap(candidate, obstacle) for obstacle in obstacles)),
+               key=lambda candidate: ((candidate[0] - box[0]) ** 2 + (candidate[1] - box[1]) ** 2,
+                                      -candidate[1], candidate[0]), default=None)
 
 
 def scale_label(scale: tuple[float, float]) -> str:
@@ -532,6 +529,8 @@ class _Sheet:
     include_bom: bool = False
     material: str | None = None
     extra_notes: list[str] = field(default_factory=list)
+    ports: dict = field(default_factory=dict)
+    local_title: str | None = None
     views: dict[str, Any] = field(default_factory=dict)
     role: dict[str, str] = field(default_factory=dict)
     ortho: list[str] = field(default_factory=list)
@@ -712,18 +711,9 @@ class SolidWorksDrawingStandardMixin:
     ) -> AdapterResult[dict[str, Any]]:
         """Insert a bill-of-materials table anchored to an assembly drawing view.
 
-        Wraps ``IView::InsertBomTable4``. With no position the table snaps to
-        the sheet format's BOM anchor, or to the sheet's bottom-left corner
-        when the sheet has no format. Its stationary corner is the
-        bottom-left, so the table grows up onto the sheet; with the top-left
-        it hung below the sheet (measured live on SW 2026). The table's box is
-        read back and must lie on the sheet. An anchor near the top of the
-        sheet (the ISO A3 format's) makes it grow off the top, so a table
-        placed by the anchor is slid inside the border (``BORDER_INSET`` in
-        from the edge), or just onto the sheet when it is larger; one placed at a
-        given ``x_mm``/``y_mm`` is never moved. With no template the library
-        default ``bom-standard.sldbomtbt`` from the BOM templates folder is
-        used.
+        The requested position or sheet anchor is a preference. Measure the
+        table, then fit it within the frame and clear of existing content.
+        A dedicated BOM sheet is added if there is no free area.
 
         Args:
             view_name: A view of an assembly on the active drawing.
@@ -756,6 +746,58 @@ class SolidWorksDrawingStandardMixin:
             ),
         )
 
+    def _bom_obstacles(self, drawing: Any, sheet: Box) -> list[Box]:
+        boxes = list(self._sheet_note_boxes(drawing).values())
+        current = _sw_type_info.flagged(drawing.GetCurrentSheet(), "ISheet")
+        template = self._attempt(lambda: current.GetTemplateName(), default="")
+        if template and "iso" in str(template).casefold():
+            boxes.append((sheet[2] - 0.202, 0.008, sheet[2] - 0.008, 0.072))
+        view = self._attempt(lambda: drawing.GetFirstView(), default=None)
+        sheet_view = True
+        while view is not None:
+            _sw_type_info.flag_members(view, "GetOutline", "GetFirstTableAnnotation", "GetNextView")
+            if not sheet_view and (outline := self._view_outline(view)):
+                boxes.append(outline)
+            table = self._attempt(lambda: view.GetFirstTableAnnotation(), default=None)
+            while table is not None:
+                if bounds := self._table_box(table):
+                    boxes.append(bounds)
+                table = self._attempt(lambda: _sw_type_info.flagged(table, "ITableAnnotation").GetNext(), default=None)
+            sheet_view = False
+            view = self._attempt(lambda: view.GetNextView(), default=None)
+        return [_grow(box, BOM_GAP) for box in boxes]
+
+    def _new_bom_sheet(self, drawing: Any, view: Any, config: str, box: Box, name: str) -> Any:
+        from .drawing_pack import PAPER_SIZES
+
+        required_width = box[2] - box[0] + 2 * BORDER_INSET + 0.080
+        required_height = box[3] - box[1] + 2 * BORDER_INSET
+        size = next(((code, width / 1000, height / 1000)
+                     for code, width, height in PAPER_SIZES.values()
+                     if width / 1000 >= required_width and height / 1000 >= required_height), None)
+        if size is None:
+            raise RuntimeError("The measured BOM does not fit on a dedicated ISO sheet up to A0.")
+        reference = _sw_type_info.flagged(view, "IView")
+        path = str(self._attempt(lambda: reference.GetReferencedModelName(), default="") or "")
+        if not path:
+            raise RuntimeError("The source view did not supply an assembly path for the BOM sheet.")
+        code, width, height = size
+        # The BOM sheet has no format. Reserve the right column for its assembly view.
+        if not drawing.NewSheet4(name, code, _SW_DWG_TEMPLATE_NONE, 1, 50, False, "", width, height,
+                                 "Default", 0, 0, 0, 0, 0, 0):
+            raise RuntimeError(f"SolidWorks did not create the BOM sheet '{name}'.")
+        document = self._attempt(lambda: reference.ReferencedDocument, default=None)
+        orientation = _default_entities.standard_view_name(self, document, "*Isometric") if document else "*Isometric"
+        new_view = drawing.CreateDrawViewFromModelView3(path, orientation, width - 0.047, height - 0.050, 0.0)
+        if new_view is None:
+            raise RuntimeError("SolidWorks did not create an assembly view on the BOM sheet.")
+        new_view = _sw_type_info.flagged(new_view, "IView")
+        if config and new_view.ReferencedConfiguration != config:
+            new_view.ReferencedConfiguration = config
+            if new_view.ReferencedConfiguration != config:
+                raise RuntimeError("The assembly view on the BOM sheet uses the wrong configuration.")
+        return new_view
+
     def _insert_bom(
         self,
         view_name: str,
@@ -763,16 +805,10 @@ class SolidWorksDrawingStandardMixin:
         bom_type: str,
         x_mm: float | None,
         y_mm: float | None,
+        *,
+        preferred_area: Box | None = None,
     ) -> tuple[Any, dict[str, Any]]:
-        """Insert a BOM table on a view; insert_bom_table's body.
-
-        Returns:
-            tuple: The ``ITableAnnotation`` and what insert_bom_table reports.
-
-        Raises:
-            LookupError: No such view.
-            RuntimeError: The table runs off the sheet.
-        """
+        """Insert, measure and if necessary replace a BOM on a clear sheet area."""
         drawing = _sw_type_info.flagged(self.currentModel, "IDrawingDoc")
         view = _resolve_drawing_view(self, drawing, view_name)
         if view is None:
@@ -799,71 +835,96 @@ class SolidWorksDrawingStandardMixin:
         )
         numbering = 1 if bom_type == "indented" else _SW_NUMBERING_NONE
 
-        def _insert(anchored: bool, x: float, y: float) -> Any:
-            return view.InsertBomTable4(
-                anchored,
-                x,
-                y,
-                _SW_BOM_ANCHOR_BOTTOM_LEFT,
-                _SW_BOM_TYPES[bom_type],
-                config,
-                template,
-                False,
-                numbering,
-                False,
+        def insert(on_view: Any, anchored: bool, x: float, y: float) -> Any:
+            table = on_view.InsertBomTable4(
+                anchored, x, y, _SW_BOM_ANCHOR_BOTTOM_LEFT, _SW_BOM_TYPES[bom_type],
+                config, template, False, numbering, False,
             )
+            if table is None:
+                raise RuntimeError(f"SolidWorks did not insert a BOM for view '{view_name}'.")
+            return table
 
         model = _sw_type_info.flagged(self.currentModel, "IModelDoc2")
-        boms_before = (
-            {str(f.Name) for f in self._bom_features(model)} if use_anchor else set()
-        )
-        table = _insert(use_anchor, (x_mm or 0.0) / 1000.0, (y_mm or 0.0) / 1000.0)
-        if table is None:
-            raise Exception(
-                f"InsertBomTable4 returned nothing for view {view_name!r}. "
-                "A BOM needs a view of an assembly"
-                + ("" if template else " and a BOM template (none found)")
-                + "."
-            )
-        rows = self._attempt(
-            lambda: _sw_type_info.flagged(table, "ITableAnnotation").RowCount,
-            default=None,
-        )
-        box = self._table_box(table)
+        original_sheet = self._active_sheet(drawing)
         sheet = self._sheet_bounds(drawing)
-        on_sheet = _grow(sheet, 1e-6) if sheet else None
+        if sheet is None:
+            raise RuntimeError("Cannot measure the drawing sheet for BOM placement.")
+        area = preferred_area or _grow(sheet, -BORDER_INSET)
+        obstacles = [] if preferred_area else self._bom_obstacles(drawing, sheet)
+        before = {str(feature.Name) for feature in self._bom_features(model)}
+        dedicated = None
         moved = False
-        target = bom_target(box, sheet) if use_anchor else None
-        if target is not None:
-            # A table on the format's anchor can't be moved (SetPosition
-            # returns False, Anchored can't be cleared; measured live on SW
-            # 2026), so it is put back unanchored where it fits (#262, fixed in 2.2.0).
-            new = [
-                f for f in self._bom_features(model) if str(f.Name) not in boms_before
-            ][-1:]
-            if new and self._delete_feature(model, new[0]):
-                table = _insert(False, target[0], target[1])
-                if table is None:
-                    raise RuntimeError(
-                        "The BOM table ran across the border and could not be "
-                        "inserted again inside it. Give x_mm and y_mm."
-                    )
+
+        def remove_new_bom() -> None:
+            added = [feature for feature in self._bom_features(model) if str(feature.Name) not in before]
+            if len(added) > 1 or (added and not self._delete_feature(model, added[0])):
+                raise RuntimeError("Could not safely remove the newly inserted BOM.")
+            if any(str(feature.Name) not in before for feature in self._bom_features(model)):
+                raise RuntimeError("The newly inserted BOM is still present after deletion.")
+
+        def fits(candidate: Box | None, area: Box, obstacles: list[Box]) -> bool:
+            return bool(candidate and _layout.inside(candidate, _grow(area, 1e-6))
+                        and not any(_layout.box_overlap(candidate, item, pad=-1e-6) for item in obstacles))
+
+        try:
+            table = insert(view, use_anchor, (x_mm or 0.0) / 1000.0, (y_mm or 0.0) / 1000.0)
+            box = self._table_box(table)
+            if box is None:
+                raise RuntimeError("The inserted BOM could not be measured.")
+            if not fits(box, area, obstacles):
+                # Delete the exact feature created by this call before inserting a replacement.
+                remove_new_bom()
                 moved = True
-                box = self._table_box(table)
-        box_mm = [round(c * 1000, 1) for c in box] if box else None
-        if box and on_sheet and not _layout.inside(box, on_sheet):
-            raise RuntimeError(
-                f"The BOM table was inserted but runs off the sheet: table "
-                f"{box_mm} mm, sheet {sheet[2] * 1000:g} x {sheet[3] * 1000:g} "
-                "mm. Give x_mm and y_mm to place it on the sheet."
-            )
+                target = free_bom_box(box, area, obstacles)
+                logger.debug("BOM placement on {!r}: measured={}, area={}, obstacles={}, target={}",
+                             original_sheet, box, area, len(obstacles), target)
+                if target is not None:
+                    table = insert(view, False, *target[:2])
+                    measured = self._table_box(table)
+                    logger.debug("BOM replacement on {!r}: measured={}", original_sheet, measured)
+                    if fits(measured, area, obstacles):
+                        box = measured
+                    else:
+                        remove_new_bom()
+                        target = None
+                if target is None:
+                    names = set(self._sheet_names(drawing))
+                    dedicated = next(name for name in ("BOM", *(f"BOM-{i}" for i in range(2, len(names) + 2)))
+                                     if name not in names)
+                    new_view = self._new_bom_sheet(drawing, view, config, box, dedicated)
+                    new_sheet = self._sheet_bounds(drawing)
+                    if new_sheet is None or self._active_sheet(drawing) != dedicated:
+                        raise RuntimeError("Could not verify the dedicated BOM sheet is active.")
+                    area = _grow(new_sheet, -BORDER_INSET)
+                    obstacles = self._bom_obstacles(drawing, new_sheet)
+                    target = free_bom_box(box, area, obstacles)
+                    if target is None:
+                        raise RuntimeError("The measured BOM does not fit on the dedicated sheet.")
+                    table = insert(new_view, False, *target[:2])
+                    box = self._table_box(table)
+                    if not fits(box, area, obstacles):
+                        raise RuntimeError("The BOM placement on the dedicated sheet did not match its measured bounds.")
+            rows = self._attempt(lambda: _sw_type_info.flagged(table, "ITableAnnotation").RowCount)
+        except Exception:
+            try:
+                remove_new_bom()
+                if dedicated and dedicated in self._sheet_names(drawing):
+                    model.ClearSelection2(True)
+                    selected = model.Extension.SelectByID2(dedicated, "SHEET", 0, 0, 0, False, 0, _null_callout(), 0)
+                    if not selected or not model.Extension.DeleteSelection2(0) or dedicated in self._sheet_names(drawing):
+                        raise RuntimeError(f"Could not remove incomplete BOM sheet '{dedicated}'.")
+            finally:
+                if dedicated and not drawing.ActivateSheet(original_sheet):
+                    raise RuntimeError(f"Could not restore drawing sheet '{original_sheet}'.")
+            raise
+        if dedicated and not drawing.ActivateSheet(original_sheet):
+            raise RuntimeError(f"BOM placed on '{dedicated}', but could not restore sheet '{original_sheet}'.")
+        assert box is not None
         return table, {
-            "view": view_name,
-            "bom_type": bom_type,
-            "template": template or None,
-            "row_count": rows,
-            "table_box_mm": box_mm,
-            "moved_onto_sheet": moved,
+            "view": view_name, "bom_type": bom_type, "template": template or None,
+            "row_count": rows, "table_box_mm": [round(c * 1000, 1) for c in box],
+            "moved_onto_sheet": moved, "sheet_name": dedicated or original_sheet,
+            "dedicated_sheet": dedicated is not None,
         }
 
     async def set_sheet_scale(
@@ -1277,11 +1338,13 @@ class SolidWorksDrawingStandardMixin:
         note = self._attempt(lambda: model.InsertNote(text), default=None)
         if note is None:
             return None
-        an = self._attempt(
-            lambda: _as_com(
-                self, _as_com(self, note, "INote").GetAnnotation(), "IAnnotation"
-            ),
-            default=None,
+        wrapped_note = _as_com(self, note, "INote", members=("GetAnnotation",))
+        raw_annotation = self._attempt(lambda: wrapped_note.GetAnnotation(), default=None)
+        if raw_annotation is None:
+            return None
+        an = _as_com(
+            self, raw_annotation, "IAnnotation",
+            members=("GetTextFormat", "SetTextFormat", "GetPosition", "GetDisplayData", "SetPosition"),
         )
         if an is None:
             return None
@@ -1422,10 +1485,14 @@ class SolidWorksDrawingStandardMixin:
         drawing = self._drawing()
         before = set(_view_names(self, drawing))
         self._attempt(lambda: drawing.Create3rdAngleViews2(s.path), default=False)
-        s.ortho = [n for n in _view_names(self, drawing) if n not in before]
+        s.views = {n: v for n, v in _drawing_view_items(self, drawing) if n not in before}
+        s.ortho = list(s.views)
         if not s.ortho:
             raise RuntimeError(f"No views could be created from {s.path}")
-        s.views = {n: _resolve_drawing_view(self, drawing, n) for n in s.ortho}
+        for view in s.views.values():
+            _sw_type_info.flag_members(
+                view, "GetOutline", "GetOrientationName", "SetDisplayMode4", "GetDisplayMode2"
+            )
         outlines = {n: self._view_outline(v) for n, v in s.views.items()}
         orientations = {
             n: str(self._attempt(lambda v=v: v.GetOrientationName(), default="") or "")
@@ -1450,12 +1517,13 @@ class SolidWorksDrawingStandardMixin:
                 ),
                 default=None,
             )
-            s.iso_name = next(
-                (n for n in _view_names(self, drawing) if n not in before_iso), None
-            )
-            if s.iso_name:
-                s.views[s.iso_name] = _resolve_drawing_view(self, drawing, s.iso_name)
-                s.role[s.iso_name] = "iso"
+            for name, view in _drawing_view_items(self, drawing):
+                if name not in before_iso:
+                    s.iso_name = name
+                    _sw_type_info.flag_members(view, "GetOutline")
+                    s.views[name] = view
+                    s.role[name] = "iso"
+                    break
         return {"views": dict(s.role), "hidden_lines_visible": hidden}
 
     def _show_hidden_lines(self, view: Any) -> bool | None:
@@ -1544,23 +1612,14 @@ class SolidWorksDrawingStandardMixin:
             return None
         cell = s.cells["iso"]
         front = next(n for n, r in s.role.items() if r == "front")
-        table, info = self._insert_bom(
-            front, None, "top_level_only", cell[0] * 1000 + 10, cell[1] * 1000 + 20
+        area = (cell[0] + BOM_GAP, cell[1] + CAPTION_STRIP + 3 * BOM_GAP,
+                cell[2] - BOM_GAP, cell[3] - BOM_GAP)
+        _, info = self._insert_bom(
+            front, None, "top_level_only", area[0] * 1000, area[1] * 1000, preferred_area=area
         )
-        box = self._table_box(table)
-        if box is None:
-            raise RuntimeError("The BOM was inserted but cannot be measured")
-        an = _sw_type_info.flagged(
-            _sw_type_info.flagged(table, "ITableAnnotation").GetAnnotation(),
-            "IAnnotation",
-        )
-        x, y = (float(v) for v in an.GetPosition()[:2])
-        an.SetPosition(
-            x + cell[2] - BOM_GAP - box[2], y + cell[3] - BOM_GAP - box[3], 0.0
-        )
-        box = self._table_box(table)
-        if box is None:
-            raise RuntimeError("The BOM was moved but cannot be measured")
+        if info["dedicated_sheet"]:
+            return info
+        box = tuple(value / 1000 for value in info["table_box_mm"])
         s.bom_box = box
         s.cells["iso"] = (cell[0], cell[1], cell[2], box[1] - BOM_GAP)
         if s.iso_name and s.iso_size:
@@ -1570,14 +1629,22 @@ class SolidWorksDrawingStandardMixin:
                 s.views[s.iso_name], (c[0] + c[2]) / 2, (c[1] + c[3]) / 2
             )
         self._attempt(lambda: self.currentModel.EditRebuild3(), default=None)
-        info["table_box_mm"] = [round(v * 1000, 1) for v in box]
         return info
 
-    def _dimension_views(self, s: _Sheet) -> dict[str, Any]:
-        """Import the model dimensions and lay them out clear of everything."""
-        dims = self._import_dimensions(None, True, only_views=list(s.ortho))
-        dims["layout"] = self._arrange_layout(None, self._obstacles(s), WORK_AREA)
-        return dims
+    def _import_view_dimensions(self, s: _Sheet) -> dict[str, Any]:
+        if str(s.path).lower().endswith(".sldasm"):
+            from .assembly_dimensions import dimension_assembly
+
+            result = dimension_assembly(self, {n: s.views[n] for n in s.ortho}, ports=s.ports)
+            if any(m.get("reference") for row in result["views"] for m in row["measurements"]):
+                s.extra_notes.insert(0, "外形尺寸取出图时实体极值，模型变更后需重新出图。")
+            if not result["dimensions_added"]:
+                result["warning"] = "未生成有效尺寸，请检查模型及视图。"
+            return result
+        return self._import_dimensions(None, True, only_views=list(s.ortho))
+
+    def _arrange_view_dimensions(self, s: _Sheet) -> dict[str, Any]:
+        return self._arrange_layout(None, self._obstacles(s), WORK_AREA)
 
     def _annotate(self, s: _Sheet) -> dict[str, Any]:
         """Add a bold caption under each view and the NOTES block.
@@ -1626,14 +1693,13 @@ class SolidWorksDrawingStandardMixin:
         While the sheet format is being edited, these are the format's notes:
         its title-block fields and labels.
         """
-        sheet_view = self._attempt(
-            lambda: _sw_type_info.flagged(drawing.GetFirstView(), "IView"),
-            default=None,
-        )
+        sheet_view = self._attempt(lambda: drawing.GetFirstView(), default=None)
+        _sw_type_info.flag_members(sheet_view, "GetFirstNote")
         found: list[Any] = []
         note = self._attempt(lambda: sheet_view.GetFirstNote(), default=None)
         while note is not None and len(found) < 500:
-            n = _sw_type_info.flagged(note, "INote")
+            n = note
+            _sw_type_info.flag_members(n, "GetNext", "GetExtent")
             linked = str(
                 self._attempt(lambda n=n: n.PropertyLinkedText, default="") or ""
             )
@@ -1656,6 +1722,7 @@ class SolidWorksDrawingStandardMixin:
             and the final box (mm).
         """
         model = self.currentModel
+        _sw_type_info.flag_members(note, "GetTextFormat", "SetTextFormat")
         box = self._note_extent(note)
         tf = self._attempt(
             lambda: _as_com(self, note.GetTextFormat(), "ITextFormat"), default=None
@@ -1702,6 +1769,7 @@ class SolidWorksDrawingStandardMixin:
             :data:`SUBTITLE_HEIGHT_SHARE` of the format's height.
         """
         text = linked + "\r\n" + subtitle  # SolidWorks notes break lines with CR LF
+        _sw_type_info.flag_members(note, "SetText", "GetTextFormat")
         self._attempt(lambda: note.SetText(text), default=None)
         height = self._attempt(lambda: note.GetTextFormat().CharHeight, default=None)
         if not isinstance(height, (int, float)) or height <= 0:
@@ -1721,6 +1789,26 @@ class SolidWorksDrawingStandardMixin:
         """
         model = self.currentModel
         drawing = self._drawing()
+        if s.ports or s.local_title or len(self._sheet_names(drawing)) > 1:
+            original = self._active_sheet(drawing)
+            sheets = self._sheet_names(drawing)
+            try:
+                for index, name in enumerate(sheets, 1):
+                    if not drawing.ActivateSheet(name):
+                        raise RuntimeError(f"Cannot update title block on {name}")
+                    drawing.EditTemplate()
+                    try:
+                        for note, linked, _ in self._format_notes(drawing):
+                            # Some local A3 templates contain a literal page label.
+                            if re.fullmatch(r"图纸\s*1\s*[(（]共\s*1[)）]", linked.strip()):
+                                _sw_type_info.flag_members(note, "SetText")
+                                note.SetText(f"图纸 {index} (共{len(sheets)})")
+                            elif s.local_title and linked == '$PRPSHEET:"Description"':
+                                note.PropertyLinkedText = '$PRP:"Description"'
+                    finally:
+                        drawing.EditSheet()
+            finally:
+                drawing.ActivateSheet(original)
         self._attempt(lambda: drawing.EditTemplate(), default=None)
         try:
             notes = self._format_notes(drawing)
@@ -1772,10 +1860,12 @@ class SolidWorksDrawingStandardMixin:
         boxes: dict[str, Box] = {}
         view = self._attempt(lambda: drawing.GetFirstView(), default=None)
         while view is not None:
-            v = _sw_type_info.flagged(view, "IView")
+            v = view
+            _sw_type_info.flag_members(v, "GetFirstNote", "GetNextView")
             note = self._attempt(lambda v=v: v.GetFirstNote(), default=None)
             while note is not None and len(boxes) < 500:
-                n = _sw_type_info.flagged(note, "INote")
+                n = note
+                _sw_type_info.flag_members(n, "GetNext", "GetAnnotation", "GetExtent")
                 box = self._measured_note(n)
                 if box is not None:
                     boxes[f"note {len(boxes)}"] = box
@@ -1786,15 +1876,10 @@ class SolidWorksDrawingStandardMixin:
     def _measured_note(self, note: Any) -> Box | None:
         """A note's box from its display data; its extent when that is unreadable."""
         an = self._attempt(lambda: note.GetAnnotation(), default=None)
-        geometry = (
-            None
-            if an is None
-            else self._attempt(
-                lambda: self._dimension_geometry(
-                    _sw_type_info.flagged(an, "IAnnotation"), "note", "sheet"
-                )
-            )
-        )
+        if an is None:
+            return self._note_extent(note)
+        _sw_type_info.flag_members(an, "GetPosition", "GetDisplayData")
+        geometry = self._attempt(lambda: self._dimension_geometry(an, "note", "sheet"))
         return geometry.text_box if geometry is not None else self._note_extent(note)
 
     def _check_sheet(self, s: _Sheet) -> dict[str, Any]:
@@ -1870,6 +1955,7 @@ class SolidWorksDrawingStandardMixin:
         write_model_properties: bool = True,
         title_block_text_height_mm: float | None = None,
         include_bom: bool = False,
+        assembly_spec: dict[str, Any] | None = None,
     ) -> AdapterResult[dict[str, Any]]:
         """Create a complete A3 drawing that follows the drawing standard.
 
@@ -2020,7 +2106,8 @@ class SolidWorksDrawingStandardMixin:
             ("views", self._create_views),
             ("layout", self._fit_views),
             ("bom", self._bom_above_iso),
-            ("dimensions", self._dimension_views),
+            ("dimension_import", self._import_view_dimensions),
+            ("dimension_layout", self._arrange_view_dimensions),
             ("notes", self._annotate),
             ("check", self._check_sheet),
         ):
@@ -2030,8 +2117,10 @@ class SolidWorksDrawingStandardMixin:
             _step(steps, f"build_{name}", done)
             if not done.is_success:
                 return failed(f"Drawing step '{name}' failed: {done.error}")
-            if name == "dimensions":
+            if name == "dimension_import":
                 data["dimensions"] = done.data
+            if name == "dimension_layout":
+                data["dimensions"]["layout"] = done.data
             if name == "bom":
                 data["bom"] = done.data
             if name == "views":
@@ -2051,6 +2140,14 @@ class SolidWorksDrawingStandardMixin:
                 "notes": s.note_lines,
             }
         )
+
+        if ext == ".sldasm":
+            from .assembly_supplement import supplement
+
+            if not write_model_properties:
+                s.local_title = title or stem
+                drawing_props["Description"] = s.local_title
+            await supplement(self, s, data["dimensions"], assembly_spec)
 
         # 4. Drawing properties, then the files.
         for name, value in drawing_props.items():
@@ -2097,6 +2194,10 @@ class SolidWorksDrawingStandardMixin:
                 f"Drawing saved to {drawing_path} but the PDF export failed: {pdf.error}"
             )
 
+        data["dimension_check"] = {
+            "passed": bool(data["dimensions"].get("dimensions_added")),
+            "count": data["dimensions"].get("dimensions_added", 0),
+        }
         overlaps = data["overlap_check"].get("overlaps_after", 0)
         overflowing = any(
             f.get("fits") is False for f in (data.get("title_block") or {}).values()

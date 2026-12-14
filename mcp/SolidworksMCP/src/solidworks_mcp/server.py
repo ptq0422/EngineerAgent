@@ -1,6 +1,6 @@
 """Main SolidWorks MCP Server implementation using FastMCP and PydanticAI.
 
-This server provides 181 tools for comprehensive SolidWorks automation with configurable
+This server provides 203 tools for comprehensive SolidWorks automation with configurable
 deployment (local/remote) and security options.
 """
 
@@ -228,6 +228,7 @@ class SolidWorksMCPServer:
             "add_line",
             "add_arc",
             "add_spline",
+            "add_equation_curve",
             "add_polygon",
             "add_sketch_constraint",
             "add_sketch_dimension",
@@ -419,6 +420,8 @@ class SolidWorksMCPServer:
                 logger.info("Connected to SolidWorks")
             except Exception as e:
                 logger.warning(f"Could not connect to SolidWorks: {e}")
+                if os.getenv("ENGINEER_SW_INSTANCE") and not self.config.mock_solidworks:
+                    raise RuntimeError(f"Managed SolidWorks instance is not ready: {e}") from e
                 if not self.config.mock_solidworks:
                     logger.warning("Continuing with mock adapter for testing")
 
@@ -532,6 +535,7 @@ async def list_capabilities() -> dict[str, list[str]]:
             "add_rectangle",
             "add_arc",
             "add_spline",
+            "add_equation_curve",
             "add_dimension",
             "add_relation",
         ],

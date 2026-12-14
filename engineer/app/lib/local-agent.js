@@ -3,6 +3,9 @@ import { isId } from "./wps-library";
 
 const userCookie = "engineering-local-user";
 
+// Allow the agent's 10-minute deadline to return its result through the proxy.
+export const LOCAL_MODEL_RESPONSE_TIMEOUT_MS = 630_000;
+
 export function localRequest(request) {
   const host = request.headers.get("host") ?? "";
   if (!/^(localhost|127\.0\.0\.1)(?::\d+)?$/.test(host) ||
@@ -58,20 +61,28 @@ export async function scopedAgentError(signal, { chat = false } = {}) {
   }
 }
 
-export async function requestFilePreview(bytes, kind, index, signal) {
+export async function requestFilePreview(source, kind, index, signal) {
   const agent = process.env.ENGINEER_AGENT_URL;
   if (!agent || !process.env.AGENT_API_KEY) return Response.json({ error: "请先启动本地工程智能体。" }, { status: 503 });
   try {
     const query = new URLSearchParams({ kind, ...(index && { index }) });
+    const workspacePath = /^(sldprt|sldasm|slddrw)$/.test(kind);
     const response = await fetch(new URL("/file-preview?" + query, agent), {
       method: "POST", redirect: "error", signal: AbortSignal.any([signal, AbortSignal.timeout(200_000)]),
-      headers: { "Content-Type": "application/octet-stream", Authorization: "Bearer " + process.env.AGENT_API_KEY },
-      body: new Uint8Array(bytes),
+      headers: { "Content-Type": workspacePath ? "application/json" : "application/octet-stream", Authorization: "Bearer " + process.env.AGENT_API_KEY },
+      body: workspacePath ? JSON.stringify({ path: source }) : new Uint8Array(source),
     });
-    return new Response(response.body, { status: response.status, headers: {
+    const headers = {
       "Content-Type": response.headers.get("Content-Type") || "application/octet-stream",
       "X-Content-Type-Options": "nosniff", "Cache-Control": "no-store",
-    } });
+    };
+    // The mesh format and the source document let the viewer map a picked
+    // mesh back to a SolidWorks component and read its parameters.
+    for (const name of ["X-SW-Mesh", "X-SW-Source"]) {
+      const value = response.headers.get(name);
+      if (value) headers[name] = value;
+    }
+    return new Response(response.body, { status: response.status, headers });
   } catch {
     return Response.json({ error: "本地预览服务未响应，请稍后重试。" }, { status: 502 });
   }

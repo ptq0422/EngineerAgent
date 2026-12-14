@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import { createHash } from "node:crypto";
 import { NextRequest } from "next/server";
 import { callLocalAgent, localRequest, localUser, requestFilePreview } from "../../lib/local-agent";
-import { listWorkspace, readWorkspaceFile } from "../../lib/workspace-catalog";
+import { listWorkspaceDirectory, readWorkspaceFile, resolveWorkspaceFile } from "../../lib/workspace-catalog";
 import { resolveWorkspace } from "../../lib/workspace-binding";
 import { ACTIONS, handleUpload } from "./actions";
 import { accepted, directory, listCadResources, maxBytes, respond } from "./shared";
@@ -35,18 +35,29 @@ export async function GET(request: NextRequest) {
     const outputFolder = binding ? await resolveWorkspace(user.id, binding) : preferences?.data.conversationFolder;
     if (binding && !outputFolder) return user.reply({ error: "工作区绑定不可用，请重新选择文件夹。" }, 404);
     const file = request.nextUrl.searchParams.get("file");
+    const directoryPath = request.nextUrl.searchParams.get("directory") ?? "";
     if (!outputFolder) return file === null ? user.reply({ defaultOutputFolder, files: [] }) : respond({ error: "请先选择工作区。" }, 404);
     const workspaceId = createHash("sha256").update(outputFolder).digest("hex");
     try {
-      if (file === null) return user.reply({ outputFolder, defaultOutputFolder, workspaceId, ...await listWorkspace(outputFolder).catch(error => {
-        if (!binding && error.code === "ENOENT") return { files: [], limited: false };
-        throw error;
-      }) });
+      if (file === null) {
+        const files = await listWorkspaceDirectory(outputFolder, directoryPath).catch(error => {
+          if (error.code === "ENOENT" || error.code === "ENOTDIR") return !directoryPath && !binding ? [] : null;
+          throw error;
+        });
+        return files ? user.reply({ outputFolder, defaultOutputFolder, workspaceId, files })
+          : user.reply({ error: "找不到此文件夹，请返回上一级。" }, 404);
+      }
       if (request.nextUrl.searchParams.get("workspaceId") !== workspaceId) return respond({ error: "工作区已更换，请刷新列表。" }, 409);
+      const preview = request.nextUrl.searchParams.get("preview") === "1";
+      const kind = file.split(".").at(-1)?.toLowerCase();
+      if (preview && (kind === "sldprt" || kind === "sldasm" || kind === "slddrw")) {
+        const source = await resolveWorkspaceFile(outputFolder, file);
+        if (source) return requestFilePreview(source, kind, request.nextUrl.searchParams.get("page"), request.signal);
+        return respond({ error: "找不到可预览的 SolidWorks 文件。" }, 404);
+      }
       const bytes = await readWorkspaceFile(outputFolder, file);
-      if (bytes && request.nextUrl.searchParams.get("preview") === "1") {
-        const kind = file.split(".").at(-1)?.toLowerCase();
-        if (kind && ["sldprt", "docx", "xlsx", "pdf"].includes(kind)) {
+      if (bytes && preview) {
+        if (kind && ["step", "stp", "docx", "xlsx", "pdf"].includes(kind)) {
           return requestFilePreview(bytes, kind, request.nextUrl.searchParams.get(kind === "pdf" ? "page" : "sheet"), request.signal);
         }
         return respond({ error: "此文件类型无需转换预览。" }, 415);

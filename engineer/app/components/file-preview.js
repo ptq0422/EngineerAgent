@@ -1,13 +1,11 @@
 
 "use client";
 
-import dynamic from "next/dynamic";
 import { useEffect, useId, useRef, useState } from "react";
 import EmptyState from "./ui/empty-state";
 import Button from "./ui/button";
 import IconButton from "./ui/icon-button";
-
-const ModelPreview = dynamic(() => import("./model-preview"), { ssr: false });
+import SwModelView from "./sw-model-view";
 
 function WordPreview({ data }) {
   return <article className="office-preview word-preview" aria-label="Word 文档预览">
@@ -89,17 +87,19 @@ export function RemoteFilePreview({ url, name }) {
       const response = await fetch(route, { signal: abort.signal });
       if (!response.ok) {
         const result = await response.json().catch(() => null);
-        throw new Error(result?.error || "预览服务暂不可用。");
+        throw new Error(result?.error || result?.detail || "预览服务暂不可用。");
       }
       const mime = response.headers.get("content-type") || "";
       if (mime.startsWith("application/json")) {
         const result = await response.json();
         if (!abort.signal.aborted) setData(result);
-      } else if (mime.startsWith("model/stl")) {
+      } else if (mime.startsWith("model/gltf-binary") || mime.startsWith("model/stl")) {
         const blob = await response.blob();
         if (abort.signal.aborted) return;
         objectUrl = URL.createObjectURL(blob);
-        setData({ url: objectUrl, format: "stl" });
+        const source = response.headers.get("X-SW-Source");
+        setData({ url: objectUrl, format: mime.startsWith("model/gltf-binary") ? "glb" : "stl",
+          source: source ? decodeURIComponent(source) : "" });
       } else {
         throw new Error("预览服务返回的格式无法显示。");
       }
@@ -114,13 +114,16 @@ export function RemoteFilePreview({ url, name }) {
   if (excel && data) return <SheetPreview data={data} sheet={index} onSheetChange={setIndex} loading={loading} />;
   if (data?.pages) return <PdfPreview data={data} page={index} onPageChange={setIndex} loading={loading} />;
   if (loading) return <p className="preview-message" role="status">
-    {/\.sldprt$/i.test(name) ? "正在从 SolidWorks 提取三维网格…" : "正在准备文件预览…"}
+    {/\.(step|stp)$/i.test(name) ? "正在生成 STEP 三维预览…" : /\.(sldprt|sldasm)$/i.test(name) ? "正在从 SolidWorks 提取三维网格…" :
+      /\.slddrw$/i.test(name) ? "正在从 SolidWorks 生成图纸预览…" : "正在准备文件预览…"}
   </p>;
-  if (data.format === "stl") return <ModelPreview url={data.url} format="stl" />;
+  if (data.format === "stl" || data.format === "glb") {
+    return <SwModelView url={data.url} format={data.format} source={data.source} name={name} />;
+  }
   return <WordPreview data={data} />;
 }
 
-export function FilePreviewDialog({ name, url, download, children, className = "" }) {
+export function FilePreviewDialog({ name, url, download, children, className = "", label = "预览" }) {
   const dialog = useRef(null);
   const heading = useRef(null);
   const titleId = useId();
@@ -131,7 +134,7 @@ export function FilePreviewDialog({ name, url, download, children, className = "
         dialog.current.showModal();
         heading.current.focus();
         setOpen(true);
-      }}>预览</Button>
+      }}>{label}</Button>
     <dialog ref={dialog} className="task-review-dialog file-preview-dialog" aria-labelledby={titleId}
       onClose={() => { if (!dialog.current.open) setOpen(false); }}>
       <div className="task-review-frame">

@@ -6,13 +6,47 @@ import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { STLLoader } from "three/addons/loaders/STLLoader.js";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 
-export default function ModelPreview({ url, format = "sample" }) {
+const clean = value => String(value ?? "").toLowerCase()
+  .replace(/\.(sldprt|sldasm)$/i, "").replace(/@.*$/, "").trim();
+const withoutInstance = value => value.replace(/[-_ ]\d+$/, "");
+
+// SolidWorks 的 glTF 节点名与零部件实例名不一定逐字相同：先按全名匹配，
+// 再按去掉实例序号的基名匹配，且只在基名唯一时才认定，避免 bracket-1/-2 混淆。
+function componentName(object, components) {
+  const chain = [];
+  for (let node = object; node; node = node.parent) if (node.name) chain.push(node.name);
+  if (!chain.length) return "";
+  if (!components?.length) return chain[0];
+  for (const raw of chain) {
+    const key = clean(raw);
+    const exact = components.find(item => clean(item.name) === key);
+    if (exact) return exact.name;
+  }
+  for (const raw of chain) {
+    const key = withoutInstance(clean(raw));
+    const matches = components.filter(item => withoutInstance(clean(item.name)) === key);
+    if (matches.length === 1) return matches[0].name;
+  }
+  return chain[0];
+}
+
+export default function ModelPreview({ url, format = "sample", components, selected, onSelect }) {
   const host = useRef(null);
+  const highlight = useRef(null);
+  const select = useRef(onSelect);
+  const current = useRef(selected);
   const [status, setStatus] = useState("正在加载三维模型…");
+  const [pickable, setPickable] = useState(false);
+  select.current = onSelect;
+  current.current = selected;
+
+  useEffect(() => { highlight.current?.(selected); }, [selected]);
 
   useEffect(() => {
     const container = host.current;
     setStatus("正在加载三维模型…");
+    setPickable(false);
+    highlight.current = null;
     let renderer;
     try { renderer = new THREE.WebGLRenderer({ antialias: true }); }
     catch { setStatus("当前浏览器无法启用 WebGL。"); return; }
@@ -78,9 +112,13 @@ export default function ModelPreview({ url, format = "sample" }) {
       scene.add(frame);
       controls.target.y = size.y * scale / 2;
       controls.update();
+      if (format !== "stl" && select.current) enablePicking(model, frame);
       draw();
       setStatus("");
-    }).catch(() => { if (!controller.signal.aborted) setStatus(format === "stl" ? "无法显示 SolidWorks 导出的网格。" : "无法加载 GLB。请使用包含完整网格和材质的自包含文件。"); });
+    }).catch(error => {
+      if (controller.signal.aborted) return;
+      setStatus(`${format === "stl" ? "无法显示 SolidWorks 导出的网格" : "无法加载 GLB"}：${error.message || "未知原因"}`);
+    });
     else asset.then(({ radius, bore, boltCircle, boltRadius, boltCount, thickness, hubRadius, hubHeight }) => {
       if (controller.signal.aborted) return;
       const material = new THREE.MeshStandardMaterial({ color: "#677db8", roughness: 0.4, metalness: 0.2 });
@@ -110,19 +148,73 @@ export default function ModelPreview({ url, format = "sample" }) {
       setStatus("");
     }).catch(() => { if (!controller.signal.aborted) setStatus("无法加载三维示例文件。"); });
 
+    // 点选：只在按下与抬起几乎同位时才算点击，拖动旋转不会误选。
+    function enablePicking(model, frame) {
+      const marked = new THREE.MeshStandardMaterial({ color: "#f2a93b", emissive: "#5c3600", roughness: 0.45 });
+      const picks = [];
+      model.traverse(object => {
+        if (!object.isMesh) return;
+        picks.push({ mesh: object, name: componentName(object, components), material: object.material });
+      });
+      if (!picks.length) return;
+      const raycaster = new THREE.Raycaster();
+      const pointer = new THREE.Vector2();
+      const canvas = renderer.domElement;
+      canvas.style.cursor = "pointer";
+      canvas.setAttribute("aria-label", "三维模型，拖动旋转，滚轮缩放，单击零件读取参数");
+      let origin = null;
+      const down = event => { origin = { x: event.clientX, y: event.clientY, at: Date.now() }; };
+      const up = event => {
+        if (!origin) return;
+        const moved = Math.hypot(event.clientX - origin.x, event.clientY - origin.y);
+        const elapsed = Date.now() - origin.at;
+        origin = null;
+        if (moved > 5 || elapsed > 600) return;
+        const rect = canvas.getBoundingClientRect();
+        pointer.set((event.clientX - rect.left) / rect.width * 2 - 1, -((event.clientY - rect.top) / rect.height) * 2 + 1);
+        raycaster.setFromCamera(pointer, camera);
+        const hit = raycaster.intersectObjects(picks.map(pick => pick.mesh), false)[0];
+        const name = hit ? picks.find(pick => pick.mesh === hit.object)?.name : "";
+        highlight.current?.(name || null);
+        select.current?.(name || "");
+      };
+      canvas.addEventListener("pointerdown", down);
+      canvas.addEventListener("pointerup", up);
+      highlight.current = name => {
+        for (const pick of picks) {
+          pick.mesh.material = name && pick.name === name ? marked : pick.material;
+        }
+        draw();
+      };
+      frame.updateMatrixWorld(true);
+      highlight.current(current.current);
+      setPickable(true);
+      controller.signal.addEventListener("abort", () => {
+        canvas.removeEventListener("pointerdown", down);
+        canvas.removeEventListener("pointerup", up);
+        // 高亮中的网格换回了原材质，清理时才能把原材质一并释放。
+        highlight.current(null);
+        marked.dispose();
+      });
+    }
+
     return () => {
       controller.abort();
+      highlight.current = null;
       resize.disconnect();
       controls.dispose();
       dispose(scene);
       renderer.dispose();
       renderer.domElement.remove();
     };
-  }, [url, format]);
+  }, [url, format, components]);
 
   return <div className="model">
     <div ref={host} className="model-surface" />
     {status && <p role="status">{status}</p>}
+    {!status && pickable && <p className="model-pick-hint">单击零件读取参数</p>}
+    {!status && !pickable && onSelect && format === "stl" &&
+      <p className="model-pick-hint">STL 网格不含零部件名，无法点选映射</p>}
   </div>;
 }
 

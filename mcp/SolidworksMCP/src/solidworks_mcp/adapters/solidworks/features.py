@@ -7,7 +7,10 @@ from datetime import datetime
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
-from .. import sw_type_info
+from loguru import logger
+
+from ...exceptions import InputRefused
+from .. import body_rules, sw_type_info
 from ..base import (
     AdapterResult,
     AdapterResultStatus,
@@ -18,7 +21,7 @@ from ..base import (
     SolidWorksFeature,
 )
 from ..entity_ids import Pick, id_kind, pick_name, pick_reply
-from .com_utils import as_list, selection_count
+from .com_utils import as_list, double_array, long_ref, selection_count
 from .com_utils import attempt as _attempt
 from .com_utils import flag as _flag
 from .configurations import (
@@ -27,6 +30,7 @@ from .configurations import (
     configuration_scope,
 )
 from .default_entities import entity_name
+from .face_selection import plane_from_transform
 
 
 class SolidWorksFeaturesMixin:
@@ -428,6 +432,14 @@ _EXTRUSION_END_CONDITIONS = {
 _THIN_SIDES: dict[str, int] = {"one_side": 0, "other_side": 1, "mid_plane": 2}
 
 
+def _draft_args(angle: float) -> tuple[bool, bool, bool, bool, float, float]:
+    """COM Dchk1/2, Ddir1/2, Dang1/2. Positive tapers inward along direction 1."""
+    if not -90 < angle < 90:
+        raise ValueError("draft_angle must be strictly between -90 and 90 degrees.")
+    # SW 2026 boss extrusion expands the top radius with Ddir1=True.
+    return angle != 0, False, angle < 0, False, math.radians(abs(angle)), 0.0
+
+
 def _extrusion_end_condition(
     adapter: Any, end_condition: str, both_directions: bool
 ) -> tuple[str, int]:
@@ -461,6 +473,30 @@ def _extrusion_end_condition(
         )
     name, constant = _EXTRUSION_END_CONDITIONS[key]
     return name, adapter.constants[constant]
+
+
+def _check_extrusion_sketch(adapter: Any, name: str) -> None:
+    feature = adapter._attempt(lambda: adapter.currentModel.FeatureByName(name), None)
+    if feature is None:
+        return
+    _flag(adapter, feature, "GetSpecificFeature2")
+    sketch = adapter._attempt(lambda: feature.GetSpecificFeature2(), None)
+    if sketch is None:
+        return
+    _flag(adapter, sketch, "CheckFeatureUse")
+    open_count, closed_count = long_ref(), long_ref()
+    status = adapter._attempt(lambda: sketch.CheckFeatureUse(3, open_count, closed_count), None)
+    logger.debug("COM ISketch.CheckFeatureUse(BossExtrude, {!r}) -> {!r}", name, status)
+    errors = {
+        1: "a contour self-intersects", 2: "an entity self-intersects", 3: "an entity self-intersects",
+        4: "more than two entities share an endpoint", 5: "the sketch is empty",
+        6: "the sketch contains an open contour", 8: "an entity has zero length",
+        11: "the sketch mixes open and closed contours", 12: "the sketch has intersecting contours",
+        14: "the sketch contains an open contour", 16: "the sketch has doubly nested contours",
+        22: "the selected contours are open or ambiguous",
+    }
+    if type(status) is int and (reason := errors.get(status)):
+        raise InputRefused(f"Extrusion sketch '{name}' failed BossExtrude CheckFeatureUse ({status}): {reason}.")
 
 
 def _create_extrusion_impl(
@@ -562,6 +598,8 @@ def _create_extrusion_impl(
             if requested
             else None
         )
+        if sketch_used and not normalized.thin_feature:
+            _check_extrusion_sketch(adapter, sketch_used)
         feature_manager = adapter.currentModel.FeatureManager
         t0 = adapter.constants.get("swStartSketchPlane", 0)
         end_name, t1 = _extrusion_end_condition(
@@ -569,6 +607,7 @@ def _create_extrusion_impl(
             str(getattr(params, "end_condition", "Blind") or "Blind"),
             normalized.both_directions,
         )
+        features_before = _feature_count(adapter)
 
         if normalized.thin_feature and normalized.thin_thickness:
             try:
@@ -580,12 +619,7 @@ def _create_extrusion_impl(
                     adapter.constants["swEndCondBlind"],
                     normalized.depth / 1000.0,
                     0.0,
-                    False,
-                    False,
-                    False,
-                    False,
-                    normalized.draft_angle * 3.14159 / 180.0,
-                    0.0,
+                    *_draft_args(normalized.draft_angle),
                     False,
                     False,
                     False,
@@ -605,6 +639,9 @@ def _create_extrusion_impl(
                     False,
                 )
             except Exception:
+                if normalized.draft_angle:
+                    # The legacy fallback cannot express the signed draft contract.
+                    raise
                 feature = feature_manager.FeatureExtruThin2(
                     normalized.depth / 1000.0,
                     0.0,
@@ -626,6 +663,7 @@ def _create_extrusion_impl(
                 )
         else:
             try:
+                logger.debug("COM IFeatureManager.FeatureExtrusion3 for sketch {!r}", sketch_used)
                 feature = feature_manager.FeatureExtrusion3(
                     True,
                     False,
@@ -634,12 +672,7 @@ def _create_extrusion_impl(
                     adapter.constants["swEndCondBlind"],
                     normalized.depth / 1000.0,
                     0.0,
-                    False,
-                    False,
-                    False,
-                    False,
-                    normalized.draft_angle * 3.14159 / 180.0,
-                    0.0,
+                    *_draft_args(normalized.draft_angle),
                     False,
                     False,
                     False,
@@ -651,7 +684,8 @@ def _create_extrusion_impl(
                     0.0,
                     False,
                 )
-            except Exception:
+            except Exception as exc:
+                logger.debug("COM IFeatureManager.FeatureExtrusion3 raised {!r}; trying FeatureExtrusion2", exc)
                 feature = feature_manager.FeatureExtrusion2(
                     True,
                     False,
@@ -660,12 +694,7 @@ def _create_extrusion_impl(
                     adapter.constants["swEndCondBlind"],
                     normalized.depth / 1000.0,
                     0.0,
-                    False,
-                    False,
-                    False,
-                    False,
-                    normalized.draft_angle * 3.14159 / 180.0,
-                    0.0,
+                    *_draft_args(normalized.draft_angle),
                     False,
                     False,
                     False,
@@ -679,7 +708,11 @@ def _create_extrusion_impl(
                 )
 
         if not feature:
-            raise Exception("Failed to create extrusion feature")
+            logger.warning("COM extrusion returned no feature for sketch {!r}", sketch_used)
+            raise RuntimeError(
+                f"Failed to create extrusion feature for sketch {sketch_used!r}: SolidWorks returned no feature."
+                + _unchanged_feature_count(adapter, features_before)
+            )
 
         return SolidWorksFeature(
             name=feature.Name,
@@ -1118,6 +1151,135 @@ def _tree_features(adapter: Any) -> list[tuple[str, str]]:
     return found
 
 
+def _validate_loft_section(adapter: Any, sketch: Any, name: str) -> None:
+    _flag(adapter, sketch, "CheckFeatureUse")
+    # swSketchCheckFeature_LOFTSECTION. The out parameters are valid on success only.
+    status = adapter._attempt(lambda: sketch.CheckFeatureUse(18, long_ref(), long_ref()), None)
+    errors = {
+        1: "the contour self-intersects",
+        2: "a sketch entity self-intersects",
+        3: "a sketch entity self-intersects",
+        4: "more than two entities share an endpoint",
+        5: "the sketch is empty",
+        6: "the sketch contains an open contour",
+        8: "the sketch contains a zero-length entity",
+        11: "the sketch mixes open and closed contours",
+        12: "the sketch contours intersect",
+        14: "the contour is open",
+        22: "the contour is open or ambiguous",
+    }
+    if type(status) is int and (reason := errors.get(status)):
+        raise ValueError(f"Loft profile '{name}' failed the SolidWorks sketch check ({status}): {reason}.")
+
+
+def _loft_profile_pick(adapter: Any, sketch: Any, name: str) -> list[float] | None:
+    """Find a seam pick on a closed sketch contour in model-space metres."""
+    read = adapter._attempt
+    _flag(adapter, sketch, "GetSketchContours")
+    contours = as_list(read(lambda: sketch.GetSketchContours(), None))
+    for contour in contours:
+        _flag(adapter, contour, "IsClosed")
+        if read(lambda: contour.IsClosed(), None) is False:
+            raise ValueError(f"Loft profile '{name}' contains an open contour. Close the sketch before lofting a solid.")
+    if not contours:
+        return None
+    return _contour_pick(adapter, sketch, contours[0])
+
+
+def _contour_pick(adapter: Any, sketch: Any, contour: Any) -> list[float] | None:
+    """Read a curve endpoint and transform it from the sketch to model space."""
+    read = adapter._attempt
+    _flag(adapter, contour, "GetSketchSegments")
+    for segment in as_list(read(lambda: contour.GetSketchSegments(), None)):
+        if read(lambda: segment.ConstructionGeometry, False):
+            continue
+        _flag(adapter, segment, "GetType")
+        if read(lambda: segment.GetType(), None) == 3:  # swSketchSPLINE
+            _flag(adapter, segment, "GetPoints2")
+            points = as_list(read(lambda: segment.GetPoints2(), None))
+            point = points[0] if points else None
+        else:
+            _flag(adapter, segment, "GetStartPoint2")
+            point = read(lambda: segment.GetStartPoint2(), None)
+        if point is not None:
+            xyz = read(lambda: [float(point.X), float(point.Y), float(point.Z)], None)
+            if xyz is not None:
+                return read(lambda: _loft_pick_to_model(adapter, sketch, xyz), None)
+    return None
+
+
+_Plane = tuple[tuple[float, float, float], tuple[float, float, float]]
+
+
+def _loft_sketch_plane(adapter: Any, sketch: Any) -> _Plane | None:
+    transform = sketch.ModelToSketchTransform
+    _flag(adapter, transform, "Inverse")
+    inverse = transform.Inverse()
+    values = list(inverse.ArrayData)
+    if len(values) < 12 or not all(math.isfinite(value) for value in values[:12]):
+        return None
+    return plane_from_transform(values)
+
+
+def _loft_planes_coincident(left: _Plane | None, right: _Plane | None) -> bool:
+    if left is None or right is None:
+        return False
+    a, n = left
+    b, m = right
+    return (abs(abs(math.fsum(x * y for x, y in zip(n, m))) - 1) <= 1e-10
+            and abs(math.fsum((y - x) * k for x, y, k in zip(a, b, n))) <= 1e-7)
+
+
+def _loft_pick_to_model(adapter: Any, sketch: Any, xyz: list[float]) -> list[float]:
+    _flag(adapter, adapter.swApp, "GetMathUtility")
+    math_utility = adapter.swApp.GetMathUtility()
+    _flag(adapter, math_utility, "CreatePoint")
+    point = math_utility.CreatePoint(double_array(xyz))
+    transform = sketch.ModelToSketchTransform
+    _flag(adapter, transform, "Inverse")
+    _flag(adapter, point, "MultiplyTransform")
+    return list(point.MultiplyTransform(transform.Inverse()).ArrayData[:3])
+
+
+def _loft_guide_plane_gap(adapter: Any, sketch: Any, plane: _Plane) -> tuple[float, float, float, float] | None:
+    """Bound the gap and express the section plane in the guide's sketch coordinates."""
+    origin, normal = plane
+    _flag(adapter, sketch, "GetSketchSegments")
+    bounds = []
+
+    def model_distance(x: float, y: float) -> float:
+        xyz = _loft_pick_to_model(adapter, sketch, [x, y, 0.0])
+        return math.fsum((a - b) * c for a, b, c in zip(xyz, origin, normal))
+
+    offset = model_distance(0.0, 0.0)
+    x_weight = (model_distance(0.001, 0.0) - offset) * 1000
+    y_weight = (model_distance(0.0, 0.001) - offset) * 1000
+    if not all(math.isfinite(value) for value in (offset, x_weight, y_weight)):
+        return None
+    projection = math.hypot(x_weight, y_weight)
+
+    def distance(point: Any) -> float:
+        return math.fsum((point.X * x_weight, point.Y * y_weight, offset))
+
+    for segment in as_list(sketch.GetSketchSegments()):
+        if segment.ConstructionGeometry:
+            continue
+        _flag(adapter, segment, "GetType", "GetStartPoint2", "GetEndPoint2", "GetCenterPoint2", "GetRadius")
+        kind = segment.GetType()
+        if kind == 0:  # swSketchLINE
+            bounds.append(sorted((distance(segment.GetStartPoint2()), distance(segment.GetEndPoint2()))))
+        elif kind == 1:  # swSketchARC, including circles
+            center = distance(segment.GetCenterPoint2())
+            extent = float(segment.GetRadius()) * projection
+            bounds.append((center - extent, center + extent))
+        else:
+            return None
+    if not bounds or not all(math.isfinite(x) for bound in bounds for x in bound):
+        return None
+    gap_mm = min(max(lower, -upper, 0.0) for lower, upper in bounds) * 1000
+    return gap_mm, x_weight, y_weight, offset * 1000
+
+
 def _create_loft_impl(
     adapter: Any, params: LoftParameters
 ) -> AdapterResult[SolidWorksFeature]:
@@ -1179,17 +1341,80 @@ def _create_loft_impl(
                 ``InsertProtrusionBlend2`` returns ``None``.
         """
         guide_curves = list(getattr(params, "guide_curves", None) or [])
+        model = adapter.currentModel
+        picks = []
+        sections = []
+        previous_plane = None
+        for profile in profiles:
+            name = entity_name(adapter, profile.split("@", 1)[0])
+            feature = model.FeatureByName(name)
+            if not feature:
+                raise LookupError(f"Loft profile sketch '{profile}' was not found.")
+            _flag(adapter, feature, "GetTypeName2", "Select2")
+            sketch_type = feature.GetTypeName2()
+            if sketch_type not in {"ProfileFeature", "3DProfileFeature"}:
+                raise ValueError(f"Loft profile '{profile}' must be a sketch.")
+            sketch = None
+            if sketch_type == "ProfileFeature":
+                _flag(adapter, feature, "GetSpecificFeature2")
+                sketch = adapter._attempt(lambda: feature.GetSpecificFeature2(), None)
+            if sketch is not None:
+                try:
+                    _validate_loft_section(adapter, sketch, feature.Name)
+                except ValueError:
+                    adapter._attempt(lambda: model.ClearSelection2(True), default=None)
+                    raise
+            plane = adapter._attempt(lambda: _loft_sketch_plane(adapter, sketch), None) if sketch is not None else None
+            if _loft_planes_coincident(previous_plane, plane):
+                raise ValueError(
+                    f"Adjacent loft profiles '{picks[-1][0].Name}' and '{feature.Name}' are on the same geometric plane. "
+                    "Use a nonzero section offset or a different plane matching the design."
+                )
+            previous_plane = plane
+            if plane is not None:
+                sections.append((feature.Name, plane))
+            pick = _loft_profile_pick(adapter, sketch, feature.Name) if sketch is not None else None
+            picks.append((feature, pick))
+        if len({feature.Name.casefold() for feature, _ in picks}) != len(picks):
+            raise ValueError("Loft profiles must refer to distinct sketches in section order.")
+        for guide in guide_curves:
+            feature = adapter._attempt(lambda: model.FeatureByName(entity_name(adapter, guide.split("@", 1)[0])), None)
+            if feature is None:
+                continue
+            _flag(adapter, feature, "GetTypeName2", "GetSpecificFeature2")
+            sketch = adapter._attempt(
+                lambda: feature.GetSpecificFeature2() if feature.GetTypeName2() == "ProfileFeature" else None, None
+            )
+            if sketch is not None:
+                for section_name, plane in sections:
+                    evidence = adapter._attempt(lambda: _loft_guide_plane_gap(adapter, sketch, plane), None)
+                    if evidence is not None and evidence[0] > 0.001:
+                        gap_mm, x_weight, y_weight, offset_mm = evidence
+                        raise ValueError(
+                            f"Loft guide '{guide}' cannot intersect profile '{section_name}': "
+                            f"guide misses the section plane by at least {gap_mm:.3f} mm. "
+                            f"Section plane in guide sketch coordinates (mm): "
+                            f"{x_weight:.8g}*x + {y_weight:.8g}*y + ({offset_mm:.8g}) = 0."
+                        )
 
-        adapter._attempt(
-            lambda: adapter.currentModel.ClearSelection2(True), default=None
-        )
+        model.ClearSelection2(True)
+        try:
+            return insert_loft(model, picks, guide_curves)
+        finally:
+            adapter._attempt(lambda: model.ClearSelection2(True), default=None)
 
-        # Profiles under mark 1, in order. First replaces the selection set,
-        # the rest append so SW sees them as an ordered profile group.
-        for index, profile in enumerate(profiles):
-            if not _select_named_feature(adapter, profile, 1, append=index > 0):
-                raise Exception(f"Failed to select loft profile sketch: {profile}")
-
+    def insert_loft(
+        model: Any, picks: list[tuple[Any, list[float] | None]], guide_curves: list[str]
+    ) -> SolidWorksFeature:
+        # Selecting only the tree feature loses the seam pick on closed splines.
+        for index, (feature, point) in enumerate(picks):
+            selected = point is not None and adapter._attempt(
+                lambda: model.Extension.SelectByID2(
+                    feature.Name, "SKETCH", *point, index > 0, 1, _null_callout(), 0
+                ), default=False,
+            )
+            if not selected and not feature.Select2(index > 0, 1):
+                raise RuntimeError(f"Failed to select loft profile sketch '{feature.Name}' (section {index + 1}).")
         # Optional guide curves under mark 2 (a sketch or a reference curve).
         for guide in guide_curves:
             if not _select_named_feature(adapter, guide, 2, append=True):
@@ -1202,7 +1427,8 @@ def _create_loft_impl(
         start_match = _tangency(getattr(params, "start_tangent", None))
         end_match = _tangency(getattr(params, "end_tangent", None))
 
-        feature_manager = adapter.currentModel.FeatureManager
+        feature_manager = model.FeatureManager
+        features_before = _feature_count(adapter)
         feature = feature_manager.InsertProtrusionBlend2(
             False,  # Closed loft
             True,  # KeepTangency
@@ -1225,7 +1451,11 @@ def _create_loft_impl(
         )
 
         if not feature:
-            raise Exception("Failed to create loft feature")
+            raise RuntimeError(
+                f"SolidWorks rejected the solid loft through {', '.join(profiles)}. "
+                "Check section order, contour correspondence, and whether each guide intersects every profile."
+                + _unchanged_feature_count(adapter, features_before)
+            )
 
         return SolidWorksFeature(
             name=feature.Name,
@@ -1468,6 +1698,11 @@ def _create_cut_extrude_impl(
         target_sketch = _resolve_profile_sketch(
             adapter, normalized.sketch_name, purpose="cut from"
         )
+        scope = []
+        if params.scope_bodies:
+            measured = adapter._measure_bodies()
+            names = body_rules.resolve_bodies([state for state, _ in measured], params.scope_bodies)
+            scope = adapter._dispatches(measured, names)
 
         end_condition = (normalized.end_condition or "Blind").strip().lower()
         blind = adapter.constants["swEndCondBlind"]
@@ -1577,12 +1812,7 @@ def _create_cut_extrude_impl(
                 t2,  # T2
                 depth_m,  # D1
                 0.0,  # D2
-                False,
-                False,
-                False,
-                False,  # Dchk1/2, Ddir1/2
-                normalized.draft_angle * 3.14159 / 180.0,  # Dang1
-                0.0,  # Dang2
+                *_draft_args(normalized.draft_angle),
                 False,
                 False,
                 False,
@@ -1616,11 +1846,11 @@ def _create_cut_extrude_impl(
                 ("FeatureCut3", lambda a=args: feature_manager.FeatureCut3(*a)),
             )
             for api_name, call in calls:
-                if not first_call:
+                if not first_call or scope:
                     # The sketch is already explicitly selected (above) — no
                     # guessing here. A failed FeatureCut can drop it, so
                     # reselect the same sketch before the next variant.
-                    adapter._attempt(
+                    selected = adapter._attempt(
                         lambda: adapter.currentModel.Extension.SelectByID2(
                             target_sketch,
                             "SKETCH",
@@ -1634,6 +1864,10 @@ def _create_cut_extrude_impl(
                         ),
                         default=False,
                     )
+                    if scope:
+                        if not selected:
+                            raise RuntimeError(f"SolidWorks did not reselect sketch '{target_sketch}'.")
+                        adapter._select_bodies(scope, 8, append=True)
                 first_call = False
                 feature, cut_error = adapter._attempt_with_error(call)
                 if cut_error is not None:
@@ -1706,13 +1940,23 @@ def _parse_edge_spec(
       a point well inside that face is clear of every boundary, whereas an
       edge point has to land on the rim itself.
 
+    ``"face_mm:x,y,z"`` and ``"edge_mm:x,y,z"`` explicitly use millimetres.
     Every coordinate pick must lie within ``_PICK_TOLERANCE_M`` of the edge
     or face it resolves to. (A 2026-09-18 note here said an edge pick aimed
     at a hole rim landed on a 30 mm outer edge; the test's point was on that
     outer edge, because it assumed the wrong height axis. See #199.)
     """
     prefix, _, rest = edge_name.partition(":")
-    if prefix.strip().lower() == "face":
+    prefix = prefix.strip().lower()
+    if prefix in {"face_mm", "edge_mm"}:
+        parts = rest.split(",")
+        if len(parts) != 3:
+            raise ValueError(f"{prefix} requires three coordinates in mm.")
+        coords = [float(value) / 1000 for value in parts]
+        if not all(map(math.isfinite, coords)):
+            raise ValueError(f"{prefix} requires finite coordinates in mm.")
+        return "", *coords, "FACE" if prefix == "face_mm" else "EDGE"
+    if prefix == "face":
         parts = rest.split(",")
         if len(parts) == 3:
             try:
@@ -2044,11 +2288,13 @@ def _add_fillet_impl(
         # get_selected_entities. Clearing unconditionally here used to wipe
         # that selection out from under the caller before FeatureFillet3
         # ever ran, so a live multi-edge UI selection silently fell through
-        # to "no selection" (SW's own fillet-all-edges fallback) or an
+        # to "no selection" or an
         # earlier partial/stale selection instead of what was actually
         # picked. See com-api-pitfalls.md #22.
         features_before = _feature_count(adapter)
 
+        if not edge_names and not selection_count(adapter, adapter.currentModel):
+            raise LookupError("No edges selected for fillet. Supply edge_names from list_edges or preselect the intended edges.")
         if edge_names:
             adapter._attempt(
                 lambda: adapter.currentModel.ClearSelection2(True), default=None
@@ -2124,8 +2370,8 @@ def _add_fillet_impl(
         ):
             raise Exception(
                 "FeatureFillet3 reported success but no fillet feature was added "
-                f"(feature count stayed at {features_before}); the selected "
-                "edges could not be filleted at this radius."
+                f"(feature count stayed at {features_before}). "
+                f"Check the selected edge group and local geometry at R{radius:g} mm."
             )
 
         # IModelDoc2.FeatureFillet3 returns an int, not an IFeature, so the
@@ -2212,6 +2458,8 @@ def _add_chamfer_impl(
         # Only touch the selection when edges/faces were explicitly named.
         # An empty edge_names means "use whatever is already selected" --
         # see the matching comment in _add_fillet_impl / com-api-pitfalls.md #22.
+        if not edge_names and not selection_count(adapter, adapter.currentModel):
+            raise LookupError("No edges selected for chamfer. Supply edge_names from list_edges or preselect the intended edges.")
         if edge_names:
             adapter._attempt(
                 lambda: adapter.currentModel.ClearSelection2(True), default=None
@@ -2329,6 +2577,12 @@ def _select_feature_by_name(adapter: Any, name: str, append: bool = False) -> An
         return None
     selected = adapter._attempt(lambda: feature.Select2(append, 0), default=False)
     return feature if selected else None
+
+
+def _unchanged_feature_count(adapter: Any, before: int | None) -> str:
+    if before is not None and _feature_count(adapter) == before:
+        return " SolidWorks feature count unchanged after failed insertion."
+    return ""
 
 
 def _feature_count(adapter: Any) -> int | None:
@@ -2714,8 +2968,12 @@ def _rename_feature_impl(
         renamed_to = actual if isinstance(actual, str) and actual else new
         # A sketch renamed while it is the session's latest keeps being the
         # one a feature without a sketch_name uses.
-        if getattr(adapter, "_last_sketch_name", None) == bare:
+        last_sketch = getattr(adapter, "_last_sketch_name", None)
+        if last_sketch and last_sketch.casefold() == bare.casefold():
             adapter._last_sketch_name = renamed_to
+        closed_name, segments = getattr(adapter, "_closed_sketch", (None, {}))
+        if closed_name and closed_name.casefold() == bare.casefold():
+            adapter._closed_sketch = (renamed_to, segments)
         return {
             "renamed": True,
             "old_name": bare,
@@ -3661,7 +3919,8 @@ def _pattern_circular_impl(
         if feature is None:
             raise Exception(
                 f"FeatureCircularPattern5 returned nothing (features={names}, "
-                f"axis={axis})"
+                f"axis={axis}). For independent solids such as bearing balls, "
+                "measure the seed with list_bodies and use move_copy_body around the verified axis and pivot."
             )
 
         pattern_name = adapter._attempt(

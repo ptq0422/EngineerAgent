@@ -278,6 +278,42 @@ async def register_export_tools(
         return reply
 
     @mcp.tool()
+    async def export_glb(input_data: ExportFileInput) -> dict[str, Any]:
+        """Write a binary glTF (GLB) copy of the active document; it stays open on its own file.
+
+        Use it to hand a model to web viewers, Blender or AR/VR pipelines. Needs
+        SolidWorks 2023 or newer, which added the glTF exporter. SolidWorks picks
+        the format from the file's extension, so end `file_path` in .glb (binary
+        glTF; .gltf writes the text form). Needs: an open, active part or assembly.
+        Changes: writes the file, creating its folder and replacing a file already
+        there; the open document is unchanged. Returns: `export` with `file_path`
+        and `format`.
+
+        Args:
+            input_data: The export. `file_path` (ending in .glb or .gltf) is
+                required; `format_type` is not needed: the file extension
+                decides the format.
+
+        Returns:
+            dict[str, Any]: The file written.
+        """
+        input_data = _file_input(input_data, "glb")
+        result = await adapter.export_file(input_data.file_path, "glb")
+
+        require_success(result, context="Failed to export GLB")
+        return {
+            "status": "success",
+            "message": f"Exported to GLB (binary glTF) format: {input_data.file_path}",
+            "export": {
+                "file_path": input_data.file_path,
+                "format": "GLB",
+                "use_case": "Web viewers, Blender and AR/VR (SolidWorks 2023+)",
+                "size_estimate": "Unknown",
+            },
+            "execution_time": result.execution_time,
+        }
+
+    @mcp.tool()
     async def export_pdf(input_data: ExportFileInput) -> dict[str, Any]:
         """Write a PDF copy of the active document; it stays open on its own file.
 
@@ -285,7 +321,8 @@ async def register_export_tools(
         saves a PDF with the drawing it creates. SolidWorks picks the format from the file's extension,
         so end `file_path` in .pdf. Needs: an open, active drawing (a part or assembly
         gives a PDF of the view). Changes: writes the file, creating its folder and
-        replacing a file already there; the open document is unchanged. Returns:
+        replacing a file already there. Drawings hide model reference geometry
+        before export and keep drawing annotations and section marks. Returns:
         `export` with `file_path` and `format`.
 
         Args:
@@ -419,5 +456,5 @@ async def register_export_tools(
             "export_file; no image was exported."
         )
 
-    tool_count = 6  # Number of tools registered
+    tool_count = 7  # Number of tools registered
     return tool_count

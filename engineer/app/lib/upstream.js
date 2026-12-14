@@ -19,25 +19,29 @@ export async function requestUpstream(connection, mode, messages, signal, timeou
       headers: { "Content-Type": "application/json", ...(key ? { Authorization: `Bearer ${key}` } : {}) },
       body: JSON.stringify(model ? { model: name, messages, ...(context.onDelta && { stream: true }) } : {
         messages, thread_id: context.threadId || "initial", request_id: context.requestId || "", cad_template: context.cadTemplate || null, model_config_override: context.modelConfig, ...(workspace && { workspace }), ...(context.projectDescription && { project_description: context.projectDescription }),
-        ...(localUserId && { user_id: localUserId, model_profile: context.modelProfile, stream: Boolean(context.onDelta), activity_id: context.activityId, workspace_path: context.workspacePath, project_path: context.projectPath, active_dwg: context.activeDwg,
-          web_search: context.webSearch, recommend_documents: context.recommendDocuments, attachment_ids: context.attachmentIds }),
+        ...(localUserId && { user_id: localUserId, model_profile: context.modelProfile, stream: Boolean(context.onActivity || context.onHeartbeat), activity_id: context.activityId, workspace_path: context.workspacePath, project_path: context.projectPath, active_dwg: context.activeDwg,
+          web_search: context.webSearch, attachment_ids: context.attachmentIds, visual_paths: context.visualPaths }),
       }),
     });
     if (!response.ok) {
       const status = response.status;
       if (localUserId) {
         const data = await response.json().catch(() => null);
-          if (typeof data?.error === "string") return { error: data.error, retryable: [408, 429, 502, 503, 504].includes(status) };
+          if (typeof data?.error === "string") return {
+            error: data.error, retryable: data.retryable ?? [408, 429, 502, 503, 504].includes(status),
+            retryReason: data.retryReason,
+          };
       }
       const hint = statusDetails[status] || (status >= 500 ? "上游服务发生错误。" :
         status >= 300 && status < 400 ? "接口返回重定向，请填写最终地址。" : "接口拒绝了请求。");
       return { error: `HTTP ${status}：${hint}`, retryable: [408, 429, 502, 503, 504].includes(status) };
     }
     const type = response.headers.get("content-type") || "";
-    if (context.onDelta && type.includes("application/x-ndjson")) {
+    if (type.includes("application/x-ndjson")) {
       for await (const line of streamLines(response.body)) {
         const frame = JSON.parse(line);
-        if (frame.delta) await context.onDelta(frame.delta);
+        if (frame.heartbeat) await context.onHeartbeat?.();
+        if (Array.isArray(frame.activity)) await context.onActivity?.(frame.activity);
         if (frame.final) return frame.final;
       }
       return { error: "模型输出流提前结束。", retryable: true };
@@ -73,7 +77,7 @@ export async function requestUpstream(connection, mode, messages, signal, timeou
       ...(localUserId && { cadId: data.cadId, cadVerification: data.cadVerification, workflowClarification: data.workflowClarification, cadClarification: data.cadClarification, engineeringTasks: data.engineeringTasks, engineeringTask: data.engineeringTask,
         sources: data.sources, drawingUnit: data.drawingUnit, savedPath: data.savedPath, saveError: data.saveError,
         outputReceipt: data.outputReceipt, webSources: data.webSources,
-        webRecommendation: data.webRecommendation, webWarning: data.webWarning }) };
+        workspaceChanged: data.workspaceChanged, webWarning: data.webWarning }) };
   } catch (error) {
     if (deadline.aborted) return { error: `连接超时（${timeout / 1000} 秒）。`, retryable: true };
     const code = error.cause?.code;

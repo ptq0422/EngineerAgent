@@ -157,8 +157,10 @@ class PlanFeature(BaseModel):
             bulges = self.geometry.get("bulges")
             if bulges is not None:
                 ends = points[1:] + (points[:1] if closed else [])
-                if (not isinstance(bulges, list) or len(bulges) != len(ends)
-                        or not all(_finite_point([value, 0]) for value in bulges)
+                if not isinstance(bulges, list) or len(bulges) != len(ends):
+                    count = f"当前有 {len(bulges)} 项" if isinstance(bulges, list) else "当前值不是列表"
+                    raise ValueError(f"特征 {self.id} 需要 {len(ends)} 项 bulges，每段一项；{count}。")
+                if (not all(_finite_point([value, 0]) for value in bulges)
                         or any(bulge and start == end for start, end, bulge in zip(points, ends, bulges))):
                     raise ValueError(f"特征 {self.id} 的 bulges 必须为每段提供有限凸度，非零凸度须连接不同顶点。")
         elif kind == "block":

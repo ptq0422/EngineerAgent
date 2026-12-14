@@ -47,7 +47,9 @@ class SetEquationInput(CompatInput):
     expression: str = Field(
         description=(
             "The right-hand side, e.g. '60mm' or '\"Width\" / 2'; names in "
-            "double quotes. A number with no unit is in the document's units"
+            "double quotes. For a numeric pressure-angle record use "
+            "PressureAngle_deg = 20, without the deg suffix in the expression. "
+            "Check units separately when binding an angular dimension"
         )
     )
     configurations: Literal["all", "this"] | list[str] = Field(

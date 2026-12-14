@@ -16,6 +16,7 @@ export async function readThreadTasks(threadId, signal) {
 export default function useThreadTasks(threadId) {
   const [tasks, setTasks] = useState([]);
   const [parameters, setParameters] = useState({ version: 0, rows: [] });
+  const [conversationNotes, setConversationNotes] = useState([]);
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState("");
 
@@ -24,11 +25,13 @@ export default function useThreadTasks(threadId) {
     const data = await readThreadTasks(threadId);
     setTasks(data.tasks ?? []);
     setParameters(data.parameters ?? { version: 0, rows: [] });
+    setConversationNotes(data.conversationNotes ?? []);
     setLoaded(true);
     return data;
   }, [threadId]);
 
-  const pending = tasks.some(task => activeTaskStatuses.includes(task.status));
+  const pending = tasks.some(task => activeTaskStatuses.includes(task.status) || task.continuation?.status === "planning") ||
+    conversationNotes.some(note => note.status === "pending");
 
   useEffect(() => {
     let alive = true;
@@ -72,5 +75,5 @@ export default function useThreadTasks(threadId) {
     };
   }, [refresh, threadId, pending]);
 
-  return { tasks, parameters, loaded, error, refresh, pending };
+  return { tasks, parameters, conversationNotes, loaded, error, refresh, pending };
 }

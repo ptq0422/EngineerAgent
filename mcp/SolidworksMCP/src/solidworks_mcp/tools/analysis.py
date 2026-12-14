@@ -64,6 +64,35 @@ class InterferenceCheckInput(CompatInput):
     )
 
 
+class ComponentInspectInput(CompatInput):
+    """Input schema for inspecting one assembly component.
+
+    Attributes:
+        component (str): Instance name or full file path of the component.
+        include_mass (bool): Also read the component's mass properties.
+        include_properties (bool): Also read its custom properties.
+        include_dimensions (bool): Also list its dimensions.
+    """
+
+    component: str = Field(
+        description=(
+            "Component instance name as list_components reports it (e.g. "
+            "'bracket-1'), or the component's full file path when the file "
+            "is instanced only once"
+        )
+    )
+    include_mass: bool = Field(
+        default=True,
+        description="Also read mass properties (mass, volume, centre of mass)",
+    )
+    include_properties: bool = Field(
+        default=True, description="Also read the component's custom properties"
+    )
+    include_dimensions: bool = Field(
+        default=True, description="Also list the component document's dimensions"
+    )
+
+
 class VerifyModelInput(BaseModel):
     """Expectations for ``verify_model``; every field is optional.
 
@@ -417,6 +446,50 @@ async def register_analysis_tools(
         }
 
     @mcp.tool()
+    async def inspect_component(input_data: ComponentInspectInput) -> dict[str, Any]:
+        """Read one named component of the active assembly back: identity, mass, properties, dimensions and bounding box.
+
+        Use it to check an inserted or replaced component against what you meant,
+        without opening its document. The instance is resolved by name (as
+        `list_components` reports it) or by full file path. A suppressed or
+        lightweight component has no document to read; resolve it in SolidWorks
+        first. Needs: an open, active assembly. `include_mass` rebuilds the
+        component document; the other sections only read. A section that cannot
+        be read is null, not an error. Returns: `data` with `name`, `file_path`,
+        `title`, `doc_path`, `mass` (kg, mm³, mm², mm), `properties`,
+        `dimensions` (with value_mm / value_deg) and `bounding_box_mm`.
+
+        Args:
+            input_data: `component` is required (instance name or full path);
+                `include_mass`, `include_properties` and `include_dimensions`
+                default to true.
+
+        Returns:
+            dict[str, Any]: The component's measured state.
+        """
+        input_data = normalize_input(input_data, ComponentInspectInput)
+        require_capability(
+            adapter,
+            "inspect_component",
+            "Active adapter does not support inspect_component; no component "
+            "was inspected. Use list_components plus get_mass_properties on "
+            "the opened component document instead.",
+        )
+        result = await adapter.inspect_component(
+            input_data.component,
+            include_mass=input_data.include_mass,
+            include_properties=input_data.include_properties,
+            include_dimensions=input_data.include_dimensions,
+        )
+        require_success(result, context="Failed to inspect component")
+        return {
+            "status": "success",
+            "message": f"Inspected component: {input_data.component}",
+            "data": result.data,
+            "execution_time": result.execution_time,
+        }
+
+    @mcp.tool()
     async def verify_model(
         input_data: VerifyModelInput | dict[str, Any] | None = None,
     ) -> dict[str, Any]:
@@ -503,13 +576,14 @@ async def register_analysis_tools(
             )
 
         if expectations.bounding_box_mm is not None:
-            checks.append(
-                _box_check(
-                    expectations.bounding_box_mm,
-                    summary.get("bounding_box_mm"),
-                    expectations.length_tolerance_mm,
-                )
+            box_check = _box_check(
+                expectations.bounding_box_mm,
+                summary.get("bounding_box_mm"),
+                expectations.length_tolerance_mm,
             )
+            if summary.get("bounding_box_error"):
+                box_check["note"] = summary["bounding_box_error"]
+            checks.append(box_check)
 
         if expectations.feature_count is not None:
             features_result = await adapter.list_features()
@@ -578,5 +652,5 @@ async def register_analysis_tools(
     # - vibration_analysis
     # - stress_concentration_analysis
 
-    tool_count = 4
+    tool_count = 5
     return tool_count

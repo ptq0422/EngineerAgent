@@ -12,14 +12,24 @@ export async function GET(request) {
     if (!agent) return user.reply({ error: "请先启动工程智能体。" }, 503);
     const result = await fetch(new URL("/task-file", agent), {
       method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${process.env.AGENT_API_KEY}` },
-      body: JSON.stringify({ user_id: user.id, thread_id, task_id: query.get("file"), action: query.get("preview") === "1" ? "preview" : "download", preview_page: query.has("page") ? Number(query.get("page")) : undefined }),
+      body: JSON.stringify({ user_id: user.id, thread_id, task_id: query.get("file"),
+        action: query.get("verification") === "1" ? (query.get("preview") === "1" ? "verification_preview" : "verification")
+          : query.get("partial") === "1" ? "partial" : query.get("report") === "1" ? "report"
+            : query.get("preview") === "1" ? "preview" : "download",
+        preview_model: query.has("model") ? Number(query.get("model")) : undefined,
+        preview_page: query.has("page") ? Number(query.get("page")) : undefined }),
       signal: request.signal,
     });
-    return new Response(result.body, { status: result.status, headers: {
+    const headers = {
       "Content-Type": result.headers.get("Content-Type") || "application/octet-stream",
       "Content-Disposition": result.headers.get("Content-Disposition") || "attachment",
       "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
-    } });
+    };
+    for (const name of ["X-SW-Mesh", "X-SW-Source"]) {
+      const value = result.headers.get(name);
+      if (value) headers[name] = value;
+    }
+    return new Response(result.body, { status: result.status, headers });
   }
   const result = await callLocalAgent("/tasks", { user_id: user.id, thread_id, action: "list" }, request.signal);
   return user.reply(result.data, result.status);

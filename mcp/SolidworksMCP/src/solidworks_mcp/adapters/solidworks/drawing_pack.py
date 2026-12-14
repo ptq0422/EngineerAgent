@@ -554,7 +554,7 @@ class SolidWorksDrawingPackMixin:
 
         Args:
             view: The view's name.
-            scheme: ``baseline`` or ``chain``, both directions.
+            scheme: baseline, chain or assembly (visible interface dimensions).
 
         Returns:
             The view, the scheme, and the dimensions before, after and added.
@@ -563,6 +563,23 @@ class SolidWorksDrawingPackMixin:
 
         def build() -> dict[str, Any]:
             drawing = self._pack_drawing()
+            if scheme == "assembly":
+                from .assembly_dimensions import dimension_assembly
+
+                if view == "*":
+                    views = {}
+                    sheet = sw_type_info.flagged(drawing.GetFirstView(), "IView")
+                    current = sheet.GetNextView()
+                    while current is not None:
+                        current = sw_type_info.flagged(current, "IView")
+                        views[current.GetName2()] = current
+                        current = current.GetNextView()
+                else:
+                    views = {view: self._pack_view(drawing, view)}
+                report = dimension_assembly(adapter, views)
+                return dict(report, view=view, scheme=scheme, added=report["dimensions_added"],
+                            dimensions_before=sum(r["dimensions_before"] for r in report["views"]),
+                            dimensions_after=sum(r["dimensions_after"] for r in report["views"]))
             target = self._pack_view(drawing, view)
             before = adapter._view_dimension_count(target)
             drawing.ActivateView(view)
@@ -795,7 +812,7 @@ class SolidWorksDrawingPackMixin:
 
         drawing = adapter.currentModel
         return {
-            "title": read(model, "Description") if model is not None else None,
+            "title": read(drawing, "Description") or (read(model, "Description") if model is not None else None),
             "drawn_by": read(drawing, "DrawnBy"),
             "revision": read(drawing, "Revision"),
         }

@@ -44,6 +44,7 @@ from .base import (
     SweepParameters,
     ThreadParameters,
 )
+from .component_identity import ComponentReference
 from .entity_ids import Pick
 
 T = TypeVar("T")
@@ -487,7 +488,7 @@ class CircuitBreakerAdapter(SolidWorksAdapter):
 
     # Model operations
 
-    async def open_model(self, file_path: str) -> AdapterResult[SolidWorksModel]:
+    async def open_model(self, file_path: str, *, read_only: bool = False) -> AdapterResult[SolidWorksModel]:
         """Open model through circuit breaker.
 
         Args:
@@ -496,11 +497,18 @@ class CircuitBreakerAdapter(SolidWorksAdapter):
         Returns:
             AdapterResult[SolidWorksModel]: The result produced by the operation.
         """
+        options = {"read_only": True} if read_only else {}
         return await self._execute_with_circuit_breaker(
             "open_model",
-            lambda: self.adapter.open_model(file_path),
-            input_dict={"file_path": file_path},
+            lambda: self.adapter.open_model(file_path, **options),
+            input_dict={"file_path": file_path, **options},
         )
+
+    async def surface_operation(self, action, arguments):
+        return await self._execute_with_circuit_breaker(action, lambda: self.adapter.surface_operation(action, arguments))
+
+    async def open_models(self, file_paths: list[str]) -> AdapterResult[dict[str, Any]]:
+        return await self._execute_with_circuit_breaker("open_models", lambda: self.adapter.open_models(file_paths))
 
     async def close_model(self, save: bool = False) -> AdapterResult[None]:
         """Close model through circuit breaker.
@@ -517,7 +525,7 @@ class CircuitBreakerAdapter(SolidWorksAdapter):
             input_dict={"save": save},
         )
 
-    async def save_file(self, file_path: str | None = None) -> AdapterResult[None]:
+    async def save_file(self, file_path: str | None = None, *, expected_document: str | None = None) -> AdapterResult[dict[str, Any]]:
         """Save model through circuit breaker.
 
         Args:
@@ -526,9 +534,10 @@ class CircuitBreakerAdapter(SolidWorksAdapter):
         Returns:
             AdapterResult[None]: The result produced by the operation.
         """
+        options = {"expected_document": expected_document} if expected_document else {}
         return await self._execute_with_circuit_breaker(
             "save_file",
-            lambda: self.adapter.save_file(file_path),
+            lambda: self.adapter.save_file(file_path, **options),
             input_dict={"file_path": file_path},
         )
 
@@ -1690,12 +1699,19 @@ class CircuitBreakerAdapter(SolidWorksAdapter):
             },
         )
 
-    async def add_spline(self, points: list[dict[str, float]]) -> AdapterResult[str]:
+    async def add_spline(self, points: list[dict[str, float]], natural_ends: bool = False) -> AdapterResult[str]:
         """Add spline through circuit breaker."""
+        options = {"natural_ends": True} if natural_ends else {}
         return await self._execute_with_circuit_breaker(
             "add_spline",
-            lambda: self.adapter.add_spline(points),
-            input_dict={"points": points},
+            lambda: self.adapter.add_spline(points, **options),
+            input_dict={"points": points, **options},
+        )
+
+    async def add_equation_curve(self, parameters: dict[str, Any]) -> AdapterResult[dict[str, Any]]:
+        return await self._execute_with_circuit_breaker(
+            "add_equation_curve", lambda: self.adapter.add_equation_curve(parameters),
+            input_dict=parameters,
         )
 
     async def add_polygon(
@@ -1860,7 +1876,7 @@ class CircuitBreakerAdapter(SolidWorksAdapter):
         )
 
     async def replace_component(
-        self, component: str, file_path: str, all_instances: bool = False
+        self, component: str | ComponentReference, file_path: str, all_instances: bool = False
     ) -> AdapterResult[dict[str, Any]]:
         """Swap a component for another part or assembly file, through circuit breaker."""
         return await self._execute_with_circuit_breaker(
@@ -1881,7 +1897,7 @@ class CircuitBreakerAdapter(SolidWorksAdapter):
 
     async def set_component_appearance(
         self,
-        component: str,
+        component: str | ComponentReference,
         visible: bool | None = None,
         transparent: bool | None = None,
     ) -> AdapterResult[dict[str, Any]]:
@@ -2181,7 +2197,7 @@ class CircuitBreakerAdapter(SolidWorksAdapter):
             input_dict={"unit_system": unit_system},
         )
 
-    async def list_open_documents(self) -> AdapterResult[list[dict[str, Any]]]:
+    async def list_open_documents(self, active_only: bool = False) -> AdapterResult[list[dict[str, Any]]]:
         """List open documents through circuit breaker.
 
         Returns:
@@ -2190,8 +2206,8 @@ class CircuitBreakerAdapter(SolidWorksAdapter):
         """
         return await self._execute_with_circuit_breaker(
             "list_open_documents",
-            lambda: self.adapter.list_open_documents(),
-            input_dict={},
+            lambda: self.adapter.list_open_documents(**({"active_only": True} if active_only else {})),
+            input_dict={"active_only": active_only},
         )
 
     async def activate_document(
@@ -2234,7 +2250,7 @@ class CircuitBreakerAdapter(SolidWorksAdapter):
             input_dict={"file_path": file_path, "x": x, "y": y, "z": z},
         )
 
-    async def list_components(self) -> AdapterResult[list[str]]:
+    async def list_components(self) -> AdapterResult[dict[str, Any]]:
         """List components through circuit breaker.
 
         Returns:
@@ -2244,6 +2260,40 @@ class CircuitBreakerAdapter(SolidWorksAdapter):
             "list_components",
             lambda: self.adapter.list_components(),
             input_dict={},
+        )
+
+    async def inspect_component(
+        self,
+        component: str | ComponentReference,
+        include_mass: bool = True,
+        include_properties: bool = True,
+        include_dimensions: bool = True,
+    ) -> AdapterResult[dict[str, Any]]:
+        """Inspect one assembly component through circuit breaker.
+
+        Args:
+            component (str | ComponentReference): Instance name or full path.
+            include_mass (bool): Also read mass properties. Defaults to True.
+            include_properties (bool): Also read custom properties. Defaults to True.
+            include_dimensions (bool): Also list dimensions. Defaults to True.
+
+        Returns:
+            AdapterResult[dict[str, Any]]: The result produced by the operation.
+        """
+        return await self._execute_with_circuit_breaker(
+            "inspect_component",
+            lambda: self.adapter.inspect_component(
+                component,
+                include_mass=include_mass,
+                include_properties=include_properties,
+                include_dimensions=include_dimensions,
+            ),
+            input_dict={
+                "component": component,
+                "include_mass": include_mass,
+                "include_properties": include_properties,
+                "include_dimensions": include_dimensions,
+            },
         )
 
     async def get_model_geometry_summary(self) -> AdapterResult[dict[str, Any]]:
@@ -2581,7 +2631,7 @@ class CircuitBreakerAdapter(SolidWorksAdapter):
 
     async def set_component_state(
         self,
-        component: str,
+        component: str | ComponentReference,
         fixed: bool | None = None,
         flexible: bool | None = None,
     ) -> AdapterResult[dict[str, Any]]:
@@ -2592,10 +2642,17 @@ class CircuitBreakerAdapter(SolidWorksAdapter):
             input_dict={"component": component, "fixed": fixed, "flexible": flexible},
         )
 
+    async def set_component_states(self, components: list[dict[str, Any]]) -> AdapterResult[dict[str, Any]]:
+        return await self._execute_with_circuit_breaker(
+            "set_component_states", lambda: self.adapter.set_component_states(components))
+
+    async def insert_components(self, components: list[dict[str, Any]]) -> AdapterResult[dict[str, Any]]:
+        return await self._execute_with_circuit_breaker("insert_components", lambda: self.adapter.insert_components(components))
+
     async def add_mate(
         self,
-        component_a: str,
-        component_b: str,
+        component_a: str | ComponentReference,
+        component_b: str | ComponentReference,
         entity_a: str = "Front Plane",
         entity_b: str = "Front Plane",
         mate_type: str = "coincident",
@@ -2967,6 +3024,7 @@ class CircuitBreakerAdapter(SolidWorksAdapter):
         write_model_properties: bool = True,
         title_block_text_height_mm: float | None = None,
         include_bom: bool = False,
+        assembly_spec: dict[str, Any] | None = None,
     ) -> AdapterResult[dict[str, Any]]:
         """Create a complete standard A3 drawing through circuit breaker."""
         return await self._execute_with_circuit_breaker(
@@ -2986,6 +3044,7 @@ class CircuitBreakerAdapter(SolidWorksAdapter):
                 write_model_properties,
                 title_block_text_height_mm,
                 include_bom,
+                assembly_spec,
             ),
             input_dict={
                 "model_path": model_path,

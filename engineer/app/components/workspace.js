@@ -13,7 +13,7 @@ import AgentPanel from "./agent/agent-panel";
 import EmptyState from "./ui/empty-state";
 import Button from "./ui/button";
 import IconButton from "./ui/icon-button";
-import { LiveActivity, OpenPreview } from "../lib/chat-context";
+import { LiveActivity, OpenPreview, markThreadRunning } from "../lib/chat-context";
 import { WorkspaceBrowser, LocalFileContent } from "./workspace-browser";
 import { conversationScope, conversationsKey } from "../lib/local-workspace";
 import { ProjectSidebar, ScopeEditor } from "./project-sidebar";
@@ -27,6 +27,7 @@ import useWorkspaceFiles from "../hooks/use-workspace-files";
 import useCadDocument from "../hooks/use-cad-document";
 import useAttachments from "../hooks/use-attachments";
 import useLayout from "../hooks/use-layout";
+import useThreadTasks from "../hooks/use-thread-tasks";
 import { createChatAdapter } from "../lib/chat-adapter";
 import useWorkbenchConnection from "../hooks/use-workbench-connection";
 
@@ -54,12 +55,43 @@ function RememberHistory({ id, enabled, onTitle }) {
     try {
       const history = messages.slice(-100).map(({ id, role, content, metadata, createdAt }) =>
         ({ id, role, content: content.filter(part => part.type === "text"), metadata: { custom: metadata?.custom }, createdAt }));
-      localStorage.setItem(`engineering-chat:thread:${id}`, JSON.stringify(history));
+      const serialized = JSON.stringify(history);
+      const key = `engineering-chat:thread:${id}`;
+      if (localStorage.getItem(key) === serialized) return;
+      localStorage.setItem(key, serialized);
       const title = history.find(message => message.role === "user")?.content
         .map(part => part.text).join(" ").replace(/\s+/g, " ").trim().slice(0, 60);
-      if (title) onTitle(id, title);
+      onTitle(id, title);
     } catch {}
   }, [id, enabled, running, messages, onTitle]);
+  return null;
+}
+
+// 后台完成的对话（当前未打开）也把最终回复补写进本地历史。
+function PersistFinishedHistory({ id, enabled }) {
+  const messages = useAuiState(state => state.thread.messages);
+  const running = useAuiState(state => state.thread.isRunning);
+  useEffect(() => {
+    if (!enabled || running || !messages.length) return;
+    try {
+      const key = `engineering-chat:thread:${id}`;
+      const stored = JSON.parse(localStorage.getItem(key) ?? "[]");
+      if (Array.isArray(stored) && stored.length >= messages.length) return;
+      const history = messages.slice(-100).map(({ id: messageId, role, content, metadata, createdAt }) =>
+        ({ id: messageId, role, content: content.filter(part => part.type === "text"), metadata: { custom: metadata?.custom }, createdAt }));
+      localStorage.setItem(key, JSON.stringify(history));
+    } catch {}
+  }, [id, enabled, running, messages]);
+  return null;
+}
+
+// 运行状态登记在会话运行时内部读取：useAuiState 必须在 AssistantRuntimeProvider 之下。
+function TrackRunning({ id }) {
+  const running = useAuiState(value => value.thread.isRunning);
+  useEffect(() => {
+    markThreadRunning(id, running);
+    return () => markThreadRunning(id, false);
+  }, [id, running]);
   return null;
 }
 
@@ -195,6 +227,12 @@ export default function Workspace({ initialSettings, loadPresets }) {
   const [threads, setThreads] = useState(defaultThreads);
   const [restored, setRestored] = useState(false);
   const [editor, setEditor] = useState(null);
+  // 已打开过的对话实例常驻内存：切换只切换显示，不卸载运行中的请求。
+  const [mounted, setMounted] = useState([]);
+  useEffect(() => {
+    if (!restored) return;
+    setMounted(previous => previous.includes(threads.current) ? previous : [...previous, threads.current]);
+  }, [restored, threads.current]);
   const [mobileView, setMobileView] = useState("preview");
   const [drawer, setDrawer] = useState(null);
   const drawerDialog = useRef(null);
@@ -276,31 +314,43 @@ export default function Workspace({ initialSettings, loadPresets }) {
       </div>
       <IconButton icon="folder" label="工程文件" aria-haspopup="dialog" onClick={() => setDrawer("files")} />
     </div>
-    <Conversation key={`${threads.current}:${binding?.id ?? ""}:${restored}`} threadId={threads.current} state={threads}
-      project={project} binding={binding} edit={setEditor}
-      changeBinding={value => setThreads(previous => ({ ...previous, list: previous.list.map(item =>
-        item.id === previous.current ? { ...item, binding: value } : item) }))}
-      restored={restored} selection={selection} setSelection={selectConnection} settings={settings}
-      layout={layout} mobileView={mobileView} setMobileView={setMobileView} drawer={drawer} closeDrawer={closeDrawer} drawerDialog={drawerDialog}
-      onTitle={(id, title) => setThreads(previous => {
-        if (previous.list.find(thread => thread.id === id)?.title) return previous;
-        return { ...previous, list: previous.list.map(thread => thread.id === id ? { ...thread, title } : thread) };
-      })}
-      switchThread={id => setThreads(previous => ({ ...previous, current: id }))}
-      newThread={projectId => {
-        const id = crypto.randomUUID();
-        setThreads(previous => ({ ...previous, current: id,
-          list: [...previous.list, { id, name: `对话 ${previous.list.length + 1}`, projectId }] }));
-      }} remove={item => {
-        if (!window.confirm(`删除本地对话「${item.title || item.name}」？`)) return;
-        localStorage.removeItem(`engineering-chat:thread:${item.id}`);
-        const replacement = { id: crypto.randomUUID(), name: "新对话" };
-        setThreads(previous => {
-          const list = previous.list.filter(thread => thread.id !== item.id);
-          return { ...previous, list: list.length ? list : [replacement],
-            current: previous.current === item.id ? (list[0]?.id ?? replacement.id) : previous.current };
-        });
-      }} />
+    {mounted.filter(id => threads.list.some(item => item.id === id)).map(id => {
+      const scope = conversationScope(threads, id);
+      const active = id === threads.current;
+      return <div key={id} className="conversation-instance" hidden={!active}>
+        <Conversation threadId={id} state={threads} active={active}
+          project={scope.project} binding={scope.binding} edit={setEditor}
+          changeBinding={value => setThreads(previous => ({ ...previous, list: previous.list.map(item =>
+            item.id === id ? { ...item, binding: value } : item) }))}
+          restored={restored} selection={selection} setSelection={selectConnection} settings={settings}
+          layout={layout} mobileView={mobileView} setMobileView={setMobileView} drawer={drawer} closeDrawer={closeDrawer} drawerDialog={active ? drawerDialog : { current: null }}
+          onTitle={(threadId, title) => setThreads(previous => {
+            const target = previous.list.find(thread => thread.id === threadId);
+            if (!target) return previous;
+            const updatedAt = Date.now();
+            const nextTitle = target.title || title;
+            if (target.updatedAt === updatedAt && nextTitle === target.title) return previous;
+            return { ...previous, list: previous.list.map(thread => thread.id === threadId
+              ? { ...thread, ...(nextTitle ? { title: nextTitle } : {}), updatedAt } : thread) };
+          })}
+          switchThread={threadId => setThreads(previous => ({ ...previous, current: threadId }))}
+          newThread={projectId => {
+            const newId = crypto.randomUUID();
+            setThreads(previous => ({ ...previous, current: newId,
+              list: [...previous.list, { id: newId, name: `对话 ${previous.list.length + 1}`, projectId, updatedAt: Date.now() }] }));
+          }} remove={item => {
+            if (!window.confirm(`删除本地对话「${item.title || item.name}」？`)) return;
+            localStorage.removeItem(`engineering-chat:thread:${item.id}`);
+            setMounted(previous => previous.filter(threadId => threadId !== item.id));
+            const replacement = { id: crypto.randomUUID(), name: "新对话" };
+            setThreads(previous => {
+              const list = previous.list.filter(thread => thread.id !== item.id);
+              return { ...previous, list: list.length ? list : [replacement],
+                current: previous.current === item.id ? (list[0]?.id ?? replacement.id) : previous.current };
+            });
+          }} />
+      </div>;
+    })}
     {(editor?.project || editedThread) && <ScopeEditor editor={editedThread ? { thread: editedThread } : editor}
       projects={threads.projects} close={() => setEditor(null)} save={item => {
       if (editor.project) {
@@ -321,58 +371,56 @@ function FilePanel(props) {
 }
 
 function Conversation({ threadId, restored, selection, setSelection, settings, state, switchThread, newThread, remove, edit, onTitle,
-  project, binding, changeBinding, layout, mobileView, setMobileView, drawer, closeDrawer, drawerDialog }) {
+  project, binding, changeBinding, layout, mobileView, setMobileView, drawer, closeDrawer, drawerDialog, active }) {
   const currentThread = state.list.find(item => item.id === threadId);
   const [run, setRun] = useState(null);
-  const [webSearch, setWebSearch] = useState(false);
+  const [webSearch, setWebSearch] = useState(true);
   const [cadDisplay, setCadDisplay] = useState(defaultCadDisplay);
   const [history] = useState(() => restored ? threadHistory(threadId) : []);
   const showPreview = useCallback(() => setMobileView("preview"), [setMobileView]);
   const { setActive, generatedCad, generatedName, setGeneratedCad, setGeneratedName,
     activeDwg, local, setLocal, rememberDwg, importDwg } = useCadDocument({ threadId, onOpenArtifact: showPreview });
-  const { folder, defaultFolder, files, picked, setPicked, limited, folderBusy, note, setNote,
-    loadFolder, folderChange } = useWorkspaceFiles({
+  const { folder, defaultFolder, files, directory, resolveFile, picked, setPicked, folderBusy, note, setNote,
+    loadFolder, folderChange, archiveAttachment } = useWorkspaceFiles({
     restored, bindingId: binding?.id, threadId, hasThreadBinding: Boolean(currentThread.binding), changeBinding,
   });
   const { references, attachments, busy: attachmentBusy, error: attachmentError,
     setDraftReferences, setAttachments, addReference, removeReference, clearDrafts, clearAll,
-    attachFiles } = useAttachments({ picked, setPicked, importDwg });
+    attachFiles } = useAttachments({ picked, setPicked, importDwg, archiveAttachment, refreshFolder: loadFolder });
   const { analysis: cadAnalysis, busy: analysisBusy, error: analysisError,
     analyze: analyzeCurrentDwg } = useCadAnalysis({ activeDwg, threadId, bindingId: binding?.id });
 
-  // 目录变化后由这里统一清理关联状态：换目录清空引用与预览，同目录则保留仍存在的文件。
+  // 子目录导航保留预览和引用，仅更换整个工作区时清理。
   useEffect(() => {
     if (!folderChange) return;
-    const { nextFiles, folderChanged } = folderChange;
-    if (folderChanged) { clearDrafts(); setLocal(null); }
-    else setLocal(entry => nextFiles.find(file => file.path === entry?.path) ?? null);
+    if (folderChange.folderChanged) { clearDrafts(); setLocal(null); }
   }, [folderChange?.seq]);
 
   useEffect(() => {
-    if (!restored || folderBusy || !activeDwg) return;
+    if (!restored || !activeDwg) return;
     if (activeDwg.kind === "artifact" && activeDwg.id) {
       setLocal(null);
       setGeneratedCad(activeDwg.id);
       return;
     }
     if (activeDwg.kind === "workspace" && activeDwg.path) {
-      const entry = activeDwg.root === folder
-        ? files.find(file => file.path === activeDwg.path && /\.dwg$/i.test(file.path)) : null;
+      if (!folder) return;
+      const entry = activeDwg.root === folder && /\.dwg$/i.test(activeDwg.path) ? resolveFile(activeDwg.path) : null;
       if (entry) {
         setLocal(entry);
         setGeneratedCad(null);
         setGeneratedName(null);
       } else rememberDwg(null);
     }
-  }, [restored, folderBusy, folder, files, activeDwg?.kind, activeDwg?.id, activeDwg?.path, activeDwg?.root]);
+  }, [restored, folder, resolveFile, activeDwg?.kind, activeDwg?.id, activeDwg?.path, activeDwg?.root]);
 
   const adapter = useMemo(() => createChatAdapter({
-    threadId, selection, settings, references, attachments, folder, picked, files,
+    threadId, selection, settings, references, attachments, folder, picked, resolveFile,
     bindingId: binding?.id, projectBindingId: project?.binding?.id, projectDescription: project?.description, cadTemplate: currentThread.cadTemplate,
     activeDwg, webSearch,
     setDraftReferences, setAttachments, setRun, setActive, setLocal,
     setGeneratedCad, setGeneratedName, rememberDwg, loadFolder,
-  }), [selection, folder, picked, files, attachments, binding?.id, project?.binding?.id, project?.description, local, generatedCad, activeDwg, currentThread.cadTemplate, settings, references, webSearch, threadId]);
+  }), [selection, folder, picked, resolveFile, attachments, binding?.id, project?.binding?.id, project?.description, local, generatedCad, activeDwg, currentThread.cadTemplate, settings, references, webSearch, threadId]);
   const runtime = useLocalRuntime(adapter, { initialMessages: history });
 
   function openPreview(sample, localPath, drawingId = null, drawingName = null) {
@@ -385,7 +433,7 @@ function Conversation({ threadId, restored, selection, setSelection, settings, s
       showPreview();
       return;
     }
-    const entry = files.find(file => file.path === localPath);
+    const entry = resolveFile(localPath);
     if (entry) {
       setLocal(entry);
       setGeneratedCad(null);
@@ -403,12 +451,55 @@ function Conversation({ threadId, restored, selection, setSelection, settings, s
     else layout.showAgent();
   }
 
+  function previewDelivery(task) {
+    if (!active) return false;
+    const result = task.result || {};
+    if (["create", "modify"].includes(task.kind) && result.cadId) {
+      openPreview("cad", null, result.cadId, result.filename);
+      return true;
+    }
+    if (!["solidworks", "solidworks_mcp", "wps"].includes(task.kind)) return false;
+    const path = result.primaryFile || result.savedPath;
+    const name = result.filename || path?.split(/[\\/]/).at(-1);
+    if (!name || !/\.(sldprt|sldasm|slddrw|step|stp|pdf|docx|xlsx)$/i.test(name)) return false;
+    const query = new URLSearchParams({ thread: threadId, file: task.id, preview: "1" });
+    setLocal({ name, path: path || task.id, previewUrl: "/api/tasks?" + query });
+    setGeneratedCad(null);
+    setGeneratedName(null);
+    rememberDwg(null);
+    showPreview();
+    closeDrawer();
+    return true;
+  }
+
+  const threadTasks = useThreadTasks(threadId);
+  const observedDeliveries = useRef(null);
+  useEffect(() => {
+    if (!threadTasks.loaded) return;
+    const tasks = threadTasks.tasks.filter(task => task.thread === threadId);
+    if (observedDeliveries.current?.threadId !== threadId) {
+      if (tasks.length || threadTasks.tasks.length === 0) {
+        observedDeliveries.current = {
+          threadId, completed: new Set(tasks.filter(task => task.status === "completed").map(task => task.id)),
+        };
+      }
+      return;
+    }
+    const completed = observedDeliveries.current.completed;
+    const deliveries = tasks.filter(task => task.status === "completed" && !completed.has(task.id));
+    deliveries.forEach(task => completed.add(task.id));
+    for (const task of deliveries) {
+      if (previewDelivery(task)) break;
+    }
+  });
+
   const projectSidebar = <ProjectSidebar state={state} restored={restored} remove={remove}
     edit={value => { closeDrawer(); edit(value); }}
     switchThread={id => { closeDrawer(); setMobileView("chat"); switchThread(id); }}
     newThread={id => { closeDrawer(); setMobileView("chat"); newThread(id); }} />;
   const filePanel = <FilePanel folder={folder} defaultFolder={defaultFolder} hasWorkspace={Boolean(binding)}
-    files={files} limited={limited} picked={picked} setPicked={setPicked} note={note} folderBusy={folderBusy}
+    files={files} directory={directory} navigate={path => loadFolder("navigate", path)}
+    picked={picked} setPicked={setPicked} note={note} folderBusy={folderBusy}
     referenced={references.filter(reference => reference.path && reference.kind !== "entity").map(reference => reference.path)}
     projectBindingId={project?.binding?.id ?? binding?.id}
     currentPath={local?.path} open={entry => openPreview(null, entry.path)}
@@ -419,12 +510,20 @@ function Conversation({ threadId, restored, selection, setSelection, settings, s
     resetLabel={currentThread.binding ? "清除对话目录" : undefined}
     choose={() => loadFolder("choose")} reset={() => loadFolder("reset")} refresh={() => loadFolder()} />;
   const drawerOpen = drawer === "nav" ? layout.mobile : drawer === "files" && layout.compact;
+  // 验收模块要按绝对路径回读 COM：工作区条目是相对路径，任务产物已是绝对路径。
+  const acceptanceFile = local && /\.(sldprt|sldasm)$/i.test(local.name)
+    ? (/^[a-z]:[\\/]/i.test(local.path) ? local.path
+      : folder ? `${folder.replace(/[\\/]+$/, "")}/${local.path}` : "")
+    : "";
 
   return <AssistantRuntimeProvider runtime={runtime}>
-    <RememberHistory id={threadId} enabled={restored} onTitle={onTitle} />
+    <TrackRunning id={threadId} />
+    {active
+      ? <RememberHistory id={threadId} enabled={restored} onTitle={onTitle} />
+      : <PersistFinishedHistory id={threadId} enabled={restored} />}
     <LiveActivity.Provider value={{ run, setRun }}>
     <OpenPreview.Provider value={openPreview}>
-      <main className="cad-workspace" data-view={mobileView}>
+      <main className="cad-workspace" data-view={mobileView} hidden={!active}>
         {layout.nav && <WorkbenchPanel panel="nav" width={layout.navWidth} resize={layout.resize}>
           {projectSidebar}
         </WorkbenchPanel>}
@@ -438,12 +537,13 @@ function Conversation({ threadId, restored, selection, setSelection, settings, s
           <AgentPanel threadId={threadId} selection={selection} setSelection={setSelection} settings={settings}
             references={references} attachments={attachments}
             attachmentBusy={attachmentBusy} attachmentError={attachmentError} onAttach={attachFiles} removeReference={removeReference}
-            onDelivered={loadFolder} webSearch={webSearch} setWebSearch={setWebSearch}
+            onDelivered={loadFolder} threadTasks={threadTasks} webSearch={webSearch} setWebSearch={setWebSearch}
             folderBusy={folderBusy} project={project}
+            folder={folder} files={files} acceptanceFile={acceptanceFile}
             openSettings={() => edit({ thread: currentThread })} />
         </WorkbenchPanel>}
       </main>
-      {drawerOpen && <WorkspaceDrawer key={drawer} dialog={drawerDialog} title={drawer === "nav" ? "项目导航" : "工程文件"} onClose={closeDrawer} mobile={layout.mobile}>
+      {active && drawerOpen && <WorkspaceDrawer key={drawer} dialog={drawerDialog} title={drawer === "nav" ? "项目导航" : "工程文件"} onClose={closeDrawer} mobile={layout.mobile}>
         {drawer === "nav" ? projectSidebar : filePanel}
       </WorkspaceDrawer>}
     </OpenPreview.Provider>

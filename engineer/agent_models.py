@@ -13,17 +13,22 @@ load_dotenv(os.getenv("ENGINEER_AGENT_ENV_FILE") or Path(__file__).with_name(".e
 REQUEST_MODEL = ContextVar("request_model", default=None)
 
 DEFAULT_MODEL = os.getenv("ENGINEER_AGENT_MODEL", "gpt-6.1-sol")
-MODEL_TIMEOUT = 120
-AGENT_TIMEOUT = 480
+MODEL_TIMEOUT = 600
+AGENT_TIMEOUT = MODEL_TIMEOUT
+DASHSCOPE_PROFILE = (
+    "DashScope",
+    os.getenv("DASHSCOPE_BASE_URL", "https://dashscope.aliyuncs.com/compatible-mode/v1"),
+    "DASHSCOPE_API_KEY",
+)
+CLAUDE_GATEWAY_PROFILE = ("OpenAI", "https://synai996.space/v1", "ENGINEER_CLAUDE_GATEWAY_API_KEY")
 PROFILES = {
     "gpt-6.1-sol": ("OpenAI", "https://synai996.space/v1", "ENGINEER_GATEWAY_API_KEY"),
     "gpt-6.2-sol": ("OpenAI", "https://synai996.space/v1", "ENGINEER_GATEWAY_API_KEY"),
+    "claude-opus-5-5": CLAUDE_GATEWAY_PROFILE,
+    "claude-sonnet-5-5": CLAUDE_GATEWAY_PROFILE,
     "deepseek-flash": ("DeepSeek", "https://api.deepseek.com/v1", "DEEPSEEK_API_KEY"),
-    "qwen3.8-flash": (
-        "DashScope",
-        os.getenv("DASHSCOPE_BASE_URL", "https://dashscope.aliyuncs.com/compatible-mode/v1"),
-        "DASHSCOPE_API_KEY",
-    ),
+    "qwen3.8-flash": DASHSCOPE_PROFILE,
+    "qwen4-max": DASHSCOPE_PROFILE,
 }
 
 

@@ -2,6 +2,7 @@
 import asyncio
 import json
 import logging
+import re
 from contextlib import contextmanager
 from uuid import uuid4
 from pathlib import Path
@@ -10,13 +11,13 @@ from pydantic import BaseModel, Field
 from starlette.exceptions import HTTPException
 from starlette.responses import FileResponse
 
-from engineering_tasks import TaskStore, digest
-from agent_outputs import artifact_filename
+from engineering_tasks import TaskStore, digest, now
+from agent_outputs import artifact_filename, register_saved_output
 from agent_activity import activity, capture
 from wps_document_workflow import execute_new_document, execute_source_report, execute_template_document
-from deepseek_search import reference_decided
 from solidworks_workflow import RadialPart, build_radial_part
-from solidworks_tools import execute_sequence
+from solidworks_tools import execute_sequence, primary_solidworks_file, read_resume, resume_manifest, verified_feature_reference
+from solidworks_trace import CURRENT_TRACE, SolidWorksTrace
 from cad_resources import verify_resources
 from project_components import create_project_components, library_for
 
@@ -25,6 +26,9 @@ logger = logging.getLogger(__name__)
 ROOT = Path(__file__).resolve().parent / '.data' / 'engineering'
 STORE = TaskStore(ROOT)
 JOBS = {}
+FAILURE_NOTE_JOBS = {}
+CONTINUATION_JOBS = {}
+MAX_SOLIDWORKS_CONTINUATIONS = 3
 QUEUES = {name: asyncio.Lock() for name in ('cad', 'wps', 'solidworks')}
 
 
@@ -49,6 +53,7 @@ class Parameter(BaseModel):
 
 class TaskRequest(BaseModel):
     preview_page: int | None = Field(default=None, ge=0)
+    preview_model: int | None = Field(default=None, ge=0)
     user_id: str
     thread_id: str = Field(default='initial', min_length=1, max_length=100)
     action: str = 'list'
@@ -74,7 +79,18 @@ def edit_rows(edits, originals):
 
 def spawn(task):
     key = task['id']
-    if key not in JOBS or JOBS[key].done():
+    if task['status'] == 'queued' and (key not in JOBS or JOBS[key].done()):
+        if dependency := task['plan'].get('dependsOn'):
+            preceding = STORE.get(task['owner'], dependency)
+            if preceding['status'] != 'completed' and (preceding.get('continuation') or {}).get('status') == 'planning':
+                return
+            if preceding['status'] in ('failed', 'interrupted', 'superseded'):
+                blocked = STORE.state(task, 'failed', retryable=False, error='前置任务未完成，本任务未执行。')
+                for dependent in STORE.queued_dependents(blocked):
+                    spawn(dependent)
+                return
+            if preceding['status'] != 'completed':
+                return
         JOBS[key] = asyncio.create_task(run(task), name='engineering-' + key)
 
 
@@ -88,7 +104,7 @@ def task_activity(task, label):
 
     with capture(events, update):
         try:
-            yield
+            yield events
         except asyncio.CancelledError:
             update("stopped")
             raise
@@ -101,11 +117,363 @@ def task_activity(task, label):
 
 
 async def run(task):
-    labels = {"automatic": "自动重试", "manual": "手动重试"}
+    labels = {"automatic": "自动重试", "manual": "手动重试", "recovery": "服务恢复后自动续跑"}
     while task['status'] == 'queued':
-        with task_activity(task, labels.get(task.get('nextAttempt'), "确认执行")):
-            await execute_task(task)
+        events = ()
+        try:
+            with task_activity(task, labels.get(task.get('nextAttempt'), "自动执行" if task.get('autoExecute') else "确认执行")) as events:
+                await execute_task(task)
+        except asyncio.CancelledError:
+            remember_failure_note(STORE.get(task['owner'], task['id']), events)
+            raise
         task = STORE.get(task['owner'], task['id'])
+        if task['status'] == 'completed' and task['kind'] == 'solidworks_mcp':
+            record_solidworks_completion(task)
+            task = STORE.get(task['owner'], task['id'])
+        if (task.get('continuation') or {}).get('status') == 'planning':
+            spawn_solidworks_continuation(task)
+            if task['status'] != 'completed':
+                return
+        if note := remember_failure_note(task, events):
+            spawn_failure_note(task, note)
+    for dependent in STORE.queued_dependents(task):
+        spawn(dependent)
+
+
+def current_failure_note_id(task):
+    return f"{task['id']}:{task['revision']}:{task.get('attempt', 0)}"
+
+
+def record_continuation_note(row, phase, text):
+    key = f"{current_failure_note_id(row)}:continuation:{phase}"
+    row.setdefault("progressNotes", {}).setdefault(key, {
+        "id": key, "taskId": row["id"], "createdAt": now(), "status": "ready", "kind": "progress", "text": text,
+    })
+
+
+def spawn_solidworks_continuation(task):
+    key = task['id']
+    if key not in CONTINUATION_JOBS or CONTINUATION_JOBS[key].done():
+        job = asyncio.create_task(continue_solidworks(task), name="solidworks-continuation-" + key)
+        CONTINUATION_JOBS[key] = job
+        job.add_done_callback(lambda done: CONTINUATION_JOBS.pop(key, None)
+                              if CONTINUATION_JOBS.get(key) is done else None)
+
+
+def continuation_models(task):
+    root = Path(task["plan"]["outputFolder"]).resolve()
+    saved = {item["savedModel"]: item["digest"] for item in task.get("savedModels", {}).values()}
+    partial = task.get("partialResult") or {}
+    if partial.get("savedPath"):
+        saved[partial["savedPath"]] = partial.get("snapshotDigest")
+    if task["status"] == "completed":
+        result = task.get("result") or {}
+        for file in [*(result.get("files") or []), result.get("savedPath")]:
+            if file and Path(file).suffix.casefold() in {".sldprt", ".sldasm", ".slddrw"}:
+                saved.setdefault(file, None)
+    files = []
+    for file, fingerprint in saved.items():
+        try:
+            path = Path(file).resolve(strict=True)
+            if (path.is_relative_to(root) and path.is_file()
+                    and (digest(path) == fingerprint if fingerprint else task["status"] == "completed")):
+                files.append({"path": str(path), "partial": file == partial.get("savedPath")})
+        except OSError:
+            continue
+    return files
+
+
+async def continue_solidworks(task):
+    import agent_backend as app
+    from agent_react import ModelTemporarilyUnavailable
+
+    child = None
+    quiet_model_failure = False
+    try:
+        models = await asyncio.to_thread(continuation_models, task)
+        plan, reason = await app.replan_solidworks_task(task, models)
+        if not plan:
+            reason = reason or "对话模型未提交可执行的续建任务单。"
+        else:
+            child = STORE.queue_solidworks_continuation(task, plan)
+    except ModelTemporarilyUnavailable as exc:
+        quiet_model_failure = True
+        reason = str(exc.detail)
+        logger.warning("SolidWorks continuation exhausted model retries for %s", task["id"])
+    except (HTTPException, TimeoutError, OSError, ValueError) as exc:
+        logger.warning("SolidWorks continuation failed for %s", task["id"], exc_info=True)
+        child = None
+        reason = str(getattr(exc, "detail", None) or "重新规划或保存续建任务单失败，请检查后台日志。")
+    except Exception:
+        logger.exception("Could not continue SolidWorks task %s", task["id"])
+        child = None
+        reason = "重新规划时发生内部错误，请检查后台日志。"
+
+    def report(row):
+        if child:
+            record_continuation_note(row, "queued", f"已生成续建任务单「{child['plan']['outputTitle']}」，正在自动执行。")
+        else:
+            row["continuation"] = {"status": "failed", "reason": reason}
+            if not quiet_model_failure:
+                record_continuation_note(row, "stopped", f"自动续建已停止。{reason}")
+
+    updated = STORE.change(task["owner"], task["id"], report)
+    if child:
+        spawn(child)
+    else:
+        for dependent in STORE.queued_dependents(updated):
+            spawn(dependent)
+
+
+def delivery_progress_text(plan, outcome):
+    progress = plan.get("deliveryProgress") or {}
+    titles = progress.get("titles") or []
+    current = progress.get("current")
+    if not isinstance(current, int) or len(titles) < 2 or not 1 <= current <= len(titles):
+        return ""
+    current_title = titles[current - 1]
+    following = titles[current] if current < len(titles) else None
+    if outcome == "queued":
+        lines = [f"本次设计分 {len(titles)} 个任务单。即将自动执行第 {current} 项「{current_title}」。"]
+        if current == 1:
+            lines.append("\n".join(f"{i}. {title}" for i, title in enumerate(titles, 1)))
+        return "\n\n".join(lines)
+    if outcome == "completed":
+        return (f"第 {current}/{len(titles)} 个任务单「{current_title}」已完成。"
+                + (f"下一项任务是「{following}」。" if following else "本次分项交付已执行完毕。"))
+    return (f"第 {current}/{len(titles)} 个任务单「{current_title}」已停止。"
+            + (f"处理当前任务的错误后，再进入下一项「{following}」。" if following else "请先核对当前任务的错误。"))
+
+
+def solidworks_completion_text(task):
+    title = task["plan"].get("outputTitle") or "SolidWorks 模型"
+    delivery = task.get("result") or {}
+    primary = primary_solidworks_file(delivery.get("files", []))
+    name = f"，主要成果为「{primary.name}」" if primary else ""
+    messages = list(filter(None, [
+        delivery_progress_text(task["plan"], "completed"),
+        f"「{title}」已执行 {delivery.get('stepCount', 0)} 个步骤{name}。",
+        "### 验收结果",
+    ]))
+    names = {"bounding_box_mm": "包围盒尺寸（X × Y × Z）", "component_count": "组件实例数",
+             "no_interference": "装配干涉", "solid_body_count": "实体数量", "volume_mm3": "体积",
+             "feature_count": "特征数量", "mass_kg": "质量", "mate_count": "配合数量"}
+    units = {"components": "个", "bodies": "个", "features": "个", "mm^3": "mm³"}
+    model_checks = delivery.get("modelChecks", [])
+    if not model_checks:
+        messages.append("本次没有可用的验收记录。")
+
+    def display(value):
+        if value is None:
+            return "未取得"
+        if isinstance(value, (list, tuple)):
+            return " × ".join(map(display, value))
+        if isinstance(value, bool):
+            return "是" if value else "否"
+        return str(value)
+
+    for entry in model_checks:
+        result = entry["result"]
+        measured = result.get("measured") or {}
+        label = "最终模型验收" if entry["step"] == "最终验收" else f"节点 `{entry['step']}`"
+        checks = result.get("checks") or []
+        interference = measured.get("interference") or ((result.get("data") or {}) if entry["tool"] == "check_interference" else {})
+        count = interference.get("interference_count")
+        rows = []
+        if checks:
+            passed = sum(row.get("passed") is True for row in checks)
+            failed = sum(row.get("passed") is False for row in checks)
+            messages.append(f"**{label}** · {passed} 项通过，{failed} 项未通过，{len(checks) - passed - failed} 项未确认。")
+            for check in checks:
+                state = check.get("passed")
+                status = "通过" if state is True else "未通过" if state is False else "未确认"
+                key = check["name"]
+                if key == "no_interference":
+                    actual = f"{count} 处" if count is not None else "未取得干涉数量"
+                    expected = "0 处" if check.get("expected") is True else "存在干涉"
+                    detail = f"实测 {actual}，预期 {expected}"
+                else:
+                    unit = check.get("unit") or ""
+                    suffix = f" {units.get(unit, unit)}" if unit else ""
+                    detail = f"实测 {display(check.get('actual'))}{suffix}，预期 {display(check.get('expected'))}{suffix}"
+                    if check.get("tolerance") is not None:
+                        detail += f"，允许偏差 ±{check['tolerance']:g}{suffix}"
+                rows.append(f"- **{names.get(key, key)} · {status}**  \n  {detail}。")
+        elif result.get("status") == "error":
+            messages.append(f"**{label} · 未完成**。{result.get('message', '')}")
+        else:
+            messages.append(f"**{label}** · 测量已完成。")
+            if box := (measured.get("bounding_box_mm") or {}).get("size"):
+                rows.append(f"- 包围盒尺寸（X × Y × Z）为 {display(box)} mm。")
+            if measured.get("component_count") is not None:
+                rows.append(f"- 组件实例数为 {measured['component_count']} 个。")
+            if count is not None:
+                rows.append(f"- 装配干涉 {count} 处。")
+        pairs = interference.get("interferences") or []
+        for pair in pairs[:10]:
+            components = " / ".join(pair.get("components") or []) or "组件未报告"
+            volume = pair.get("volume_mm3")
+            rows.append(f"- 干涉明细 · {components}" + (f"，重叠体积 {volume:g} mm³。" if volume is not None else "。"))
+        if count is not None and count > min(len(pairs), 10):
+            rows.append(f"- 另有 {count - min(len(pairs), 10)} 处干涉未在此展开。")
+        if rows:
+            messages.append("\n".join(rows))
+    if any(Path(path).suffix.lower() == ".slddrw" for path in delivery.get("files", [])):
+        drawing_checks = delivery.get("drawingChecks") or []
+        messages.append("**工程图验收**")
+        if not drawing_checks:
+            messages.append("工程图已保存，本次没有单独的图纸验收记录。")
+        for check in drawing_checks:
+            if "assemblyDimensions" in check:
+                labels = {"pattern_x": "孔组横距", "pattern_y": "孔组纵距", "pattern_diameter": "四处圆径",
+                          "offset_x": "孔心横向边距", "offset_y": "孔心纵向边距", "base_width": "底板宽度",
+                          "axis_pitch": "轴心距", "axis_height": "轴心至底座边缘", "shaft_diameter": "轴端直径",
+                          "shaft_extension": "轴伸（自盖外端面）",
+                          "envelope_x": "外形 X", "envelope_y": "外形 Y", "envelope_z": "外形 Z",
+                          "control_x": "操作件横向中心距", "control_y": "操作件纵向中心距",
+                          "control_diameter": "操作件直径",
+                          "span_x": "可见横向跨度", "span_y": "可见纵向跨度"}
+                views = check["assemblyDimensions"]
+                kinds = {d["kind"] for v in views for d in v["measurements"]}
+                messages.append(f"- **装配图标注** · 新增 {sum(v['added'] for v in views)} 项，单位 mm。")
+                if not any(v.get("dimensions_after", v["added"]) for v in views):
+                    messages.append("  - **标注未通过**。未检测到有效尺寸，不可按完整工程图交付。")
+                if any(k.startswith("envelope_") for k in kinds):
+                    messages.append("  - 外形参考尺寸来自出图时的实体极值，模型变更后需重新出图。")
+                for view in views:
+                    measured = "、".join(f"{labels.get(d['kind'], d['kind'])} {d['value_mm']:g}"
+                                        for d in view["measurements"])
+                    if measured:
+                        messages.append(f"  - {view['view']} · {measured}")
+                    for warning in view["warnings"][:3]:
+                        messages.append(f"  - {view['view']} · {warning}")
+                missing = [label for label, group in (
+                    ("安装孔组", {"pattern_x", "pattern_y", "pattern_diameter"}),
+                    ("边距", {"offset_x", "offset_y"}), ("轴端直径", {"shaft_diameter"}),
+                    ("中心高", {"axis_height"}), ("中心距", {"axis_pitch"})) if not group <= kinds]
+                if missing:
+                    messages.append("  - 本次未自动确认（如适用）：" + "、".join(missing) + "。")
+                if "shaft_diameter" in kinds and "shaft_extension" not in kinds:
+                    messages.append("  - 未确认轴伸长度。")
+                supplement = check.get("supplement") or {}
+                roles = {"end": "端视图", "section": "剖视图", "detail": "局部放大图", "mount": "安装面视图"}
+                for v in supplement.get("views", []):
+                    messages.append(f"  - {v['sheet']} · {roles[v['role']]} {v['name']}")
+                if spec := supplement.get("requirements"):
+                    messages.append(f"  - 技术要求依据《{spec['source']}》。配合公差为{'、'.join(spec.get('fits') or ['待校核'])}。")
+                messages.extend(f"  - 待核对 · {w}" for w in supplement.get("warnings", []))
+                messages.append("  - 可见跨度仅反映所选边界，标注结果不代表装配校核通过。")
+                continue
+            if overlap := check.get("overlap"):
+                if overlap.get("dimensions") == 0:
+                    messages.append("- **标注重叠 · 未评估**。主图没有可检查的尺寸。")
+                    continue
+                count = overlap.get("overlaps_after", 0)
+                messages.append(f"- **标注重叠 · {'通过' if count == 0 else '未通过'}**。实测 {count} 处，预期 0 处。")
+                findings = (overlap.get("remaining_overlaps") or []) + (overlap.get("annotation_overlaps") or [])
+                for item in findings[:10]:
+                    messages.append(f"  - {item.get('dimension', '')} / {item.get('conflicts_with', '')} ({item.get('kind', '')})")
+            elif check.get("status") == "error":
+                messages.append(f"- **图纸完整性 · 未完成**。{check.get('message', '')}")
+            else:
+                messages.append(f"- **图纸完整性 · {'通过' if check.get('passed') else '未通过'}**。"
+                                f"{check.get('errors', 0)} 项错误，{check.get('warnings', 0)} 项警告。")
+                for item in (check.get("findings") or [])[:10]:
+                    view = f" · {item['view']}" if item.get("view") else ""
+                    messages.append(f"  - {item.get('message', item.get('rule', ''))}{view}")
+    return "\n\n".join(messages)
+
+
+def record_solidworks_completion(task):
+    key = f"{task['id']}:{task['revision']}:complete"
+
+    def update(row):
+        row.setdefault("progressNotes", {}).setdefault(key, {
+            "id": key, "taskId": row["id"], "createdAt": now(), "status": "ready", "kind": "progress",
+            "text": solidworks_completion_text(row),
+        })
+        plan = row["plan"]
+        progress = plan.get("deliveryProgress") or {}
+        current, titles = progress.get("current"), progress.get("titles") or []
+        if (plan.get("autoAdvance") and not row.get("error") and isinstance(current, int) and 1 <= current < len(titles)
+                and not row.get("continuation")):
+            row["continuation"] = {"status": "planning"}
+            record_continuation_note(row, "planning", f"正在自动规划第 {current + 1}/{len(titles)} 阶段「{titles[current]}」。")
+
+    STORE.change(task["owner"], task["id"], update)
+
+
+def remember_failure_note(task, events=()):
+    if (task['kind'] not in {'solidworks', 'solidworks_mcp'}
+            or task['status'] not in {'failed', 'interrupted'} or not task.get('error')):
+        return None
+    note_id = current_failure_note_id(task)
+    if existing := task.get("failureNotes", {}).get(note_id):
+        return existing if existing["status"] == "pending" else None
+    progress = task.get("progressCheckpoint") or {}
+    partial = task.get("partialResult") or {}
+    repairs = [
+        {"status": event["status"], **({"detail": event["detail"][:300]} if event.get("detail") else {})}
+        for event in events if event.get("name") in {"_repair_operation", "_agent_repair_attempt"}
+    ]
+    facts = {
+        "title": task['plan'].get('outputTitle') or 'SolidWorks 建模',
+        "error": str(task["error"])[:1400],
+        "completedSteps": sum(node.get("status") == "completed" for node in task.get("nodeStates", {}).values()) or progress.get("completed"),
+        "lastSavedStep": progress.get("lastStep"),
+        "repairs": repairs[-8:],
+        "repairCount": sum(event.get("name") == "_repair_operation" for event in events),
+        "agentRepairCalls": task.get("agentRepairCalls", 0),
+        "hasPartialModel": bool(progress and task['kind'] == "solidworks_mcp"),
+        "partialFilename": partial.get("filename"),
+        "canResume": False,
+    }
+    if draft := task.get("repairDraft"):
+        facts["repairDraft"] = {key: draft[key] for key in ("node", "reason", "blocked_on") if key in draft}
+    missing_reference = re.search(r"无法定位前序结果\s+([A-Za-z][A-Za-z0-9_-]*#/[^\s。；]+)", facts["error"])
+    if missing_reference and task["kind"] == "solidworks_mcp":
+        import agent_backend as app
+        snapshot = partial_solidworks_snapshot(task, task_artifact(task, app.DATA))
+        if snapshot:
+            reference = verified_feature_reference(missing_reference[1], task["plan"]["operations"], snapshot["results"])
+            if reference:
+                facts["verifiedReference"] = reference
+    profile = task["plan"].get("repairProfile") or next(
+        (event["name"] for event in task.get("activityRuns", {}).get("planning", {}).get("events", [])
+         if event.get("kind") == "model"), None)
+    pending = {"id": note_id, "taskId": task["id"], "attempt": task.get("attempt", 0), "status": "pending",
+               "createdAt": now(), "facts": facts, "profile": profile}
+    updated = STORE.change(task["owner"], task["id"],
+                           lambda row: row.setdefault("failureNotes", {}).setdefault(note_id, pending))
+    note = updated["failureNotes"][note_id]
+    return note if note["status"] == "pending" else None
+
+
+def spawn_failure_note(task, note):
+    key = note["id"]
+    if key not in FAILURE_NOTE_JOBS or FAILURE_NOTE_JOBS[key].done():
+        job = asyncio.create_task(generate_failure_note(task, note), name="engineering-note-" + key)
+        FAILURE_NOTE_JOBS[key] = job
+        job.add_done_callback(lambda done: FAILURE_NOTE_JOBS.pop(key, None)
+                              if FAILURE_NOTE_JOBS.get(key) is done else None)
+
+
+async def generate_failure_note(task, note):
+    import agent_backend as app
+    facts = note["facts"]
+    try:
+        explanation = await app.explain_solidworks_failure(facts, note.get("profile"))
+    except Exception:
+        logger.warning("Could not generate SolidWorks failure explanation for task %s", task["id"], exc_info=True)
+        explanation = None
+    if not explanation or not explanation.get("text"):
+        progress = (f"\n\n已保留前 {facts['completedSteps']} 步，可下载部分模型。"
+                    if facts["hasPartialModel"] else "")
+        explanation = {"text": f"「{facts['title']}」执行已停止。{facts['error']}{progress}", "model": None}
+    public_note = {key: note[key] for key in ("id", "taskId", "attempt", "createdAt")}
+    public_note.update(status="ready", hasPartialModel=facts["hasPartialModel"],
+                       partialFilename=facts["partialFilename"], **explanation)
+    STORE.change(task["owner"], task["id"], lambda row: row["failureNotes"].update({note["id"]: public_note}))
 
 
 async def execute_task(task):
@@ -134,6 +502,8 @@ async def execute_task(task):
                 verify_component_resources(plan.get('componentResources'))
             if category != 'wps' and artifact_path.exists():
                 raise HTTPException(409, '已有未经完整校验的成果，请先核对。')
+            if task['kind'] == 'solidworks_mcp' and (task.get('nextAttempt') == 'recovery' or plan.get("resumeCheckpoint")):
+                raise HTTPException(409, '已取消保存点回放，请核对已保存的模型。')
             if category == 'wps' and not wps_input_unchanged(plan, artifact_path):
                 raise HTTPException(409, '文档任务副本已变化，请核对已有文件后重新规划。')
             if not STORE.claim(task):
@@ -189,7 +559,35 @@ async def execute_task(task):
                 result = await modify_cad_workflow(scoped_cad_service, app.tool, app.DATA, Path(plan['sourcePath']), plan['sourceDigest'],
                                                    edits, plan['calls'], app.UNITS, artifact_id=task['id'], phase=phase)
             elif task['kind'] == 'solidworks_mcp':
-                result = await execute_sequence(plan, artifact_path, app.service, app.tool, phase)
+                trace = SolidWorksTrace(artifact_path.with_suffix(".trace"))
+                def on_node(step, status, detail):
+                    if status in {"running", "restored"}:
+                        trace.step = step
+                    def update(row):
+                        states = row.setdefault("nodeStates", {})
+                        if status == "restored":
+                            for op in plan["operations"]:
+                                key = op["id"]
+                                states.setdefault(key, {}).update(status="completed" if key in detail else "pending")
+                        else:
+                            node = states.setdefault(step, {})
+                            node["status"] = status
+                            if status == "running":
+                                node["attempts"] = node.get("attempts", 0) + 1
+                            if status == "failed" and detail:
+                                node.setdefault("firstFailure", detail)
+                            if detail:
+                                if status == "completed" and isinstance(detail, dict) and detail.get("savedModel"):
+                                    row.setdefault("savedModels", {})[step] = detail
+                                else:
+                                    node["detail"] = detail
+                    STORE.change(task["owner"], task["id"], update)
+
+                trace_token = CURRENT_TRACE.set(trace)
+                try:
+                    result = await execute_sequence(plan, artifact_path, app.service, app.tool, phase, on_node=on_node)
+                finally:
+                    CURRENT_TRACE.reset(trace_token)
             elif task['kind'] == 'solidworks':
                 result = await build_radial_part(app.service, app.tool, artifact_path,
                                                  RadialPart.model_validate(plan['radialPart']), Path(template['snapshot']), phase)
@@ -219,10 +617,14 @@ async def execute_task(task):
             if result:
                 STORE.state(task, "completed", result=result, error="服务停止前成果已完成，可下载。")
                 raise
+            task = STORE.get(task['owner'], task['id'])
+            if snapshot := partial_solidworks_snapshot(task, artifact_path):
+                await finish_partial_solidworks(task, snapshot, "执行中断。")
+                raise
             STORE.state(task, 'interrupted', error='服务停止，执行结果待核对；不会自动重复执行。')
             raise
         except Exception as exc:
-            handle_failure(task, exc, artifact_path, started)
+            await handle_failure(STORE.get(task["owner"], task["id"]), exc, artifact_path, started)
 
 
 def wps_input_unchanged(plan, path):
@@ -231,7 +633,60 @@ def wps_input_unchanged(plan, path):
     return path.is_file() and digest(path) == plan["documentDigest"]
 
 
-def handle_failure(task, exc, artifact_path, started):
+def partial_solidworks_snapshot(task, artifact):
+    if task['kind'] != 'solidworks_mcp':
+        return None
+    try:
+        plan = task['plan']
+        reference = resume_manifest(artifact) or plan.get('resumeCheckpoint')
+        if reference:
+            return read_resume(reference, plan['operations'])
+    except (HTTPException, OSError, ValueError, KeyError, TypeError):
+        return None
+    return None
+
+
+def partial_solidworks_name(task, snapshot):
+    title = artifact_filename(task['plan'].get('outputTitle'), 'SolidWorks', '.sldprt')
+    return f"{Path(title).stem[:60]}_部分成果_前{snapshot['completed']}步.sldprt"
+
+
+def record_solidworks_failure(task, error, *, auto_continue=False, **values):
+    def update(row):
+        row.update(status="failed", error=error, retryable=False, **values)
+        if auto_continue:
+            row["continuation"] = {"status": "planning"}
+            record_continuation_note(row, "planning", f"{error}\n\n正在修复。对话模型会根据执行记录和已保存的模型重新生成续建任务单。")
+    STORE.change(task["owner"], task["id"], update)
+
+
+async def finish_partial_solidworks(task, snapshot, error, *, auto_continue=False):
+    import agent_backend as app
+    model = snapshot['model']
+    filename = partial_solidworks_name(task, snapshot)
+    progress = {key: snapshot[key] for key in ('completed', 'lastStep')}
+    previous = task.get('partialResult') or {}
+    reusable = False
+    if previous.get('snapshotDigest') == model['digest'] and previous.get('savedPath'):
+        try:
+            reusable = await asyncio.to_thread(digest, Path(previous['savedPath'])) == model['digest']
+        except OSError:
+            pass
+    if reusable:
+        delivery = {key: previous[key] for key in ('savedPath', 'outputReceipt') if key in previous}
+    else:
+        try:
+            with activity("step", "_deliver_partial"):
+                delivery = await app.publish_output(Path(model['path']), task['plan'].get('outputFolder'), filename)
+        except Exception:
+            logger.warning("Could not publish partial SolidWorks artifact for task %s", task['id'], exc_info=True)
+            delivery = {"saveError": "工作区自动保存失败，部分模型仍可下载。"}
+    partial = {**progress, **delivery, "filename": filename, "snapshotDigest": model['digest']}
+    message = f"{error} 已保留前 {progress['completed']} 步的部分模型，可下载。"
+    record_solidworks_failure(task, message, auto_continue=auto_continue, progressCheckpoint=progress, partialResult=partial)
+
+
+async def handle_failure(task, exc, artifact_path, started):
     try:
         recovered = STORE.recovered_result(task)
         if recovered:
@@ -243,6 +698,16 @@ def handle_failure(task, exc, artifact_path, started):
     except (OSError, HTTPException, ValueError, KeyError):
         artifact_unchanged = False
     error = exc.detail if isinstance(exc, HTTPException) else '执行失败，请检查桌面程序及日志。'
+    auto_continue = (started and task['kind'] == 'solidworks_mcp' and task['plan'].get('autonomous')
+                     and task['plan'].get('continuationDepth', 0) < MAX_SOLIDWORKS_CONTINUATIONS)
+    if started and task['kind'] == 'solidworks_mcp' and task['plan'].get('continuationDepth', 0) >= MAX_SOLIDWORKS_CONTINUATIONS:
+        error = f"{error} 已达到三次自动续建上限。"
+    if started and (snapshot := partial_solidworks_snapshot(task, artifact_path)):
+        await finish_partial_solidworks(task, snapshot, error, auto_continue=auto_continue)
+        return
+    if auto_continue:
+        record_solidworks_failure(task, error, auto_continue=True)
+        return
     retryable = (task['kind'] != 'solidworks_mcp' and not task["plan"].get("projectComponents")
                  and started and artifact_unchanged) and (not isinstance(exc, HTTPException) or exc.status_code >= 500)
     if retryable and not task.get('autoRetried') and task.get('nextAttempt') != 'manual':
@@ -284,7 +749,14 @@ async def deliver(task, result):
         if "replacements" in plan and not marker.exists():
             marker.write_text(json.dumps(metadata, ensure_ascii=False), encoding='utf-8')
     elif task['kind'] == 'solidworks_mcp':
-        filename = artifact_filename(plan.get('outputTitle'), 'SolidWorks-' + task['id'], '.json')
+        primary = primary_solidworks_file(result.get("files", []))
+        if primary:
+            delivery = await asyncio.to_thread(register_saved_output, primary)
+            result = {**result, **delivery, "primaryFile": str(primary), "filename": primary.name}
+        else:
+            result = {**result, "filename": "SolidWorks 执行报告.json"}
+        STORE.state(task, "completed", result=result, error=None)
+        return
     elif task['kind'] == 'solidworks':
         filename = artifact_filename(plan.get('outputTitle'), '零件-' + task['id'], '.sldprt')
     else:
@@ -300,22 +772,52 @@ async def deliver(task, result):
             delivery["desktopOpenWarning"] = "文件已保存到工作区。桌面软件自动打开失败，可手动打开该文件。"
         else:
             delivery["desktopOpened"] = True
-    STORE.state(task, 'completed', result={**result, **delivery, 'filename': Path(saved_path).name if saved_path else filename}, error=None)
+    def complete(row):
+        row.update(status="completed", result={**result, **delivery, "filename": Path(saved_path).name if saved_path else filename},
+                   error=None)
+    STORE.change(task["owner"], task["id"], complete)
 
 
 async def recover():
+    import agent_backend as app
     for task in STORE.all_unfinished():
+        if (job := JOBS.get(task['id'])) is not None and not job.done():
+            continue
         try:
             result = STORE.recovered_result(task)
             if result:
                 # Return the existing artifact. Do not republish a file with an uncertain delivery status.
                 STORE.state(task, 'completed', result=result, error='服务恢复：已核对现有成果，可下载；未重复执行。')
             elif task['status'] == 'queued':
-                spawn(task)
+                continue
+            elif snapshot := partial_solidworks_snapshot(task, task_artifact(task, app.DATA)):
+                await finish_partial_solidworks(task, snapshot, "上次执行中断。")
             else:
                 STORE.state(task, 'interrupted', error='上次执行中断，尚无完整校验记录，请核对已有文件后重新规划。')
         except Exception:
             STORE.state(task, 'interrupted', error='恢复校验失败，请检查现有成果，系统未自动重试。')
+        if note := remember_failure_note(STORE.get(task['owner'], task['id'])):
+            spawn_failure_note(task, note)
+    for task in STORE.all_unfinished():
+        spawn(task)
+    for task in STORE.completed_solidworks_stages_to_advance():
+        record_solidworks_completion(task)
+    for task in STORE.pending_solidworks_continuations():
+        spawn_solidworks_continuation(task)
+    for task in STORE.pending_failure_notes():
+        for note in task["failureNotes"].values():
+            if note["status"] == "pending":
+                spawn_failure_note(task, note)
+
+
+def present_solidworks_delivery(task):
+    if task["kind"] != "solidworks_mcp" or task["status"] != "completed":
+        return
+    result = task.get("result") or {}
+    if primary := primary_solidworks_file(result.get("files", [])):
+        if result.get("savedPath") != str(primary):
+            result.pop("outputReceipt", None)
+        result.update(primaryFile=str(primary), filename=primary.name, savedPath=str(primary))
 
 
 async def request(body: TaskRequest):
@@ -328,25 +830,39 @@ async def request(body: TaskRequest):
         return STORE.save_parameters(body.user_id, body.thread_id, body.version, [row.model_dump() for row in body.rows])
     if body.action == 'list':
         tasks = STORE.list(body.user_id, body.thread_id)
+        notes = []
         for task in tasks:
+            present_solidworks_delivery(task)
             task['dependencyPending'] = STORE.is_dependency_pending(task)
-            recommendation = task['plan'].get('webRecommendation')
-            task['pendingWebRecommendation'] = bool(recommendation and not reference_decided(body.user_id, recommendation['id']))
-        return {'tasks': tasks, 'parameters': STORE.parameters(body.user_id, body.thread_id)}
+            failure_notes = task.pop("failureNotes", {})
+            task["failureNoteInChat"] = bool(task.get("continuation")) or current_failure_note_id(task) in failure_notes
+            for note in failure_notes.values():
+                public = {key: value for key, value in note.items() if key not in {"facts", "profile"}}
+                if (note["id"] == current_failure_note_id(task) and note["status"] == "ready"
+                        and (progress := delivery_progress_text(task["plan"], "failed"))):
+                    public["text"] = "\n\n".join(filter(None, [public.get("text"), progress]))
+                notes.append(public)
+            for note in task.pop("progressNotes", {}).values():
+                if (task["kind"] == "solidworks_mcp" and task["status"] == "completed"
+                        and note["id"] == f"{task['id']}:{task['revision']}:complete"):
+                    note = {**note, "text": solidworks_completion_text(task)}
+                notes.append(note)
+        return {'tasks': tasks, 'parameters': STORE.parameters(body.user_id, body.thread_id),
+                'conversationNotes': sorted(notes, key=lambda note: note["createdAt"])}
     task = STORE.get(body.user_id, body.task_id)
     if task['thread'] != body.thread_id:
         raise HTTPException(404, '该任务不属于当前对话。')
     if body.action == 'get':
+        present_solidworks_delivery(task)
         return task
     if body.action == 'confirm':
-        recommendation = task['plan'].get('webRecommendation')
-        if recommendation and not reference_decided(body.user_id, recommendation['id']):
-            raise HTTPException(409, '请先在对话中决定是否将推荐文档加入知识库。')
         task = STORE.confirm(body.user_id, body.task_id, body.revision)
         if task['status'] == 'queued':
             spawn(task)
         return task
     if body.action == 'retry':
+        if task["kind"] == "solidworks_mcp":
+            raise HTTPException(409, "已取消 SolidWorks 保存点回放，请基于现有模型创建新任务。")
         task = STORE.retry(task, body.revision, body.version)
         spawn(task)
         return task
@@ -415,14 +931,52 @@ async def file_request(request):
         raise HTTPException(404, '任务不属于当前对话。')
     result = task.get('result') or {}
     preview = body.action == 'preview'
+    if body.action in {"verification", "verification_preview"}:
+        saved = (task.get("verificationFailure") or {}).get("savedModel")
+        path = Path(saved["path"]) if saved else None
+        if path is None or not path.is_file() or digest(path) != saved["digest"]:
+            raise HTTPException(404, "找不到已校验保存的验收副本。")
+        if body.action == "verification_preview":
+            from file_preview import render_preview
+            return await render_preview(path, app.service, app.tool)
+        return FileResponse(path, filename=path.name, media_type="application/octet-stream")
+    if body.action == 'partial':
+        if task['status'] not in {'failed', 'interrupted', 'superseded'}:
+            raise HTTPException(409, '当前任务没有可下载的部分模型。')
+        snapshot = partial_solidworks_snapshot(task, task_artifact(task, app.DATA))
+        if not snapshot:
+            raise HTTPException(409, '部分模型的保存点不可用或已变化。')
+        return FileResponse(Path(snapshot['model']['path']), filename=partial_solidworks_name(task, snapshot),
+                            media_type="application/octet-stream")
     if preview and task['kind'] == 'modify':
         path = Path(task['plan']['sourcePath'])
         if digest(path) != task['plan']['sourceDigest']:
             raise HTTPException(409, '来源已变化，请重新核对。')
     elif task['status'] == 'completed':
-        if STORE.recovered_result(task) is None:
+        verified_result = STORE.recovered_result(task)
+        if verified_result is None:
             raise HTTPException(409, '成果缺少完整校验记录，请先核对。')
         path = task_artifact(task, app.DATA)
+        if task["kind"] == "solidworks_mcp":
+            files = verified_result.get("files", [])
+            if body.action == "report":
+                return FileResponse(path, filename="SolidWorks 执行报告.json", media_type="application/json")
+            if body.preview_model is not None:
+                if body.preview_model >= len(files):
+                    raise HTTPException(404, "找不到该项成果。")
+                model = Path(files[body.preview_model])
+            else:
+                model = primary_solidworks_file(files)
+            if model and preview:
+                from file_preview import render_preview
+                return await render_preview(model, app.service, app.tool, body.preview_page or 0)
+            if model:
+                if model.is_symlink() or not model.is_file():
+                    raise HTTPException(404, "成果文件已移动或不存在。")
+                return FileResponse(model, filename=model.name, media_type="application/octet-stream")
+            if preview:
+                raise HTTPException(415, "本次任务没有可预览的成果文件。")
+            return FileResponse(path, filename="SolidWorks 执行报告.json", media_type="application/json")
         if preview and task['kind'] in ('wps', 'solidworks'):
             if task['kind'] == 'wps':
                 pdf = path.with_name('preview.pdf')

@@ -1,5 +1,6 @@
 """Logging configuration for SolidWorks MCP Server."""
 
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -31,6 +32,9 @@ def setup_logging(config: SolidWorksMCPConfig) -> None:
         "<level>{message}</level>",
         colorize=True,
     )
+    if trace_file := os.environ.get("ENGINEER_SOLIDWORKS_TRACE"):
+        logger.add(trace_file, level="DEBUG", diagnose=False, backtrace=False,
+                   format="{time:YYYY-MM-DD HH:mm:ss.SSS} | {level} | {name}:{function}:{line} | {message}")
 
     # File logging
     if config.log_file:

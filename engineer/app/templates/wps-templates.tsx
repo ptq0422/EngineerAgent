@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import EngineeringPanel from "../components/engineering-panel";
-import ChatActivity, { fetchChatActivity } from "../components/chat-activity";
+import ToolCallList, { fetchChatActivity } from "../components/tool-call-card";
 import OpenOutput from "../lib/open-output";
 import Badge from "../components/ui/badge";
 import Button from "../components/ui/button";
@@ -161,7 +161,7 @@ export default function WpsTemplates({ thread, bind }: { thread: TemplateThread 
       </section>
       <section className="resource-surface template-detail">
         <h2>{library && !library.generationAvailable ? "创建文档副本" : "创建生成任务"}</h2>
-        {activity && <ChatActivity run={activity} model="规划文档" label="规划文档" setRun={setActivity} />}
+        {activity && <ToolCallList run={activity} model="规划文档" label="规划文档" setRun={setActivity} />}
         <dl className="resource-facts">
           <div><dt>使用模板</dt><dd>{bound?.title || "请先绑定模板"}</dd></div>
           {thread?.binding?.path && <div><dt>保存位置</dt><dd>{thread.binding.path}</dd></div>}
@@ -171,7 +171,7 @@ export default function WpsTemplates({ thread, bind }: { thread: TemplateThread 
             disabled={!bound || Boolean(busy)} placeholder="例如，把标题改为设备验收记录，保留正文。"
             onChange={event => setInstruction(event.target.value)} /></label>
           {library && <p className="resource-muted">{library.generationAvailable
-            ? "智能体会先拟定任务单，经确认后生成独立文档。"
+            ? "智能体会拟定任务单并自动生成独立文档。"
             : "创建独立副本后，可在 WPS 中编辑并保存。"}</p>}
           <Button type="submit" variant="primary" icon="task" disabled={!bound || !thread || !instruction.trim() || Boolean(busy)}>
             {busy === "generate" ? "正在创建…" : library && !library.generationAvailable ? "创建文档副本" : "创建任务单"}

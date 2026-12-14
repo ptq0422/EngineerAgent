@@ -1,21 +1,18 @@
-"""DeepSeek search and user-reviewed engineering references."""
+"""DeepSeek web search and document text extraction."""
 
 import asyncio
-import hashlib
-import json
+import logging
 import os
 import re
-from pathlib import Path
 from urllib.parse import urlsplit
-from uuid import uuid4
 
 import httpx
 from starlette.exceptions import HTTPException
 
 from agent_activity import activity
-from agent_knowledge import ROOT
 
-RECOMMENDATIONS = Path(__file__).resolve().parent / ".data" / "web-references"
+logger = logging.getLogger(__name__)
+
 OFFICIAL_DOMAINS = (
     "autodesk.com", "iso.org", "iec.ch", "asme.org", "astm.org", "din.de",
     "samr.gov.cn", "sac.gov.cn", "nist.gov", "skf.com", "boschrexroth.com",
@@ -42,7 +39,7 @@ async def deepseek_tool(operation, payload):
     key = os.getenv("DEEPSEEK_API_KEY")
     if not key:
         raise HTTPException(503, "联网搜索需要已配置的 DeepSeek API Key。")
-    with activity("tool", {"search": "DeepSeek 联网搜索", "fetch": "DeepSeek 读取官方文档"}[operation]):
+    with activity("tool", {"search": "DeepSeek 联网搜索", "fetch": "DeepSeek 读取网页正文"}[operation]):
         async with httpx.AsyncClient(timeout=18, follow_redirects=False) as client:
             for attempt in range(2):
                 try:
@@ -59,9 +56,9 @@ async def deepseek_tool(operation, payload):
                     status = exc.response.status_code
                     if attempt or (status not in (408, 429) and status < 500):
                         raise HTTPException(502, f"DeepSeek {operation} 接口返回 HTTP {status}。") from None
-                except httpx.TransportError:
+                except httpx.TransportError as exc:
                     if attempt:
-                        raise HTTPException(502, "连接 DeepSeek 联网工具失败，请检查网络。") from None
+                        raise HTTPException(502, "连接 DeepSeek 联网工具失败，请检查网络。") from exc
                 except ValueError:
                     raise HTTPException(502, "DeepSeek 联网工具未返回有效 JSON。") from None
                 await asyncio.sleep(1)
@@ -94,56 +91,20 @@ async def search_web(query):
     return {"hits": hits}
 
 
-def record_path(owner, reference_id):
-    return RECOMMENDATIONS / str(owner) / f"{reference_id}.json"
-
-
-async def recommend_document(owner, hit, relevance):
-    if not hit["official"]:
-        return {"error": "该来源未通过官方域名核验。"}
+async def fetch_document(url):
     try:
-        page = await deepseek_tool("fetch", {"url": hit["url"]})
+        page = await deepseek_tool("fetch", {"url": url})
     except HTTPException as exc:
+        cause = exc.__cause__
+        logger.warning("DeepSeek 正文读取失败 url=%s: %s%s", url, exc.detail,
+                       f" ({type(cause).__name__}: {cause})" if cause else "")
         return {"error": exc.detail}
-    content = str(page.get("content") or "").strip()
-    if len(content) < 80:
-        return {"error": "正文不足，无法提供可核对的官方文档预览。"}
-    reference_id = uuid4().hex
-    data = {"id": reference_id, "title": str(page.get("title") or hit["title"])[:180],
-            "url": hit["url"], "host": hit["host"], "date": hit["date"], "relevance": relevance,
-            "preview": content[:1800]}
-    path = record_path(owner, reference_id)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("x", encoding="utf-8") as stream:
-        json.dump(data, stream, ensure_ascii=False)
-    return data
-
-
-def reference_decided(owner, reference_id):
-    return record_path(owner, reference_id).with_suffix(".decision").is_file()
-
-
-def decide_reference(owner, reference_id, add):
-    path = record_path(owner, reference_id)
-    if not path.is_file():
-        raise HTTPException(404, "官方文档推荐已不可用。")
-    reference = json.loads(path.read_text(encoding="utf-8"))
-    if not official_host(web_host(reference["url"])):
-        raise HTTPException(409, "此来源未通过官方域名核验。")
-    if not add:
-        path.with_suffix(".decision").touch()
-        return {"skipped": True}
-    folder = ROOT / "cad"
-    folder.mkdir(parents=True, exist_ok=True)
-    title = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "-", reference["title"]).strip(" .")[:65].rstrip(" .")
-    url_id = hashlib.sha256(reference["url"].encode()).hexdigest()[:10]
-    filename = f"官方参考-{title or reference['host']}-{url_id}.md"
-    try:
-        with (folder / filename).open("x", encoding="utf-8") as stream:
-            stream.write(f"# {reference['title']}\n\n原文：{reference['url']}\n\n"
-                         f"发布日期：{reference['date'] or '未知'}\n\n"
-                         f"## 文档节选\n\n{reference['preview']}\n")
-    except FileExistsError:
-        pass
-    path.with_suffix(".decision").touch()
-    return {"filename": filename}
+    content = page.get("content")
+    if not isinstance(content, str) or not content.strip():
+        provider_error = page.get("error")
+        if isinstance(provider_error, dict):
+            provider_error = provider_error.get("message") or provider_error.get("code")
+        logger.warning("DeepSeek 正文读取失败 url=%s: 响应缺少非空 content，提供方错误=%s，响应字段=%s",
+                       url, str(provider_error)[:300] if provider_error else "未提供", sorted(page))
+        return {"error": "来源未返回可保存的正文。"}
+    return {"content": content.strip()}
