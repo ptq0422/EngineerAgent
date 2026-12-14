@@ -6,12 +6,13 @@ import Icon from "../ui-icon";
 import IconButton from "../ui/icon-button";
 import { ReferenceChip, referenceKey } from "../reference-chip";
 import { modelChoices } from "../../lib/model-choices";
+import ContextMeter from "./context-meter";
 
 const attachments = ".dwg,.pdf,.docx,.xlsx,.txt,.md,.csv,.tsv,.json,.xml,.yaml,.yml,.toml,.ini,.log,.html,.css,.svg,.js,.jsx,.ts,.tsx,.py,.sql,.dxf,.png,.jpg,.jpeg,.webp,.gif,.bmp,.avif";
 
 // 输入区：多行输入 + 附件 + 模型 + 联网搜索 + 发送/停止，固定在对话底部。
 export default function Composer({ selection, setSelection, settings, folderBusy, running, references, removeReference,
-  attachmentBusy, attachmentError, onAttach, webSearch, setWebSearch }) {
+  attachmentBusy, attachmentError, onAttach, webSearch, setWebSearch, threadId, contextUsage, onCompactChange }) {
   const fileInput = useRef(null);
   const hasModel = Boolean(selection);
   const disabled = folderBusy || !hasModel;
@@ -54,5 +55,6 @@ export default function Composer({ selection, setSelection, settings, folderBusy
         ? <ComposerPrimitive.Cancel className="ui-button ui-button--primary composer-send"><Icon name="stop" />停止</ComposerPrimitive.Cancel>
         : <ComposerPrimitive.Send className="ui-button ui-button--primary composer-send" disabled={disabled || undefined}><Icon name="check" />发送</ComposerPrimitive.Send>}
     </div>
+    <ContextMeter threadId={threadId} usage={contextUsage} onChange={onCompactChange} />
   </ComposerPrimitive.Root>;
 }

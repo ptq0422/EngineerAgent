@@ -375,6 +375,8 @@ function Conversation({ threadId, restored, selection, setSelection, settings, s
   const currentThread = state.list.find(item => item.id === threadId);
   const [run, setRun] = useState(null);
   const [webSearch, setWebSearch] = useState(true);
+  const [contextUsage, setContextUsage] = useState(null);
+  const [compactContext, setCompactContext] = useState(false);
   const [cadDisplay, setCadDisplay] = useState(defaultCadDisplay);
   const [history] = useState(() => restored ? threadHistory(threadId) : []);
   const showPreview = useCallback(() => setMobileView("preview"), [setMobileView]);
@@ -417,10 +419,10 @@ function Conversation({ threadId, restored, selection, setSelection, settings, s
   const adapter = useMemo(() => createChatAdapter({
     threadId, selection, settings, references, attachments, folder, picked, resolveFile,
     bindingId: binding?.id, projectBindingId: project?.binding?.id, projectDescription: project?.description, cadTemplate: currentThread.cadTemplate,
-    activeDwg, webSearch,
+    activeDwg, webSearch, compactContext, setContextUsage,
     setDraftReferences, setAttachments, setRun, setActive, setLocal,
     setGeneratedCad, setGeneratedName, rememberDwg, loadFolder,
-  }), [selection, folder, picked, resolveFile, attachments, binding?.id, project?.binding?.id, project?.description, local, generatedCad, activeDwg, currentThread.cadTemplate, settings, references, webSearch, threadId]);
+  }), [selection, folder, picked, resolveFile, attachments, binding?.id, project?.binding?.id, project?.description, local, generatedCad, activeDwg, currentThread.cadTemplate, settings, references, webSearch, compactContext, threadId]);
   const runtime = useLocalRuntime(adapter, { initialMessages: history });
 
   function openPreview(sample, localPath, drawingId = null, drawingName = null) {
@@ -539,7 +541,8 @@ function Conversation({ threadId, restored, selection, setSelection, settings, s
             attachmentBusy={attachmentBusy} attachmentError={attachmentError} onAttach={attachFiles} removeReference={removeReference}
             onDelivered={loadFolder} threadTasks={threadTasks} webSearch={webSearch} setWebSearch={setWebSearch}
             folderBusy={folderBusy} project={project}
-            folder={folder} files={files} acceptanceFile={acceptanceFile}
+            folder={folder} files={files} acceptanceFile={acceptanceFile} resolveFile={resolveFile}
+            contextUsage={contextUsage} setCompactContext={setCompactContext}
             openSettings={() => edit({ thread: currentThread })} />
         </WorkbenchPanel>}
       </main>

@@ -195,23 +195,45 @@ async def solidworks_document(path, service, tool):
 
 
 def glb_has_geometry(path):
-    """Whether a GLB actually carries mesh data.
+    """Whether a GLB carries mesh data a viewer can actually read.
 
     SolidWorks' glTF exporter writes named nodes with empty meshes and a
-    zero-length buffer when the document has no tessellation yet, which a
-    viewer cannot show. Reading the JSON chunk's accessors tells that apart
-    from a usable export.
+    zero-length buffer when the document has no tessellation yet. It can also
+    declare accessors whose buffer views run past the binary chunk, which makes
+    three.js throw "Invalid typed array length". Both cases must fall back to
+    STL, so every accessor's byte range is checked against the chunk, not just
+    counted.
     """
-    with path.open("rb") as stream:
-        header = stream.read(20)
-        if len(header) < 20 or header[:4] != b"glTF":
-            return False
-        chunk = stream.read(int.from_bytes(header[12:16], "little"))
+    data = path.read_bytes()
+    if len(data) < 20 or data[:4] != b"glTF":
+        return False
+    declared = int.from_bytes(data[8:12], "little")
+    json_length = int.from_bytes(data[12:16], "little")
+    if data[16:20] != b"JSON" or 20 + json_length > min(declared, len(data)):
+        return False
     try:
-        scene = json.loads(chunk.decode("utf-8"))
+        scene = json.loads(data[20:20 + json_length].decode("utf-8"))
     except (ValueError, UnicodeDecodeError):
         return False
-    return bool(scene.get("accessors")) and any(mesh.get("primitives") for mesh in scene.get("meshes", []))
+    if not scene.get("accessors") or not any(mesh.get("primitives") for mesh in scene.get("meshes", [])):
+        return False
+    binary = 0
+    offset = 20 + json_length
+    while offset + 8 <= min(declared, len(data)):
+        length = int.from_bytes(data[offset:offset + 4], "little")
+        if data[offset + 4:offset + 8] == b"BIN\0":
+            binary = length
+        offset += 8 + length
+    views = scene.get("bufferViews") or []
+    for accessor in scene["accessors"]:
+        index = accessor.get("bufferView")
+        if not isinstance(index, int) or not 0 <= index < len(views):
+            return False
+        view = views[index]
+        start, size = view.get("byteOffset", 0), view.get("byteLength")
+        if not isinstance(size, int) or size <= 0 or start + size > binary:
+            return False
+    return True
 
 
 async def solidworks_preview(path, service, tool, kind, index):

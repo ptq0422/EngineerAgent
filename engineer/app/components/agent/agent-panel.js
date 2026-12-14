@@ -24,7 +24,7 @@ const modes = [{ id: "chat", label: "对话", icon: "chat" }, { id: "acceptance"
 // 顶部页签切到验收模块时对话只是隐藏，运行中的请求、滚动位置与已保存的报告都保留。
 export default function AgentPanel({ threadId, selection, setSelection, settings, folderBusy, project,
   openSettings, references, attachments, attachmentBusy, attachmentError, onAttach, removeReference,
-  onDelivered, threadTasks, webSearch, setWebSearch, folder, files, acceptanceFile }) {
+  onDelivered, threadTasks, webSearch, setWebSearch, folder, files, acceptanceFile, resolveFile, contextUsage, setCompactContext }) {
   const running = useAuiState(state => state.thread.isRunning);
   const messages = useAuiState(state => state.thread.messages);
   const { run } = useLiveActivity();
@@ -62,13 +62,14 @@ export default function AgentPanel({ threadId, selection, setSelection, settings
         <Composer selection={selection} setSelection={setSelection} settings={settings} folderBusy={folderBusy}
           running={running} references={references} removeReference={removeReference}
           attachmentBusy={attachmentBusy} attachmentError={attachmentError} onAttach={onAttach}
-          webSearch={webSearch} setWebSearch={setWebSearch} />
+          webSearch={webSearch} setWebSearch={setWebSearch}
+          threadId={threadId} contextUsage={contextUsage} onCompactChange={setCompactContext} />
       </div>
       <div className="agent-mode-body agent-mode-acceptance" id={`${panelId}-acceptance`}
         role="tabpanel" aria-labelledby={`${panelId}-tab-acceptance`} hidden={mode !== "acceptance"}>
         <AcceptancePanel folder={folder} files={files} currentFile={acceptanceFile} threadId={threadId}
           selection={selection} messages={messages} references={references}
-          projectDescription={project?.description} />
+          projectDescription={project?.description} resolveFile={resolveFile} />
       </div>
     </ThreadTasks.Provider>
   </ThreadPrimitive.Root>;

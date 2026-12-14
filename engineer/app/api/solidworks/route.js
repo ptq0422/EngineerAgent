@@ -27,6 +27,7 @@ async function acceptance(request, user, body) {
     user_id: user.id, thread_id: body.threadId || "initial", path: body.path,
     messages: Array.isArray(body.messages) ? body.messages.slice(-24) : [],
     references: Array.isArray(body.references) ? body.references.slice(0, 40) : [],
+    reference_documents: Array.isArray(body.referenceDocuments) ? body.referenceDocuments.slice(0, 12) : [],
     project_description: typeof body.projectDescription === "string" ? body.projectDescription.slice(0, 4000) : "",
     ...(preset ? { model_profile: preset } : { model_config_override: connection }),
   }, request.signal, 600_000);

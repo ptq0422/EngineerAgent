@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import re
+import ssl
 from functools import wraps
 from contextvars import ContextVar
 from uuid import uuid4
@@ -16,9 +17,11 @@ from openjiuwen.core.single_agent import AgentCard, ReActAgent, ReActAgentConfig
 
 from agent_models import AGENT_TIMEOUT, DEFAULT_MODEL, REQUEST_MODEL, model_configs
 from agent_activity import activity
+from context_budget import usage
 
 logger = logging.getLogger(__name__)
 TEXT_STREAM = ContextVar("text_stream", default=None)
+CONTEXT_USAGE = ContextVar("context_usage", default=None)
 DEFAULT_REACT_ITERATIONS = 20
 EXTENDED_REACT_ITERATIONS = 30
 
@@ -38,17 +41,28 @@ class ModelTemporarilyUnavailable(HTTPException):
 
 
 def temporary_model_failure(error):
+    """Whether an upstream failure is worth retrying rather than reporting.
+
+    Gateways fail in ways the SDK does not type as connection errors: a TLS
+    record can break mid-stream, and Cloudflare answers 522/524 when the origin
+    is slow. Those are transient too, so any 5xx counts, not just the handful
+    of codes the SDK names.
+    """
     seen = set()
     while error is not None and id(error) not in seen:
         seen.add(id(error))
-        if (isinstance(error, (ConnectionError, TimeoutError))
+        if (isinstance(error, (ConnectionError, TimeoutError, ssl.SSLError))
                 or type(error).__name__ in {"APIConnectionError", "APITimeoutError", "ConnectError",
-                                           "ReadTimeout", "RemoteProtocolError"}
-                or re.search(r"\b(?:APIConnectionError|APITimeoutError)\b|\bConnection error\.", str(error), re.I)):
+                                           "ConnectTimeout", "ReadTimeout", "ReadError", "WriteError",
+                                           "PoolTimeout", "RemoteProtocolError", "SSLError",
+                                           "InternalServerError"}
+                or re.search(r"\b(?:APIConnectionError|APITimeoutError|SSLError)\b|\bConnection error\."
+                             r"|record layer failure|UNEXPECTED_EOF|SSLV3_ALERT", str(error), re.I)):
             return True
-        if getattr(error, "status_code", None) in {408, 429, 500, 502, 503, 504}:
+        status = getattr(error, "status_code", None)
+        if isinstance(status, int) and (status in {408, 429} or 500 <= status <= 599):
             return True
-        if re.search(r"(?:Error code:|API returned error)\s*(?:408|429|500|502|503|504)\b", str(error), re.I):
+        if re.search(r"(?:Error code:|API returned error)\s*(?:408|429|5\d{2})\b", str(error), re.I):
             return True
         # Some gateways wrap a transient upstream failure in a generic HTTP 400.
         if re.search(r"(?:Error code:|API returned error)\s*400\b", str(error), re.I) and re.search(
@@ -97,6 +111,9 @@ async def run_react(query, instructions, *tools, max_iterations=DEFAULT_REACT_IT
         max_iterations=max_iterations, parallel_tool_calls=False,
     ))
     registered = []
+    CONTEXT_USAGE.set(usage({"instructions": instructions, "query": query,
+                             "tool_schemas": [{"name": item.card.name, "description": item.card.description,
+                                               "parameters": item.card.input_params} for item in tools]}))
     try:
         for item in tools:
             registration = Runner.resource_mgr.add_tool(item)

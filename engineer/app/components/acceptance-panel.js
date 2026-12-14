@@ -8,6 +8,7 @@ import EmptyState from "./ui/empty-state";
 import SwParameterTable from "./sw-parameter-table";
 import SwAcceptanceCompare from "./sw-acceptance-compare";
 import { readSolidWorks } from "../lib/solidworks";
+import { isTextFile } from "../lib/workspace-files";
 
 const checks = [
   { op: "interference", label: "干涉检查", icon: "entity", assemblyOnly: true },
@@ -21,7 +22,7 @@ const REPORT_LIMIT = 20;
 
 // 独立验收模块：只针对整个模型，直接调用 SolidWorks COM 读取，不经大模型。
 // 单个零部件的参数从三维预览点选获取。每项检查跑一次存成报告，可随时切换查看。
-export default function AcceptancePanel({ folder, files, currentFile, threadId, selection, messages, references, projectDescription }) {
+export default function AcceptancePanel({ folder, files, currentFile, threadId, selection, messages, references, projectDescription, resolveFile }) {
   const models = (files ?? []).filter(file => file.kind === "file" && /\.(sldprt|sldasm)$/i.test(file.name));
   const [path, setPath] = useState("");
   const [includeHidden, setIncludeHidden] = useState(false);
@@ -69,6 +70,25 @@ export default function AcceptancePanel({ folder, files, currentFile, threadId, 
     if (activeKey === key) setActiveKey("");
   }
 
+  // 用户导入工作区的外部引用正文是一级依据，随请求一起送给模型。
+  async function referenceDocuments() {
+    const paths = [...new Set((references ?? []).map(ref => ref.path).filter(Boolean))].slice(0, 12);
+    const documents = [];
+    let remaining = 48_000;
+    for (const path of paths) {
+      if (remaining <= 0 || !isTextFile(path)) continue;
+      const entry = resolveFile?.(path);
+      if (!entry) continue;
+      try {
+        const file = await entry.getFile();
+        const text = await file.slice(0, Math.min(file.size, remaining)).text();
+        remaining -= text.length;
+        documents.push({ path, content: text });
+      } catch { /* 读不到的引用只以路径形式出现，不阻断验收 */ }
+    }
+    return documents;
+  }
+
   // AI 参数验收：期望值来自对话/引用/知识库，用对话中选定的大模型整理；实测值仍走 COM。
   async function compare() {
     setCompareBusy(true);
@@ -79,6 +99,7 @@ export default function AcceptancePanel({ folder, files, currentFile, threadId, 
         op: "acceptance", threadId, profileId: selection?.split(":")[1],
         projectDescription,
         references: (references ?? []).map(({ kind, path: refPath, component, label }) => ({ kind, path: refPath, component, label })),
+        referenceDocuments: await referenceDocuments(),
         messages: (messages ?? []).map(message => ({
           role: message.role,
           content: message.content.filter(part => part.type === "text").map(part => part.text).join("\n"),

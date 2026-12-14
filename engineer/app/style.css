@@ -1851,3 +1851,21 @@ body { background: var(--surface-page); color: var(--text-primary); }
 .sw-compare-table td, .sw-compare-table th { vertical-align: top; }
 .sw-compare-table .sw-source { color: var(--text-tertiary); font-size: var(--font-size-2xs); }
 .sw-tolerance { display: block; color: var(--text-quaternary); font-size: var(--font-size-2xs); }
+
+/* 上下文状态条：对话框右下角，点击切换压缩，悬浮看具体 token 与构成 */
+.context-meter { display: flex; align-items: center; gap: var(--space-1); justify-content: flex-end; min-width: 0; }
+.context-meter-bar { position: relative; flex: 1; min-width: 0; max-width: 240px; height: 20px; padding: 0;
+  border: 1px solid var(--border-default); border-radius: var(--radius-pill); background: var(--surface-hover);
+  overflow: hidden; cursor: pointer; }
+.context-meter-fill { position: absolute; inset: 0 auto 0 0; background: var(--brand-soft);
+  transition: width var(--transition-base); }
+.context-meter--over .context-meter-fill { background: var(--danger-soft); }
+.context-meter--compact .context-meter-fill { background: var(--success-soft); }
+.context-meter-text { position: relative; display: flex; align-items: center; justify-content: center; gap: 5px;
+  height: 100%; color: var(--text-secondary); font-size: var(--font-size-2xs); font-variant-numeric: tabular-nums; }
+.context-meter-text em { font-style: normal; color: var(--success); }
+.context-meter--over .context-meter-text { color: var(--danger); }
+.context-meter-edit { flex: none; padding: 2px 6px; border: 1px solid var(--border-subtle); border-radius: var(--radius-sm);
+  background: transparent; color: var(--text-tertiary); font-size: var(--font-size-2xs); cursor: pointer; }
+.context-meter-edit:hover { color: var(--brand-strong); border-color: var(--brand-border); }
+.context-meter-limit { flex: none; width: 84px; height: 20px; padding: 0 5px; font-size: var(--font-size-2xs); }

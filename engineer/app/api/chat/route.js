@@ -124,7 +124,7 @@ async function chat(request, user, signal = request.signal, onActivity, onPhase,
     local ? "agent" : body.mode, modelMessages, signal,
     local ? LOCAL_MODEL_RESPONSE_TIMEOUT_MS : model ? 600_000 : 45_000, workspace, local ? user?.id : undefined,
     { onActivity, onHeartbeat, attachmentIds, visualPaths, activityId: local && isId(body.activityId) ? body.activityId : undefined,
-      webSearch: local && body.webSearch !== false,
+      webSearch: local && body.webSearch !== false, compactContext: local && body.compactContext === true,
       modelProfile: preset, threadId: body.threadId, requestId: body.requestId, cadTemplate: body.cadTemplate, modelConfig: local && model ? connection || undefined : undefined, projectDescription, projectPath, workspacePath: workspacePath || workspaceRoot, activeDwg: typeof body.activeDwg === "string" && body.activeDwg.length <= 1500
       ? body.activeDwg : undefined });
   if (result.error) return respond({ error: result.error, retryable: result.retryable === true, retryReason: result.retryReason }, 502);
@@ -137,5 +137,6 @@ async function chat(request, user, signal = request.signal, onActivity, onPhase,
     ...(local ? { sources: result.sources, drawingUnit: result.drawingUnit, savedPath: result.savedPath,
       workflowClarification: result.workflowClarification, cadClarification: result.cadClarification, engineeringTasks: result.engineeringTasks, engineeringTask: result.engineeringTask,
       saveError: result.saveError, outputReceipt: result.outputReceipt, webSources: result.webSources,
-      workspaceChanged: result.workspaceChanged, webWarning: result.webWarning } : {}) });
+      workspaceChanged: result.workspaceChanged, webWarning: result.webWarning,
+      contextUsage: result.contextUsage, compactContext: result.compactContext } : {}) });
 }

@@ -854,7 +854,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                          [(event["name"], event["status"]) for event in run["events"]])
         self.assertEqual(['queued', 'executing', 'verifying', 'completed'], [event['status'] for event in result['events']])
 
-    async def test_search_archives_documents_and_chat_manages_workspace(self):
+    async def test_search_reads_documents_without_archiving_and_chat_manages_workspace(self):
         hit = {"url": "https://help.autodesk.com/example", "title": "CAD reference",
                "host": "help.autodesk.com", "official": True, "date": None, "summary": "Search summary"}
         workspace = self.root / "workspace"
@@ -868,10 +868,11 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("128 字符", too_long["error"])
             lookup.assert_not_awaited()
             found = await available["search_online"]("drawing units")
-            summary = workspace / found["hits"][0]["savedPath"]
-            self.assertIn("Search summary", summary.read_text(encoding="utf-8"))
-            saved = await available["archive_web_document"](hit["url"])
-            self.assertIn("Technical reference.", (workspace / saved["savedPath"]).read_text(encoding="utf-8"))
+            self.assertNotIn("savedPath", found["hits"][0])
+            read = await available["read_web_document"](hit["url"])
+            self.assertIn("Technical reference.", read["excerpt"])
+            self.assertNotIn("savedPath", read)
+            self.assertFalse((workspace / "外部引用").exists())
             operate = available["manage_workspace_files"]
             await operate("mkdir", "notes/draft")
             await operate("write", "notes/draft/readme.txt", content="original")
@@ -886,7 +887,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual("edited", (await operate("read", "notes/restored/readme.txt"))["content"])
             self.assertIn("error", await operate("delete", "../outside"))
             self.assertIn("error", await operate("delete", "C:\\outside"))
-            return "已归档"
+            return "已读取"
 
         body = self.app.ChatRequest(user_id=self.owner, thread_id="web-files", web_search=True,
                                     workspace_path=str(workspace),
@@ -899,7 +900,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(hit["url"], response["webSources"][0]["url"])
         fetch.assert_awaited_once_with(hit["url"])
 
-    async def test_web_fetch_and_workspace_save_log_distinct_reasons(self):
+    async def test_web_fetch_failure_logs_reason_and_reading_writes_nothing(self):
         from deepseek_search import fetch_document
 
         url = "https://example.com/reference"
@@ -912,10 +913,11 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         async def model(_query, _instructions, *tools, **_kwargs):
             available = {tool.__name__: tool for tool in tools}
             await available["search_online"]("controller reference")
-            with patch.object(self.app, "archive_hit", side_effect=PermissionError(13, "access denied")):
-                result = await available["archive_web_document"](url)
-            self.assertEqual("workspace_save", result["failedStage"])
+            result = await available["read_web_document"](url)
             self.assertEqual("Reference text", result["excerpt"])
+            self.assertNotIn("savedPath", result)
+            self.assertNotIn("failedStage", result)
+            self.assertFalse((self.root / "外部引用").exists())
             return "已读取"
 
         body = self.app.ChatRequest(user_id=self.owner, thread_id="A", web_search=True,
@@ -924,11 +926,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                "date": None, "official": False}
         with patch.object(self.app, "ability", lambda fn, *_: fn), patch.object(self.app, "run_react", model), \
              patch.object(self.app, "search_web", AsyncMock(return_value={"hits": [hit]})), \
-             patch.object(self.app, "fetch_document", AsyncMock(return_value={"content": "Reference text"})), \
-             self.assertLogs("agent_backend", level="WARNING") as recorded:
+             patch.object(self.app, "fetch_document", AsyncMock(return_value={"content": "Reference text"})):
             await self.app.chat(body)
-        self.assertIn("工作区网页正文保存失败", recorded.output[0])
-        self.assertIn("access denied", recorded.output[0])
 
     async def test_failed_task_retries_once_then_requires_manual_retry(self):
         task = await self.planned()
@@ -1253,6 +1252,46 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({"value": "12"}, saved[1]["arguments"])
         self.assertEqual(["sketch"], saved[2]["depends_on"])
 
+    async def test_compact_context_replaces_tool_schemas_with_an_index(self):
+        from context_budget import estimate_tokens
+
+        prose = "用法与注意事项的长段说明。" * 40
+        catalog = {
+            name: {"name": name, "description": f"{name} 的用途。\n{prose}",
+                   "schema": {"type": "object", "properties": {
+                       "value": {"type": "number"}, "profile": {"type": "object", "properties": {"x": {"type": "number"}}}},
+                       "required": ["value"]}}
+            for name in ("create_part", "add_rectangle", "verify_model")
+        }
+        seen = []
+
+        async def model(query, _instructions, *tools, **_kwargs):
+            context = json.loads(query)
+            seen.append(context["solidworks_tool_schemas"])
+            submit = next(tool for tool in tools if tool.__name__ == "plan_solidworks_operations")
+            await submit("安装板", [{"id": "part", "tool": "create_part"}])
+            return "planned"
+
+        async def run(compact):
+            seen.clear()
+            body = self.app.ChatRequest(user_id=self.owner, thread_id="compact", request_id=f"compact-{compact}",
+                workspace_path=str(self.root), compact_context=compact,
+                messages=[{"role": "user", "content": "请用 SolidWorks 创建矩形安装板"}])
+            with patch.object(self.app, "catalog_for", AsyncMock(return_value=catalog)), \
+                 patch.object(self.app, "ability", lambda fn, *_: fn), \
+                 patch.object(self.app, "run_react", model):
+                response = await self.app.chat(body)
+            return estimate_tokens(seen[0]), response
+
+        full_tokens, full = await run(False)
+        compact_tokens, compact = await run(True)
+        self.assertNotIn("schema", seen[0][0])
+        self.assertEqual("find_solidworks_tools", seen[0][0]["full_schema_via"])
+        self.assertEqual({"value": "number"}, seen[0][0]["required_inputs"])
+        self.assertLess(compact_tokens, full_tokens / 4)
+        self.assertTrue(compact["compactContext"])
+        self.assertFalse(full["compactContext"])
+
     async def test_large_solidworks_plan_ignores_legacy_stage_options_and_queues(self):
         names = ("create_part", "create_extrusion", "save_as")
         catalog = {name: {"name": name, "description": "", "schema": {"type": "object"}} for name in names}
@@ -1424,8 +1463,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             await available["search_online"]("public manual")
             found_online = await available["inspect_web_images"](url, "看布局")
             self.assertEqual(1, found_online["imagesRead"])
-            output = self.root / found_online["savedImages"][0]["path"]
-            self.assertTrue(output.is_file())
+            self.assertNotIn("savedImages", found_online)
+            self.assertFalse((self.root / "外部引用").exists())
             return "已核对图片"
 
         body = self.app.ChatRequest(user_id=self.owner, thread_id="reference-images", web_search=True,
@@ -1435,7 +1474,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
               patch.object(self.app, "run_react", model), patch.object(self.app, "search_web", lookup),
               patch.object(self.app, "web_visuals", web_lookup), patch.object(self.app, "read_visual_sources", recognize)):
             result = await self.app.chat(body)
-        self.assertTrue(result["workspaceChanged"])
+        self.assertFalse(result["workspaceChanged"])
         self.assertEqual(["overview.png", "diagrams/layout.png", url], seen)
 
     async def test_each_chat_stream_reports_live_activity_before_its_answer(self):

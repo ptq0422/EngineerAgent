@@ -44,6 +44,12 @@ class AcceptanceMessage(BaseModel):
     content: str = Field(max_length=20_000)
 
 
+class AcceptanceDocument(BaseModel):
+    """A workspace file the user imported as an external reference."""
+    path: str = Field(max_length=1500)
+    content: str = Field(max_length=40_000)
+
+
 class AcceptanceWorkflowRequest(BaseModel):
     user_id: UUID
     thread_id: str = Field(default="initial", min_length=1, max_length=100)
@@ -52,6 +58,7 @@ class AcceptanceWorkflowRequest(BaseModel):
     model_config_override: AcceptanceModelOverride | None = None
     messages: list[AcceptanceMessage] = Field(default_factory=list, max_length=40)
     references: list[dict] = Field(default_factory=list, max_length=40)
+    reference_documents: list[AcceptanceDocument] = Field(default_factory=list, max_length=12)
     project_description: str = Field(default="", max_length=4000)
 
 
@@ -172,7 +179,8 @@ async def _expectations(context, inventory):
     except (KeyError, ValueError) as exc:
         raise HTTPException(503, f"请检查本地模型配置（{name}）。") from exc
     system = (
-        "你是工程验收助手。根据对话、引用和知识库资料，整理出用户明确指定过的参数期望值，逐零部件列出。"
+        "你是工程验收助手。根据对话、引用文件和知识库资料，整理出用户明确指定过的参数期望值，逐零部件列出。"
+        "reference_documents 是用户导入工作区的外部引用正文，与对话同为一级依据；"
         "只写资料里确有依据的数值或文本，不推测、不补全、不换算成资料未给出的单位。"
         "parameter 必须逐字取自 inventory 中该零部件的 parameters 列表；component 必须是 inventory 里的名字，"
         "整个模型用空字符串。找不到对应参数键就不要写这一条。"
@@ -219,8 +227,9 @@ async def run_acceptance(body: AcceptanceWorkflowRequest, service, tool):
 
     conversation = [{"role": message.role, "content": message.content} for message in body.messages
                     if message.role in {"user", "assistant"}][-24:]
-    lookup = " ".join([path.stem, *(message.content[:300] for message in body.messages
-                                   if message.role == "user")][-3:])[:1500]
+    lookup = " ".join([path.stem, *(document.content[:400] for document in body.reference_documents),
+                       *(message.content[:300] for message in body.messages
+                         if message.role == "user")][-3:])[:1500]
     try:
         knowledge = (await search_knowledge(lookup, "all"))["hits"] if lookup.strip() else []
     except Exception:
@@ -228,6 +237,8 @@ async def run_acceptance(body: AcceptanceWorkflowRequest, service, tool):
         knowledge = []
 
     context = {"model_file": path.name, "messages": conversation, "references": body.references,
+               "reference_documents": [{"path": document.path, "content": document.content}
+                                       for document in body.reference_documents],
                "project_description": body.project_description,
                "knowledge": [{"name": hit["name"], "section": hit["section"], "text": hit["text"][:1500]}
                              for hit in knowledge]}

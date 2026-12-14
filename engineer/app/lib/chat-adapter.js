@@ -21,7 +21,7 @@ function waitForRetry(delay, signal) {
 
 export function createChatAdapter({
   threadId, selection, settings, references, attachments, folder, picked, resolveFile,
-  bindingId, projectBindingId, projectDescription, cadTemplate, activeDwg, webSearch,
+  bindingId, projectBindingId, projectDescription, cadTemplate, activeDwg, webSearch, compactContext, setContextUsage,
   setDraftReferences, setAttachments, setRun, setActive, setLocal,
   setGeneratedCad, setGeneratedName, rememberDwg, loadFolder,
 }) {
@@ -87,10 +87,12 @@ export function createChatAdapter({
           activeDwg: activeDwg?.kind === "workspace" ? activeDwg.path : activeDwg?.id,
           threadId, requestId: userMessageId, cadTemplate: cadTemplate || null, workspaceId: bindingId, projectWorkspaceId: projectBindingId,
           projectDescription,
-          webSearch }),
+          webSearch, compactContext: compactContext === true }),
         };
         let data, response;
-        for (const delay of [0, 1000, 3000, 7000]) {
+        // 网关（Cloudflare）源站读超时为 120 秒，短间隔重试只会连续撞同一堵墙，
+        // 所以退避拉长到分钟级，让上游有时间恢复。
+        for (const delay of [0, 3000, 15000, 45000, 120000]) {
           if (delay) {
             events = [];
             const modelRetry = data?.retryReason === "model";
@@ -124,6 +126,7 @@ export function createChatAdapter({
             if (abortSignal.aborted) return;
             data ??= { error: "连接中断，无法读取对话结果。", retryable: error.name !== "SyntaxError" };
           }
+          if (data.contextUsage) setContextUsage?.(data.contextUsage);
           if (!data.retryable) break;
         }
         if (data.retryReason === "model" && data.error) {

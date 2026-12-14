@@ -1,7 +1,6 @@
 """File operations and web archives scoped to a workspace."""
 
 import hashlib
-import base64
 import re
 import shutil
 import stat
@@ -13,10 +12,8 @@ from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
-from agent_outputs import artifact_filename
 
 RECYCLE = ".engineeragent-recycle"
-WEB_FOLDER = "外部引用/联网资料"
 TEXT_LIMIT = 256_000
 LOCK = RLock()
 
@@ -177,36 +174,3 @@ def place(root, source, destination, *, move):
                 plain_entry(staged)
             staged.rename(target)
     return {"path": target.relative_to(root).as_posix()}
-
-
-def archive_hit(folder, hit, content=None):
-    key = hashlib.sha256(hit["url"].encode("utf-8")).hexdigest()[:16]
-    title = " ".join(hit["title"].split())
-    kind = "正文" if content else "摘要"
-    name = artifact_filename(title, "来源", f"-{key}-{kind}.md")
-    relative = f"{WEB_FOLDER}/{name}"
-    root = Path(folder)
-    with LOCK:
-        root.mkdir(parents=True, exist_ok=True)
-        path = scoped_path(root.resolve(strict=True), relative)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        if not path.exists():
-            stamp = f"发布日期：{hit['date'] or '未知'}"
-            write_text(path, f"# {title}\n\n原文：{hit['url']}\n\n{stamp}\n\n"
-                             f"## DeepSeek 提取{kind}\n\n{content or hit['summary'] or '搜索服务未提供摘要。'}\n")
-    return relative
-
-
-def archive_visual(folder, title, image):
-    key = hashlib.sha256(f"{image['image_url']}\n{image['location']}".encode()).hexdigest()[:16]
-    name = artifact_filename(title, "插图", f"-{key}.jpg")
-    relative = f"{WEB_FOLDER}/图片/{name}"
-    root = Path(folder)
-    with LOCK:
-        root.mkdir(parents=True, exist_ok=True)
-        path = scoped_path(root.resolve(strict=True), relative)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        if not path.exists():
-            with path.open("xb") as stream:
-                stream.write(base64.b64decode(image["image"], validate=True))
-    return relative
