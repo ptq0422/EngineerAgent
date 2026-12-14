@@ -31,7 +31,7 @@ function value(text, unit) {
 
 // AI 整理的期望参数与 SolidWorks 实测参数逐行对照。
 export default function SwAcceptanceCompare({ result }) {
-  const { rows, counts, modelUsed, knowledge, model, inspectedComponents, componentCount, componentLimit } = result;
+  const { rows, counts, modelUsed, knowledge, model, inspectedComponents, componentCount, componentLimit, referenceDocuments } = result;
   return <section className="sw-compare" aria-label="参数验收对照">
     <div className="sw-compare-summary">
       <Badge tone="success">通过 {counts.pass}</Badge>
@@ -43,6 +43,11 @@ export default function SwAcceptanceCompare({ result }) {
       {model} · 期望值由 {modelUsed} 整理，实测值由 SolidWorks COM 读取
       {componentCount > 0 && ` · 已读 ${inspectedComponents}/${componentCount} 个零部件`}
       {componentCount > componentLimit && `（上限 ${componentLimit}）`}
+    </p>
+    <p className="sw-note">
+      {referenceDocuments?.length
+        ? `已读引用正文：${referenceDocuments.join("、")}`
+        : "未读到任何引用文件正文，期望值仅来自对话与知识库。"}
     </p>
     {knowledge?.length > 0 && <p className="sw-note">
       知识库依据：{knowledge.map(hit => `${hit.name} · ${hit.section}`).join("；")}

@@ -260,4 +260,5 @@ async def run_acceptance(body: AcceptanceWorkflowRequest, service, tool):
     return {"path": str(path), "model": path.name, "assembly": assembly, "modelUsed": model_name,
             "componentCount": instance_count, "inspectedComponents": len(measured),
             "componentLimit": COMPONENT_LIMIT, "inventory": inventory, "rows": rows, "counts": counts,
+            "referenceDocuments": [document.path for document in body.reference_documents],
             "knowledge": [{"name": hit["name"], "section": hit["section"]} for hit in knowledge]}

@@ -70,9 +70,23 @@ export default function AcceptancePanel({ folder, files, currentFile, threadId, 
     if (activeKey === key) setActiveKey("");
   }
 
+  // 对话里用过的引用存在消息元数据里：references 只是待发送草稿，发送后即清空，
+  // 只读它会在验收时漏掉用户当初导入的外部引用。
+  function conversationReferences() {
+    const historical = (messages ?? []).flatMap(message => message.metadata?.custom?.inputReferences ?? []);
+    const merged = [...historical, ...(references ?? [])];
+    const seen = new Set();
+    return merged.filter(ref => {
+      const key = `${ref.kind}|${ref.path}|${ref.component ?? ""}`;
+      if (!ref.path || seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+  }
+
   // 用户导入工作区的外部引用正文是一级依据，随请求一起送给模型。
-  async function referenceDocuments() {
-    const paths = [...new Set((references ?? []).map(ref => ref.path).filter(Boolean))].slice(0, 12);
+  async function referenceDocuments(refs) {
+    const paths = [...new Set(refs.map(ref => ref.path).filter(Boolean))].slice(0, 12);
     const documents = [];
     let remaining = 48_000;
     for (const path of paths) {
@@ -95,11 +109,12 @@ export default function AcceptancePanel({ folder, files, currentFile, threadId, 
     setCompareError("");
     setComparison(null);
     try {
+      const refs = conversationReferences();
       setComparison(await readSolidWorks(path, {
         op: "acceptance", threadId, profileId: selection?.split(":")[1],
         projectDescription,
-        references: (references ?? []).map(({ kind, path: refPath, component, label }) => ({ kind, path: refPath, component, label })),
-        referenceDocuments: await referenceDocuments(),
+        references: refs.map(({ kind, path: refPath, component, label }) => ({ kind, path: refPath, component, label })),
+        referenceDocuments: await referenceDocuments(refs),
         messages: (messages ?? []).map(message => ({
           role: message.role,
           content: message.content.filter(part => part.type === "text").map(part => part.text).join("\n"),
