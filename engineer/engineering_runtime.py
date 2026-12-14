@@ -4,7 +4,8 @@ import json
 import logging
 import os
 from contextlib import contextmanager
-from uuid import uuid4
+from uuid import UUID, uuid4
+from typing import Annotated
 from pathlib import Path
 
 from pydantic import BaseModel, Field
@@ -51,7 +52,15 @@ class Parameter(BaseModel):
     source: str = Field(default='', max_length=500)
 
 
+PlotCoordinate = Annotated[float, Field(ge=0, le=1, allow_inf_nan=False)]
+
+
 class TaskRequest(BaseModel):
+    plot_focus: tuple[PlotCoordinate, PlotCoordinate] | None = None
+    review_attachment: UUID | None = None
+    review_page: int = Field(default=1, ge=1, le=4)
+    image_digest: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    model_profile: str | None = Field(default=None, max_length=100)
     preview_page: int | None = Field(default=None, ge=0)
     user_id: str
     thread_id: str = Field(default='initial', min_length=1, max_length=100)
@@ -349,6 +358,9 @@ async def request(body: TaskRequest):
     task = STORE.get(body.user_id, body.task_id)
     if task['thread'] != body.thread_id:
         raise HTTPException(404, '该任务不属于当前对话。')
+    if body.action in ('cad_plot', 'cad_review'):
+        from cad_visual_review import visual_action
+        return await visual_action(STORE, task, body)
     if body.action == 'get':
         if source := task['plan'].get('cadReportSource'):
             with STORE.connect() as db:

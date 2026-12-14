@@ -53,6 +53,10 @@ from cad_design_basis import design_basis
 from cad_parameter_decisions import decide_bound_parameters
 from cad_clause_measurements import bind_measurements
 from cad_request_evidence import assess_request
+import cad_candidate_review as candidate_review
+from cad_request_dimensions import bind_dimensions
+from cad_request_semantics import Proposal, bind_proposals
+from cad_request_decisions import bind_decisions
 from cad_request_trace import attach_trace
 from cad_request_contract import attach_contract, capture_request, planning_brief
 from cad_coverage import check_drawing_coverage, coverage_errors, drawing_criteria
@@ -217,7 +221,8 @@ CAD_PROMPT = (
     "省略 parent_view 时由 outline 所属视图确定父视图。此操作只派生一块平板的薄边，组合支架的其他视图可独立建几何。"
     "板厚标注用 anchored_dimension 引用派生轮廓的两个测量点，例如 edge.outline:vertex.1 和 edge.outline:vertex.2。"
     "同一板件的参数化剖视用 plate_section_view。先为剖视建立 kind=section 或 partial_section 的视图，其 parent_view 是同一正视图。"
-    "剖视 section 提供 label、正视局部坐标的 cutting_line 和与其垂直的 viewing_direction。剖切线两端限定局部剖视范围。"
+    "剖视 section 提供 label、正视局部坐标的 cutting_line 和与其垂直的 viewing_direction。剖切线两端限定局部剖视范围。剖切符号由视图自动生成，勿重复提交 section_mark。"
+    "需要在剖视图标直径时，用 anchored_dimension 的 inputs.diameter_source 引用母视图圆 ID，anchors 指向剖面两侧实际轮廓顶点，parameters.axis 与剖切线平行。两视图沿该轴共用局部坐标，剖切线必须穿过圆心并覆盖全径。该直径只标一次，系统生成直径符号并核对投影。"
     "plate_section_view 仅用 inputs.view 引用目标剖视、inputs.source 引用已提交的 plate_edge_view 操作 ID；parameters.pattern 可选，默认 ANSI31。"
     "板厚和贯穿孔槽从 source 读取。后端按水平或垂直剖切线生成材料轮廓、孔槽空白、填充和剖切标记，无需另提交这些图元或 outputs。"
     "hole_diameter_dimension 和 hole_location_dimension 用 inputs.feature_refs 引用单个圆孔。放大视图由系统按实际尺寸标注。"
@@ -232,7 +237,7 @@ CAD_PROMPT = (
     "对齐和旋转尺寸的 parameters.points 按顺序给两个测量点及一个尺寸线位置。"
     "尺寸文字由实际测量生成。dimension 的 parameters 不填 text 或 override_text；代号、来源、上限等说明可作为独立文字。"
     "尺寸通用操作用 parameters.kind 区分 rotated、diametric 等类型。直径尺寸给两个实际测量点，文字位置单独用 text_position。"
-    "需要标注圆孔直径时优先用 hole_diameter_dimension 引用一个圆孔，保持尺寸值与孔径一致。DASHED 是可直接使用的参考虚线。"
+    "需要标注圆孔直径时优先用 hole_diameter_dimension 引用一个圆孔，保持尺寸值与孔径一致。geometry.line_style 可使用 DASHED 虚线、CENTER 中心线。"
     "水平或垂直的投影尺寸用 kind=rotated，parameters.rotation 分别是 0 或 1.5707963267948966 弧度。"
     "凡测量点可引用现有几何，优先用 anchored_dimension，一次生成原生标注和保存后验收，无需再写同一条 requirements。"
     "inputs 给两个 anchors，如 [hole_a:center,plate:vertex.0]。轮廓包络中点用 :bounds_center，"
@@ -249,6 +254,7 @@ CAD_PROMPT = (
     "图纸要求通路时，用 path_clearance_relation 在 expected 填 points（同视图局部坐标的连续路径）、obstacles（实际阻挡边界的输出 ID）及可选 clearance。墙带洞时边线输出为 wall.left_1、wall.right_1 等，洞边为 opening.start_jamb、opening.end_jamb。"
     "用 anchor_containment_relation 验收定位点属于哪个闭合区域，expected 填 anchor 和 boundary。"
     "用 projected_offset_relation 验收跨视图对应位置，expected.spans 给两组 {anchors:[基准锚点,构件锚点],axis:x或y,sign:1或-1}，各组在自己的视图，以相同的实物基准和方向量取。圆弧可能越过端点，min_x 等取含圆弧的实际极值。若基准为设计顶点，用 vertex.N，不要用外廓极值代替。"
+    "同一构件在两个视图都画出完整的对应轴向外廓时，设 expected.compare_extent=true，同时核对第二锚点所属图元的两端投影及跨度。只对应中心、局部或不同构件时省略。"
     "局部放大孔可用 kind=detail 的视图，指定 parent_view 和 scale。详图圆 geometry 填局部 center 和 radius_from（父视图圆 ID），省略 radius 和 diameter。直径标注引用详图圆。"
     "明确要求同心时，用 concentric_relation，expected.circles 列出同一视图所有相关圆的 ID，tolerance 可选，表示图纸单位下允许的最大两两圆心距。"
     "用 segment_angle_relation 验收边相对水平的坡角。expected.anchors 给实测边两端，验收依据三选一："
@@ -270,7 +276,7 @@ CAD_PROMPT = (
     "组件目录的规格、基点和接口随组件 ID 使用，在 assumptions 注明采用的规格；插入时不重复建图示来源或重填组件尺寸。"
     "Excel 的 cell 只引用实际存储数值的单元格。文字单元格里的规格或标高可按原文用于设计，在 assumptions 写明工作表和单元格。"
     "PDF 或图片在 locator 说明对应视图与引线并给出数值。上限、下限和不可读分别用 maximum、minimum、unread。"
-    "长度按原始单位登记，数量使用 count，角度使用 deg。使用 parameter_bindings 将实际值绑定到计划 ID，例如 features.bore.geometry.diameter 或 requirements.slope.expected.degrees。"
+    "长度按原始单位登记，数量使用 count，角度使用 deg。使用 parameter_bindings 将实际值绑定到计划 ID，例如 features.bore.geometry.diameter、feature_count 的 requirements.qty.expected.count 或 requirements.slope.expected.degrees。"
     "同一参数的上下限放在同一 source_parameters 项内，保留真实限定词。上下限相等时系统会推导唯一值。"
     "原文独立行‘参数关系：总长=2*边距+3*孔距’等式由系统联立求解。按原名登记各项资料参数及真实证据，只有驱动几何的项需要绑定。不要给可推导项提交设计值。"
     "整体自行设计授权允许在资料完整上下限内为未指定项提交 design_choice，保持、禁止、待确认条件优先。"
@@ -399,6 +405,8 @@ class DrawingText(BaseModel):
 
 
 class Geometry(BaseModel):
+    semantic_proposals: list[Proposal] = Field(default_factory=list, max_length=32,
+        description="新建图可按 cad_request_contract 逐条提出明确原文的对象和属性。grid 为孔阵列，entry 为入户首达房间，route 为指定设备检修距离最短，compare 为方案数量。不得填写推测、条件、否定或自定参数。")
     equipment_choice: concepts.LayoutChoice | None = Field(default=None, description="已比较的设备布置 token 和选案理由，代替 plan。")
     plate_choice: concepts.LayoutChoice | None = Field(default=None, description="已比较的安装板 token 和选择理由，代替 plan。")
     layout_choice: concepts.LayoutChoice | None = Field(default=None, description="已比较的概念分区 token 和选择理由，代替 plan。")
@@ -1148,7 +1156,7 @@ async def _plan_chat(body, origin, audit):
         if family in planned_tasks:
             return {"status": "planned"}
 
-    def save_task(family, kind, payload):
+    def save_task(family, kind, payload, *, semantic_proposals=None):
         if family == "cad" and component_scope(resource_folders["components"]):
             payload["componentFolder"] = resource_folders["components"]
         if family == "cad" and kind == "create" and payload.get("planV2"):
@@ -1156,6 +1164,12 @@ async def _plan_chat(body, origin, audit):
             if parent and payload.get("revisionCheck"):
                 payload["revisionCheck"]["clauses"] = bind_measurements(parent, payload, request_contract)
             attach_contract(payload, request_contract, parent)
+            try:
+                payload["requirements"].extend(bind_dimensions(payload))
+                payload["requirements"].extend(bind_decisions(payload))
+                bind_proposals(payload, semantic_proposals, complete=True)
+            except ValueError as exc:
+                return {"error": str(exc)}
             attach_trace(payload, "\n".join(request_turns), parent)
             payload["requestEvidence"] = assess_request(payload)
         planned_tasks[family] = {"kind": kind, "plan": payload}
@@ -1526,11 +1540,14 @@ async def _plan_chat(body, origin, audit):
     plate_comparison = None
     equipment_comparison = None
 
-    async def compare_equipment(site, options, preference=None):
+    async def compare_equipment(site, options, preference=None, explore_swaps=False):
         nonlocal equipment_comparison
         equipment_comparison = None
         try:
-            equipment_comparison = equipment.compare(site,options,preference,request_turns=request_turns)
+            batch = equipment.compare(site,options,preference,request_turns=request_turns)
+            if explore_swaps is True:
+                batch = candidate_review.search_swaps(batch, request_contract)
+            equipment_comparison = candidate_review.review(batch,"equipmentComparison",request_contract)
         except (ValueError,TypeError) as exc:
             return {"error":str(exc)}
         return equipment_comparison
@@ -1539,7 +1556,8 @@ async def _plan_chat(body, origin, audit):
         nonlocal plate_comparison
         plate_comparison = None
         try:
-            plate_comparison = plates.compare(interface, options, optimization)
+            batch = plates.compare(interface, options, optimization)
+            plate_comparison = candidate_review.review(batch,"plateComparison",request_contract)
         except (ValueError, TypeError) as exc:
             return {"error": str(exc)}
         return plate_comparison
@@ -1548,14 +1566,16 @@ async def _plan_chat(body, origin, audit):
         nonlocal comparison
         comparison = None
         try:
-            comparison = concepts.compare(layouts, request_contract, refinement)
+            batch = concepts.compare(layouts, request_contract, refinement)
+            comparison = candidate_review.review(batch,"layoutComparison",request_contract)
         except (ValueError, TypeError) as exc:
             return {"error": str(exc)}
         return comparison
 
     async def create_drawing(entities=None, dimensions=None, texts=None, unit=None, parameter_bindings=None,
                              stages=None, output_title=None, assumptions=None, plan=None, title_fields=None, sheet=None,
-                             source_parameters=None, layout_choice=None, plate_choice=None, equipment_choice=None):
+                             source_parameters=None, layout_choice=None, plate_choice=None, equipment_choice=None,
+                             semantic_proposals=None):
         nonlocal plan_error, coverage_error, parameter_questions
         if guard := plan_guard("cad"):
             return guard
@@ -1595,6 +1615,7 @@ async def _plan_chat(body, origin, audit):
             "entities": entities, "dimensions": dimensions, "texts": texts, "unit": unit,
             "parameter_bindings": parameter_bindings, "stages": stages, "output_title": output_title,
             "assumptions": assumptions, "plan": None if selection else plan,
+            "semantic_proposals": semantic_proposals,
             "title_fields": title_fields, "sheet": sheet, "source_parameters": source_parameters,
         })
 
@@ -1721,7 +1742,7 @@ async def _plan_chat(body, origin, audit):
                    "runtimeOperations": compiled["runtime_operations"],
                    "requirements": [*compiled["requirements"], *coverage_rules, *workbook_rules],
                    "viewOutputs": compiled["view_outputs"], "viewFrames": compiled["view_frames"],
-                   "planV2": plan_v2.model_dump(mode="json"), "geometry": geometry.model_dump(),
+                   "planV2": plan_v2.model_dump(mode="json"), "geometry": geometry.model_dump(exclude={"semantic_proposals"}),
                    "unit": unit, "unitCode": unit_code,
                    "template": cad_template_binding, "componentResources": component_resources,
                    "outputFolder": body.workspace_path or conversation_directory(await output_folder(body.user_id), body.user_id, body.thread_id)}
@@ -1730,6 +1751,11 @@ async def _plan_chat(body, origin, audit):
             payload["drawingCriteria"] = [asdict(item) for item in acceptance]
         if assembly_base:
             payload["assemblySource"] = {key: assembly_base[key] for key in ("cadId", "title")}
+        if parameter_sources:
+            payload["attachmentDigests"] = [
+                {"path": path, "sha256": sha}
+                for path, versions in parameter_sources.items() for sha in versions if sha
+            ]
         if visual_observations:
             payload["visualObservations"] = visual_observations
         if selection and equipment_choice is not None:
@@ -1751,7 +1777,7 @@ async def _plan_chat(body, origin, audit):
         payload["webSources"] = [{key: hit[key] for key in ("title", "url", "host", "date", "official")} for hit in web_hits.values()]
         if web_references:
             payload["webRecommendation"] = web_references[0]
-        return save_task("cad", "create", payload)
+        return save_task("cad", "create", payload, semantic_proposals=semantic_proposals)
 
     async def read_drawing_draft(ids):
         try:
@@ -1909,7 +1935,7 @@ async def _plan_chat(body, origin, audit):
     )
     cad_creation_tools = (
         create_drawing_tool,
-        ability(compare_equipment, "比较2至3个矩形场地设备布置。整数毫米，入口位于下边，entry_x 为中心，aisle 为通道宽度。设备宽度沿检修面，depth 为机身深度，service 为检修深度。方案给每台设备左下角与检修朝向 face。仅当用户明确偏好时提供 preference，quote 逐字引用目标原文，objective 为 total 合计最短、longest 最远路线最短或 device 指定设备优先（填 device 名称）。无偏好省略，推荐为空时说明各案取舍和自主选择依据。ready 后用 create_drawing 的 equipment_choice 选案。", equipment.EquipmentBatch),
+        ability(compare_equipment, "比较2至3个矩形场地设备布置。整数毫米，入口位于下边，entry_x 为中心，aisle 为通道宽度。设备宽度沿检修面，depth 为机身深度，service 为检修深度。方案给每台设备左下角与检修朝向 face。仅当用户明确偏好时提供 preference，quote 逐字引用目标原文，objective 为 total 合计最短、longest 最远路线最短或 device 指定设备优先（填 device 名称）。无偏好省略，推荐为空时说明各案取舍和自主选择依据。ready 后用 create_drawing 的 equipment_choice 选案。", candidate_review.EquipmentSearch),
         ability(compare_plates, "新建四孔矩形安装板的开窗概念比较，单位毫米。共用接口给板宽、高、厚、安装孔心距两边 inset_x/y、直径、最小净距和必须贯通的矩形 passages。可选 optimization 仅用于允许调整窗口尺寸时，step_mm 为每边步长，steps 为每方向步数，priorities 按偏好排列 volume、windowPerimeter、gap 三项各一次。保留原窗口中心和数量，不能把工艺周长当作工时。每案给不同矩形通窗，x、y 取左下角。ready 后用 create_drawing 的 plate_choice 选择有效 token 和理由。", plates.PlateBatch),
         ability(compare_layouts, "比较2到3个不同矩形概念分区方案，不绘图。每案给名称、外轮廓宽高和分区列表。所有尺寸为整数毫米，x、y 为左下角。覆盖整个轮廓，名称唯一。可选 refinement 为两案共用的门窗深化条件，给入口房间 entry、允许穿行的房间 transit、需外窗的房间 windows 和墙厚、门宽、窗宽。按最远过门数、总过门数、分隔线长度依次推荐。ready 后可选有效 token。", concepts.LayoutBatch),
         *draft_tools,
@@ -1984,6 +2010,9 @@ async def _plan_chat(body, origin, audit):
         + "本轮只交付新的二维 DWG。提交前核对特征引用、尺寸操作的测量点及图纸单位。"
         "直线、圆、多段线等直接绘制的对象放在 plan.features；plan.operations 用于投影、填充、组件插入等操作。"
         "组件库优先是选件偏好。需要查多个构件时集中在一次 search_components 的 queries。查无匹配时，按已有尺寸和视向用可编辑实体表达，记录需要确认的替代。"
+        "首次新建时按 cad_request_contract 为支持且明确的条目填写 semantic_proposals，使用原始条目 ID 和原文对象名。"
+        "条件、否定和设计假设不得转成无条件候选。返回 planned 后停止提交。"
+        "比较后先读 requestReview，eligible 为空时调整方案，不得忽略冲突。若有 swapSearch，说明换位前后的检修距离和其他设备的取舍。"
         "资料已足够时尽快提交 create_drawing，留出轮次处理退回原因。填充操作使用 inputs.boundaries 引用闭合轮廓。"
         "退回后参考 next_tool，有明确对象 ID 时用 patch_drawing_draft 局部修正，顶层字段或缺失对象需重新提交 create_drawing。"
         "忘记原对象可先 read_drawing_draft，保留已有视图、尺寸和用户要求。"
@@ -2077,6 +2106,8 @@ async def _plan_chat(body, origin, audit):
                 *cad_creation_tools, *assembly_tools, clarification_tool, standards_tool, *web_tools,
                 ability(save_drawing_unit, "记住用户指定的默认图纸单位。", DrawingUnit),
                 max_iterations=10 if web_tools else 7,
+                completed=lambda: "cad" in planned_tasks and not questions_by_family
+                and not set(required_plans).difference(planned_tasks),
             )
         elif linked_plan_edit:
             reply = await run_react(
@@ -2157,7 +2188,9 @@ async def _plan_chat(body, origin, audit):
             await run_react(json.dumps(remaining_context, ensure_ascii=False),
                             instructions + "此轮只补齐 plan_only_workflow 对应的任务。",
                             *tools, clarification_tool, standards_tool,
-                            max_iterations=8 if family == "cad" and drawing_draft.payload is not None else 4)
+                            max_iterations=8 if family == "cad" and drawing_draft.payload is not None else 4,
+                            completed=(lambda: "cad" in planned_tasks and "cad" not in questions_by_family)
+                            if family == "cad" and fresh_drawing else None)
         except HTTPException as exc:
             # Keep the existing task plans. The reply lists anything still missing.
             if family == "cad" and not plan_error and isinstance(exc, PlanningTimeout):

@@ -86,6 +86,36 @@ def capture_request(turns, documents=(), criteria=()):
                 documents=deepcopy(list(documents)))
 
 
+_CONDITION = re.compile(r"若(?!干)|^如(?:有|无|需|遇|能|要|可)|如果|假如|假设|除非|否则|仅当|当.+时|在.+情况下|一旦")
+
+
+def unconditional_groups(request):
+    """Keep adjacent clauses together. A condition scopes over subsequent commas.
+
+    Leave the original contract intact for review and historical replay.
+    """
+    group = []
+    guarded = False
+    for row in request["clauses"]:
+        if group:
+            last = group[-1]
+            message = request["turns"][last["turn"] - 1]
+            gap = message[last["offset"] + len(last["text"]):row["offset"]]
+            if row["turn"] != last["turn"] or re.search(r"[。；;\n]", gap):
+                if not guarded:
+                    yield group
+                group = []
+                guarded = False
+        if not guarded and _CONDITION.search(row["text"]):
+            if group:
+                yield group
+            group = []
+            guarded = True
+        group.append(row)
+    if group and not guarded:
+        yield group
+
+
 def design_grant(contract):
     """Only a standalone delegation applies to the whole design."""
     grant = None

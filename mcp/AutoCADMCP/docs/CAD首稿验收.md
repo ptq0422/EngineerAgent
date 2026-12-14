@@ -292,3 +292,49 @@ pytest 运行 tests/test_cad_request_contract.py，验证坐标、偏移量、�
 ## P5-5 第三轮 · 车间检修偏好
 
 在 engineer 用项目虚拟环境执行 python -m pytest tests/test_cad_equipment_preferences.py 和 python tests/run_cad_equipment_preferences.py。后者固定规划、隔离库、真实 CAD。合计优先选双列对向 32.8 m，检测台优先选横向集中 6.6 m，未指定偏好时没有唯一推荐，测试规划器自主选双列并说明取舍。三份均需通过排版、逐台距离和独立 DWG 审计。编译几何副本将清洗台路线接到北侧支路后仍可通行，新增距离复核应拒绝。旧任务无 distances 时沿用原有判定。
+
+## P6-1 第一轮 · 原文尺寸与保存实测
+
+在 engineer 目录用项目虚拟环境执行 python -m pytest tests/test_cad_request_dimensions.py。检查单位换算、尺寸对象、比例、同值错位、漏图元、变化洞口、歧义与修订隔离。python tests/run_cad_refinement.py 使用固定候选和真实 AutoCAD，建单前六条待实测，确认后六条已核实，每案核对面积、东西长、南北宽、50 处墙端厚度、8 个门洞与 5 个窗洞。独立 DWG 复核每份 55 项通过。旧档案的回放结论与历史保存记录分开。
+
+## P6-1 第二轮 · 复合要求分段核对
+
+在 engineer 用项目虚拟环境执行 python -m pytest tests/test_cad_request_dimensions.py tests/test_cad_request_evidence.py。覆盖并列尺寸、附加要求、原文偏移错误、缺失读数、条件与备选、场地边界变化。python tests/run_cad_optimization.py 使用隔离库和真实 CAD，复核单窗与双窗。要求 32 × 18 × 1.2 cm 与 320 × 180 × 12 mm 对应，尺寸片段已核实，原句部分关联。旧样本复核采用原始 DWG 句柄，不能将离线结果写回历史验收。
+
+## P6-1 第三轮 · 阵列、边距与净距
+
+用项目虚拟环境在 engineer 运行 python -m pytest tests/test_cad_plate_measurements.py 和 python tests/run_cad_optimization.py。反向测试在编译图元副本中移动、移除、重复孔位，改变单孔半径，移动窗口，改变视图比例与平移。孔径增大而位置不变时，孔心边距仍应通过，净距应定位到违规孔。真实 CAD 固定两案分别核对 30 和 39 对间距，最小净距 15.3606798 和 18 mm。独立复核单窗 26 项、双窗 30 项。见 result/P6-1/阵列与净距 和 P5-6阵列与净距回放.html。
+
+## P6-1 第四轮 · 功能与决策证据
+
+在 engineer 下使用项目虚拟环境运行 python -m pytest tests/test_cad_request_decisions.py，检查篡改评分、错误选案、几何重复、私密房间必经路径、删除洞边和修订隔离。依次运行 tests/run_cad_refinement.py、tests/run_cad_equipment_preferences.py、tests/run_cad_optimization.py。两张住宅各有 6 条尺寸和 5 条功能及决策证据。车间明确目标时核实两案与选案，未指定时只核实方案比较。安装板按对应首要目标重算选案。逐份复核实际 DWG，旧图回放单列。
+
+## P6-1 第五轮 · 跨领域泛化
+
+在 engineer 下用项目虚拟环境运行 python -m pytest tests/test_cad_request_scope.py。启动 AutoCAD 后运行 python tests/run_cad_p61_generalization.py，记录 M root 与 M report。使用 --replay 加原运行目录重读 DWG 并复评，不重绘。--strict 在任一条预期不符时返回非零。测试清单 tests/p61_generalization.json 的 SHA256 为 369571646BADDAEAA598DDDF4B9EC13B6627FB2D858AE1035BF6818345CB19D6。
+
+三份任务在隔离库执行，固定规划器和选择。变体复用原图、候选及已编译数据，只替换需求并重建尺寸、阵列和决策证据。工作室保留面积基准且不计该行。核实需要有规则和回读证据，保留表示没有新增绑定，部分表示只找到部分证明，拦截要求编译冲突或选案冲突。三图均须完成并通过排版和回读。当前复测正例 7/7、冲突 6/6、无授权 11/11、部分 1/1、换说法 0/6，严格模式仍应失败。此测试不衡量模型首稿成功率。
+
+## P6-2 第一轮 · 语义候选
+
+在 engineer 下用项目虚拟环境运行 python -m pytest tests/test_cad_request_semantics.py。启动 AutoCAD 后运行 python tests/run_cad_p62_semantics.py，重读可使用 --replay 加 M root 输出的绝对目录。固定提案必须在生成完整提示词后按条目位置引用。三份新建任务各两条候选需绑定、保存后核实且带有读数，当前 DWG 和排版均通过。18 条变体从 tests/p62_semantics.json 读取，每条同时测无候选和给定候选，预期 6 核实、4 拦截、8 保留。脚本对预期不符返回非零。预设候选未经过线上模型，不能用这组结果衡量自由生成表现。
+
+## P6-2 第二轮 · 分层诊断
+
+在 engineer 下运行 python tests/run_cad_p62_live.py --live --drawings <第一轮运行的临时目录>。--live 通过服务端配置调用 gpt-6.2-sol，只发送合成问题、原文条目和工具定义，不发送参考图、测试答案或历史任务。--replay <包含 raw.json 的采集目录> 代替 --live 时不调用线上模型。--drawings 只读隔离任务库并回读 CAD。选用 --strict 时要求九题均单次提交、正确选案字段、无错误、无多提漏提、原文对象和属性精确匹配、逐条判定正确，否则返回非零。严格基准每轮 5/9，未达标。归档内两轮子目录各含 raw.json。图纸临时目录不存在时可重新运行 tests/run_cad_p62_semantics.py 生成。
+
+## P6-2 收尾与 P6-3
+
+在 engineer 下用虚拟环境运行 python -m pytest tests/test_cad_candidate_review.py tests/test_model_channel.py tests/test_cad_request_semantics.py。tests/run_cad_p62_live.py 增加 --suite p62 或 --suite p63。分别配合 --replay 和 result/P6-3 下对应采集目录、--drawings 和第一轮隔离库目录、--strict 使用。旧题仍有一次漏提，严格模式应退出 1。新题应退出 0。后端补识别与模型成绩分开评估。
+
+启动 AutoCAD 后单独运行 python tests/run_cad_p63.py。住宅、机械板和车间各一张，要求所有选案前已检查的决策在保存后可复核，换位方案严格改善优先设备的单程距离，两份初案均保留。运行 python tests/run_cad_p63_model.py 会调用已配置的 gpt-6.2-sol 并在隔离目录自动确认一份合成设备任务。核对设备清单、两案、已选目标、标注和真实 DWG。两脚本不并发运行。
+
+## P6-4 开放任务
+
+在 engineer 下用项目虚拟环境执行 python -m pytest tests/test_cad_inset_labels.py，覆盖新建识别、避让边界、位置回退和空目标拒绝。python tests/run_cad_p64_open.py --live 使用真实 gpt-6.2-sol、隔离任务库，限定为绘制和草稿工具，并自动确认三份合成任务。运行后用 cad_plan_audit.py --database <临时目录>/engineering/tasks.sqlite3 --after 0 --expected 3 --verify-dwg 复核。分开记录首稿、最终交付、排版、未覆盖项与人工评价。
+
+## P7-1 · 连续分段与中心距
+
+在 engineer 目录运行 `../agent-core/.venv/Scripts/python.exe -m pytest tests/test_cad_derivations.py -q`。检查反向标注和视图比例、同总长重新分段、重叠候选、跨视图、等距末端偏移、条件句与原文次序。新任务沿用 `cad_plan_audit.py --verify-dwg` 回读已记录的规则。旧任务需在内存中从原编译计划推导后单独回放。
+
+对照实验使用已存纸盒计划副本。独立输入“沿X轴分段依次为120、70、120、70、15毫米”应匹配原 DWG。将输入前两段对调，合计仍为 395 mm，必须在绘图前报出分段不一致。禁止把这组实验输入写回原任务。车棚六个相邻中心形成五个间距，首末中心距不代表棚长或可用车位数。

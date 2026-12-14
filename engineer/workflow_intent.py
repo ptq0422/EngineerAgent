@@ -13,6 +13,13 @@ _JOIN = re.compile(r"和|及|、|并|同时|同步|再|然后|之后|随后|接�
 _ORDER = re.compile(r"再|然后|之后|随后|接着|最后|最终|(?:完成|做好|画好|保存|出图|验收)后|(?:生成|建模|绘制|制作)后|\bthen\b|\bfollowed by\b", re.I)
 _REFERENCE = re.compile(r"(?:已有|现有|上传的|附件中的|参考|根据|基于|从)\s*(?:的|这个|该)?\s*(?:Solid\s*Works|AutoCAD)?\s*$", re.I)
 _NEGATED = re.compile(r"(?:不用|不需要|不要|不做|不生成|不画)\s*$")
+# When both the CAD application and a drawing instruction are explicit, routing
+# does not depend on the classifier used for the object being drawn.
+_CAD_IMPERATIVE = re.compile(
+    r"^\s*(?:请\s*)?(?:(?:帮|给)我\s*)?(?:用|使用)\s*AutoCAD\s*"
+    r"(?:新画|另画|画|绘制|设计)(?!法|图方法|图步骤|原理|教程|技巧|说明|标准|规范|怎么|如何)"
+    r"\s*[^\s，。！？?]", re.I,
+)
 _NEW_DRAWING = re.compile(
     r"^\s*(?:请\s*)?(?:(?:帮|给)我\s*)?(?:用\s*AutoCAD\s*)?"
     r"(?:新建|新画|另画|重新(?:画|绘制)|画|绘制|生成|创建)\s*(?:一\s*[张幅个份套]|新的)",
@@ -68,7 +75,10 @@ def standalone_cad_creation(text, document_requested):
     if (_EXPLICIT_CAD_OUTPUT.search(text) or _CAD_SCHEME_OUTPUT.search(text)
             or _NAMED_CAD_DRAFT.search(text) or _NAMED_CAD_OUTPUT.search(text)) and not _EXPLICIT_CAD_EDIT.search(text):
         return True
-    return bool(_NEW_DRAWING.search(text) and not _DRAWING_REFERENCE.search(text))
+    if _DRAWING_REFERENCE.search(text) or _EXPLICIT_CAD_EDIT.search(text):
+        return False
+    return bool(_NEW_DRAWING.search(text) or (
+        _CAD_IMPERATIVE.search(text) and not re.search(r"怎么|如何|为什么|[?？]",text)))
 
 
 def existing_cad_edit(text):

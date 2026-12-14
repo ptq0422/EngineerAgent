@@ -58,6 +58,7 @@ class Span(SpatialInput):
 
 class Projection(SpatialInput):
     spans: tuple[Span, Span]
+    compare_extent: bool = Field(default=False, strict=True)
     tolerance: FiniteFloat = Field(default=0.1, ge=0)
 
 
@@ -211,6 +212,25 @@ def _blocked(a, b, shape, clearance, profile_clearance):
                 else _segment_distance(a, b, c, d)) <= clearance + 1e-6 for c, d, bulge in segments)
 
 
+def _projected_offsets(span, facts, compare_extent):
+    datum, target = span["anchors"]
+    axis = span["axis"]
+    index = "xy".index(axis)
+    origin = anchor_point(datum, facts)[index]
+
+    def offset(ref):
+        return (anchor_point(ref, facts)[index] - origin) * span["sign"] / span["scale"]
+
+    position = offset(target)
+    if not compare_extent:
+        return position, None
+    # Measure the actual outline, including arc extrema. Reflection reverses
+    # near/far in sheet coordinates, so sort only after mapping to model space.
+    feature, _ = parse_anchor(target)
+    low, high = sorted(offset(f"{feature}:{end}_{axis}") for end in ("min", "max"))
+    return position, (low, high, high - low)
+
+
 def evaluate_spatial(rule, facts, profile_clearance):
     expected = rule["expected"]
     kind = rule["kind"]
@@ -267,13 +287,17 @@ def evaluate_spatial(rule, facts, profile_clearance):
             label = "基准边" if reference else "要求"
             return abs(degrees - required) <= expected["tolerance"], f"{label} {required:g}°，实测 {degrees:.2f}°"
         if kind == "projected_offset_relation":
-            values = []
-            for span in expected["spans"]:
-                a, b = (anchor_point(anchor, facts) for anchor in span["anchors"])
-                index = "xy".index(span["axis"])
-                values.append((b[index] - a[index]) * span["sign"] / span["scale"])
-            error = abs(values[0] - values[1])
-            detail = f"两视图距各自基准分别为 {values[0]:.10g} 与 {values[1]:.10g}"
+            compare_extent = expected.get("compare_extent", False)
+            (a, first), (b, second) = [
+                _projected_offsets(span, facts, compare_extent) for span in expected["spans"]
+            ]
+            error = abs(a - b)
+            detail = f"两视图距各自基准分别为 {a:.10g} 与 {b:.10g}"
+            if compare_extent:
+                errors = [abs(x - y) for x, y in zip(first, second, strict=True)]
+                error = max(error, *errors)
+                detail += (f"，投影区间 [{first[0]:.10g}, {first[1]:.10g}] 与 "
+                           f"[{second[0]:.10g}, {second[1]:.10g}]，跨度 {first[2]:.10g} 与 {second[2]:.10g}")
             if error <= expected["tolerance"]:
                 return True, detail
             detail += f"，偏差 {error:.6g}，允许偏差 {expected['tolerance']:g}"

@@ -5,7 +5,7 @@ import math
 
 from cad_geometry_checks import (
     DECLARED_RELATIONS, LINEAR_AXES, anchor_point, arc_parameters, compiled_geometry, diameter_witnesses_match,
-    linear_distance, obround_profile, parse_anchor, profile_extrema,
+    linear_distance, obround_profile, parse_anchor, profile_extrema, _frame, _local,
 )
 from cad_plan_contract import _reference_list, pattern_members
 from cad_spatial_relations import SPATIAL_RULES, bind_spatial_rule, evaluate_spatial, spatial_outputs
@@ -130,10 +130,36 @@ def _measure_axis(expected, facts):
     return ok, f"轴向实测 {total:.12g} = {first:.12g} + {repeats} × {step:.12g} + {last:.12g}"
 
 
+def _section_diameter_error(link, axis, points, facts):
+    circle, cut = facts.get(link["circle"], {}), facts.get(link["cut"], {})
+    if not {"radius", "center"} <= circle.keys() or not {"start", "end"} <= cut.keys():
+        return "缺少母视圆或剖切线"
+    parent = link["parent"]
+    center = _local(circle["center"], parent)
+    radius = circle["radius"] / parent["scale"]
+    i = "xy".index(axis)
+    ends = [_local(cut[key], parent) for key in ("start", "end")]
+    if any(abs(p[1-i] - center[1-i]) > TOLERANCE for p in ends):
+        return "剖切线须穿过母视圆心且与标注方向平行"
+    low, high = center[i] - radius, center[i] + radius
+    start, end = sorted(p[i] for p in ends)
+    if start > low + TOLERANCE or end < high - TOLERANCE:
+        return "剖切范围未覆盖母视圆全径"
+    actual = sorted(_local(p, link["section"])[i] for p in points)
+    if abs(actual[0] - low) > TOLERANCE or abs(actual[1] - high) > TOLERANCE:
+        return f"剖面两端 {actual} 与母视圆 {link['circle']} 的投影 [{low:g}, {high:g}] 不一致"
+
+
 def evaluate_relation(rule, facts):
     expected = rule["expected"]
     if references := rule.get("reference_geometry"):
         facts = {**facts, **references}
+    if rule["kind"] == "dimension_chain_relation":
+        from cad_derivations import verify
+        return verify(expected, facts)
+    if rule["kind"] == "request_measurement_relation":
+        from cad_request_dimensions import verify
+        return verify(expected, facts)
     if rule["kind"] == "plate_metrics_relation":
         from cad_plate_concepts import verify_metrics
         return verify_metrics(expected,facts)
@@ -285,6 +311,11 @@ def evaluate_relation(rule, facts):
         except ValueError as exc:
             return False, str(exc)
         dimension = facts.get(rule["target"], {})
+        if link := expected.get("section_diameter"):
+            if issue := _section_diameter_error(link, expected["axis"], (first, second), facts):
+                return False, issue
+            if not dimension.get("diameter_prefix"):
+                return False, "剖面直径缺少原生直径前缀"
         if dimension.get("text_override") not in (None, "", "<>"):
             return False, f"尺寸 {rule['target']} 的标注文字被覆盖，无法确认显示值"
         if dimension.get("plane_z", 0) != 0:
@@ -348,7 +379,7 @@ def evaluate_relation(rule, facts):
     return True, f"已核对 {len(circles)} 个孔的围合及已声明的孔距"
 
 
-RELATION_KINDS = {"plate_metrics_relation", "room_access_relation", "equipment_access_relation", "outline_area_relation", "axis_layout_relation", "native_linear_dimension", "detail_diameter_relation", "hole_location_relation", "diameter_relation", "hole_pattern_relation", "obround_revision", "generated_geometry",
+RELATION_KINDS = {"dimension_chain_relation", "request_measurement_relation", "plate_metrics_relation", "room_access_relation", "equipment_access_relation", "outline_area_relation", "axis_layout_relation", "native_linear_dimension", "detail_diameter_relation", "hole_location_relation", "diameter_relation", "hole_pattern_relation", "obround_revision", "generated_geometry",
                   "section_hatch_relation"} | DECLARED_RELATIONS | SPATIAL_RULES.keys()
 
 
@@ -534,6 +565,12 @@ def compile_relations(plan, compiled, linked_requirements=()):
                                                                  "view_scale": view.scale if view else 1},
                           "severity": "error"})
 
+            if source := operation.inputs.get("diameter_source"):
+                rules[-1]["expected"]["section_diameter"] = {
+                    "circle": source, "cut": f"{view.id}.cut_line",
+                    "parent": _frame(views[view.parent_view_id]), "section": _frame(view),
+                }
+
     rules.extend(native_dimension_checks(facts, owners, rules, plan.unit))
     for output, (tool, args) in zip(outputs, calls):
         if tool != "dimension_create" or args["kind"] != "diametric":
@@ -587,6 +624,8 @@ def compile_relations(plan, compiled, linked_requirements=()):
                 spans = [" → ".join(span["anchors"]) + f"（{span['axis']} 轴）"
                          for span in rule["expected"]["spans"]]
                 suffix = f"。当前测量点为 {' 与 '.join(spans)}。核对两组起点是否代表同一个实际基准，方向是否一致"
+                if rule["expected"].get("compare_extent"):
+                    suffix += "，并核对两图中对应构件的外廓尺寸"
             if rule["kind"] == "feature_dimension":
                 axis, value = rule["expected"]["axis"], rule["expected"]["value"]
                 matches = [
@@ -604,6 +643,9 @@ def compile_relations(plan, compiled, linked_requirements=()):
             errors.append(f"{rule['view'] or '全图'} · {rule['id']}：{detail}{suffix}")
     if errors:
         raise ValueError("几何关系验收未通过：\n" + "\n".join(errors))
+    from cad_derivations import derive
+    derived = [r for r in derive(rules, facts, owners) if evaluate_relation(r, facts)[0]]
+    rules.extend(derived)
     return rules
 
 
@@ -611,7 +653,7 @@ def relation_outputs(rule):
     expected = rule["expected"]
     if rule["kind"] == "outline_area_relation":
         return [rule["target"]]
-    if rule["kind"] in {"plate_metrics_relation","room_access_relation","equipment_access_relation","axis_layout_relation"}:
+    if rule["kind"] in {"dimension_chain_relation","request_measurement_relation","plate_metrics_relation","room_access_relation","equipment_access_relation","axis_layout_relation"}:
         return expected["ids"]
     if rule["kind"] in SPATIAL_RULES:
         return spatial_outputs(rule["kind"], expected)
@@ -630,7 +672,10 @@ def relation_outputs(rule):
     if rule["kind"] == "diameter_relation":
         return [rule["target"], expected["circle"]]
     if rule["kind"] in {"linear_dimension_relation", "hole_location_relation"}:
-        return [rule["target"], *(parse_anchor(anchor)[0] for anchor in expected["anchors"])]
+        refs = [rule["target"], *(parse_anchor(anchor)[0] for anchor in expected["anchors"])]
+        if link := expected.get("section_diameter"):
+            refs.extend([link["circle"], link["cut"]])
+        return refs
     if rule["kind"] in {"feature_presence_relation", "feature_count"}:
         return expected.get("members", [rule["target"]])
     return [expected["outline"], *expected["holes"]]

@@ -26,6 +26,8 @@ try {
         closed: Boolean(entity.flag & 0x200), layer: entity.layer };
     } else if (entity.type === "CIRCLE" && point(entity.center) && Number.isFinite(entity.radius)) {
       geometry[handle] = { center: xy(entity.center), radius: entity.radius };
+    } else if (entity.type === "TEXT" && point(entity.startPoint) && !entity.halign && !entity.valign) {
+      geometry[handle] = { text: entity.text, text_origin: xy(entity.startPoint) };
     } else if (entity.type === "INSERT" && point(entity.insertionPoint)) {
       geometry[handle] = { insertion_point: xy(entity.insertionPoint), layer: entity.layer };
     } else if (entity.type === "HATCH") {
@@ -62,6 +64,8 @@ try {
           : Math.abs(Math.cos(entity.rotationAngle)) <= 1e-7 ? "y" : null;
       }
       const graphics = blocks.get(entity.name) ?? [];
+      geometry[handle].diameter_prefix = graphics.some(label =>
+        label.type === "MTEXT" && /%%c|[Øø⌀]|\\U\+2205/i.test(label.text ?? ""));
       geometry[handle].label_boxes = graphics.flatMap(label => {
         if (label.type !== "MTEXT" || !point(label.insertionPoint) || ![label.extentsWidth, label.extentsHeight].every(value => value > 0)) return [];
         const angle = point(label.direction) ? Math.atan2(label.direction.y, label.direction.x) : (label.rotation || 0);

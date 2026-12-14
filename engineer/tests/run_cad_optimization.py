@@ -8,7 +8,7 @@ from uuid import uuid4
 from run_cad_request_audit import app, runtime, TaskStore
 from cad_plan_audit import verify_dwg
 from test_cad_plate_concepts import proposals
-REQUEST = "用 AutoCAD 设计一块双路走线安装板，外形320×180毫米，厚12毫米，四角安装接口固定，比较两种开窗方案，给出剖视和安装孔详图。"
+REQUEST = "用 AutoCAD 设计一块 32 × 18 × 1.2 cm 的双路走线安装板，四角安装接口固定，孔阵列两列两排，孔心距相邻两边均为 25 mm，孔、窗、板边间净距至少 12 mm，比较两种开窗方案，给出剖视和安装孔详图。"
 
 
 async def main():
@@ -48,6 +48,14 @@ async def main():
             metrics, = [r for r in done["result"]["requirements"] if r["kind"]=="plate_metrics_relation"]
             print("M metrics",metrics,flush=True)
             assert metrics["passed"]
+            clause = done["result"]["requestEvidence"]["rows"][0]
+            assert clause["status"] == "部分关联" and "双路走线安装板" in clause["uncovered"], clause
+            assert any(p["status"]=="已核实" and p["text"]=="32 × 18 × 1.2 cm" for p in clause["parts"])
+            checks = [r for r in done["result"]["requestEvidence"]["rows"][1:] if r.get("readings")]
+            assert len(checks) == 4 and all(r["status"] == "已核实" for r in checks), checks
+            assert sum(bool(r.get("decision")) for r in checks) == 1
+            print("M pattern", [r["readings"] for r in checks], flush=True)
+            print("M evidence",clause["readings"],clause["uncovered"],flush=True)
             assert check["passed"],check
             assert (await verify_dwg(done))[0]=="passed"
             print("M verified",index,check,flush=True)

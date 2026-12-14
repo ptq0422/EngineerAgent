@@ -125,6 +125,12 @@ function EvidenceReview({ evidence }) {
       <small>{item.id} · {item.category} · {item.status}</small>
       {item.text}
       {item.subject && <small>绘制对象描述 · {item.subject}</small>}
+      {item.parts?.filter(part => part.rules.length > 0).map(part => <small key={"part-" + part.offset}>
+        {part.status} · {part.text}
+      </small>)}
+      {item.uncovered && <small>尚待核对 · {item.uncovered}</small>}
+      {item.proposalNotes?.map((reason, index) => <small key={"proposal-" + index}>候选未采纳 · {reason}</small>)}
+      {item.readings?.map((text, index) => <small key={"reading-" + index}>{item.decision ? "设计依据与图纸复核" : "DWG 实测"} · {text}</small>)}
       {item.measurements?.map((field, index) => <small key={index}>
         {field.name}{field.kind === "balance" && "（左右孔心边距）"} · {item.measured ? "实测" : "计划"} {field.passed == null ? "缺少读数" :
           [field.before, field.after].map(group => group.map(x => Number(x.toPrecision(10))).join(" / ")).join(" → ") + " " + field.unit}
@@ -159,6 +165,9 @@ export function RequestTrace({ task, rows }) {
       <Badge tone="neutral">独立规则 {independent.length} 项{rows && ` · 通过 ${passed} 项`}</Badge>
     </div>
     {review && <EvidenceReview evidence={review} />}
+    {(task.result?.requirements ?? []).filter(item => item.kind === "dimension_chain_relation").map(item =>
+      <p key={item.id}>图内尺寸链 · {item.id} · {item.passed === true ? "通过" : "未通过"} · {item.actual}</p>
+    )}
     {task.plan.requestContract && <details>
       <summary>规划前需求契约 · {task.plan.requestContract.requests.length} 次请求</summary>
       <p>分类用于核对原意。历史要求以最新修订为准，实测结果见下方验收项目。</p>

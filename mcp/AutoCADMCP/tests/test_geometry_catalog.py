@@ -61,6 +61,34 @@ class EntityCatalogTests(unittest.TestCase):
         set_property.assert_called_once_with(entity, "TextPosition", (42, 16))
         entity.Update.assert_called_once()
 
+    def test_projected_diameter_uses_prefix_and_native_measurement(self):
+        doc = Mock()
+        entity = doc.ModelSpace.AddDimRotated.return_value
+        entity.Handle = "D2"
+        with patch.object(geometry, "_doc", return_value=doc), \
+             patch.object(geometry.cad, "point", side_effect=tuple), \
+             patch.object(geometry.cad, "set_property") as setter:
+            geometry.dimension_create.__wrapped__("rotated", [[0, 0], [16, 0], [8, 20]], diameter_prefix=True)
+            setter.assert_called_once_with(entity, "TextPrefix", "%%c")
+            with self.assertRaises(geometry.CadError):
+                geometry.dimension_create.__wrapped__("radial", [[0, 0], [8, 0]], diameter_prefix=True)
+
+    def test_outside_diameters_reuse_center_without_text_override(self):
+        doc = Mock()
+        entity = doc.ModelSpace.AddDimDiametric.return_value
+        entity.Handle = "C1"
+        with patch.object(geometry, "_doc", return_value=doc), \
+             patch.object(geometry.cad, "point", side_effect=tuple), \
+             patch.object(geometry.cad, "set_property") as setter:
+            for mode, center in [("outside", 0), ("outside_shared_center", 2)]:
+                setter.reset_mock()
+                geometry.dimension_create.__wrapped__("diametric", [[10, 0], [-10, 0]], diameter_layout=mode)
+                setter.assert_any_call(entity, "ForceLineInside", False)
+                setter.assert_any_call(entity, "CenterType", center)
+                self.assertEqual(setter.call_count, 2)
+            with self.assertRaises(geometry.CadError):
+                geometry.dimension_create.__wrapped__("radial", [[0, 0], [10, 0]], diameter_layout="outside")
+
     def test_polyline_stores_bulges_and_removes_a_partial_entity_on_failure(self):
         entity = Mock(Handle="A1", ObjectName="AcDbPolyline", Layer="0")
         doc = Mock()

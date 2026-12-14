@@ -172,6 +172,44 @@ class SpatialRelationTests(unittest.TestCase):
         for coordinate in geometry["arm"]["start"]:
             self.assertAlmostEqual(10 / math.sqrt(2), coordinate)
 
+    def test_projection_extent_is_explicit_and_survives_roundtrip(self):
+        # A circular end view and a side outline share a projected diameter.
+        expected = {"spans": [
+            {"axis": "x", "anchors": ["zero:start", "end:center"]},
+            {"axis": "y", "sign": -1, "anchors": ["ref:start", "body:bounds_center"]},
+        ]}
+        plan = {
+            "views": [{"id": "face", "kind": "front", "origin": [200, 100]},
+                      {"id": "side", "kind": "right", "origin": [500, 100], "scale": 2}],
+            "features": [
+                {"id": "zero", "view": "face", "kind": "line", "geometry": {"points": [[0, 0], [0, 20]]}},
+                {"id": "end", "view": "face", "kind": "circle", "geometry": {"center": [40, 10], "radius": 6}},
+                {"id": "ref", "view": "side", "kind": "line", "geometry": {"points": [[0, 0], [20, 0]]}},
+                {"id": "body", "view": "side", "kind": "rectangle",
+                 "geometry": {"origin": [0, -45], "width": 60, "height": 10}},
+            ],
+            "requirements": [{"kind": "projected_offset_relation", "id": "diam", "expected": expected}],
+        }
+        normalize_plan(None, copy.deepcopy(plan))
+        expected["compare_extent"] = True
+        with self.assertRaisesRegex(ValueError, "diam.*跨度 12 与 10"):
+            normalize_plan(None, copy.deepcopy(plan))
+        plan["features"][1]["geometry"]["radius"] = 5
+        model, _ = normalize_plan(None, plan)
+        _, compiled = normalize_plan(None, model.model_dump(mode="json"))
+        rule = next(r for r in compiled["requirements"] if r["id"] == "diam")
+        facts = compiled_geometry(compiled["calls"], compiled["call_outputs"])
+        passed, detail = evaluate_relation(rule, facts)
+        self.assertTrue(passed, detail)
+        self.assertIn("[35, 45] 与 [35, 45]", detail)
+        facts["end"]["radius"] += 0.08  # each edge passes 0.1, diameter fails
+        self.assertFalse(evaluate_relation(rule, facts)[0])
+        facts["end"]["radius"] = 5
+        facts["end"]["center"][0] += 1
+        self.assertFalse(evaluate_relation(rule, facts)[0])
+        del facts["body"]
+        self.assertFalse(evaluate_relation(rule, facts)[0])
+
     def test_compiled_and_saved_geometry_checks_share_spatial_references(self):
         def line(name, view, a, b):
             return {"id": name, "view": view, "kind": "line", "geometry": {"points": [a, b]}}

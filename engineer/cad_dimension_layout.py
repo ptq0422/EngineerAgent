@@ -29,6 +29,76 @@ def caption_shifts(inspected, targets):
     return moves
 
 
+def inset_label_shifts(calls, outputs, inspected, geometry):
+    """Move a short centered legend only within its enclosing circle.
+
+    Use measured text and dimension graphics. A center witness or diameter line
+    cannot be cleared by simply moving the dimension farther from the view.
+    """
+    from cad_presentation import LAYOUT_TEXT_LAYERS
+
+    circles, lines, boxes, legends = [], [], {}, {}
+    for key, (kind, args) in zip(outputs, calls):
+        shape = geometry.get(key, {})
+        if kind == "draw_circle" and shape.get("radius") and shape.get("center"):
+            circles.append((tuple(shape["center"][:2]), shape["radius"]))
+        elif kind == "dimension_create":
+            lines.extend(shape.get("annotation_lines", []))
+            for i, box in enumerate(shape.get("label_boxes", [])):
+                boxes[key, i] = box
+        elif kind == "text_create" and (bounds := inspected.get(key, {}).get("bounds")):
+            boxes[key] = (*bounds[0][:2], *bounds[1][:2])
+            if (shape.get("text_origin") and shape.get("text") == args.get("content")
+                    and str(args.get("layer")).upper() not in LAYOUT_TEXT_LAYERS
+                    and 0 < len(args.get("content","").strip()) <= 3
+                    and not args.get("rotation") and not args.get("width")):
+                legends[key] = boxes[key]
+    moves = {}
+    if not lines or not circles:
+        return moves
+    for key, box in legends.items():
+        x, y, right, top = box
+        height = top - y
+        if height <= 0 or not any(_line_crosses_label(line, box) for line in lines):
+            continue
+        center = ((x+right)/2, (y+top)/2)
+        near = [(r,c) for c,r in circles if math.dist(c,center) <= height*.45
+                and height <= r <= 3*height and _inside(box,c,r)]
+        if not near:
+            continue
+        radius, origin = min(near)
+        gap = height*.08
+        # Search nearest positions first. Never leave the original circular host.
+        for step in range(1,9):
+            found = False
+            for direction in range(8):
+                angle = math.pi/2 + direction*math.pi/4
+                dx,dy = (step*height/8*f(angle) for f in (math.cos,math.sin))
+                proposed = (x+dx,y+dy,right+dx,top+dy)
+                padded = (x+dx-gap,y+dy-gap,right+dx+gap,top+dy+gap)
+                if (not _inside(padded,origin,radius)
+                        or any(_line_crosses_label(line,padded) for line in lines)
+                        or any(other!=key and _boxes_intersect(padded,b) for other,b in boxes.items())
+                        or any(_crosses_circle(padded,c,r) for c,r in circles)):
+                    continue
+                boxes[key] = proposed
+                moves[key] = (dx,dy)
+                found = True
+                break
+            if found:
+                break
+    return moves
+
+
+def _inside(box, center, radius):
+    return all(math.dist(center,(x,y)) < radius for x in box[::2] for y in box[1::2])
+
+
+def _crosses_circle(box, center, radius):
+    nearest = [max(box[i],min(center[i],box[i+2])) for i in (0,1)]
+    return math.dist(center,nearest) <= radius and not _inside(box,center,radius)
+
+
 def annotation_boxes(dimensions, texts):
     return {**texts, **{handle: fact.get("label_boxes", []) for handle, fact in dimensions.items()}}
 

@@ -50,7 +50,7 @@ OPERATION_CONTRACTS = {
                                                  same_view_refs="feature_refs"),
     "hole_location_dimension": OperationContract(frozenset({"view", "feature_refs"}), frozenset({"axis", "datum", "position", "layer"}),
                                                  same_view_refs="feature_refs"),
-    "anchored_dimension": OperationContract(frozenset({"view", "anchors"}), frozenset({"axis", "position", "layer", "text_position"}),
+    "anchored_dimension": OperationContract(frozenset({"view", "anchors", "diameter_source"}), frozenset({"axis", "position", "layer", "text_position"}),
                                              same_view_refs="anchors"),
     "component_insert": OperationContract(frozenset({"view", "anchors", "region"}), frozenset({"component_id", "position", "layer", "scale", "angle"}),
                                            same_view_refs="anchors"),
@@ -609,6 +609,19 @@ class CadPlanV2(BaseModel):
             if view_ids and operation.kind.casefold() in VIEW_BOUND_OPERATION_KINDS and not operation.view_id:
                 raise ValueError(f"操作 {operation.id} 在多视图计划中必须指定 inputs.view。")
             feature_view = operation.view_id
+            if operation.kind.casefold() == "anchored_dimension" and "diameter_source" in operation.inputs:
+                source = operation.inputs["diameter_source"]
+                circle = feature_by_id.get(source) if isinstance(source, str) else None
+                section = view_by_id.get(feature_view)
+                if (not section or not section.section or section.kind.casefold() not in {"section", "partial_section"}
+                        or not circle or circle.view != section.parent_view_id
+                        or circle.kind.casefold() not in _CIRCLE_FEATURE_KINDS):
+                    raise ValueError(f"操作 {operation.id} 的 diameter_source 必须是剖视图母视图中的圆。")
+                if any(parse_anchor(ref)[1] in {"center", "bounds_center", "insertion_point"}
+                       for ref in operation.inputs["anchors"]):
+                    raise ValueError(f"剖面直径 {operation.id} 必须引用轮廓端点或极值。")
+                if operation.parameters.get("axis") not in ("x", "y"):
+                    raise ValueError(f"剖面直径 {operation.id} 必须指定与剖切线平行的 axis。")
             if operation.kind.casefold() == "plate_edge_view":
                 outline = feature_by_id.get(operation.inputs["outline"])
                 edge = view_by_id[operation.inputs["view"]]

@@ -16,6 +16,7 @@ export async function POST(request) {
     }
     const result = await callLocalAgent("/chat-attachment", {
       user_id: user.id,
+      for_review: body.forReview === true,
       name: body.name,
       content_base64: body.contentBase64,
     }, request.signal);

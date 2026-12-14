@@ -209,7 +209,8 @@ def _extension_boxes(first, second, axis, level):
 def _dimension_footprint(args, axis, size):
     first, second, point = args["points"]
     start, end = sorted((first[1 - axis], second[1 - axis]))
-    width, height = _label_size(f"{end - start:.8g}", size)
+    prefix = "Ø" if args.get("diameter_prefix") else ""
+    width, height = _label_size(f"{prefix}{(end - start) * args.get('measurement_scale', 1):.8g}", size)
     width *= 1.2
     level = point[axis]
     if anchor := args.get("text_position"):
@@ -223,6 +224,137 @@ def _dimension_footprint(args, axis, size):
     # Dimension arrows may extend out of a short span, leaving room for the displaced label.
     arrows = (start - size, end + size) if end - start < width + 2 * size else (start, end)
     return label, arrows
+
+
+def _near_circle(box, circle, gap):
+    """The radial interval of a box must clear the circumference on either side."""
+    center, radius = circle["center"], circle["radius"]
+    nearest = [max(box[i], min(center[i], box[i + 2])) for i in (0, 1)]
+    if math.dist(center, nearest) > radius + gap:
+        return False
+    return any(math.dist(center, (x, y)) >= radius - gap for x in box[::2] for y in box[1::2])
+
+
+def _diameter_axis(points):
+    a, b = points
+    center = [(x + y) / 2 for x, y in zip(a, b)]
+    return center, math.dist(a, b) / 2, math.atan2(a[1] - b[1], a[0] - b[0])
+
+
+def _crowded_axes(first, second, size):
+    center, radius, angle = first
+    other, r, direction = second
+    # Compare unoriented lines at the smaller circle. Cap the angle for tiny holes.
+    return (math.dist(center, other) < 1e-6
+            and abs(math.sin(angle - direction)) < min(0.26, 2 * size / max(min(radius, r), 1e-7)))
+
+
+def _diameter_placement(args, center, radius, angle, reach, size):
+    dx, dy = math.cos(angle), math.sin(angle)
+    x, y = center
+
+    def point(distance):
+        return [x + dx * distance, y + dy * distance]
+
+    anchor = point(reach)
+    width, height = _label_size(f"Ø{2 * radius * args.get('measurement_scale', 1):.8g}", size)
+    # Include the vertical offset between AutoCAD's dimension line and text.
+    half_x = abs(dx) * width / 2 + abs(dy) * height * 1.5
+    half_y = abs(dy) * width / 2 + abs(dx) * height * 1.5
+    box = (anchor[0]-half_x, anchor[1]-half_y, anchor[0]+half_x, anchor[1]+half_y)
+    return (center, radius, angle), box, (point(-radius), point(max(radius, reach))), anchor
+
+
+def _spread_diameters(compiled, size):
+    """Adjust only circle references in auto layout, before linear lanes and view extents."""
+    movable = set(compiled.get("leader_outputs", ()))
+    if not movable:
+        return
+    calls = compiled["calls"]
+    groups = {}
+    for index, view in enumerate(compiled["call_views"]):
+        groups.setdefault(view, []).append(index)
+    for indexes in groups.values():
+        circles, lines, labels, placements = [], [], [], {}
+        for i in indexes:
+            name, args = calls[i]
+            if name == "draw_circle":
+                circles.append(args)
+            elif name == "draw_line":
+                lines.append((args["start"], args["end"]))
+            elif name == "draw_polyline":
+                lines.extend((a, b) for a, b, bulge in polyline_segments(args) if not bulge)
+            elif name == "text_create" and _text_layer(calls[i]) not in LAYOUT_TEXT_LAYERS:
+                labels.append(_text_box(args))
+            elif name == "dimension_create" and args["kind"] == "diametric":
+                center, radius, angle = _diameter_axis(args["points"])
+                if radius < 1e-7:
+                    continue
+                anchor = args.get("text_position")
+                reach = math.dist(center, anchor) if anchor else radius + 4 * size + args.get("leader_length", 0)
+                if anchor and math.dist(anchor, args["points"][1]) < math.dist(anchor, args["points"][0]):
+                    angle += math.pi
+                placements[i] = _diameter_placement(args, center, radius, angle, reach, size)
+
+        def conflicts(index, candidate):
+            axis, box, segment, _ = candidate
+            if (any(_near_circle(box, circle, size * 0.4) for circle in circles)
+                    or any(_line_crosses_label(line, box) for line in lines)
+                    or any(_boxes_intersect(box, label) or _line_crosses_label(segment, label) for label in labels)):
+                return True
+            return any(_crowded_axes(axis, other, size) or _boxes_intersect(box, area, size * 0.4)
+                       or _line_crosses_label(segment, area) or _line_crosses_label(line, box)
+                       for j, (other, area, line, _) in placements.items() if j != index)
+
+        for i in sorted(placements, key=lambda k: placements[k][0][1]):
+            current = placements[i]
+            if compiled["call_outputs"][i] not in movable or not conflicts(i, current):
+                continue
+            (center, radius, angle), _, _, anchor = current
+            name, args = calls[i]
+            reach = math.dist(center, anchor)
+            if reach < 1e-7:
+                continue
+            # Search nearby directions on both sides and outward lanes. Keep the
+            # original intent when no conflict-free alternative can be found.
+            options = []
+            for step in range(-6, 7):
+                direction = angle + math.radians(step * 5)
+                for lane in (0, 2, 4, 6):
+                    if not step and not lane:
+                        continue
+                    candidate = _diameter_placement(args, center, radius, direction, reach + lane * size, size)
+                    options.append(candidate)
+            for candidate in sorted(options, key=lambda item: math.dist(anchor, item[3])):
+                if conflicts(i, candidate):
+                    continue
+                placements[i] = candidate
+                direction = candidate[0][2]
+                vector = [radius * math.cos(direction), radius * math.sin(direction)]
+                points = [[c + sign * delta for c, delta in zip(center, vector)] for sign in (1, -1)]
+                calls[i] = name, {**args, "points": points, "text_position": candidate[3]}
+                break
+
+        _outside_leaders(calls, compiled["call_outputs"], placements, movable, size)
+
+
+def _outside_leaders(calls, outputs, placements, movable, size):
+    """Share a single center mark across a dense group in the same view."""
+    marked = []
+    for i, ((center, radius, _), box, _, anchor) in placements.items():
+        if outputs[i] not in movable or radius <= 2 * size:
+            continue
+        radii = {round(axis[1], 6) for axis, *_ in placements.values() if math.dist(center, axis[0]) < 1e-6}
+        if len(radii) < 3 or math.dist(center, anchor) <= radius + 2 * size:
+            continue
+        if _near_circle(box, {"center": center, "radius": radius}, size * 0.4):
+            continue
+        name, args = calls[i]
+        shared = any(math.dist(center, other) < 1e-6 for other in marked)
+        if not shared:
+            marked.append(center)
+        calls[i] = name, {**args, "text_position": args.get("text_position", anchor),
+                          "diameter_layout": "outside_shared_center" if shared else "outside"}
 
 
 def _place_diameter_labels(calls, dimensions, size, labels, levels, footprints):
@@ -587,6 +719,7 @@ def arrange_annotations(compiled, *, multiple_views=False, sheet_area=None, shee
     if not span:
         return
     size = text_size if text_size is not None else (span / 108 if multiple_views else span * 0.016)
+    _spread_diameters(compiled, size)
     gap = (2 if multiple_views else 3) * size
     if multiple_views or sheet_area or sheet_layout or generated_only is not None:
         groups = {}
@@ -645,15 +778,49 @@ def _line_crosses_label(line, box):
     return hi - lo > 1e-7
 
 
+def _outside_leader_issue(graphics, size, shared):
+    """Use saved dimension graphics, not the requested AutoCAD style."""
+    points = graphics.get("witnesses", [])
+    if len(points) != 2:
+        return "缺少直径端点"
+    center, radius, angle = _diameter_axis(points)
+    unit = (math.cos(angle), math.sin(angle))
+    found = False
+    center_lines = 0
+    for line in graphics.get("annotation_lines", []):
+        if max(math.dist(center, point) for point in line) <= 1.5 * size:
+            if shared:
+                return "重复绘制同心标记"
+            center_lines += 1
+            continue
+        vectors = [(x - center[0], y - center[1]) for x, y in line]
+        if any(abs(x * unit[1] - y * unit[0]) > 1e-5 for x, y in vectors):
+            continue
+        lo, hi = sorted(x * unit[0] + y * unit[1] for x, y in vectors)
+        if lo < 0 < hi:
+            return "直径线仍贯穿圆心"
+        if radius - 1e-5 <= min(abs(lo), abs(hi)) <= radius + 2 * size and hi - lo > 1e-6:
+            found = True
+    if not found:
+        return "未找到圆外直径引线"
+    if not shared and center_lines < 2:
+        return "缺少同心标记"
+    return None
+
+
 def check_saved_annotations(calls, outputs, inspected_by_output, geometry_by_output):
     checked = []
     notes = []
     labels = []
     dimension_lines = []
     geometry_lines = []
+    circles = {}
+    axes = {}
     for output, (name, args) in zip(outputs, calls):
         entity = inspected_by_output.get(output, {})
         shape = geometry_by_output.get(output, {})
+        if name == "draw_circle" and "center" in shape and "radius" in shape:
+            circles[output] = shape
         if name == "draw_line" and "start" in shape and "end" in shape:
             geometry_lines.append((output, (shape["start"], shape["end"])))
         elif name == "draw_polyline" and shape.get("vertices") and not any(shape.get("bulges") or []):
@@ -663,6 +830,18 @@ def check_saved_annotations(calls, outputs, inspected_by_output, geometry_by_out
             if not entity.get("measurement") or not entity.get("dimension_scale"):
                 notes.append(f"{output} 无法确认尺寸数值或标注比例")
             graphics = geometry_by_output.get(output, {})
+            if args.get("diameter_layout"):
+                issue = _outside_leader_issue(graphics, args["annotation_scale"] * 2.5,
+                                              args["diameter_layout"] == "outside_shared_center")
+                if issue:
+                    notes.append(f"{output} {issue}")
+            if args.get("kind") == "diametric" and len(graphics.get("witnesses", [])) == 2:
+                axis = _diameter_axis(graphics["witnesses"])
+                size = args["annotation_scale"] * 2.5
+                for key, (other, height) in axes.items():
+                    if _crowded_axes(axis, other, max(height, size)):
+                        notes.append(f"{output} 与 {key} 的同心直径标注方向过近")
+                axes[output] = axis, size
             if not graphics.get("label_boxes"):
                 notes.append(f"{output} 无法读取保存后的尺寸文字范围")
             for box in graphics.get("label_boxes", []):
@@ -690,6 +869,10 @@ def check_saved_annotations(calls, outputs, inspected_by_output, geometry_by_out
         for other, area in labels[index + 1:]:
             if other != output and _boxes_intersect(box, area):
                 notes.append(f"{output} 与 {other} 的文字重叠")
+        if output in axes:
+            for other, circle in circles.items():
+                if _near_circle(box, circle, axes[output][1] * 0.4):
+                    notes.append(f"{output} 的直径文字与 {other} 圆周间距不足")
         for other, line in geometry_lines:
             if other != output and _line_crosses_label(line, box):
                 notes.append(f"{other} 的几何线穿过 {output} 的文字")

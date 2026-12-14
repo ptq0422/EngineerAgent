@@ -52,7 +52,7 @@ def build_trace(plan, messages, *, inherited_missing=False):
     links, sources, confirmations = [], [], set()
     for index, rule in enumerate(rules):
         kind, name = rule["kind"], rule.get("id")
-        if kind == "request_coverage":
+        if kind in {"request_coverage", "request_measurement_relation"}:
             origin, source = "request", rule["source"]
             sources.append(source)
         elif rule.get("source_sha256") and rule.get("source"):

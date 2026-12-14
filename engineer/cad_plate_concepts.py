@@ -1,6 +1,6 @@
 """Compare through-window patterns on a common rectangular mounting interface."""
 from hashlib import sha256
-from itertools import combinations
+from cad_plate_measurements import clearances
 import math
 from typing import Annotated, Literal
 from cad_candidate_ranking import rank
@@ -65,22 +65,16 @@ class PlateBatch(Spec):
 def inspect(base, option):
     w,h,d = base.width,base.height,base.diameter
     errors = []
-    holes = base.centers()
-    gaps = [base.inset_x-d/2,base.inset_y-d/2,w-2*base.inset_x-d,h-2*base.inset_y-d]
-    for a in option.windows:
-        gaps.extend([a.x,a.y,w-a.x-a.width,h-a.y-a.height])
-        for x,y in holes:
-            gaps.append(math.hypot(max(a.x-x,0,x-a.x-a.width),max(a.y-y,0,y-a.y-a.height))-d/2)
-    for a,b in combinations(option.windows,2):
-        gaps.append(math.hypot(max(a.x-b.x-b.width,b.x-a.x-a.width,0),
-                               max(a.y-b.y-b.height,b.y-a.y-a.height,0)))
-    if min(gaps) < base.min_gap:
+    holes = {i:(x,y,d/2) for i,(x,y) in enumerate(base.centers())}
+    windows = {i:(r.x,r.y,r.x+r.width,r.y+r.height) for i,r in enumerate(option.windows)}
+    gap = min(distance for distance,_,_ in clearances((0,0,w,h), holes, windows))
+    if gap < base.min_gap:
         errors.append("孔、窗或板边间净距不足")
     if not all(any(win.contains(p) for win in option.windows) for p in base.passages):
         errors.append("必要通道被遮挡")
     area = sum(win.width*win.height for win in option.windows)
     return dict(name=option.name, windows=[r.model_dump() for r in option.windows], errors=errors,
-                gap=min(gaps), openArea=area, windowPerimeter=sum(2*(r.width+r.height) for r in option.windows),
+                gap=gap, openArea=area, windowPerimeter=sum(2*(r.width+r.height) for r in option.windows),
                 volume=(w*h-math.pi*d*d-area)*base.thickness/1000 if not errors else None)
 
 

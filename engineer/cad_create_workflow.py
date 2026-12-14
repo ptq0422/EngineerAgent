@@ -10,7 +10,7 @@ from starlette.exceptions import HTTPException
 from cad_resources import draw_with_resources
 from agent_activity import activity
 from cad_coverage import read_saved_geometry, verify_saved_coverage
-from cad_dimension_layout import caption_shifts, choose_positions, conflicts, diameter_text_anchor
+from cad_dimension_layout import inset_label_shifts, caption_shifts, choose_positions, conflicts, diameter_text_anchor
 from cad_drawing_style import drawing_layer_lineweights, with_default_text_style
 from cad_revision_checks import comparable, verify_revision
 from cad_geometry_checks import check_geometry
@@ -84,6 +84,49 @@ async def repair_created_captions(client, tool, drawing, inspected, targets):
         await apply(-1)
         if not at_expected_position(0):
             raise HTTPException(502, "回退视图标题后位置异常，已停止交付。")
+
+
+async def repair_inset_labels(client, tool, drawing, calls, outputs, handles, inspected, geometry, previous, *, staged):
+    """Commit translations only after the saved bounds and collision set improve."""
+    moves = inset_label_shifts(calls, outputs, inspected, geometry)
+    if not moves:
+        return False, previous, {}
+    if not drawing or not staged.is_absolute() or Path(drawing).name != staged.name:
+        raise HTTPException(502, "临时图档未指定或与任务不符，已停止文字调整。")
+    drawing = str(staged)
+    original = {key: inspected[key] for key in moves}
+
+    async def apply(direction):
+        docs = await tool(client,"drawing_list")
+        if not any(doc.get("path") and Path(doc["path"]) == staged and not doc.get("read_only")
+                   for doc in docs["drawings"]):
+            raise HTTPException(502, "临时图档未打开，已停止文字调整。")
+        for key,(dx,dy) in moves.items():
+            await tool(client,"entity_transform",drawing=drawing,handle=handles[key],
+                       operation="move",base=[0,0],second=[direction*dx,direction*dy])
+        saved = await tool(client,"drawing_save",drawing=drawing)
+        if not saved.get("path") or Path(saved["path"]) != staged:
+            raise HTTPException(502, "图内文字调整后未确认临时图档路径。")
+        for key in moves:
+            inspected[key] = await tool(client,"entity_inspect",drawing=drawing,handle=handles[key])
+
+    def stable(factor):
+        for key,delta in moves.items():
+            before, after = original[key], inspected[key]
+            if (not after.get("bounds") or after.get("text") != before.get("text")
+                    or any(abs(after["bounds"][i][j]-before["bounds"][i][j]-factor*delta[j]) > 1e-6
+                           for i in (0,1) for j in (0,1))):
+                return False
+        return True
+
+    await apply(1)
+    passed, notes = check_saved_annotations(calls,outputs,inspected,geometry)
+    if stable(1) and (passed or set(notes) < set(previous)):
+        return passed, notes, moves
+    await apply(-1)
+    if not stable(0):
+        raise HTTPException(502, "回退图内文字后位置或内容异常，已停止交付。")
+    return False, previous, {}
 
 
 async def repair_created_dimensions(client, tool, drawing, staged, dimensions, texts, targets, matches, circles=()):
@@ -440,13 +483,6 @@ async def cad_workflow(service, tool, data_root, calls, unit, unit_code, templat
                     requirement_results.append({"id": requirement.get("id", ""), "kind": kind, "passed": passed})
                     if not passed and requirement.get("severity", "error") == "error":
                         raise HTTPException(502, f"图纸验收未通过：{requirement.get('id') or kind}。")
-                await tool(client, "drawing_close", drawing=drawing)
-                drawing = None
-                if not staged_dwg.is_file() or staged_dwg.stat().st_size < 6:
-                    raise HTTPException(502, "AutoCAD 未写出有效的 DWG。")
-                with staged_dwg.open("rb") as stream:
-                    if not stream.read(6).startswith(b"AC10"):
-                        raise HTTPException(502, "AutoCAD 输出未通过 DWG 文件校验。")
                 geometry_outputs = {
                     proof["output"] for item in coverage_requirements
                     for group in item["expected"].get("groups", []) for proof in group
@@ -464,11 +500,45 @@ async def cad_workflow(service, tool, data_root, calls, unit, unit_code, templat
                 geometry_outputs.update(indexed)
                 geometry_handles = {handles_by_id[output] for output in geometry_outputs if output in handles_by_id}
                 geometry_handles.update(handle for handle, _ in data["styled_lines"])
+                if (check_annotations and layout.get("repair_saved_dimensions") and not revision_base
+                        and template is None and not component_block
+                        and any(k == "draw_circle" for k, _ in calls)
+                        and any(k == "text_create" and 0 < len(a.get("content","")) <= 3 for k,a in calls)):
+                    legends = {k:args for k,(name,args) in zip(call_outputs or [],calls)
+                               if k in handles_by_id and name=="text_create" and 0 < len(args.get("content","")) <= 3}
+                    preview = await read_saved_geometry(staged_dwg, geometry_handles | {handles_by_id[k] for k in legends})
+                    shapes = {k:preview.get(h.upper(),{}) for k,h in handles_by_id.items() if k in geometry_outputs}
+                    for key in legends:
+                        shapes[key] = preview.get(handles_by_id[key].upper(),{})
+                    items = {k:inspected[h] for k,h in handles_by_id.items()}
+                    clean, issues = check_saved_annotations(calls, call_outputs or [], items, shapes)
+                    if not clean:
+                        _, _, shifts = await repair_inset_labels(
+                            client, tool, drawing, calls, call_outputs or [], handles_by_id,
+                            items, shapes, issues, staged=staged_dwg.resolve())
+                        if shifts:
+                            revision_result["labelShifts"] = shifts
+                            for key in shifts:
+                                inspected[handles_by_id[key]] = items[key]
+                                geometry_handles.add(handles_by_id[key])
+                await tool(client, "drawing_close", drawing=drawing)
+                drawing = None
+                if not staged_dwg.is_file() or staged_dwg.stat().st_size < 6:
+                    raise HTTPException(502, "AutoCAD 未写出有效的 DWG。")
+                with staged_dwg.open("rb") as stream:
+                    if not stream.read(6).startswith(b"AC10"):
+                        raise HTTPException(502, "AutoCAD 输出未通过 DWG 文件校验。")
                 try:
                     saved_geometry = await read_saved_geometry(staged_dwg, geometry_handles)
                 except (OSError, RuntimeError, ValueError) as exc:
                     logger.warning("Could not read saved DWG geometry", exc_info=True)
                     raise HTTPException(502, "DWG 已保存到临时位置，但无法读取验收所需的几何图元。") from exc
+                for key, delta in revision_result.get("labelShifts",{}).items():
+                    moved = saved_geometry.get(handles_by_id[key].upper(),{})
+                    expected_point = [x+d for x,d in zip(shapes[key]["text_origin"],delta)]
+                    if (moved.get("text") != shapes[key]["text"] or not moved.get("text_origin")
+                            or math.dist(moved["text_origin"],expected_point) > 1e-6):
+                        raise HTTPException(502, "关闭后回读未能确认图内文字和位置，已停止交付。")
                 geometry_by_output = {output: saved_geometry.get(handle.upper(), {}) for output, handle in handles_by_id.items()
                                       if output in geometry_outputs}
                 if check_annotations:

@@ -182,6 +182,23 @@ def task_section(task, current):
     if current:
         state = {"passed": "通过", "failed": "未通过", "unavailable": "无法复核"}[current[0]]
         parts.append(f'<p class="{current[0]}">当前 DWG · {state}　{_text(current[1])}</p>')
+    for comparison in ("layoutComparison", "plateComparison", "equipmentComparison"):
+        report = plan.get(comparison) or {}
+        if search := report.get("swapSearch"):
+            parts.append(f"<h3>重点设备换位搜索 · {_text(search['target'])}</h3>"
+                         f"<p>尝试 {search['tried']} 次，几何可行 {search['feasible']} 次。"
+                         f"最佳单程 {search['before']/1000:g} → {search['after']/1000:g} m。</p>")
+            if search.get("generated"):
+                parts.append(f"<p>从{_text(search['source'])}出发，与{_text(search['other'])}交换位置。"
+                             "两份初案均保留。优化范围仅限单次换位。</p>")
+        if review := report.get("requestReview"):
+            parts.append("<h3>原方案选案前核对</h3><p>" + _text(review["guidance"]) + "</p>")
+            for check in review["checks"]:
+                parts.append("<strong>" + _text(check["source"]) + "</strong><ul>")
+                for row in check["results"]:
+                    state = "满足" if row["passed"] else "不满足"
+                    parts.append(f"<li>{_text(row['name'])} · {state} · {_text(row['detail'])}</li>")
+                parts.append("</ul>")
     if report := plan.get("equipmentComparison"):
         parts.append(_equipment(report,bool(plan.get("revisionBase"))))
         for check in result.get("requirements") or []:
@@ -215,11 +232,29 @@ def task_section(task, current):
             parts.append(f"<li>{_text(fact['label'])} · {_text(value)} · "
                          f"{_text(fact.get('originLabel') or fact.get('status'))} {_text(fact.get('reason', ''))}</li>")
         parts.append("</ul>")
+    if plan.get("semanticReview") and not plan.get("revisionBase"):
+        names = {"width":"宽度", "height":"高度", "thickness":"厚度", "grid":"孔阵列",
+                 "entry":"入户首达", "route":"检修路线最短", "compare":"方案数量"}
+        original = {r["id"]:r["text"] for r in plan["requestContract"]["requests"][0]["clauses"]}
+        parts.append("<h3>语义候选核对</h3><p>已绑定表示生成了验收规则。保存实测结果见逐条需求核对。</p><ul>")
+        for item in plan["semanticReview"]:
+            source = original.get(item["clause"], "条目不存在")
+            attr = names.get(item["attribute"], item["attribute"])
+            parts.append(f"<li>{_text(item.get('origin', '候选'))} · {_text(source)} · {_text(item['subject'])} / {_text(attr)} · "
+                         f"{_text(item['status'])}　{_text(item.get('reason') or item.get('rule'))}</li>")
+        parts.append("</ul>")
     if evidence := assess_request(plan, result):
         parts.append("<h3>逐条需求核对</h3><p>仅按独立规则和保存记录判断。未找到证据的要求仍需核对。</p>")
         parts.append("<table><thead><tr><th>来源与内容</th><th>状态</th><th>规则</th></tr></thead><tbody>")
         for item in evidence["rows"]:
             proof = [_text('、'.join(item['rules']))]
+            for part in item.get("parts", []):
+                if part["rules"]:
+                    proof.append(_text(f"{part['status']} · {part['text']}"))
+            if item.get("uncovered"):
+                proof.append(_text("尚待核对 · " + item["uncovered"]))
+            label = "设计依据与图纸复核" if item.get("decision") else "DWG 实测"
+            proof.extend(_text(label + " · " + value) for value in item.get("readings", []))
             for field in item.get("measurements", []):
                 values = "缺少读数"
                 if field["passed"] is not None:
@@ -247,6 +282,9 @@ def task_section(task, current):
                 parts.append(f"<li>第 {row['turn']} 轮 · {_text(kind)} · {_text(row['text'])}</li>")
             parts.append("</ul>")
     for check in result.get("requirements") or []:
+        if check["kind"] == "dimension_chain_relation":
+            status = "通过" if check.get("passed") is True else "未通过"
+            parts.append(f"<p>图内尺寸链 · {_text(check['id'])} · {status} · {_text(check.get('actual'))}</p>")
         if check["kind"] == "axis_layout_relation":
             status = "通过" if check.get("passed") is True else "未通过"
             parts.append(f"<p>保存时定位复核 · {_text(check['id'])} · {status} · {_text(check.get('actual'))}"

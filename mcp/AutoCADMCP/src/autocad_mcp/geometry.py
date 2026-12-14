@@ -583,8 +583,10 @@ def dimension_create(kind: Literal["aligned", "rotated", "angular", "radial", "d
                      points: DimensionPoints, leader_length: float = 0,
                      layer: str | None = None, drawing: str | None = None, rotation: float = 0,
                      annotation_scale: float | None = None, text_position: Point | None = None,
-                     measurement_scale: float | None = None) -> dict:
-    """创建尺寸。annotation_scale 调整文字和箭头；measurement_scale 换算放大视图的长度、直径或半径显示值。"""
+                     measurement_scale: float | None = None,
+                     diameter_prefix: bool = False,
+                     diameter_layout: Literal["outside", "outside_shared_center"] | None = None) -> dict:
+    """创建尺寸。diameter_layout 可外置直径标注或共用同心标记。annotation_scale 调整文字和箭头；measurement_scale 换算放大视图的长度、直径或半径显示值。"""
     method, count = {"aligned": ("AddDimAligned", 3), "rotated": ("AddDimRotated", 3), "angular": ("AddDimAngular", 4),
                      "radial": ("AddDimRadial", 2), "diametric": ("AddDimDiametric", 2)}[kind]
     if len(points) != count:
@@ -605,7 +607,19 @@ def dimension_create(kind: Literal["aligned", "rotated", "angular", "radial", "d
         if kind == "angular":
             raise CadError("角度尺寸无需设置测量比例。")
 
+    if diameter_prefix and kind != "rotated":
+        raise CadError("直径前缀仅用于投影线性尺寸。")
+    if diameter_layout and kind != "diametric":
+        raise CadError("仅直径标注可设置外置尺寸线。")
+
     def configure_dimension(entity):
+        if diameter_prefix:
+            cad.retry_busy(cad.set_property, entity, "TextPrefix", "%%c")
+        if diameter_layout:
+            cad.retry_busy(cad.set_property, entity, "ForceLineInside", False)
+            # AutoCAD AcDimCenterType: acCenterNone=2, acCenterMark=0.
+            center_type = 2 if diameter_layout == "outside_shared_center" else 0
+            cad.retry_busy(cad.set_property, entity, "CenterType", center_type)
         if measurement_scale is not None:
             cad.retry_busy(cad.set_property, entity, "LinearScaleFactor", measurement_scale)
         if annotation_scale is not None:
@@ -617,6 +631,6 @@ def dimension_create(kind: Literal["aligned", "rotated", "angular", "radial", "d
         cad.retry_busy(lambda: entity.Update())
 
     return cad.add_entity(_doc(drawing), layer, method, *args,
-                          configure=configure_dimension if any(value is not None for value in
+                          configure=configure_dimension if diameter_prefix or diameter_layout or any(value is not None for value in
                               (annotation_scale, text_position, measurement_scale)) else None)
 

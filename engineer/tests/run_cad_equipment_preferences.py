@@ -20,7 +20,10 @@ async def main():
     async def planner(query,instructions,*tools,**kwargs):
         calls = {t.__name__:t for t in tools}
         neutral = await calls["compare_equipment"](*proposals())
-        assert neutral["ready"] and neutral["recommended"] is None
+        assert neutral["ready"]
+        # A named preference can already be grounded before tool metadata is supplied.
+        expected = neutral["candidates"][index]["token"] if goal else None
+        assert neutral["recommended"] == expected
         pref = dict(objective="total",quote=goal) if index==0 else dict(objective="device",device="检测台",quote=goal)
         comparison = await calls["compare_equipment"](*proposals(),preference=pref) if goal else neutral
         assert comparison.get("ready"),comparison
@@ -42,7 +45,7 @@ async def main():
             ("优先缩短到检测台的距离","检测台近 3.9 米，接受合计多走 1.6 米。"),
             ("","未指定偏好，本次自行选择双列对向，三台设备的路线较短，但检测台多走 3.9 米。")]):
             request = app.ChatRequest(user_id=owner,thread_id=str(index),workspace_path=str(root),
-                                      messages=[dict(role="user",content=REQUEST+goal+"。")])
+                                      messages=[dict(role="user",content=REQUEST+"比较两种不同布置。"+goal+"。")])
             response = await app.invoke_request(request,app.chat)
             task = response["engineeringTask"]
             assert task["plan"]["equipmentComparison"]["reason"] == reason
@@ -52,6 +55,9 @@ async def main():
             check, = [r for r in done["result"]["requirements"] if r["kind"]=="annotation_check"]
             print("M layout",check,flush=True)
             assert check["passed"], check
+            decisions = [r for r in done["result"]["requestEvidence"]["rows"] if r.get("decision")]
+            assert len(decisions)==1+bool(goal) and all(r["status"]=="已核实" for r in decisions), decisions
+            print("M decisions",[r["readings"] for r in decisions],flush=True)
             assert any(r["kind"]=="equipment_access_relation" and r["passed"] for r in done["result"]["requirements"])
             print("M distances",next(r["actual"] for r in done["result"]["requirements"] if r["kind"]=="equipment_access_relation"))
             assert (await verify_dwg(done))[0]=="passed"

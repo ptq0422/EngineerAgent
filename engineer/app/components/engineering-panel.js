@@ -2,6 +2,7 @@
 
 import { useEffect, useId, useRef, useState } from "react";
 import DwgPreview from "./dwg-preview";
+import CadVisualReview from "./cad-visual-review";
 import SolidWorksToolDirectory from "./solidworks-tool-directory";
 import { FilePreviewDialog } from "./file-preview";
 import Icon from "./ui-icon";
@@ -202,6 +203,8 @@ function TaskReviewDialog({ task, threadId, currentVersion, view, setView, refre
       <div className="task-review-content" data-tutorial-target="task-content">
         {acceptance ? <>
           <TaskVersion task={task} currentVersion={currentVersion} result={completed} />
+          {completed && task.result?.verified && ["create", "modify"].includes(task.kind) &&
+            <CadVisualReview task={task} threadId={threadId} refresh={refresh} />}
           <TaskAcceptance task={task} />
         </> : <Plan key={task.revision} task={task} threadId={threadId} currentVersion={currentVersion} refresh={refresh}
           onConfirmed={() => dialog.current?.close()} />}
@@ -425,8 +428,23 @@ function Plan({ task, threadId, refresh, currentVersion, onConfirmed }) {
           </tr>)}</tbody>
         </table></div>
       </details>}
+      {!plan.revisionBase && [plan.layoutComparison, plan.plateComparison, plan.equipmentComparison].map((report, i) =>
+        report?.requestReview && <details key={i}>
+          <summary>选案前核对 · {report.requestReview.checks.length} 条原文</summary>
+          <p>{report.requestReview.guidance}</p>
+          {report.requestReview.checks.map(check => <div key={check.clause}>
+            <strong>{check.source}</strong>
+            <ul>{check.results.map(row => <li key={row.token}>
+              {row.name} · {row.passed ? "满足" : "不满足"} · {row.detail}
+            </li>)}</ul>
+          </div>)}
+        </details>)}
       {plan.equipmentComparison && <section>
         <h3>{plan.revisionBase ? "原稿设备布置" : "检修通道方案"} · 净宽 {plan.equipmentComparison.site.aisle} mm</h3>
+        {plan.equipmentComparison.swapSearch && <p>
+          {plan.equipmentComparison.swapSearch.target} · 搜索 {plan.equipmentComparison.swapSearch.tried} 次换位，
+          {plan.equipmentComparison.swapSearch.feasible} 次可行，最佳单程 {plan.equipmentComparison.swapSearch.before / 1000} → {plan.equipmentComparison.swapSearch.after / 1000} m
+        </p>}
         {plan.equipmentComparison.assessment && <p>{plan.equipmentComparison.assessment}</p>}
         {plan.equipmentComparison.preference && <p>偏好原文 · {plan.equipmentComparison.preference.quote}</p>}
         <div className="confirmation-scroll"><table><thead><tr><th>方案</th><th>单程合计</th><th>最远路线</th><th>入口到各检修中心</th></tr></thead>

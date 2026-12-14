@@ -1,3 +1,4 @@
+import math
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -312,7 +313,15 @@ class CadPlanTests(unittest.TestCase):
         self.assertEqual([[200, 100], [580, 100], [210, 80]], calls["span"][1]["points"])
         self.assertEqual([[221, 125], [239, 125]], calls["diameter"][1]["points"])
         self.assertEqual([250, 160], calls["diameter"][1]["text_position"])
-        self.assertEqual([[221, 125], [239, 125]], calls["hole_size"][1]["points"])
+        # A referenced circle supplies the diameter, the text anchor supplies its direction.
+        def check_diameter(args):
+            center = [230, 125]
+            anchor = args["text_position"]
+            for point, sign in zip(args["points"], (1, -1), strict=True):
+                for actual, c, a in zip(point, center, anchor, strict=True):
+                    self.assertAlmostEqual(actual, c + sign * 9 * (a - c) / math.dist(center, anchor))
+
+        check_diameter(calls["hole_size"][1])
         self.assertEqual([260, 170], calls["hole_size"][1]["text_position"])
         self.assertEqual(("draw_line", {"start": [204, 106], "end": [210, 106], "layer": "CENTER"}),
                          calls["pin_mark.segment_1"])
@@ -329,7 +338,7 @@ class CadPlanTests(unittest.TestCase):
         raw["annotations"][1]["inputs"]["feature_refs"] = ["hole"]
         _, compiled = normalize_plan(None, raw)
         dimension = dict(zip(compiled["call_outputs"], compiled["calls"]))["diameter"][1]
-        self.assertEqual([[221, 125], [239, 125]], dimension["points"])
+        check_diameter(dimension)
         self.assertEqual([250, 160], dimension["text_position"])
 
     def test_original_obround_slot_pattern_keeps_slot_centers(self):

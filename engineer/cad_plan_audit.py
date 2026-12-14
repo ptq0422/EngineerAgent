@@ -58,7 +58,7 @@ def linked_checks(task):
         expected = rule.get("expected", {})
         if rule["kind"] == "generated_geometry" and name.startswith(("design:", "pattern:", "projection:", "section_mark:", "section_profile:")):
             size = len(expected["entities"])
-        elif rule["kind"] == "axis_layout_relation":
+        elif rule["kind"] in {"dimension_chain_relation", "axis_layout_relation", "request_measurement_relation"}:
             size = len(expected["ids"])
         elif rule["kind"] == "detail_diameter_relation":
             size = 2

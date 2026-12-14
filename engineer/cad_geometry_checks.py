@@ -324,6 +324,8 @@ def compiled_geometry(calls, outputs):
             else:
                 value = math.dist(first, second)
             facts[output] = {"measurement": value * args.get("measurement_scale", 1)}
+            if args.get("diameter_prefix"):
+                facts[output]["diameter_prefix"] = True
             if args["kind"] == "diametric":
                 facts[output]["axis"] = "diametric"
             if args["kind"] in {"diametric", "aligned", "rotated"}:

@@ -50,6 +50,15 @@ class ModelChannelUnavailable(HTTPException):
 
 
 class RepeatedToolArgumentsRail(AgentRail):
+    def __init__(self, completed=None):
+        super().__init__()
+        self.completed = completed
+
+    async def after_tool_call(self, ctx):
+        # Only the owner of the request can attest that its draft is complete.
+        if self.completed is not None and self.completed():
+            ctx.request_force_finish({"output": "任务草稿已提交，等待确认。"})
+
     async def after_model_call(self, ctx):
         # Some providers repeat the complete argument object at the tail of a stream.
         for call in getattr(ctx.inputs.response, "tool_calls", None) or ():
@@ -88,7 +97,7 @@ def ability(function, description, parameters):
     )
 
 
-async def run_react(query, instructions, *tools, max_iterations=4):
+async def run_react(query, instructions, *tools, max_iterations=4, completed=None):
     now = asyncio.get_running_loop().time()
     deadline = min(PLANNING_DEADLINE.get() or now + AGENT_TIMEOUT, now + AGENT_TIMEOUT)
     if deadline <= now:
@@ -107,7 +116,7 @@ async def run_react(query, instructions, *tools, max_iterations=4):
         max_iterations=max_iterations, parallel_tool_calls=False,
     ))
     registered = []
-    argument_rail = RepeatedToolArgumentsRail()
+    argument_rail = RepeatedToolArgumentsRail(completed)
     event = {}
     try:
         await agent.register_rail(argument_rail)

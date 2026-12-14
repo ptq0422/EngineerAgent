@@ -126,7 +126,7 @@ _PLAN_BINDINGS = {
     "features": r"geometry\.(?:radius|diameter|width|height|length|thickness|(?:center|origin)\.[01]|(?:points|centers)\.\d+\.[01]|grid\.[xy]\.\d+)",
     "operations": r"parameters\.(?:thickness|points\.\d+\.[01]|datum\.[01])",
     "annotations": r"parameters\.(?:points\.\d+\.[01]|datum\.[01])",
-    "requirements": r"expected\.(?:value|diameter|degrees)",
+    "requirements": r"expected\.(?:value|diameter|degrees|count)",
     "hole_patterns": r"(?:pitch_[xy]|count)",
 }
 
@@ -181,7 +181,9 @@ def bind_plan_parameters(plan, bindings, resolved, shared):
                 target = target[int(part)] if isinstance(target, list) else target[part]
             leaf = int(parts[-1]) if isinstance(target, list) else parts[-1]
             source_unit = fact["unit"].strip() or result["unit"]
-            target_unit = "count" if section == "hole_patterns" and leaf == "count" else result["unit"]
+            if section == "requirements" and leaf == "count" and target_kind != "feature_count":
+                raise ValueError("count")
+            target_unit = "count" if section in {"requirements", "hole_patterns"} and leaf == "count" else result["unit"]
             if section == "requirements" and leaf == "degrees" and target_kind == "segment_angle_relation":
                 if source_unit != "deg":
                     raise ValueError("angle")
@@ -189,7 +191,7 @@ def bind_plan_parameters(plan, bindings, resolved, shared):
                 number = float(fact["value"])
             elif target_unit == "count":
                 number = float(fact["value"])
-                if source_unit != "count" or not number.is_integer() or number < 1:
+                if isinstance(fact["value"], bool) or source_unit != "count" or not number.is_integer() or number < 1:
                     raise ValueError("count")
                 number = int(number)
             else:

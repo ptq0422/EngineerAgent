@@ -71,6 +71,30 @@ def _labeled_view_ids(operations, views):
     return labeled
 
 
+def _matches_section_mark(operation, views):
+    target = operation.inputs.get("section_view")
+    if target is None:
+        return False
+    view = views.get(target) if isinstance(target, str) else None
+    if (not view or view.kind.casefold() not in {"section", "partial_section"}
+            or not view.section or view.parent_view_id != operation.view_id):
+        raise ValueError(f"操作 {operation.id} 的 section_view 与父视图不一致。")
+    section = view.section
+    first, last = section.cutting_line
+    label = section.label.split("-", 1)[0]
+    expected = {"start": first, "end": last, "lines": [{"start": first, "end": last}],
+                "label": section.label, "viewing_direction": section.viewing_direction,
+                "layer": section.layer, "text_height": section.text_height}
+    for key, value in operation.parameters.items():
+        if key == "label" and value in (label, f"{label}-{label}"):
+            continue
+        if key not in expected or value != expected[key]:
+            raise ValueError(f"操作 {operation.id} 的 {key} 与剖视图 {target} 的自动剖切符号不一致，请统一在 section 定义。")
+    if operation.outputs:
+        raise ValueError(f"操作 {operation.id} 重复声明剖切符号输出，请使用视图 {target} 的自动输出。")
+    return True
+
+
 def _section_mark_calls(view, parent_view):
     section = view.section
     first, second = section.cutting_line
@@ -354,8 +378,16 @@ def _hole_dimension_call(operation, view, feature_by_id, cuts=()):
             raise ValueError(f"尺寸操作 {operation.id} 的 leader_length 必须为非负数。")
         x, y = center
         radius = feature.geometry["radius"]
-        # A horizontal leader on a horizontal cutting plane obscures the cut line.
-        if "text_position" not in parameters and any(
+        # AutoCAD projects diametric text onto the chord. Align it with the
+        # requested anchor in local view coordinates before applying the view transform.
+        anchor = parameters.get("text_position")
+        if anchor is not None and not _finite_point(anchor):
+            raise ValueError(f"尺寸操作 {operation.id} 的 text_position 需要有限坐标点。")
+        distance = math.dist(center, anchor) if anchor is not None else 0
+        if distance > 1e-7:
+            dx, dy = ((a - c) / distance * radius for a, c in zip(anchor, center))
+            points = [[x + dx, y + dy], [x - dx, y - dy]]
+        elif any(
                 abs(a[1] - y) < 1e-7 and abs(b[1] - y) < 1e-7
                 and min(a[0], b[0]) <= x <= max(a[0], b[0]) for a, b in cuts):
             offset = radius / math.sqrt(2)
@@ -449,6 +481,7 @@ def compile_plan(plan: CadPlanV2, *, auto_leaders=False):
     calls = []
     call_outputs = []
     runtime_operations = []
+    leader_outputs = []
     section_requirements = []
     section_hatches = []
     placement_requirements = []
@@ -525,6 +558,8 @@ def compile_plan(plan: CadPlanV2, *, auto_leaders=False):
                     if auto_leaders and v.section and v.parent_view_id == operation.view_id)
             calls.append(_hole_dimension_call(operation, view, feature_by_id, cuts))
             call_outputs.append(operation.outputs[0] if operation.outputs else operation.id)
+            if auto_leaders and kind == "hole_diameter_dimension":
+                leader_outputs.append(call_outputs[-1])
         elif kind == "component_insert":
             point = parameters.get("position")
             positions = [_transform_point(point, view)] if point is not None else []
@@ -583,6 +618,8 @@ def compile_plan(plan: CadPlanV2, *, auto_leaders=False):
             arguments = {"kind": "aligned" if axis == "aligned" else "rotated",
                          "points": [first, second, position],
                          "layer": parameters.get("layer", "DIM")}
+            if "diameter_source" in operation.inputs:
+                arguments["diameter_prefix"] = True
             if axis != "aligned":
                 arguments["rotation"] = 0 if axis == "x" else math.pi / 2
             if view and view.scale != 1:
@@ -692,6 +729,8 @@ def compile_plan(plan: CadPlanV2, *, auto_leaders=False):
                 raise ValueError(f"中心线操作 {operation.id} 生成 {len(generated_outputs)} 条轴线，收到 {len(operation.outputs)} 个 outputs。请省略 outputs 或为每条轴线提供一个 ID。")
             call_outputs.extend(operation.outputs or generated_outputs)
         elif kind in {"hidden_line", "hidden_lines", "section_mark"}:
+            if kind == "section_mark" and _matches_section_mark(operation, views):
+                continue
             lines = parameters.get("lines", [])
             if kind == "section_mark" and not lines:
                 start, end = parameters.get("start"), parameters.get("end")
@@ -794,6 +833,7 @@ def compile_plan(plan: CadPlanV2, *, auto_leaders=False):
             if rule.get("view") and output_views.get(target) != rule["view"]:
                 raise ValueError(f"验收规则 {rule['id']} 的 {target} 不属于视图 {rule['view']}。")
     return {"calls": calls, "call_outputs": call_outputs, "runtime_operations": runtime_operations,
+            "leader_outputs": leader_outputs,
             "call_views": [output_views.get(output) for output in call_outputs],
             "view_outputs": {view.id: [output for output, owner in output_views.items()
                                        if owner == view.id and output in drawn]

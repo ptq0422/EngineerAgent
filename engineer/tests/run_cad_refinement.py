@@ -8,7 +8,7 @@ from uuid import uuid4
 from run_cad_request_audit import app, runtime, TaskStore
 from cad_plan_audit import verify_dwg
 from test_cad_layout_concepts import layouts
-REQUEST = "画一个130平的常见住宅，自行设计门窗和墙体，从玄关只能经走廊和客餐厅进入其他房间。"
+REQUEST = "用 AutoCAD 画一套住宅，外轮廓面积 130 平方米，东西长 13 米，南北宽 10 米，墙厚 16 cm，门宽 850 mm，窗宽 1.5 米，自行设计门窗位置。入户先到玄关，只允许经过走廊和客餐厅去其他房间，卧室不得作为必经通道，主卧和书房都要有外窗，比较两种不同布局。"
 spec=dict(entry="玄关",transit=["走廊","客餐厅"],windows=["主卧","次卧","书房","客餐厅","厨房"],thickness=160,door_width=850,window_width=1500)
 
 
@@ -39,6 +39,7 @@ async def main():
             response = await app.invoke_request(request,app.chat)
             task = response["engineeringTask"]
             assert task["plan"]["layoutComparison"]["reason"] == reason
+            assert task["plan"]["requestEvidence"]["counts"].get("待实测") == 11, task["plan"]["requestEvidence"]
             await runtime.execute_task(store.confirm(owner,task["id"],task["revision"]))
             done = store.get(owner,task["id"])
             assert done["status"]=="completed",done.get("error")
@@ -46,6 +47,10 @@ async def main():
             print("M layout",[r for r in done["result"]["requirements"] if r["kind"]=="annotation_check"],flush=True)
             assert any(r["kind"]=="annotation_check" and r["passed"] for r in done["result"]["requirements"])
             assert check["passed"] and (await verify_dwg(done))[0]=="passed"
+            measured = [row for row in done["result"]["requestEvidence"]["rows"] if row.get("readings")]
+            print("M readings", [r["readings"] for r in measured], flush=True)
+            assert len(measured) == 11 and all(r["status"] == "已核实" for r in measured)
+            assert sum(bool(r.get("decision")) for r in measured) == 5
             print("M verified",index,check,flush=True)
 
 

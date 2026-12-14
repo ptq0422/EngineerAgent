@@ -32,6 +32,19 @@ class ModelChannelTests(unittest.IsolatedAsyncioTestCase):
         finally:
             REQUEST_MODEL.reset(token)
 
+    async def test_terminal_tool_requires_owner_completion(self):
+        outputs = []
+        ctx = SimpleNamespace(request_force_finish=outputs.append)
+        pending = {"cad","wps"}
+        rail = RepeatedToolArgumentsRail(lambda: not pending)
+        await rail.after_tool_call(ctx)
+        pending.remove("cad")
+        await rail.after_tool_call(ctx)
+        self.assertEqual([], outputs)
+        pending.clear()
+        await rail.after_tool_call(ctx)
+        self.assertEqual(1,len(outputs))
+
     async def test_expired_planning_budget_is_not_a_transport_retry(self):
         async def late(_):
             token = PLANNING_DEADLINE.set(asyncio.get_running_loop().time() - 1)

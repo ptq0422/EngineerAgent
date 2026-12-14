@@ -82,7 +82,8 @@ def _notched_plate_geometry(geometry, feature_id):
             first, last = (end, start) if reverse else (start, end)
             points.extend((point_at(first, 0), point_at(first, depth), point_at(last, depth), point_at(last, 0)))
     return {"points": [[origin[0] + x, origin[1] + y] for x, y in points],
-            "closed": True, "layer": geometry.get("layer")}
+            "closed": True, "layer": geometry.get("layer"),
+            **({"line_style": geometry["line_style"]} if "line_style" in geometry else {})}
 
 
 def _normalize_features(data, warnings):
@@ -91,6 +92,13 @@ def _normalize_features(data, warnings):
         item = dict(raw)
         feature_kind = str(item.get("kind", "")).casefold()
         geometry = dict(item.get("geometry") or {})
+        if "linetype" in geometry:
+            alias = geometry.pop("linetype")
+            style = geometry.get("line_style", alias)
+            if (not isinstance(alias, str) or not alias.strip() or not isinstance(style, str)
+                    or alias.strip().casefold() != style.strip().casefold()):
+                raise ValueError(f"特征 {item['id']} 的 linetype 与 line_style 不一致或无效。")
+            geometry["line_style"] = style.strip()
         if "layer" in item:
             layer = item.pop("layer")
             configured = geometry.get("layer") or (item.get("properties") or {}).get("layer")
@@ -179,6 +187,8 @@ def _normalize_features(data, warnings):
                 else:
                     member_geometry = {"points": [[x, y], [x + width, y], [x + width, y + height], [x, y + height]],
                                        "closed": True, "layer": layer}
+                if "line_style" in geometry:
+                    member_geometry["line_style"] = geometry["line_style"]
                 features.append({
                     "id": f"{original_id}_{index}",
                     "kind": "hole" if is_hole else "polyline",
@@ -293,6 +303,12 @@ def _normalize_operations(data, features, feature_ids, warnings):
                 inputs["view"] = inputs["source_view"]
             inputs.pop("source_view", None)
             inputs.pop("outline", None)
+            if "section_view" in inputs:
+                item["kind"] = kind = "section_mark"
+                if "source_line" in parameters:
+                    if "cutting_line" in parameters and parameters["cutting_line"] != parameters["source_line"]:
+                        raise ValueError(f"操作 {item['id']} 的两条剖切线不一致。")
+                    parameters["cutting_line"] = parameters.pop("source_line")
         if kind in {"text", "view_label", "technical_note", "title_block"}:
             inputs.pop("arrow", None)
             coordinate_space = inputs.pop("coordinate_space", None)
@@ -301,6 +317,15 @@ def _normalize_operations(data, features, feature_ids, warnings):
         if kind in {"hidden_line", "hidden_lines"} and "segments" in parameters:
             parameters["lines"] = parameters.pop("segments")
             warnings.append(f"操作 {item.get('id', '')} 的 segments 已归一化为 lines。")
+        if kind == "section_mark" and "cutting_line" in parameters:
+            cut = parameters.pop("cutting_line")
+            if not isinstance(cut, list) or len(cut) != 2 or not all(_finite_point(p) for p in cut):
+                raise ValueError(f"操作 {item['id']} 的 cutting_line 需要两个有限坐标点。")
+            if "lines" in parameters and parameters["lines"] != [{"start": cut[0], "end": cut[1]}]:
+                raise ValueError(f"操作 {item['id']} 的 cutting_line 与 lines 不一致。")
+            for key, point in zip(("start", "end"), cut):
+                if parameters.setdefault(key, point) != point:
+                    raise ValueError(f"操作 {item['id']} 的 cutting_line 与 {key} 不一致。")
         if kind == "cutting_line":
             item["kind"] = "section_mark"
             kind = "section_mark"
