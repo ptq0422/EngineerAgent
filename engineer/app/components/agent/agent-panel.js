@@ -26,6 +26,7 @@ export default function AgentPanel({ threadId, selection, setSelection, settings
   openSettings, references, attachments, attachmentBusy, attachmentError, onAttach, removeReference,
   onDelivered, threadTasks, webSearch, setWebSearch, folder, files, acceptanceFile }) {
   const running = useAuiState(state => state.thread.isRunning);
+  const messages = useAuiState(state => state.thread.messages);
   const { run } = useLiveActivity();
   const pending = threadTasks.tasks.filter(task => task.status === "awaiting_confirmation").length;
   const [mode, setMode] = useState("chat");
@@ -65,7 +66,9 @@ export default function AgentPanel({ threadId, selection, setSelection, settings
       </div>
       <div className="agent-mode-body agent-mode-acceptance" id={`${panelId}-acceptance`}
         role="tabpanel" aria-labelledby={`${panelId}-tab-acceptance`} hidden={mode !== "acceptance"}>
-        <AcceptancePanel folder={folder} files={files} currentFile={acceptanceFile} threadId={threadId} />
+        <AcceptancePanel folder={folder} files={files} currentFile={acceptanceFile} threadId={threadId}
+          selection={selection} messages={messages} references={references}
+          projectDescription={project?.description} />
       </div>
     </ThreadTasks.Provider>
   </ThreadPrimitive.Root>;

@@ -27,14 +27,14 @@ export function localUser(request) {
   };
 }
 
-export async function callLocalAgent(route, data, signal) {
+export async function callLocalAgent(route, data, signal, timeout = 200_000) {
   const agent = process.env.ENGINEER_AGENT_URL;
   const key = process.env.AGENT_API_KEY;
   if (!agent || !key) return { status: 503, data: { error: "请先启动本地工程智能体。" } };
   try {
     const response = await fetch(new URL(route, agent), {
       method: "POST", redirect: "error",
-      signal: AbortSignal.any([signal, AbortSignal.timeout(200_000)]),
+      signal: AbortSignal.any([signal, AbortSignal.timeout(timeout)]),
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
       body: JSON.stringify(data),
     });

@@ -182,7 +182,7 @@ function Preview({ setActive, local, generatedCad, generatedName, onReference, o
           <a href={`/api/cad-analysis/${encodeURIComponent(analysis.reportId)}?thread=${encodeURIComponent(threadId)}`}>下载 Excel 报告</a>
         </section>}
         <div className="viewer">
-          {local ? <LocalFileContent key={local.path} entry={local} ModelPreview={ModelPreview} inspector={inspector} displayFilters={cadDisplay} /> :
+          {local ? <LocalFileContent key={local.path} entry={local} ModelPreview={ModelPreview} inspector={inspector} displayFilters={cadDisplay} onReference={onReference} /> :
             cad ? (generatedCad && !generated ? previewError
               ? <EmptyState icon="alert" title={previewError} action={<Button size="sm" icon="refresh"
                 onClick={() => { setPreviewError(""); setRetry(count => count + 1); }}>重新加载</Button>} />

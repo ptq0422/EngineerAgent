@@ -4,12 +4,13 @@ import dynamic from "next/dynamic";
 import { useEffect, useState } from "react";
 import Button from "./ui/button";
 import SwParameterTable from "./sw-parameter-table";
+import { componentReference } from "./reference-chip";
 import { isAssembly, readSolidWorks } from "../lib/solidworks";
 
 const ModelPreview = dynamic(() => import("./model-preview"), { ssr: false });
 
 // 三维预览 + 点选参数：单击网格 → 零部件名 → 后端按名取 IComponent2 → 表格。
-export default function SwModelView({ url, format, source, name }) {
+export default function SwModelView({ url, format, source, name, referencePath, onReference }) {
   const [components, setComponents] = useState(null);
   const [selected, setSelected] = useState("");
   const [params, setParams] = useState(null);
@@ -48,8 +49,13 @@ export default function SwModelView({ url, format, source, name }) {
     {picking && <div className="sw-model-params">
       <header className="sw-params-head">
         <strong title={selected || undefined}>{(assembly ? selected : name) || "未选择零部件"}</strong>
-        {selected && <Button size="sm" variant="ghost" icon="close"
-          onClick={() => setSelected("")}>清除选择</Button>}
+        <div className="sw-params-actions">
+          {selected && onReference && referencePath &&
+            <Button size="sm" variant="primary" icon="clip"
+              onClick={() => onReference(componentReference(referencePath, assembly ? selected : name))}>引用到对话</Button>}
+          {selected && <Button size="sm" variant="ghost" icon="close"
+            onClick={() => setSelected("")}>清除选择</Button>}
+        </div>
       </header>
       <SwParameterTable data={params} loading={busy} error={error}
         onRetry={() => setRetry(value => value + 1)}

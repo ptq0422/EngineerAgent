@@ -84,9 +84,10 @@ export function WorkspaceBrowser({ folder, defaultFolder, hasWorkspace, files, d
 }
 
 export function LocalFileContent(props) {
-  const { entry } = props;
+  const { entry, onReference } = props;
   if (/\.(?:sldprt|sldasm|slddrw|step|stp|docx|xlsx|pdf)$/i.test(entry.name)) {
-    return <RemoteFilePreview key={entry.previewUrl} url={entry.previewUrl} name={entry.name} />;
+    return <RemoteFilePreview key={entry.previewUrl} url={entry.previewUrl} name={entry.name}
+      referencePath={entry.path} onReference={onReference} />;
   }
   return <BrowserFileContent {...props} />;
 }

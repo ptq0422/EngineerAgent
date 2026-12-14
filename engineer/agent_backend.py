@@ -68,6 +68,7 @@ from solidworks_graph import compile_graph, result_dependencies, group_native_ca
 from engineering_runtime import MAX_SOLIDWORKS_CONTINUATIONS
 from file_preview import uploaded_preview
 from solidworks_acceptance import SolidWorksAcceptanceRequest, run_operation
+from solidworks_acceptance_workflow import AcceptanceWorkflowRequest, run_acceptance
 from workflow_intent import WORKFLOW_NAMES, workflow_intent
 from agent_outputs import conversation_directory, open_location, output_directory, pick_folder, publish_output
 
@@ -2626,6 +2627,10 @@ async def solidworks_acceptance(body: SolidWorksAcceptanceRequest):
     return await run_operation(body, service, tool)
 
 
+async def solidworks_acceptance_workflow(body: AcceptanceWorkflowRequest):
+    return await run_acceptance(body, service, tool)
+
+
 async def preview_file(request):
     authorize(request.headers.get("authorization"))
     return await uploaded_preview(request, service, tool)
@@ -2668,6 +2673,7 @@ app = Starlette(
         Route("/file-preview", preview_file, methods=["POST"]),
         Route("/solidworks-tools", solidworks_tool_directory, methods=["POST"]),
         Route("/solidworks-op", endpoint(SolidWorksAcceptanceRequest, solidworks_acceptance), methods=["POST"]),
+        Route("/solidworks-acceptance", endpoint(AcceptanceWorkflowRequest, solidworks_acceptance_workflow), methods=["POST"]),
         Route("/chat", endpoint(ChatRequest, chat), methods=["POST"]),
         Route("/chat-attachment", endpoint(ChatAttachment, extract_chat_attachment), methods=["POST"]),
         Route("/cad-analysis", endpoint(CadAnalysisRequest, cad_analysis), methods=["POST"]),

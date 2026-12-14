@@ -71,7 +71,7 @@ function PdfPreview({ data, page, onPageChange, loading }) {
   </section>;
 }
 
-export function RemoteFilePreview({ url, name }) {
+export function RemoteFilePreview({ url, name, onReference, referencePath }) {
   const [index, setIndex] = useState(0);
   const [data, setData] = useState(null);
   const [error, setError] = useState("");
@@ -118,7 +118,8 @@ export function RemoteFilePreview({ url, name }) {
       /\.slddrw$/i.test(name) ? "正在从 SolidWorks 生成图纸预览…" : "正在准备文件预览…"}
   </p>;
   if (data.format === "stl" || data.format === "glb") {
-    return <SwModelView url={data.url} format={data.format} source={data.source} name={name} />;
+    return <SwModelView url={data.url} format={data.format} source={data.source} name={name}
+      referencePath={referencePath} onReference={onReference} />;
   }
   return <WordPreview data={data} />;
 }
