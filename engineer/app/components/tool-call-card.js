@@ -7,6 +7,10 @@ export const statusLabels = { rejected: "草稿待修订", running: "进行中",
 const kindLabels = { model: "模型", tool: "工具", mcp: "MCP", step: "阶段" };
 
 export const toolNames = {
+  prepare_continuation: "核对续建所用的已保存模型",
+  read_continuation_evidence: "读取建模记录和失败原因",
+  load_continuation_tools: "读取 SolidWorks 续建工具目录",
+  retry_continuation_model: "等待后重试模型",
   clarify_cad: "整理待确认事项",
   inspect_drawing: "检查来源图纸",
   read_design_dwg: "只读核对设计图纸",
@@ -109,6 +113,7 @@ export async function fetchChatActivity(id, signal) {
 
 export default function ToolCallList({ run, model, setRun, label, progress = false }) {
   const id = run?.id;
+  const activityId = run?.activityId ?? id;
   const running = run?.status === "running";
   const [open, setOpen] = useState(progress);
   const [now, setNow] = useState(() => Date.now());
@@ -119,14 +124,15 @@ export default function ToolCallList({ run, model, setRun, label, progress = fal
     return () => clearInterval(timer);
   }, [id, running, progress]);
   useEffect(() => {
-    if (!id || !running || !run.poll || !setRun) return;
+    if (!activityId || !running || !run.poll || !setRun) return;
     const controller = new AbortController();
     let timer;
     async function refresh() {
       try {
-        const events = await fetchChatActivity(id, controller.signal);
+        const events = await fetchChatActivity(activityId, controller.signal);
         if (events?.length && !controller.signal.aborted) {
-          setRun(current => current?.id === id && current.status === "running" ? { ...current, events } : current);
+          setRun(current => current?.id === id && (current.activityId ?? id) === activityId &&
+            current.status === "running" && current.poll ? { ...current, events } : current);
         }
       } catch {
         // 聊天请求仍是完成状态的唯一来源。
@@ -135,7 +141,7 @@ export default function ToolCallList({ run, model, setRun, label, progress = fal
     }
     void refresh();
     return () => { controller.abort(); clearTimeout(timer); };
-  }, [id, running, run?.poll, setRun]);
+  }, [id, activityId, running, run?.poll, setRun]);
 
   const events = run?.events ?? [];
   if (run?.status === "done" && events.length === 0) return null;

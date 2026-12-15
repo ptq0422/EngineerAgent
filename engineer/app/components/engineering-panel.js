@@ -38,7 +38,8 @@ const activeStatuses = ["queued", "executing", "verifying"];
 function WorkflowSteps({ task }) {
   const stages = task.plan.geometry?.stages || [];
   const stagedModel = Boolean(task.plan.modelingStage);
-  const recoveryEvents = Object.values(task.activityRuns ?? {}).at(-1)?.events ?? [];
+  const runs = Object.values(task.activityRuns ?? {}).filter(run => !run.id.startsWith("continuation:"));
+  const recoveryEvents = runs.at(-1)?.events ?? [];
   const hasStep = name => recoveryEvents.some(event => event.kind === "step" && event.name === name);
   const operation = {
     create: [["prepare", "准备图纸"], ...(stages.length ? stages.map((stage, index) =>
@@ -69,7 +70,7 @@ function WorkflowSteps({ task }) {
     : task.kind === "solidworks_mcp" ? (stagedModel ? [...operation, ["_verify_checkpoint", "保存并复验本阶段模型"]]
       : [...operation, ["deliver", "保存执行报告"]])
     : [...componentSteps, ...operation, ["save", "保存"], ["validate", "校验"], ["deliver", "交付"]];
-  const latest = Object.values(task.activityRuns ?? {}).filter(run => run.id !== "planning").at(-1);
+  const latest = runs.filter(run => run.id !== "planning").at(-1);
   const events = new Map((latest?.events ?? []).filter(event => event.kind === "step").map(event => [event.name, event.status]));
   const savedCount = task.progressCheckpoint?.completed ?? task.plan.resumeCheckpoint?.completed ?? 0;
   const savedSteps = new Set((task.plan.operations ?? []).slice(0, savedCount).map(step => step.id));
@@ -608,7 +609,7 @@ function Plan({ task, threadId, refresh, currentVersion, onConfirmed }) {
     {plan.cadReportSource && <p>来源 DWG 摘要 {plan.cadReportSource.sha256.slice(0, 16)}　复核时间 {plan.cadReportSource.checkedAt}</p>}
     {task.reportOutdated && <p className="task-warning">来源图纸已有修订版。请选择新图，发送“根据当前图纸重新生成 WPS 验收报告”。</p>}
     {outdated && <p className="task-warning">工程参数已更新。请重新规划，再确认新版本。</p>}
-    {waitingForDependency && <p role="status">前置任务完成后，可确认执行此任务。</p>}
+    {waitingForDependency && <p role="status">{task.autoExecute ? "等待前置任务完成，随后自动执行。" : "前置任务完成后，可确认执行此任务。"}</p>}
     {["wps", "solidworks", "solidworks_mcp", "cad_component"].includes(task.kind) ? resources : <TaskReviewSummary task={task} currentVersion={currentVersion}>
       {scope}
       {plan.scope === "same_radius" && <p className="task-warning">同半径匹配可能包含不同用途的孔，请逐项核对位置。匹配范围为模型空间。</p>}

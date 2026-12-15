@@ -75,7 +75,7 @@ from cad_plan import MAX_STAGE_ENTITIES, CadPlanV2, normalize_plan
 from engineering_runtime import QUEUES, STORE, TaskRequest, request as task_request, file_request, recover, edit_rows, spawn, task_artifact, delivery_progress_text
 from engineering_tasks import digest as saved_file_digest
 from solidworks_trace import CURRENT_TRACE, SolidWorksTrace
-from solidworks_tools import default_assembly_drawing
+from solidworks_tools import SOLIDWORKS_REQUEST, default_assembly_drawing
 from document_sources import (VISUAL_LIMIT, ChatAttachment, load_visuals, prepare_attachment, read_visual_sources,
                               source_catalog, workspace_visuals)
 from web_visuals import web_visuals
@@ -1322,7 +1322,9 @@ async def request_continuation_plan(request_plan, planned_tasks, task_id):
                 if isinstance(exc, ModelTemporarilyUnavailable):
                     raise
                 return f"续建规划请求重试后仍失败（共 3 次）。{exc.detail}"
-            await asyncio.sleep(2 ** attempt)
+            with activity("step", "retry_continuation_model") as event:
+                event["detail"] = f"模型暂未响应，{2 ** attempt} 秒后进行第 {attempt + 1}/3 次尝试。"
+                await asyncio.sleep(2 ** attempt)
 
 
 BATCH_GUIDANCE = (
@@ -1362,8 +1364,9 @@ async def replan_solidworks_task(task, models):
     trace = SolidWorksTrace(task_artifact(task, DATA).with_suffix(".trace"))
     inputs = list(dict.fromkeys(result_dependencies(steps[focus].get("arguments", {}))))[:8]
     nodes = list(dict.fromkeys(inputs + [row["id"] for row in steps[max(0, focus - 10):focus + 1]]))
-    evidence = await asyncio.to_thread(trace.modeling_evidence, nodes)
-    repairs = [] if completed else await asyncio.to_thread(_repair_history, task)
+    with activity("step", "read_continuation_evidence"):
+        evidence = await asyncio.to_thread(trace.modeling_evidence, nodes)
+        repairs = [] if completed else await asyncio.to_thread(_repair_history, task)
     body = ChatRequest(user_id=task["owner"], thread_id=task["thread"], workspace_path=plan["outputFolder"],
                        project_path=origin.get("project_path"), project_description=origin.get("project_description", ""),
                        attachment_ids=origin.get("attachment_ids", []), web_search=False,
@@ -1494,12 +1497,6 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
     if hole_options:
         context["active_hole_revision"] = {"title": active_base["plan"].get("outputTitle"),
             "unit": active_base["plan"]["planV2"]["unit"], **hole_options}
-    solidworks_stages = [
-        {"task_id": task["id"], "status": task["status"], "title": task["plan"]["outputTitle"],
-         **task["plan"]["modelingStage"], "error": task.get("error"),
-         "checkpoint_ready": bool((task.get("result") or {}).get("checkpoint"))}
-        for task in previous_tasks if task["kind"] == "solidworks_mcp" and task["plan"].get("modelingStage")
-    ][:12]
     if solidworks_saved_tasks:
         context["solidworks_saved_tasks"] = solidworks_saved_tasks
     if deliveries := [
@@ -2740,7 +2737,8 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
         context["continuation"] = continuation["progress"]
         context["engineering_parameters"] = {"version": previous["parameterVersion"], "rows": previous["parameters"]}
         try:
-            catalog = await solidworks_catalog_for_turn()
+            with activity("step", "load_continuation_tools"):
+                catalog = await solidworks_catalog_for_turn()
         except (HTTPException, ConnectionError, OSError, TimeoutError) as exc:
             catalog = {}
             context["solidworks_catalog_error"] = str(getattr(exc, "detail", exc))
@@ -2878,12 +2876,14 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
                              "先查询视向和规格匹配的组件，按获准自定的规格选择孔径，再调用 create_catalog_assembly。"
                              "没有可复用孔组时，依据用户给出的设计信息提交独立安装计划；只有 active_dwg 时可只读检查来源。"
                              "同一位置只画当前方案的安装孔，螺栓图块通过孔心定位。")
-    planning_prompt = (
+    cross_workflow_prompt = (
         planning_defaults + "同一轮可能需要多份工程成果。二维图纸、三维模型、WPS 文档分别创建任务单。"
         "有明确先后顺序时按给出的顺序提交。"
         "二维图纸与三维模型各自建模，不能声称已从三维文件自动投影。"
         "提交 v2 图纸时，闭合多段线的 bulges 数量必须等于顶点数。中心线通常省略 outputs，由程序逐段编号。"
         "尺寸用 inputs.view 与 parameters.points，圆的直径尺寸可通过 feature_refs 引用唯一圆，数值由几何测得。"
+    )
+    solidworks_instructions = (
         "SolidWorks 的圆盘、圆环和均布通孔轮毂优先走 create_solidworks_part 复验流程。"
         "圆形零件还要求 STEP 等额外输出或其他专用操作时，使用能覆盖完整交付的原生工具序列。"
         "SolidWorks 原生规划先看完整的 solidworks_capabilities（工具名和用途）和已注入的 solidworks_tool_schemas。"
@@ -2998,8 +2998,13 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
         "未经要求不覆盖原文件、不关闭已有文档。输入原样遵循各工具 schema，通常需要 input_data 包装。"
         "工作区生成文件用 {\"$output\":\"文件名.sldprt\"} 放入原生路径参数；可再引用前序结果 {\"$result\":\"step#/model/path\"}。"
         "如果已有任务单计划了完整流水线，不为每个工具单独创建任务。查询工具定义无需创建任务单。"
-        + document_prompt + unit_context + web_prompt
     )
+    solidworks_prompt = (
+        "你是当前对话的 SolidWorks 工程助手。逐一处理用户要求，沿用工作区资料与已确认的工程参数。"
+        "建模所需信息足够时提交任务单，检查通过后自动执行。遵守用户明确要求的确认步骤。"
+        + solidworks_instructions + web_prompt
+    )
+    planning_prompt = cross_workflow_prompt + solidworks_instructions + document_prompt + unit_context + web_prompt
     if requested_families:
         context["requested_workflows"] = [WORKFLOW_NAMES[family] for family in requested_families]
         context["workflow_order"] = "sequential" if ordered else "independent"
@@ -3007,6 +3012,12 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
     native_solidworks = planning_tool_names(latest_request) if not document_requested or "solidworks" in requested_families else ()
     continuing_solidworks = bool(solidworks_saved_tasks and not document_requested and
                                 re.search(r"继续.{0,12}(?:阶段|建模)|下一阶段|继续吧", latest_request))
+    repairing_solidworks = solidworks_failures and re.search(r"保存点|续建|继续.{0,8}修复", latest_request)
+    cad_from_model = re.search(r"(?:根据|基于|参照|用已有).*(?:生成|制作|绘制|画).*(?:二维图纸|AutoCAD|DWG)", latest_request, re.I)
+    solidworks_only = (
+        not requested_families and not document_requested and not fresh_drawing and not cad_from_model
+        and bool(SOLIDWORKS_REQUEST.search(latest_request) or continuing_solidworks or repairing_solidworks)
+    )
     if native_solidworks or continuing_solidworks or "solidworks" in requested_families:
         try:
             catalog = await solidworks_catalog_for_turn()
@@ -3023,7 +3034,7 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
             )
             if solidworks_definitions:
                 context["solidworks_tool_schemas"] = list(solidworks_definitions.values())
-    linked_plan_edit = active_plan is not None and not requested_families and not document_requested and existing_cad_edit(latest_request)
+    linked_plan_edit = active_plan is not None and not requested_families and not document_requested and not solidworks_only and existing_cad_edit(latest_request)
     required_plans = requested_families or (("solidworks",) if native_solidworks or continuing_solidworks else ("cad",) if fresh_drawing or linked_plan_edit else ())
     linked_prompt = ("本轮修改已经发布的二维图纸。已登记的特征、尺寸和说明使用原计划 ID，"
                      "一次读取涉及视图后局部修改，新增验收引用实际图元或由几何链接自动生成。"
@@ -3077,6 +3088,13 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
             reply = await run_react(
                 json.dumps(context, ensure_ascii=False), CAD_PROMPT + planning_defaults + linked_prompt,
                 *cad_tools, clarification_tool, *web_tools, max_iterations=7,
+            )
+        elif solidworks_only:
+            reply = await run_react(
+                json.dumps(context, ensure_ascii=False), solidworks_prompt,
+                *solidworks_tools, workspace_tool, workspace_file_tool, workspace_visual_tool,
+                clarification_tool, standards_tool, *web_tools,
+                max_iterations=EXTENDED_REACT_ITERATIONS if web_tools else DEFAULT_REACT_ITERATIONS,
             )
         else:
             reply = await run_react(
@@ -3169,16 +3187,25 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
                 instructions += "复用已查到的组件和资料。若有 draft_revision 和 draft_related_objects，先依据这些对象直接局部修订。"
             elif fresh_drawing:
                 tools = (*cad_creation_tools, *assembly_tools)
+            followup_prompt = "此轮只补齐 plan_only_workflow 对应的任务。"
+            followup_iterations = 8 if family == "cad" and drawing_draft.payload is not None else 4
+            if family == "solidworks":
+                instructions = solidworks_prompt
+                followup_iterations = 12
+                tools = (*tools, workspace_tool, workspace_file_tool, workspace_visual_tool)
+                if rejected_solidworks_node:
+                    followup_prompt += "用一次 revise_solidworks_operations 提交 rejected_solidworks_node、其他已知错误节点及必须调整的依赖。"
             followup_reply = await run_react(json.dumps(remaining_context, ensure_ascii=False),
-                            instructions + "此轮只补齐 plan_only_workflow 对应的任务。",
-                            *tools, clarification_tool, standards_tool,
-                            max_iterations=8 if family == "cad" and drawing_draft.payload is not None else 4,
+                            instructions + followup_prompt, *tools, clarification_tool, standards_tool,
+                            max_iterations=followup_iterations,
                             completed=(lambda: "cad" in planned_tasks and "cad" not in questions_by_family)
                             if family == "cad" and fresh_drawing else None)
             if family == "solidworks" and followup_reply and not "".join(supplement).strip().endswith(followup_reply):
                 supplement.append(followup_reply)
         except HTTPException as exc:
             # Keep the existing task plans. The reply lists anything still missing.
+            if family == "solidworks" and isinstance(exc, ModelTemporarilyUnavailable) and not planned_tasks:
+                raise
             if family == "cad" and not plan_error and isinstance(exc, PlanningTimeout):
                 plan_error = exc.detail
         finally:
@@ -3247,13 +3274,13 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
                 preceding = key
     if batch:
         audit.data["stage"] = "publish_plan"
-        auto_execute = (
+        solidworks_batch = all(kind in {"solidworks", "solidworks_mcp"} for _, kind, _, _ in batch)
+        auto_execute = not re.search(r"待确认|确认后|先.{0,12}确认", latest_request) and (solidworks_batch or (
             not (linked_plan_edit or excel_update or cad_record or source_acceptance or parameter_sources or component_drafts)
-            and not re.search(r"待确认|确认后|先.{0,12}确认", latest_request)
             and not fresh_drawing
             and (not requested_families or ordered)
             and all(kind in {"create", "solidworks", "solidworks_mcp", "wps"} for _, kind, _, _ in batch)
-        )
+        ))
         streamed = "".join(streamed_prose).strip()
         reply = (reply or "").strip()
         if reply and streamed.endswith(reply):
@@ -3278,19 +3305,11 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
         if auto_execute:
             notice = next(filter(None, (delivery_progress_text(task["plan"], "queued") for task in tasks)),
                           "已生成并提交工程任务，系统将自动执行。")
-            response["text"] = "\n\n".join(filter(None, (intro, notice)))
+            response["text"] = "\n\n".join(filter(None, dict.fromkeys((intro, notice))))
         if len(tasks) == 1 and (source := tasks[0]["plan"].get("cadReportSource")):
             conclusion = ("当前 DWG 的已登记几何关系复核通过。" if source["status"] == "passed"
                           else "当前 DWG 有未通过的检查，验收记录中已列出问题。")
             response["text"] = conclusion + "请核对任务单，确认后由 WPS 生成可编辑的验收记录。"
-        if any(task["plan"].get("modelingStage") for task in tasks):
-            stage = next(task["plan"]["modelingStage"] for task in tasks if task["plan"].get("modelingStage"))
-            milestones = "\n".join(f"{i + 1}. {name}" for i, name in enumerate(stage["milestones"]))
-            response["text"] += f"\n\nSolidWorks 建模计划（当前第 {stage['index'] + 1} 阶段）\n{milestones}"
-            if stage["index"] + 1 < len(stage["milestones"]):
-                questions = stage["nextQuestions"]
-                response["text"] += ("\n\n本阶段完成后，请在对话中补充：\n" + "\n".join(f"- {q}" for q in questions)
-                                     if questions else "\n\n本阶段完成后，可在对话中发送「继续下一阶段」。")
     if missing:
         reason = coverage_error or plan_error
         if required_plans == ("cad",) and reason:

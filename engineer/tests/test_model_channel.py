@@ -6,9 +6,8 @@ from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
 from agent_backend import ChatRequest, http_error, stream_reply
-from agent_activity import track
 from agent_models import GPT_GATEWAY_URL, REQUEST_MODEL, available_models, model_configs
-from agent_react import (PLANNING_DEADLINE, ModelChannelUnavailable, NoInputs, PlanningTimeout,
+from agent_react import (PLANNING_DEADLINE, ModelChannelUnavailable, ModelTemporarilyUnavailable, NoInputs, PlanningTimeout,
                          RepeatedToolArgumentsRail, Runner, ability, run_react)
 from openjiuwen.core.foundation.llm.utils.responses_utils import OpenAIAccountResponsesError
 
@@ -125,17 +124,24 @@ class ModelChannelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(503, response.status_code)
         self.assertFalse(json.loads(response.body)["retryable"])
 
-    async def test_responses_gateway_503_is_visible_in_model_activity(self):
-        error = RuntimeError("Model request failed")
-        error.__cause__ = OpenAIAccountResponsesError("Service temporarily unavailable", status_code=503)
-        token = REQUEST_MODEL.set("gpt-6.2-sol")
-        try:
-            with patch.dict("os.environ", {"ENGINEER_GATEWAY_API_KEY": "test"}), \
-                 patch.object(Runner, "run_agent", AsyncMock(side_effect=error)), track(uuid4(), uuid4()) as events:
-                with self.assertRaises(ModelChannelUnavailable) as result:
-                    await run_react("测试", "仅测试通道")
-            self.assertIn("HTTP 503", result.exception.detail)
-            self.assertEqual("failed", events[0]["status"])
-            self.assertEqual(result.exception.detail, events[0]["detail"])
-        finally:
-            REQUEST_MODEL.reset(token)
+    async def test_gpt_gateway_failures_stream_activity_and_request_model_retry(self):
+        async def plan(body):
+            return {"text": await run_react("测试", "仅测试通道")}
+
+        request = ChatRequest(user_id=uuid4(), activity_id=uuid4(), model_profile="gpt-6.2-sol",
+                              messages=[{"role": "user", "content": "画一张二维 CAD 工程图"}])
+        for cause in (
+            OpenAIAccountResponsesError("Service temporarily unavailable", status_code=503),
+            OpenAIAccountResponsesError("Gateway timeout", status_code=524),
+            OpenAIAccountResponsesError("no_available_channel"),
+        ):
+            with self.subTest(cause=str(cause)):
+                error = RuntimeError("Model request failed")
+                error.__cause__ = cause
+                with patch.dict("os.environ", {"ENGINEER_GATEWAY_API_KEY": "test"}), \
+                     patch.object(Runner, "run_agent", AsyncMock(side_effect=error)):
+                    frames = [json.loads(frame) async for frame in stream_reply(request, plan)]
+                detail = ModelTemporarilyUnavailable("gpt-6.2-sol").detail
+                model = frames[-2]["activity"][-1]
+                self.assertEqual(("failed", detail), (model["status"], model["detail"]))
+                self.assertEqual({"error": detail, "retryable": True, "retryReason": "model"}, frames[-1]["final"])

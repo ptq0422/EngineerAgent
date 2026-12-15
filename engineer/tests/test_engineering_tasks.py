@@ -476,6 +476,15 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                    for name in ("open_model", "save_file")}
 
         async def chat_model(query, instructions, *tools, **kwargs):
+            with self.app.activity("model", "gpt-6.2-sol"):
+                snapshot = await self.runtime.request(self.runtime.TaskRequest(
+                    user_id=str(self.owner), thread_id="A", action="list",
+                ))
+                parent = next(row for row in snapshot["tasks"] if row["id"] == task["id"])
+                live = next(run for run in parent["activityRuns"].values() if run["id"].startswith("continuation:"))
+                self.assertEqual("running", live["status"])
+                self.assertEqual(("gpt-6.2-sol", "running"),
+                                 (live["events"][-1]["name"], live["events"][-1]["status"]))
             details = json.loads(query)["continuation"]
             self.assertEqual("cut", details["failed_node"]["id"])
             self.assertEqual("cut", details["repair_history"][0]["node"])
@@ -500,6 +509,9 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         stopped = self.store.get(self.owner, task["id"])
         self.assertEqual(plan, stopped["plan"])
         self.assertEqual("failed", stopped["status"])
+        activity = next(run for run in stopped["activityRuns"].values() if run["id"].startswith("continuation:"))
+        self.assertEqual("done", activity["status"])
+        self.assertEqual("done", activity["events"][-1]["status"])
         child = self.store.get(self.owner, stopped["continuation"]["taskId"])
         self.assertEqual("queued", child["status"])
         self.assertEqual([fresh], child["plan"]["outputNames"])
@@ -2078,6 +2090,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             tools = {tool.__name__: tool for tool in tools}
             schemas = {item["name"] for item in context["solidworks_tool_schemas"]}
             workflow_passes.append(context.get("plan_only_workflow"))
+            self.assertNotIn("create_drawing", tools)
+            self.assertNotIn("create_wps_document", tools)
             if len(workflow_passes) == 1:
                 self.assertEqual(set(catalog), schemas)
                 self.assertEqual(set(catalog), set(context["solidworks_capabilities"]))
@@ -2086,6 +2100,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(["verify_model", "add_rectangle"], found["already_provided"])
                 return "planning"
             self.assertEqual(set(catalog), schemas)
+            self.assertEqual(12, _["max_iterations"])
+            self.assertTrue({"search_workspace_files", "manage_workspace_files", "inspect_workspace_images"} <= tools.keys())
             operations = [
                 {"id": "part", "tool": "create_part", "arguments": {}},
                 {"id": "sketch", "tool": "add_rectangle", "arguments": {"value": 12}},

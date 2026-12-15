@@ -60,6 +60,8 @@ def temporary_model_failure(error):
                                            "PoolTimeout", "RemoteProtocolError", "SSLError",
                                            "InternalServerError"}
                 or re.search(r"\b(?:APIConnectionError|APITimeoutError|SSLError)\b|\bConnection error\."
+                             r"|get_channel_failed|no_available_channel|no available channel|request timed out"
+                             r"|server_error|overloaded_error|service temporarily unavailable"
                              r"|record layer failure|UNEXPECTED_EOF|SSLV3_ALERT", str(error), re.I)):
             return True
         status = getattr(error, "status_code", None)
@@ -204,23 +206,10 @@ async def run_react(query, instructions, *tools, max_iterations=DEFAULT_REACT_IT
         raise
     except Exception as exc:
         logger.error("ReAct request failed for %s (%s)", request.model_name, type(exc).__name__)
-        detail = str(exc).casefold()
-        if any(marker in detail for marker in ("get_channel_failed", "no_available_channel", "no available channel")):
-            raise ModelChannelUnavailable(request.model_name, client.api_base) from exc
-        cause = exc
-        for _ in range(5):
-            if cause is None:
-                break
-            if type(cause).__name__ == "APITimeoutError" or "request timed out" in str(cause).casefold():
-                error = PlanningTimeout(request.model_name)
-                event["detail"] = error.detail
-                raise error from exc
-            upstream_status = getattr(cause, "status_code", None)
-            if upstream_status in {502, 503, 504}:
-                error = ModelChannelUnavailable(request.model_name, client.api_base, upstream_status)
-                event["detail"] = error.detail
-                raise error from exc
-            cause = cause.__cause__
+        if temporary_model_failure(exc):
+            error = ModelTemporarilyUnavailable(request.model_name)
+            event["detail"] = error.detail
+            raise error from exc
         raise HTTPException(502, f"模型 {request.model_name} 未能完成请求，请检查服务端日志。") from exc
     finally:
         for tool_id in registered:

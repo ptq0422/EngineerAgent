@@ -14,8 +14,8 @@ load_dotenv(os.getenv("ENGINEER_AGENT_ENV_FILE") or Path(__file__).with_name(".e
 REQUEST_MODEL = ContextVar("request_model", default=None)
 
 DEFAULT_MODEL = os.getenv("ENGINEER_AGENT_MODEL", "gpt-6.1-sol")
-MODEL_TIMEOUT = 120
-AGENT_TIMEOUT = 480
+MODEL_TIMEOUT = 600
+AGENT_TIMEOUT = MODEL_TIMEOUT
 GPT_GATEWAY_URL = "https://synai996.space/v1"
 GPT_GATEWAY_MODELS = {"gpt-6.1-sol", "gpt-6.2-sol"}
 DASHSCOPE_PROFILE = (

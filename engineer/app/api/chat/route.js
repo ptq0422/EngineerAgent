@@ -34,7 +34,7 @@ export async function POST(request) {
   void (async () => {
     try {
       const result = await chat(request, user, signal, delta => emit({ delta }), activity => emit({ activity }),
-        phase => emit({ phase }), () => emit({ heartbeat: true }));
+        (phase, pollActivity) => emit({ phase, pollActivity }), () => emit({ heartbeat: true }));
       await emit({ final: await result.json() });
       await writer.close();
     } catch (error) {
@@ -120,7 +120,7 @@ async function chat(request, user, signal = request.signal, onDelta, onActivity,
     const error = await scopedAgentError(signal, { chat: true });
     if (error) return respond({ error, retryable: true }, 503);
   }
-  await onPhase?.(model || local ? "等待模型响应" : "等待智能体响应");
+  await onPhase?.(model || local ? "等待模型响应" : "等待智能体响应", local);
   const result = await requestUpstream(local ? { url: process.env.ENGINEER_AGENT_URL, key: process.env.AGENT_API_KEY } : connection,
     local ? "agent" : body.mode, modelMessages, signal,
     local ? LOCAL_MODEL_RESPONSE_TIMEOUT_MS : model ? 600_000 : 45_000, workspace, local ? user?.id : undefined,

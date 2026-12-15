@@ -71,7 +71,7 @@ export function createChatAdapter({
         context = usableContext([...context, ...attachmentContext]);
         const request = {
           method: "POST", headers: { "Content-Type": "application/json", Accept: "application/x-ndjson" }, signal: abortSignal,
-          body: JSON.stringify({ mode, profileId, activityId: id, messages: messages.map((message, index) => ({
+          body: { mode, profileId, messages: messages.map((message, index) => ({
             role: message.role,
             content: (() => {
               const text = message.content.filter(part => part.type === "text").map(part => part.text).join("\n");
@@ -89,7 +89,7 @@ export function createChatAdapter({
           activeDwg: activeDwg?.kind === "workspace" ? activeDwg.path : activeDwg?.id,
           threadId, requestId: userMessageId, cadTemplate: cadTemplate || null, workspaceId: bindingId, projectWorkspaceId: projectBindingId,
           projectDescription,
-          webSearch, compactContext: compactContext === true }),
+          webSearch, compactContext: compactContext === true },
         };
         if (abortSignal.aborted) return;
         clearAll();
@@ -100,15 +100,16 @@ export function createChatAdapter({
           if (delay) {
             events = [];
             const modelRetry = data?.retryReason === "model";
-            updateRun({ phase: modelRetry ? "正在重试模型" : "正在重新连接", events });
+            updateRun({ phase: modelRetry ? "正在重试模型" : "正在重新连接", events, poll: false });
             await waitForRetry(delay, abortSignal);
           }
           if (abortSignal.aborted) return;
-          updateRun({ phase: "等待模型返回" });
+          const activityId = delay ? crypto.randomUUID() : id;
+          updateRun({ phase: "等待模型返回", activityId });
           data = undefined;
           response = undefined;
           try {
-            response = await fetch("/api/chat", request);
+            response = await fetch("/api/chat", { ...request, body: JSON.stringify({ ...request.body, activityId }) });
             if (response.headers.get("content-type")?.includes("application/x-ndjson")) {
               let partial = "";
               for await (const line of streamLines(response.body)) {
@@ -119,9 +120,11 @@ export function createChatAdapter({
                 }
                 if (Array.isArray(frame.activity)) {
                   events = frame.activity;
-                  updateRun({ events });
+                  updateRun({ events, poll: false });
                 }
-                if (typeof frame.phase === "string") updateRun({ phase: frame.phase });
+                if (typeof frame.phase === "string") updateRun({
+                  phase: frame.phase, ...(frame.pollActivity === true && { poll: true }),
+                });
                 if (frame.final) {
                   data = frame.final;
                   break;

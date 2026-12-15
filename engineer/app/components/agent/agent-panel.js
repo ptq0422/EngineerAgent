@@ -28,7 +28,11 @@ export default function AgentPanel({ threadId, selection, setSelection, settings
   onStartTutorial, onTutorial }) {
   const running = useAuiState(state => state.thread.isRunning);
   const messages = useAuiState(state => state.thread.messages);
-  const { run } = useLiveActivity();
+  const { run, setRun } = useLiveActivity();
+  const continuationRuns = threadTasks.tasks
+    .filter(task => (!task.thread || task.thread === threadId) && task.continuation?.status === "planning")
+    .map(task => Object.values(task.activityRuns ?? {}).findLast(run => run.id.startsWith("continuation:")))
+    .filter(run => run?.status === "running");
   const pending = threadTasks.tasks.filter(task => !task.reportOutdated && ["awaiting_confirmation", "queued", "executing", "verifying"].includes(task.status)).length;
   const [mode, setMode] = useState("chat");
   const panelId = useId();
@@ -59,7 +63,9 @@ export default function AgentPanel({ threadId, selection, setSelection, settings
         <EngineeringPanel threadId={threadId} onDelivered={onDelivered} tasks={threadTasks} />
         <DesignPulse tasks={threadTasks.tasks.filter(task => !task.thread || task.thread === threadId)}
           threadId={threadId} stale={threadTasks.error} />
-        {run?.status === "running" && <ToolCallList key={run.id} run={run} model={run.model} label="处理中" progress />}
+        {run?.status === "running" && <ToolCallList key={run.id} run={run} model={run.model} setRun={setRun} label="处理中" progress />}
+        {continuationRuns.map(run => <ToolCallList key={run.id}
+          run={{ ...run, startedAt: run.events[0]?.startedAt }} label={run.model} progress />)}
         {run?.quietModelFailure && <p className="agent-note" role="status">模型暂未响应，后台重试已结束。</p>}
         <Composer selection={selection} setSelection={setSelection} settings={settings} folderBusy={folderBusy}
           running={running} references={references} removeReference={removeReference}

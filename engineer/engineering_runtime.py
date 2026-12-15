@@ -109,8 +109,8 @@ def spawn(task):
 
 
 @contextmanager
-def task_activity(task, label):
-    run_id = uuid4().hex
+def task_activity(task, label, *, continuation=False):
+    run_id = f"continuation:{task.get('attempt', 0)}" if continuation else uuid4().hex
     events = []
 
     def update(status="running"):
@@ -126,8 +126,11 @@ def task_activity(task, label):
             update("failed")
             raise
         else:
-            status = STORE.get(task['owner'], task['id'])['status']
-            update({"failed": "failed", "queued": "failed", "interrupted": "stopped"}.get(status, "done"))
+            current = STORE.get(task['owner'], task['id'])
+            if continuation:
+                update("done" if current.get("continuation", {}).get("status") == "queued" else "failed")
+            else:
+                update({"failed": "failed", "queued": "failed", "interrupted": "stopped"}.get(current["status"], "done"))
 
 
 async def run(task):
@@ -198,13 +201,20 @@ def continuation_models(task):
 
 
 async def continue_solidworks(task):
+    label = "规划下一阶段" if task["status"] == "completed" else "规划失败后的续建"
+    with task_activity(task, label, continuation=True):
+        await _plan_solidworks_continuation(task)
+
+
+async def _plan_solidworks_continuation(task):
     import agent_backend as app
     from agent_react import ModelTemporarilyUnavailable
 
     child = None
     quiet_model_failure = False
     try:
-        models = await asyncio.to_thread(continuation_models, task)
+        with activity("step", "prepare_continuation"):
+            models = await asyncio.to_thread(continuation_models, task)
         plan, reason = await app.replan_solidworks_task(task, models)
         if not plan:
             reason = reason or "对话模型未提交可执行的续建任务单。"
