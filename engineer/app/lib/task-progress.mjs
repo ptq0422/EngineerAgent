@@ -1,0 +1,55 @@
+export const taskLabels = {
+  superseded: "已由新任务接续", awaiting_input: "待补充", awaiting_confirmation: "待确认",
+  queued: "排队中", executing: "执行中", verifying: "校验中", completed: "已完成",
+  failed: "失败", interrupted: "中断待核对",
+};
+
+export function unresolvedRequirements(task) {
+  if (task.status !== "completed" || !["create", "modify"].includes(task.kind)) return [];
+  return (task.result?.requirements ?? []).filter(item => item.passed !== true);
+}
+
+export function taskState(task) {
+  const { status } = task;
+  if (task.reportOutdated) return { label: "旧版报告", tone: "neutral", icon: "clock" };
+  if (status === "completed" && task.result?.saveError) return { label: "保存异常", tone: "warning", icon: "alert" };
+  if (unresolvedRequirements(task).length) return { label: "验收待处理", tone: "warning", icon: "alert" };
+  const label = taskLabels[status] || status;
+  if (status === "completed") return { label, tone: "success", icon: "check" };
+  if (["awaiting_confirmation", "awaiting_input"].includes(status)) return { label, tone: "warning", icon: "clock" };
+  if (["failed", "interrupted"].includes(status)) return { label, tone: "danger", icon: "alert" };
+  if (["executing", "verifying", "queued"].includes(status)) return { label, tone: "brand", icon: "spinner" };
+  return { label, tone: "neutral" };
+}
+
+// A retry starts a fresh execution. The plan belongs to the task, not to an attempt.
+export function taskStages({ status, events = [], result }) {
+  const latestQueue = events.findLastIndex(event => event.status === "queued");
+  const attemptEvents = events.slice(Math.max(0, latestQueue));
+  const seen = new Set(attemptEvents.map(event => event.status));
+  seen.add(status);
+  const completed = status === "completed";
+  const verifying = seen.has("verifying");
+  const executing = seen.has("queued") || seen.has("executing");
+  const failed = status === "failed" || status === "interrupted";
+  // A shortened history can omit the plan event. Never show a second running step.
+  const states = [status === "awaiting_input" ? "pending" : "done", "pending", "pending", "pending"];
+  if (["superseded", "awaiting_confirmation", "awaiting_input"].includes(status)) return { states, attemptEvents };
+  if (completed) {
+    states.fill("done");
+    if (result?.saveError) states[3] = "failed";
+  } else if (verifying) {
+    states[1] = "done";
+    states[2] = failed ? "failed" : "running";
+  } else if (executing) states[1] = failed ? "failed" : "running";
+  else if (failed) states[0] = "failed";
+  return { states, attemptEvents };
+}
+
+// Older replies only have a message-level cadId. Match it once, without assigning
+// the same file or its verification data to unrelated tasks in a batch.
+export function drawingOwner(tasks, cadId) {
+  const completed = tasks.filter(item => item.status === "completed" && ["create", "modify"].includes(item.kind));
+  if (completed.length === 1 && (!cadId || !completed[0].result?.cadId)) return completed[0];
+  if (cadId) return completed.find(item => item.result?.cadId === cadId);
+}

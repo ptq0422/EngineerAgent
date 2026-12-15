@@ -8,7 +8,9 @@ export function MessageTime({ value }) {
   const date = new Date(value);
   if (!Number.isFinite(date.getTime())) return null;
   const label = dateTimeFormat.format(date);
-  return <time className="message-time" dateTime={date.toISOString()}>{label}</time>;
+  const clock = date.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
+  const day = date.toDateString() === new Date().toDateString() ? "" : label.split(" ")[0] + " ";
+  return <time className="message-time" dateTime={date.toISOString()} title={label} aria-label={label}>{day}{clock}</time>;
 }
 
 function latestExecution(task) {

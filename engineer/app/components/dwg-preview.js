@@ -1,11 +1,12 @@
 "use client";
 
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { parseDwgSvg } from "../lib/dwg-svg.mjs";
 import { cadDisplayCategory, cadEntityVisible, defaultCadDisplay } from "./cad-drawing-tools";
 import EntityInspector, { entityShape } from "./entity-inspector";
 import Button from "./ui/button";
 import IconButton from "./ui/icon-button";
+import Icon from "./ui-icon";
 import EmptyState from "./ui/empty-state";
 
 const noHighlights = [];
@@ -35,6 +36,7 @@ function technicalNotesViewBox(notes) {
 export default function DwgPreview({ file, highlights = noHighlights, inspector, displayFilters, componentResources }) {
   const [result, setResult] = useState({});
   const [zoom, setZoom] = useState(100);
+  const zoomMenu = useId();
   const [inspect, setInspect] = useState(false);
   const [focusMode, setFocusMode] = useState(null);
   const [retry, setRetry] = useState(0);
@@ -307,8 +309,20 @@ export default function DwgPreview({ file, highlights = noHighlights, inspector,
         {visibleEntities[selected] && ["TEXT", "MTEXT"].includes(visibleEntities[selected].type) &&
           <IconButton icon="expand" label="放大所选文字" onClick={focusSelectedText} />}
         <IconButton icon="minus" label="缩小图纸" disabled={zoom <= 25} onClick={() => zoomAt(Math.max(25, zoom - 25))} />
-        <Button variant="ghost" size="sm" aria-label="重置缩放" title="重置缩放" onClick={resetZoom}>{zoom}%</Button>
+        <Button variant="ghost" size="sm" aria-label={`缩放比例 ${zoom}%`} title="选择缩放比例" popoverTarget={zoomMenu}>
+          {zoom}%<Icon name="down" />
+        </Button>
+        <div id={zoomMenu} popover="auto" className="dwg-zoom-options" role="group" aria-label="预设缩放比例">
+          {[25, 50, 75, 100, 150, 200, 400, 800].map(value => <button key={value} type="button"
+            aria-pressed={zoom === value} onClick={event => {
+              event.currentTarget.parentElement.hidePopover();
+              if (value === 100) resetZoom();
+              else zoomAt(value);
+            }}>{value}%{value === zoom && <Icon name="check" />}</button>)}
+        </div>
         <IconButton icon="plus" label="放大图纸" disabled={zoom >= 2400} onClick={() => zoomAt(Math.min(2400, zoom + 25))} />
+        <span className="zoom-divider" aria-hidden="true" />
+        <IconButton icon="fit" label="重置缩放" title="适应画布 · 重置缩放" onClick={resetZoom} />
       </div>}
     </div>
   </div>;

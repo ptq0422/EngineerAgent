@@ -1,7 +1,7 @@
 import "./style.css";
-import { layoutBootstrap } from "./lib/workbench-layout";
+import { layoutBootstrap } from "./lib/workbench-layout.mjs";
 
-export const metadata = { title: "工程成果工作台" };
+export const metadata = { title: "EngineerAgent · 工程成果工作台" };
 
 // 在首帧前套用已保存的主题，避免浅色闪一下再变深。
 const themeBootstrap = `try{if(localStorage.getItem("engineering-chat:theme")==="dark")document.documentElement.dataset.theme="dark"}catch(e){}`;

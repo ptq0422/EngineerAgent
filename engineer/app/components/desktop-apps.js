@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Icon from "./ui-icon";
 
 const apps = [
@@ -12,6 +12,7 @@ const labels = {
 };
 
 export default function DesktopApps() {
+  const menu = useRef(null);
   const [open, setOpen] = useState(false);
   const [states, setStates] = useState({});
   const [busy, setBusy] = useState("");
@@ -37,6 +38,27 @@ export default function DesktopApps() {
     return () => { controller.abort(); clearInterval(timer); };
   }, [open]);
 
+  useEffect(() => {
+    if (!open) return;
+    const element = menu.current;
+    const dismiss = event => {
+      if (!element.contains(event.target)) element.open = false;
+    };
+    const escape = event => {
+      if (event.key !== "Escape" || !element.open) return;
+      element.open = false;
+      element.querySelector("summary").focus();
+    };
+    document.addEventListener("pointerdown", dismiss);
+    document.addEventListener("focusin", dismiss);
+    document.addEventListener("keydown", escape);
+    return () => {
+      document.removeEventListener("pointerdown", dismiss);
+      document.removeEventListener("focusin", dismiss);
+      document.removeEventListener("keydown", escape);
+    };
+  }, [open]);
+
   async function start(app) {
     setBusy(app);
     try { await update(app); }
@@ -44,9 +66,12 @@ export default function DesktopApps() {
     finally { setBusy(""); }
   }
 
-  return <details className="desktop-apps" onToggle={event => setOpen(event.currentTarget.open)}>
-    <summary className="icon-label"><Icon name="block" />桌面软件<span className="desktop-count"
-      title={`${connected} 个软件已连接`}>{connected}/{apps.length}</span></summary>
+  return <details ref={menu} className="desktop-apps" onToggle={event => setOpen(event.currentTarget.open)}>
+    <summary className="icon-label" aria-label={`桌面软件 ${connected}/${apps.length}`} title="桌面软件连接">
+      <Icon name="monitor" /><span className="desktop-label">桌面软件</span>
+      <span className="desktop-count" data-connected={connected > 0} title={`${connected} 个软件已连接`}>{connected}/{apps.length}</span>
+      <Icon name="down" />
+    </summary>
     <div className="desktop-apps-panel" aria-label="桌面软件连接">
       <div className="desktop-panel-heading"><strong>桌面软件</strong>
         <button className="icon-label" type="button" aria-label="刷新软件状态" title="刷新软件状态"

@@ -59,6 +59,9 @@ export default function CadDrawingTools({ value, onChange, entities, disabled })
       {hiddenCount > 0 && <span className="cad-display-count" aria-hidden="true">{hiddenCount}</span>}
     </IconButton>
     <div id={id} popover="auto" className="cad-display-options" role="group" aria-label="图纸显示选项">
+      <div className="display-options-head"><strong>图纸显示</strong>
+        <button type="button" disabled={disabled || !hiddenCount} onClick={() => onChange({ ...display, ...defaultCadDisplay })}>全部显示</button>
+      </div>
       {items.map(([key, label, icon]) => {
         const count = counts[key] || 0;
         return <label key={key} className="cad-display-option">

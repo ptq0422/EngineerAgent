@@ -6,12 +6,14 @@ import { useAttachmentBusy } from "../../lib/chat-context";
 import Button from "../ui/button";
 import IconButton from "../ui/icon-button";
 import Icon from "../ui-icon";
+import Badge from "../ui/badge";
 
 export default function WorkflowConfirmation({ id, confirmation, legacy }) {
   const aui = useAui();
   const enabled = useAuiState(state => !state.thread.isRunning && state.thread.messages.at(-1)?.id === id);
   const attachmentBusy = useAttachmentBusy();
   const [submitted, setSubmitted] = useState(false);
+  const [answered, setAnswered] = useState(0);
   const dialog = useRef(null);
   const heading = useRef(null);
   const titleId = useId();
@@ -44,20 +46,27 @@ export default function WorkflowConfirmation({ id, confirmation, legacy }) {
   return <>
     <button type="button" className="workflow-confirmation-trigger" aria-haspopup="dialog"
       onClick={() => { dialog.current.showModal(); heading.current.focus(); }}>
-      <Icon name="task" />
+      <span className="workflow-trigger-icon"><Icon name="task" /></span>
       <span><strong>工程确认单</strong><small>{groups.map(group => group.title).join(" · ")}</small></span>
-      <span>{editable ? `${questionCount} 项待确认` : "查看历史"}</span>
+      <Badge tone={editable ? "warning" : "neutral"}>{!editable ? "查看历史" :
+        answered === questionCount ? "待提交" : `${questionCount - answered} 项待填写`}</Badge>
       <Icon name="chevron" />
     </button>
     {confirmation?.notices?.map(notice => <p key={notice} role="status" className="agent-note">{notice}</p>)}
-    <dialog className="task-review-dialog" ref={dialog} aria-labelledby={titleId}>
-      <form className="task-review-frame" onSubmit={submit}>
+    <dialog className="task-review-dialog workflow-dialog" ref={dialog} aria-labelledby={titleId}>
+      <form className="task-review-frame" onSubmit={submit} onInput={event => {
+        setAnswered([...new FormData(event.currentTarget).values()].filter(value => String(value).trim()).length);
+      }}>
         <header className="task-review-header">
-          <h2 id={titleId} ref={heading} tabIndex={-1}>工程确认单</h2>
+          <div>
+            <span className="task-review-context">{editable ? "补充工程参数" : "历史记录"}</span>
+            <h2 id={titleId} ref={heading} tabIndex={-1}>工程确认单</h2>
+          </div>
+          {editable && <span className="workflow-count" role="status">已填写 {answered} / {questionCount}</span>}
           <IconButton type="button" icon="close" label="关闭确认单" onClick={() => dialog.current.close()} />
         </header>
         <div className="task-review-content workflow-confirmation-content">
-          <p>请补齐各工作流的待确认事项。信息核对完整后会创建任务单。</p>
+          <p>{editable ? "请补充以下信息，核对后将创建任务单。" : "此确认单已结束，请在后续对话中查看答复。"}</p>
           {groups.map(({ family, title, questions, ready }) => <section key={family}>
             <h3>{title}</h3>
             {questions.length === 0
@@ -66,9 +75,9 @@ export default function WorkflowConfirmation({ id, confirmation, legacy }) {
                 const field = family + "-" + index;
                 const fieldId = titleId + "-" + field;
                 return <div className="workflow-confirmation-field" key={field}>
-                  <label htmlFor={fieldId}>{label}</label>
+                  <label htmlFor={fieldId}><span aria-hidden="true">{index + 1}</span>{label}</label>
                   <small id={fieldId + "-prompt"}>{prompt}</small>
-                  <input id={fieldId} name={field} list={options.length ? fieldId + "-options" : undefined}
+                  <input id={fieldId} name={field} placeholder={editable ? options.length ? "选择或输入答案" : "输入答案" : undefined} list={options.length ? fieldId + "-options" : undefined}
                     aria-describedby={fieldId + "-prompt"} required pattern={".*\\S.*"} maxLength={500} disabled={!editable} />
                   {options.length > 0 && <datalist id={fieldId + "-options"}>
                     {options.map((option, index) => <option key={index} value={option} />)}
@@ -78,9 +87,10 @@ export default function WorkflowConfirmation({ id, confirmation, legacy }) {
           </section>)}
         </div>
         <footer className="task-review-footer">
-          <Button type="submit" variant="primary" icon="check" disabled={!canSubmit}>
-            {editable ? (attachmentBusy ? "等待附件处理" : "提交答复") : "确认单已结束"}
-          </Button>
+          <Button variant="ghost" onClick={() => dialog.current.close()}>{editable ? "稍后填写" : "关闭"}</Button>
+          {editable && <Button type="submit" variant="primary" icon="check" disabled={!canSubmit}>
+            {attachmentBusy ? "等待附件处理" : "提交答复"}
+          </Button>}
         </footer>
       </form>
     </dialog>

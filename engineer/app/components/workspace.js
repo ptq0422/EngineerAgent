@@ -13,7 +13,8 @@ import AgentPanel from "./agent/agent-panel";
 import WorkbenchTutorial from "./workbench-tutorial";
 import WorkbenchLessons from "./workbench-lessons";
 import { workbenchTutorialChapters } from "../lib/workbench-tutorial-chapters";
-import useWorkbenchTutorial, { tutorialSeenKey } from "../hooks/use-workbench-tutorial";
+import useWorkbenchTutorial from "../hooks/use-workbench-tutorial";
+import DrawingStart from "./drawing-start";
 import EmptyState from "./ui/empty-state";
 import Button from "./ui/button";
 import IconButton from "./ui/icon-button";
@@ -22,7 +23,7 @@ import { WorkspaceBrowser, LocalFileContent } from "./workspace-browser";
 import { conversationScope, conversationsKey } from "../lib/local-workspace";
 import { ProjectSidebar, ScopeEditor } from "./project-sidebar";
 import ThemeToggle from "./theme-toggle";
-import { WorkbenchBrand, WorkspaceLinks } from "./workbench-navigation";
+import { WorkbenchBrand } from "./workbench-navigation";
 import DesktopApps from "./desktop-apps";
 import WorkbenchPanel from "./workbench-panel";
 import { FilePreviewDialog } from "./file-preview";
@@ -101,9 +102,9 @@ function TrackRunning({ id }) {
   return null;
 }
 
-function Preview({ setActive, local, generatedCad, generatedName, onReference, onImport,
+function Preview({ active, setActive, local, generatedCad, generatedName, onReference, onImport,
   analysis, analysisBusy, analysisError, analyzeCurrentDwg, threadId, cadDisplay, setCadDisplay, tasks, componentBinding,
-  tutorialSample }) {
+  tutorialSample, openSample, closeSample }) {
   const [entityResult, setEntityResult] = useState(null);
   const [selectedEntity, setSelectedEntity] = useState(null);
   const [visibleLayer, setVisibleLayer] = useState("");
@@ -155,6 +156,7 @@ function Preview({ setActive, local, generatedCad, generatedName, onReference, o
   useEffect(() => {
     setSelectedEntity(null);
     setVisibleLayer("");
+    setInspectorOpen(false);
   }, [sourceKey, cadFile]);
 
   function toggleInspector(view, event) {
@@ -163,11 +165,8 @@ function Preview({ setActive, local, generatedCad, generatedName, onReference, o
     setInspectorView(view);
   }
 
-  async function importFile(event) {
-    const input = event.currentTarget;
-    const file = input.files?.[0];
-    if (!file) return;
-    input.value = "";
+  async function importFile(file) {
+    if (!file || importing || busy) return;
     setActive("cad");
     setCadFile(file);
     setSourceError("");
@@ -177,21 +176,24 @@ function Preview({ setActive, local, generatedCad, generatedName, onReference, o
     finally { setImporting(false); }
   }
 
-  const openDrawing = <Button size="sm" icon="folder" data-tutorial-target="open-dwg" disabled={importing || busy}
+  const empty = !local && !cad;
+  const openDrawing = <Button size={empty ? "md" : "sm"} variant={empty ? "primary" : "secondary"}
+    icon="open" data-tutorial-target="open-dwg" disabled={importing || busy}
     onClick={() => fileInput.current?.click()}>打开 DWG</Button>;
   const reportUrl = analysis && `/api/cad-analysis/${encodeURIComponent(analysis.reportId)}?${new URLSearchParams({ thread: threadId })}`;
-  return <section id="workbench-preview" className={`preview workspace-panel${isDrawing && inspectorOpen ? " preview-inspector-open" : ""}`} aria-label="成果预览">
+  return <section id={active ? "workbench-preview" : undefined} className={`preview workspace-panel${isDrawing && inspectorOpen ? " preview-inspector-open" : ""}`} aria-label="成果预览">
     <div className="preview-body">
-      <div className="preview-document">
+      <div className={`preview-document${empty ? " preview-document--empty" : ""}`}>
         <div className="asset-title" data-tutorial-target="preview-header">
           <div className="asset-heading">
+            <Icon name={empty ? "layers" : isDrawing ? "drawing" : "file"} />
             {name && <small className="asset-context">{tutorialSample ? "内置教学示例" : isDrawing ? "当前图纸" : "当前文件"}</small>}
             <h2 title={local?.path || name} aria-label={name}>
               <span className="asset-name-start">{nameStart || name || (generatedCad ? "正在加载图纸…" : "成果预览")}</span>
               {nameEnd && <span className="asset-name-end">{nameEnd}</span>}
             </h2>
           </div>
-          <div className="asset-actions">
+          <div className="asset-actions" role="group" aria-label="预览工具">
             {isDrawing && <CadDrawingTools value={cadDisplay} onChange={setCadDisplay}
               entities={entityResult?.allEntities || entityResult?.entities}
               disabled={busy || !entityResult?.allEntities} />}
@@ -207,8 +209,13 @@ function Preview({ setActive, local, generatedCad, generatedName, onReference, o
             {isDrawing && componentCount > 0 && <Button size="sm" variant="ghost" icon="component" className="inspector-toggle"
               aria-expanded={inspectorOpen && inspectorView === "components"} aria-controls="workbench-inspector"
               onClick={event => toggleInspector("components", event)}>图中组件 <span className="drawing-component-count">{componentCount}</span></Button>}
-            {!local && cad && openDrawing}
-            <input ref={fileInput} type="file" accept=".dwg" hidden aria-label="选择 DWG 文件" onChange={importFile} />
+            {!empty && openDrawing}
+            {tutorialSample && <IconButton icon="close" label="关闭示例图纸" onClick={closeSample} />}
+            <input ref={fileInput} type="file" accept=".dwg" hidden aria-label="选择 DWG 文件" onChange={event => {
+              const file = event.currentTarget.files?.[0];
+              event.currentTarget.value = "";
+              void importFile(file);
+            }} />
           </div>
         </div>
         {importing && <p className="preview-message" role="status">正在导入图纸，使其可用于当前对话…</p>}
@@ -225,7 +232,7 @@ function Preview({ setActive, local, generatedCad, generatedName, onReference, o
             <FilePreviewDialog name="CAD 分析报告.xlsx" description={analysis.sourceName}
               url={reportUrl + "&preview=1"} download={reportUrl} triggerLabel="查看报告" downloadLabel="下载 Excel"
               dialogClassName="cad-analysis-report-dialog" tutorialTarget="analysis-report" />
-            <a className="ui-button ui-button--sm ui-button--secondary" href={reportUrl} data-tutorial-target="analysis-download">下载 Excel</a>
+            <a className="ui-button ui-button--sm ui-button--secondary" href={reportUrl} data-tutorial-target="analysis-download"><Icon name="download" />下载 Excel</a>
           </div>
         </section>}
         <div className="viewer">
@@ -235,11 +242,10 @@ function Preview({ setActive, local, generatedCad, generatedName, onReference, o
                 action={<Button size="sm" icon="refresh" onClick={() => setRetry(count => count + 1)}>重新加载</Button>} />
               : <p className="preview-message" role="status">{tutorialSample ? "正在加载示例图纸…" : "正在加载生成的 DWG…"}</p>
               : <DwgPreview key={sourceKey} file={drawingUrl ? remoteFile : cadFile} inspector={inspector} displayFilters={cadDisplay} />)
-              : <EmptyState icon="drawing" title="打开图纸或文件" description="也可以从工程文件中选择成果预览。"
-                action={openDrawing} />}
+              : <DrawingStart openDrawing={openDrawing} openSample={openSample} onImport={importFile} busy={importing || busy} />}
         </div>
       </div>
-      <EntityInspector id="workbench-inspector" key={sourceKey || "empty"} result={entityResult} selected={selectedEntity} onSelect={setSelectedEntity}
+      <EntityInspector id={active ? "workbench-inspector" : undefined} key={sourceKey || "empty"} result={entityResult} selected={selectedEntity} onSelect={setSelectedEntity}
         layer={visibleLayer} onLayerChange={setVisibleLayer} componentGroups={inventory} view={inspectorView}
         onViewChange={setInspectorView} onLocate={locateComponent}
         onClose={() => {
@@ -257,39 +263,29 @@ function Preview({ setActive, local, generatedCad, generatedName, onReference, o
   </section>;
 }
 
-function WorkspaceDrawer({ title, children, onClose, mobile, dialog }) {
+function WorkspaceDrawer({ title, children, onClose, dialog }) {
   useEffect(() => { dialog.current.showModal(); }, []);
   return <dialog id="workspace-drawer" className="workspace-drawer" ref={dialog} aria-labelledby="workspace-drawer-title"
-    onClose={onClose} onClick={event => { if (event.target === event.currentTarget) dialog.current.close(); }}>
+    onClose={event => { if (event.target === event.currentTarget) onClose(); }}
+    onClick={event => { if (event.target === event.currentTarget) dialog.current.close(); }}>
     <div className="workspace-drawer-body">
       <header><h2 id="workspace-drawer-title">{title}</h2><IconButton icon="close" label="关闭面板"
         data-tutorial-target="workspace-drawer-close" onClick={() => dialog.current.close()} /></header>
       {children}
-      {mobile && <WorkspaceLinks />}
       <div className="workbench-tutorial-slot" data-tutorial-slot />
     </div>
   </dialog>;
 }
 
-function TutorialEntry({ requested, onStart }) {
-  const initialized = useRef(false);
+// Keep deep links to the walkthrough, and let users open it on demand from the chat.
+function TutorialEntry({ onStart }) {
   useEffect(() => {
-    if (requested) {
-      const url = new URL(window.location.href);
-      if (url.searchParams.get("tutorial") === "1") {
-        initialized.current = true;
-        url.searchParams.delete("tutorial");
-        window.history.replaceState(window.history.state, "", url);
-        onStart();
-        return;
-      }
-    }
-    if (initialized.current) return;
-    initialized.current = true;
-    let seen = false;
-    try { seen = localStorage.getItem(tutorialSeenKey) === "1"; } catch {}
-    if (!seen) onStart();
-  }, [requested, onStart]);
+    const url = new URL(window.location.href);
+    if (url.searchParams.get("tutorial") !== "1") return;
+    url.searchParams.delete("tutorial");
+    window.history.replaceState(window.history.state, "", url);
+    onStart();
+  }, [onStart]);
   return null;
 }
 
@@ -319,7 +315,7 @@ export default function Workspace({ initialSettings, loadPresets, startTutorial 
     drawerDialog.current?.close();
     setDrawer(null);
   }, []);
-  const { project, binding } = conversationScope(threads);
+  const { thread, project } = conversationScope(threads);
   useEffect(() => {
     try {
       const stored = JSON.parse(localStorage.getItem(conversationsKey) ?? "null");
@@ -362,39 +358,42 @@ export default function Workspace({ initialSettings, loadPresets, startTutorial 
     };
   }, []);
   useEffect(() => {
-    if ((drawer === "nav" && !layout.mobile) || (drawer === "files" && !layout.compact)) closeDrawer();
-  }, [drawer, layout.mobile, layout.compact, closeDrawer]);
+    if ((drawer === "nav" && !layout.navDrawer) || (drawer === "files" && !layout.compact)) closeDrawer();
+  }, [drawer, layout.navDrawer, layout.compact, closeDrawer]);
 
   const editedThread = editor?.thread && conversationScope(threads, editor.thread.id).thread;
 
   return <div className="workbench-shell" ref={workspaceRoot}>
-    {restored && tutorialReady && <TutorialEntry requested={startTutorial} onStart={beginTutorial} />}
+    {startTutorial && restored && tutorialReady && <TutorialEntry onStart={beginTutorial} />}
     <header className="workbench-top">
-      <h1 className="workbench-heading"><WorkbenchBrand /></h1>
+      <div className="workbench-heading">
+        <h1><WorkbenchBrand /></h1>
+        <IconButton icon="panel" label="项目导航" aria-pressed={layout.navDrawer ? undefined : layout.nav}
+          aria-haspopup={layout.navDrawer ? "dialog" : undefined}
+          title={layout.nav ? "收起项目导航" : "展开项目导航"} onClick={() => layout.navDrawer ? setDrawer("nav") : layout.toggle("nav")} />
+      </div>
       <div className="workbench-toolbar">
-        <WorkspaceLinks />
-        <DesktopApps />
-        <div className="layout-switches" role="group" aria-label="面板显示">
-          <IconButton icon="panel" label="项目导航" aria-pressed={layout.nav} onClick={() => layout.toggle("nav")} />
-          <IconButton icon="folder" label="工程文件" data-tutorial-target="files-toggle" aria-pressed={layout.compact ? drawer === "files" : layout.files}
-            aria-haspopup={layout.compact ? "dialog" : undefined} aria-controls={layout.compact ? (drawer === "files" ? "workspace-drawer" : undefined) : "workspace-files"}
-            onClick={() => layout.compact ? setDrawer("files") : layout.toggle("files")} />
-          <IconButton icon="chat" label="AI 助手" data-tutorial-target="chat-toggle" aria-pressed={layout.agent} onClick={() => layout.toggle("agent")} />
-          <IconButton icon="expand" label="画布最大化" aria-pressed={layout.maximized} onClick={layout.toggleMaximized} />
+        <Button variant="ghost" className="files-toggle" icon={layout.files ? "open" : "folder"} aria-label="工程文件" title="工程文件"
+          data-tutorial-target="files-toggle" aria-pressed={layout.compact ? drawer === "files" : layout.files}
+          aria-haspopup={layout.compact ? "dialog" : undefined}
+          aria-controls={drawer === "files" || layout.files ? "workspace-files" : undefined}
+          onClick={() => layout.compact ? setDrawer("files") : layout.toggle("files")}><span>工程文件</span></Button>
+        <div className="workspace-trail">
+          {project && <><span title={project.name}>{project.name}</span><Icon name="chevron" /></>}
+          <strong title={thread.title || thread.name}>{thread.title || thread.name}</strong>
         </div>
-        <ThemeToggle />
+        <DesktopApps />
         <ConnectionSettings settings={settings} onSaved={connectionSaved}
           onModelConfigured={() => moveTutorial(threads.current, 1, 2)} />
+        <ThemeToggle />
+        <div className="layout-switches" role="group" aria-label="面板显示">
+          <IconButton icon={layout.maximized ? "collapse" : "expand"} label="画布最大化"
+            title={layout.maximized ? "恢复布局" : "画布最大化"} aria-pressed={layout.maximized} onClick={layout.toggleMaximized} />
+          <IconButton className="assistant-toggle" icon="panel" label="AI 助手" title={layout.agent ? "收起 AI 助手" : "展开 AI 助手"}
+            data-tutorial-target="chat-toggle" aria-pressed={layout.agent} onClick={layout.maximized ? layout.showAgent : () => layout.toggle("agent")} />
+        </div>
       </div>
     </header>
-    <div className="workspace-mobile-bar">
-      <IconButton icon="panel" label="项目导航" aria-haspopup="dialog" onClick={() => setDrawer("nav")} />
-      <div className="workspace-views" role="group" aria-label="工作台视图">
-        <Button variant="ghost" icon="drawing" data-tutorial-target="preview-toggle" aria-controls="workbench-preview" aria-pressed={mobileView === "preview"} onClick={() => setMobileView("preview")}>图纸</Button>
-        <Button variant="ghost" icon="chat" data-tutorial-target="chat-toggle" aria-controls="workbench-conversation" aria-pressed={mobileView === "chat"} onClick={() => setMobileView("chat")}>对话</Button>
-      </div>
-      <IconButton icon="folder" label="工程文件" data-tutorial-target="files-toggle" aria-haspopup="dialog" onClick={() => setDrawer("files")} />
-    </div>
     {mounted.filter(id => threads.list.some(item => item.id === id)).map(id => {
       const scope = conversationScope(threads, id);
       const active = id === threads.current;
@@ -413,6 +412,7 @@ export default function Workspace({ initialSettings, loadPresets, startTutorial 
             if (active && value) moveTutorial(id, 1, 2);
           }} settings={settings}
           tutorialState={tutorialState} workspaceRoot={workspaceRoot} revealChat={revealChat}
+          openFiles={layout.files ? undefined : () => layout.compact ? setDrawer("files") : layout.toggle("files")}
           layout={layout} mobileView={mobileView} setMobileView={setMobileView} drawer={drawer} closeDrawer={closeDrawer} drawerDialog={active ? drawerDialog : { current: null }}
           onTitle={(threadId, title) => setThreads(previous => {
             const target = previous.list.find(thread => thread.id === threadId);
@@ -462,7 +462,7 @@ function FilePanel(props) {
 
 function Conversation({ threadId, restored, selection, setSelection, settings, state, switchThread, newThread, remove, edit, onTitle,
   project, binding, changeBinding, layout, mobileView, setMobileView, drawer, closeDrawer, drawerDialog,
-  tutorialState, workspaceRoot, revealChat, active }) {
+  tutorialState, workspaceRoot, revealChat, active, openFiles }) {
   const currentThread = state.list.find(item => item.id === threadId);
   const threadTasks = useThreadTasks(threadId);
   const [run, setRun] = useState(null);
@@ -638,7 +638,7 @@ function Conversation({ threadId, restored, selection, setSelection, settings, s
     edit={value => { closeDrawer(); edit(value); }}
     switchThread={id => { closeDrawer(); setMobileView("chat"); switchThread(id); }}
     newThread={id => { closeDrawer(); setMobileView("chat"); newThread(id); }} />;
-  const filePanel = <FilePanel folder={folder} defaultFolder={defaultFolder} hasWorkspace={Boolean(binding)}
+  const filePanel = <FilePanel id={active ? "workspace-files" : undefined} folder={folder} defaultFolder={defaultFolder} hasWorkspace={Boolean(binding)}
     files={files} directory={directory} navigate={path => loadFolder("navigate", path)}
     picked={picked} setPicked={setPicked} note={note} folderBusy={folderBusy}
     referenced={references.filter(reference => reference.path && reference.kind !== "entity").map(reference => reference.path)}
@@ -650,7 +650,7 @@ function Conversation({ threadId, restored, selection, setSelection, settings, s
     }}
     resetLabel={currentThread.binding ? "清除对话目录" : undefined}
     choose={() => loadFolder("choose")} reset={() => loadFolder("reset")} refresh={() => loadFolder()} />;
-  const drawerOpen = drawer === "nav" ? layout.mobile : drawer === "files" && layout.compact;
+  const drawerOpen = drawer === "nav" ? layout.navDrawer : drawer === "files" && layout.compact;
   // 验收模块要按绝对路径回读 COM：工作区条目是相对路径，任务产物已是绝对路径。
   const acceptanceFile = local && /\.(sldprt|sldasm)$/i.test(local.name)
     ? (/^[a-z]:[\\/]/i.test(local.path) ? local.path
@@ -671,14 +671,16 @@ function Conversation({ threadId, restored, selection, setSelection, settings, s
         {layout.files && <WorkbenchPanel panel="files" width={layout.filesWidth} resize={layout.resize}>
           {filePanel}
         </WorkbenchPanel>}
-        <Preview setActive={openPreview} local={sampleOpen ? null : local} generatedCad={sampleOpen ? null : generatedCad}
+        <Preview active={active} setActive={openPreview} local={sampleOpen ? null : local} generatedCad={sampleOpen ? null : generatedCad}
           generatedName={generatedName} onReference={referenceInChat} onImport={importDwg} tutorialSample={sampleOpen}
+          openSample={openTutorialSample} closeSample={() => setSampleOpen(false)}
           analysis={sampleOpen ? null : cadAnalysis} analysisBusy={analysisBusy} analysisError={sampleOpen ? "" : analysisError}
           analyzeCurrentDwg={analyzeCurrentDwg} threadId={threadId}
           cadDisplay={cadDisplay} setCadDisplay={setCadDisplay} tasks={threadTasks.tasks}
           componentBinding={project?.binding?.id ?? binding?.id} />
-        {layout.agent && <WorkbenchPanel id="workbench-conversation" panel="agent" width={layout.agentWidth} resize={layout.resize} resizable={!layout.mobile}>
+        {layout.agent && <WorkbenchPanel id={active ? "workbench-conversation" : undefined} panel="agent" width={layout.agentWidth} resize={layout.resize} resizable={!layout.mobile}>
           <AgentPanel threadId={threadId} threadTasks={threadTasks} selection={selection} setSelection={setSelection} settings={settings}
+            mobileView={layout.mobile ? mobileView : null} setMobileView={setMobileView} openFiles={openFiles}
             references={references} attachments={attachments}
             attachmentBusy={attachmentBusy} attachmentError={attachmentError} onAttach={attachFiles} removeReference={removeReference}
             onDelivered={loadFolder} webSearch={webSearch} setWebSearch={setWebSearch}
@@ -709,7 +711,7 @@ function Conversation({ threadId, restored, selection, setSelection, settings, s
           }
           tutorialState.move(threadId, tutorial.step, next, tutorialChapter);
         }} />}
-      {active && drawerOpen && <WorkspaceDrawer key={drawer} dialog={drawerDialog} title={drawer === "nav" ? "项目导航" : "工程文件"} onClose={closeDrawer} mobile={layout.mobile}>
+      {active && drawerOpen && <WorkspaceDrawer key={drawer} dialog={drawerDialog} title={drawer === "nav" ? "项目导航" : "工程文件"} onClose={closeDrawer}>
         {drawer === "nav" ? projectSidebar : filePanel}
       </WorkspaceDrawer>}
     </OpenPreview.Provider>

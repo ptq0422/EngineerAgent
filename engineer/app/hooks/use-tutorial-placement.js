@@ -117,7 +117,7 @@ export default function useTutorialPlacement(rootRef, cardRef, selectors, dialog
       const height = card ? Math.max(card.offsetHeight, card.scrollHeight + 2) : 200;
       const narrowInspector = !modal && viewport.right - viewport.left <= 620 && target?.closest("#workbench-inspector");
       const canvas = narrowInspector && visibleBox(root.querySelector("#workbench-preview .viewer"), viewport);
-      const viewTabs = canvas && visibleBox(root.querySelector(".workspace-mobile-bar"), viewport);
+      const viewTabs = canvas && visibleBox(root.querySelector(".cad-workspace:not([hidden]) .thread-header"), viewport);
       const dockTop = Math.max(viewport.top + margin, (viewTabs?.bottom ?? viewport.top) + 5);
       const dockHeight = canvas ? canvas.top - 5 - dockTop : 0;
       const compact = dockHeight >= 72;

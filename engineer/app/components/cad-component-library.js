@@ -123,7 +123,7 @@ export default function CadComponentLibrary({ binding = null }) {
   const sources = binding ? [...filters, ["project", origins.project]] : filters;
   const reportIssues = report ? [...report.errors, ...report.warnings] : [];
   return <>
-    <Button size="sm" icon="block" aria-haspopup="dialog" data-tutorial-target="components-open" onClick={() => {
+    <Button size="sm" icon="component" variant="ghost" aria-haspopup="dialog" data-tutorial-target="components-open" onClick={() => {
       dialog.current.showModal();
       if (!busy) void load(query, 0);
     }}>组件库</Button>

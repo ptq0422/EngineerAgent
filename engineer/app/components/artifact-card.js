@@ -10,12 +10,11 @@ export default function ArtifactCard({ name, kind = "dwg", meta, status, onOpen,
   const label = kinds[kind] || kinds.file;
   return <article className="artifact-card">
     <span className={`artifact-icon artifact-icon--${kind}`} aria-hidden="true">
-      <Icon name={kind === "dwg" ? "drawing" : "file"} />
+      <Icon name={kind === "dwg" ? "drawing" : ["sldprt", "sldasm", "step", "stp"].includes(kind) ? "component" : kind === "xlsx" ? "table" : "file"} />
     </span>
     <div className="artifact-body">
       <strong title={name}>{name}</strong>
-      <small>{label}{meta ? ` · ${meta}` : ""}{status ? ` · ${status}` : ""}</small>
-      {children}
+      <small>{label}{meta ? ` · ${meta}` : ""}{status && <span className="artifact-version"> · {status}</span>}</small>
     </div>
     <div className="artifact-actions" data-tutorial-artifact={cadId} data-tutorial-target={onAcceptance && kind === "dwg" ? "acceptance-delivery" : undefined}>
       {onOpen && <Button size="sm" variant="primary" icon="eye" onClick={onOpen}>
@@ -23,7 +22,8 @@ export default function ArtifactCard({ name, kind = "dwg", meta, status, onOpen,
       </Button>}
       {onAcceptance && <Button size="sm" aria-haspopup="dialog" data-tutorial-target={kind === "dwg" ? "acceptance-open" : undefined}
         onClick={onAcceptance}>查看验收</Button>}
-      {downloadHref && <a className="icon-label" href={downloadHref} download><Icon name="file" />下载</a>}
+      {children}
+      {downloadHref && <a className="ui-button ui-button--sm ui-button--ghost" href={downloadHref} download aria-label={`下载 ${name}`}><Icon name="download" />下载</a>}
     </div>
   </article>;
 }

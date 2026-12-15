@@ -5,13 +5,9 @@ import { hasTaskAcceptance } from "./task-acceptance";
 import { solidWorksFirstFailure, solidWorksReviewSteps } from "../lib/solidworks-review";
 import { TaskExecutionTime } from "./engineering-time";
 import { designProgress } from "../lib/design-progress";
-
-// 任务状态文案与任务面板保持一致，避免同一状态出现两种说法。
-const statusLabels = {
-  superseded: "已由新任务接续", awaiting_input: "待补充", awaiting_confirmation: "待确认",
-  queued: "排队中", executing: "执行中", verifying: "校验中", completed: "已完成",
-  failed: "失败", interrupted: "中断待核对",
-};
+import TaskStatus from "./task-status";
+import Button from "./ui/button";
+import { taskStages, unresolvedRequirements } from "../lib/task-progress.mjs";
 
 const kindLabels = { create: "生成图纸", modify: "修改图纸", wps: "生成文档", solidworks: "生成 SolidWorks 零件", solidworks_mcp: "执行 SolidWorks MCP", cad_component: "创建项目组件" };
 
@@ -28,36 +24,11 @@ const stepStatuses = {
   verify: ["verifying"],
   export: ["completed"],
 };
-const planningStatuses = [...stepStatuses.analyze, "superseded"];
 
 // 阶段状态只由真实事件推导：没发生过的阶段保持 pending，不做乐观填充。
 export function buildTaskSteps(task) {
   const events = task.events ?? [];
-  // 每次确认执行或重试都会排队。需求分析沿用任务记录，执行阶段从最近一次排队开始计入。
-  const latestQueue = events.findLastIndex(event => event.status === "queued");
-  const attemptEvents = latestQueue < 0 ? events : events.slice(latestQueue);
-  const seen = new Set(attemptEvents.map(event => event.status));
-  seen.add(task.status);
-  const failed = task.status === "failed" || task.status === "interrupted";
-  const completed = seen.has("completed");
-  const verifying = seen.has("verifying");
-  const executing = seen.has("executing") || seen.has("queued");
-  const planned = planningStatuses.includes(task.status) || events.some(event => planningStatuses.includes(event.status));
-
-  const states = [
-    planned ? "done" : "running",
-    completed || verifying ? "done" : executing ? "running" : "pending",
-    completed ? "done" : verifying ? "running" : "pending",
-    completed ? "done" : "pending",
-  ];
-
-  if (failed) {
-    const index = states.findIndex(state => state === "running");
-    const target = index === -1 ? Math.max(0, states.lastIndexOf("done")) : index;
-    states[target] = "failed";
-    for (let i = target + 1; i < states.length; i += 1) if (states[i] !== "done") states[i] = "pending";
-  }
-
+  const { states, attemptEvents } = taskStages(task);
   const plan = task.plan ?? {};
   const geometry = plan.geometry ?? {};
   const stages = geometry.stages ?? [];
@@ -85,9 +56,9 @@ export function buildTaskSteps(task) {
       : task.dependencyPending ? "等待前置任务完成"
       : task.kind === "wps" ? "写入文档副本" : solidworks ? "绘制草图并拉伸零件" : "创建几何实体",
     verify: componentOnly ? "核对 DWG 块定义和项目库登记" : nativeTools ? "核对工具执行结果与声明的输出" : task.kind === "wps" ? "核对保存后的文档" : solidworks ? "重开零件并核对几何" : `图层与图纸结构检查${unit}`,
-    export: exported
+    export: states[3] === "failed" ? "文件已生成，自动保存失败" : exported
       ? (task.result?.filename || (task.kind === "wps" ? "文档已就绪" : "输出文件已就绪"))
-      : (componentOnly ? "保存至 compenent" : nativeTools ? (plan.modelingStage ? "保存本阶段 SLDPRT" : "保存执行报告") : task.kind === "wps" ? "完成后导出文档" : solidworks ? "完成后保存 SLDPRT" : "完成后导出 DWG"),
+      : (componentOnly ? "保存至项目组件库" : nativeTools ? (plan.modelingStage ? "保存本阶段 SLDPRT" : "保存执行报告") : task.kind === "wps" ? "完成后导出文档" : solidworks ? "完成后保存 SLDPRT" : "完成后导出 DWG"),
   };
 
   return steps.map((step, index) => ({
@@ -121,12 +92,13 @@ export default function TaskTimeline({ task, threadId, afterArtifact }) {
   const items = buildTaskSteps(task);
   const done = items.filter(item => item.status === "done").length;
   const completed = task.status === "completed";
-  const unresolved = completed && ["create", "modify"].includes(task.kind)
-    ? (task.result?.requirements || []).filter(item => item.passed !== true) : [];
+  const unresolved = unresolvedRequirements(task);
   const progress = task.kind === "solidworks_mcp" && task.plan?.operations?.length ? designProgress(task) : null;
   const firstFailure = solidWorksFirstFailure(task);
   const belowCompletedArtifact = completed && afterArtifact;
   const current = items.find(item => item.status === "failed" || item.status === "running");
+  const needsReview = !task.reportOutdated && task.status === "awaiting_confirmation";
+  const showAcceptance = hasTaskAcceptance(task) && !afterArtifact;
   const timeline =
     <ol className="task-steps">
       {items.map((item, index) => <li key={item.key} className={`task-step ${item.status}`}
@@ -147,35 +119,40 @@ export default function TaskTimeline({ task, threadId, afterArtifact }) {
   return <section className={`task-timeline${belowCompletedArtifact ? " task-timeline--after-artifact" : ""}`}
     aria-label={completed ? "工程任务执行记录" : "工程任务进度"}>
     <header className="task-timeline-head">
-      <span className="task-timeline-icon" aria-hidden="true"><Icon name="task" /></span>
-      <div>
-        <strong title={task.plan?.outputTitle || kindLabels[task.kind]}>
-          {belowCompletedArtifact ? "执行记录" : task.plan?.outputTitle || kindLabels[task.kind] || "工程任务"}
-        </strong>
-        <small>{progress ? `${progress.done} / ${progress.total} 项完成 · ${progress.percent}%` : `${done} / ${items.length} 步完成`}</small>
-      </div>
-      <button type="button" className="task-timeline-link" data-tutorial-task={task.id} aria-haspopup="dialog"
-        onClick={() => openTaskReview(task, threadId)}>
-        <Icon name="task" />{!task.reportOutdated && task.status === "awaiting_confirmation" ? "核对任务单" : "任务单"}
-      </button>
-      <span className={`task-timeline-state ${task.status}`}>
-        {task.reportOutdated ? "旧版报告" : unresolved.length ? "已保存，验收待处理" : statusLabels[task.status] || task.status}
-      </span>
+      <Icon name="task" />
+      <strong title={task.plan?.outputTitle || kindLabels[task.kind]}>
+        {belowCompletedArtifact ? "执行记录" : task.plan?.outputTitle || kindLabels[task.kind] || "工程任务"}
+      </strong>
+      <TaskStatus task={task} />
     </header>
-    {progress && <div className="design-track" aria-hidden="true"><span style={{width: progress.percent + "%"}} /></div>}
-    <TaskExecutionTime task={task} details />
-    {firstFailure && <p className="task-timeline-error" role="status">{firstFailure}</p>}
-    {unresolved.length > 0 && <p className="task-warning" role="status">
-      DWG 已保存，{unresolved.length} 项验收未通过或待核对。请查看验收详情。
-    </p>}
-    {completed || progress ? <details className="task-timeline-details">
-      <summary>查看执行过程</summary>
+    {progress?.percent != null
+      ? <div className="design-track" aria-hidden="true"><span style={{ width: progress.percent + "%" }} /></div>
+      : !completed && <div className="task-segments" aria-hidden="true">
+        {items.map(item => <span key={item.key} data-state={item.status} />)}
+      </div>}
+    <details className="task-timeline-details" open={current?.status === "failed" || (Boolean(current) && !progress)}>
+      <summary>
+        <Icon name="chevron" />执行过程
+        <span>{progress?.percent != null ? `${progress.done} / ${progress.total} 项 · ${progress.percent}%` : `${done} / ${items.length} 步完成`}</span>
+      </summary>
       {timeline}
-    </details> : timeline}
-    {((task.error && !task.failureNoteInChat) || (!completed && hasTaskAcceptance(task))) && <div className="task-timeline-error">
-      {task.error && !task.failureNoteInChat && task.error !== firstFailure && <p role="status">{task.error}</p>}
-      {!completed && hasTaskAcceptance(task) && <button type="button" className="task-timeline-link" data-tutorial-target="acceptance-open"
-        aria-haspopup="dialog" onClick={() => openTaskReview(task, threadId, "acceptance")}>查看验收</button>}
-    </div>}
+      <TaskExecutionTime task={task} details />
+    </details>
+    {firstFailure && <p className="task-timeline-error" role="status">{firstFailure}</p>}
+    {task.error && !task.failureNoteInChat && task.error !== firstFailure &&
+      <p className="task-timeline-error" role="status">{task.error}</p>}
+    {task.result?.saveError && task.result.saveError !== task.error &&
+      <p className="task-timeline-error" role="status">{task.result.saveError}</p>}
+    {unresolved.length > 0 && <p className="task-warning" role="status">
+      {unresolved.length} 项验收未通过或待核对。请查看验收详情。
+    </p>}
+    <footer className="task-timeline-actions">
+      {showAcceptance && <Button size="sm" data-tutorial-target="acceptance-open"
+        aria-haspopup="dialog" onClick={() => openTaskReview(task, threadId, "acceptance")}>查看验收</Button>}
+      <Button size="sm" variant={needsReview ? "primary" : "ghost"} data-tutorial-task={task.id} aria-haspopup="dialog"
+        onClick={() => openTaskReview(task, threadId)}>
+        {needsReview ? "核对任务单" : "查看任务单"}<Icon name={needsReview ? "arrowCorner" : "chevron"} />
+      </Button>
+    </footer>
   </section>;
 }

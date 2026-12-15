@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="#202422">
+  <style>@media (prefers-color-scheme: dark) { svg { fill: #eef2ef } .middle { fill: #a8ebcc } }</style>
+  <path d="M16 1 30 8.5 16 16 2 8.5Z"/>
+  <path class="middle" fill="#16735b" d="M2 12 16 19.5 30 12v5.5L16 25 2 17.5Z"/>
+  <path d="M2 21 16 28.5 30 21v3L16 31.5 2 24Z"/>
+</svg>

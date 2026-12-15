@@ -5,6 +5,7 @@ import { workspaceRequest } from "../lib/local-workspace";
 import { useRunningThreads } from "../lib/chat-context";
 import Icon from "./ui-icon";
 import Button from "./ui/button";
+import { WorkspaceLinks } from "./workbench-navigation";
 
 const THREAD_PAGE_SIZE = 5;
 
@@ -12,21 +13,29 @@ export function ProjectSidebar({ state, switchThread, newThread, edit, remove, r
   const disabled = !restored;
   const runningThreads = useRunningThreads();
   const [expanded, setExpanded] = useState({});
-  const rows = projectId => {
+  const [search, setSearch] = useState("");
+  const query = search.trim().toLocaleLowerCase();
+  const matches = name => (name || "").toLocaleLowerCase().includes(query);
+  const rows = project => {
+    const projectId = project?.id ?? null;
     const groupKey = projectId ?? "solo";
-    const items = state.list.filter(item => (item.projectId ?? null) === projectId)
+    const all = !query || (project && matches(project.name));
+    const items = state.list.filter(item => (item.projectId ?? null) === projectId && (all || matches(item.title || item.name)))
       .slice()
       .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0) ||
         ((b.id === state.current) - (a.id === state.current)) ||
         state.list.indexOf(b) - state.list.indexOf(a));
     const open = Boolean(expanded[groupKey]);
-    const visible = open ? items : items.slice(0, THREAD_PAGE_SIZE);
+    const visible = open || query ? items : items.slice(0, THREAD_PAGE_SIZE);
+    if (!items.length) return null;
     return <>
       {visible.map(item => {
         const running = runningThreads.includes(item.id);
         return <div className="thread-row" key={item.id}>
           <button className="thread-name" aria-current={item.id === state.current ? "page" : undefined}
-            disabled={disabled} onClick={() => switchThread(item.id)} title={item.title || item.name}>{item.title || item.name}</button>
+            disabled={disabled} onClick={() => switchThread(item.id)} title={item.title || item.name}>
+            <Icon name="chat" /><span>{item.title || item.name}</span>
+          </button>
           {running && <span className="progress-spinner thread-spinner" role="status" aria-label="对话运行中" title="对话运行中" />}
           <button className="thread-icon" aria-label={`设置对话：${item.title || item.name}`} title="对话设置" disabled={disabled}
             onClick={() => edit({ thread: item })}><Icon name="more" /></button>
@@ -34,26 +43,37 @@ export function ProjectSidebar({ state, switchThread, newThread, edit, remove, r
             disabled={disabled || running} onClick={() => remove(item)}><Icon name="close" /></button>
         </div>;
       })}
-      {items.length > THREAD_PAGE_SIZE && <button className="thread-expand" aria-expanded={open}
+      {!query && items.length > THREAD_PAGE_SIZE && <button className="thread-expand" aria-expanded={open}
         onClick={() => setExpanded(previous => ({ ...previous, [groupKey]: !open }))}>
         <Icon name="chevron" />{open ? "收起" : `展开全部 ${items.length} 个对话`}
       </button>}
     </>;
   };
+  const projects = state.projects.map(project => ({ project, threads: rows(project) }))
+    .filter(({ project, threads }) => threads || matches(project.name));
+  const standalone = rows(null);
   return <aside className="conversation-sidebar workspace-panel" aria-label="项目和对话">
-    <div className="conversation-heading"><h2>项目和对话</h2>
-      <Button variant="secondary" size="sm" icon="plus" onClick={() => newThread(null)} disabled={disabled}>新对话</Button>
-      <Button variant="secondary" size="sm" icon="folder" onClick={() => edit({ project: {} })} disabled={disabled}>新建项目</Button>
+    <div className="conversation-heading">
+      <Button icon="create" onClick={() => newThread(null)} disabled={disabled}>新对话</Button>
+      <Button variant="ghost" icon="folderPlus" onClick={() => edit({ project: {} })} disabled={disabled}>新建项目</Button>
+      <label className="sidebar-search">
+        <Icon name="search" />
+        <input type="search" value={search} onChange={event => setSearch(event.target.value)}
+          aria-label="搜索项目和对话" placeholder="搜索对话" />
+      </label>
     </div>
-    <nav aria-label="切换对话">
-      {state.projects.map(project => <section className="project-group" key={project.id}>
-        <div className="project-label"><button title={project.name} disabled={disabled} onClick={() => edit({ project })}>{project.name}</button>
+    <nav className="thread-list" aria-label="切换对话">
+      {projects.map(({ project, threads }) => <section className="project-group" key={project.id}>
+        <div className="project-label"><button title={project.name} disabled={disabled} onClick={() => edit({ project })}>
+          <Icon name="folder" /><span>{project.name}</span></button>
           <button className="thread-icon" title="项目中新建对话" aria-label={`在项目 ${project.name} 中新建对话`}
             disabled={disabled} onClick={() => newThread(project.id)}><Icon name="plus" /></button></div>
-        {rows(project.id)}
+        {threads}
       </section>)}
-      <section className="project-group"><h3>独立对话</h3>{rows(null)}</section>
+      {standalone && <section className="project-group"><h3>{query ? "匹配的对话" : projects.length ? "独立对话" : "最近对话"}</h3>{standalone}</section>}
+      {query && !standalone && !projects.length && <p className="thread-no-matches" role="status">未找到匹配的对话或项目</p>}
     </nav>
+    <WorkspaceLinks />
   </aside>;
 }
 

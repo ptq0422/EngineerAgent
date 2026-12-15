@@ -12,15 +12,14 @@ import Button from "./ui/button";
 import IconButton from "./ui/icon-button";
 import ToolCallList from "./tool-call-card";
 import { solidWorksFirstFailure, solidWorksReviewSteps } from "../lib/solidworks-review";
-import { readThreadTasks } from "../hooks/use-thread-tasks";
-import useThreadTasks, { activeTaskStatuses } from "../hooks/use-thread-tasks";
+import useThreadTasks, { activeTaskStatuses, readThreadTasks } from "../hooks/use-thread-tasks";
 import { WebReferences } from "./web-reference";
 import TaskAcceptance, { hasTaskAcceptance, TaskVersion, taskValue } from "./task-acceptance";
 import TaskReviewSummary, { modificationScopes } from "./task-review-summary";
 import { templateProfileSummary } from "../lib/cad-template-profile";
 import { TaskExecutionTime } from "./engineering-time";
-
-const states = { superseded: "已由新任务接续", awaiting_input: "待补充", awaiting_confirmation: "待确认", queued: "排队中", executing: "执行中", verifying: "校验中", completed: "已完成", failed: "失败", interrupted: "中断待核对" };
+import TaskStatus from "./task-status";
+import { taskLabels } from "../lib/task-progress.mjs";
 const kinds = { create: "生成图纸", modify: "修改图纸", wps: "生成文档", solidworks: "SolidWorks 零件", solidworks_mcp: "SolidWorks MCP", cad_component: "创建项目组件" };
 const propertyNames = { radius: "半径", center: "圆心", start: "起点", end: "终点", insertion_point: "插入点",
   layer: "图层", color_index: "颜色索引", text: "文字", vertices: "顶点", bulges: "凸度", closed: "闭合",
@@ -28,12 +27,17 @@ const propertyNames = { radius: "半径", center: "圆心", start: "起点", end
 const properties = value => Object.entries(value || {}).map(([key, item]) => `${propertyNames[key] || key} ${taskValue(item)}`).join(" · ");
 const show = value => typeof value === "object" ? JSON.stringify(value) : String(value ?? "—");
 const shapeNames = { circle: "圆", line: "直线", polyline: "多段线", block: "图块" };
+const parameterFields = [
+  { key: "name", label: "参数名称", maxLength: 100 },
+  { key: "value", label: "参数值", maxLength: 1000 },
+  { key: "unit", label: "单位", maxLength: 40 },
+  { key: "source", label: "来源", maxLength: 500 },
+];
 const tabs = [
   { id: "tasks", label: "任务单", icon: "task" },
   { id: "parameters", label: "共享参数", icon: "sliders" },
   { id: "results", label: "成果", icon: "folder" },
 ];
-const activeStatuses = ["queued", "executing", "verifying"];
 
 function WorkflowSteps({ task }) {
   const stages = task.plan.geometry?.stages || [];
@@ -87,19 +91,23 @@ function WorkflowSteps({ task }) {
   return <section aria-label="工作流步骤">
     <h4>{task.plan.taskGraph ? "建模任务图" : stagedModel ? "建模步骤" : "工作流步骤"}</h4>
     {stagedModel && !operation.length ? <p>这张旧任务单只包含核对操作。可在对话中继续规划实际建模步骤。</p> :
-    <ul className="workflow-steps">
-      {[...planned, ...execution].map(([id, label, detail]) => {
+    <ol className="workflow-steps">
+      {[...planned, ...execution].map(([id, label, detail], index) => {
         const status = planned.some(([key]) => key === id) ? "done" : statusFor(id);
         const dependencies = task.plan.taskGraph?.[id];
         const repair = task.nodeStates?.[id]?.repair;
         return <li key={id} className={`workflow-step ${status}`}>
+          <span className="workflow-marker" aria-hidden="true">
+            {status === "done" ? <Icon name="check" /> : ["failed", "stopped"].includes(status) ? <Icon name="alert" />
+              : ["running", "repairing"].includes(status) ? <span className="progress-spinner" /> : index + 1}
+          </span>
           <span>{label}{detail && <small>{detail}</small>}
             {repair && <small>{repair}</small>}
             {dependencies?.length > 0 && <small>依赖 {dependencies.join("、")}</small>}</span>
-          <span>{status === "running" && <span className="progress-spinner" aria-hidden="true" />}{statusLabel[status]}</span>
+          <span>{statusLabel[status] || status}</span>
         </li>;
       })}
-    </ul>}
+    </ol>}
   </section>;
 }
 
@@ -216,7 +224,7 @@ function TaskReviewDialog({ task, threadId, currentVersion, view, setView, refre
           <span className="task-review-context">{acceptance ? "图纸验收" : "任务单"}</span>
           <h2 id={titleId} ref={heading} tabIndex={-1}>{name}</h2>
         </div>
-        <span className={`task-status ${task.status}`} role="status">{states[task.status] || task.status}</span>
+        <TaskStatus task={task} role="status" />
         <IconButton icon="close" label="关闭任务窗口" onClick={() => dialog.current.close()} />
       </header>
       <div className="task-review-content" data-tutorial-target="task-content">
@@ -645,7 +653,7 @@ function Plan({ task, threadId, refresh, currentVersion, onConfirmed }) {
       onClick={() => void run({ action: "retry", version: task.attempt ?? 0 })}>{busy ? "提交中…" : "重试"}</Button>}
     <details className="task-history"><summary>执行记录</summary>
       <p>任务版本 {task.revision} · 参数版本 {task.parameterVersion}</p>
-      <ol>{task.events.map((event, i) => <li key={i}>{states[event.status]} · {new Date(event.at).toLocaleString()}</li>)}</ol>
+      <ol>{task.events.map((event, i) => <li key={i}>{taskLabels[event.status] || event.status} · {new Date(event.at).toLocaleString()}</li>)}</ol>
     </details>
     {error && <p role="alert">{error}</p>}
     {confirm}
@@ -655,6 +663,8 @@ function Plan({ task, threadId, refresh, currentVersion, onConfirmed }) {
 export default function EngineeringPanel({ threadId, kind, refreshKey, onDelivered = null, tasks: provided = null }) {
   const local = useThreadTasks(provided ? null : threadId, { kind, refreshKey, pollInterval: 1000 });
   const [draft, setDraft] = useState(null);
+  const lastParameterName = useRef(null);
+  const focusNewParameter = useRef(false);
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
   const [opened, setOpened] = useState(false);
@@ -697,9 +707,10 @@ export default function EngineeringPanel({ threadId, kind, refreshKey, onDeliver
     }
   }, [tasks, loaded, threadId]);
   const visible = tasks.filter(task => task.kind in kinds && (!kind || task.kind === kind));
-  const pending = visible.filter(task => !task.reportOutdated && activeTaskStatuses.includes(task.status)).length;
+  const pending = visible.filter(task => !task.reportOutdated && activeTaskStatuses.includes(task.status));
   const results = visible.filter(task => task.status === "completed");
-  const requiresAttention = visible.some(task => task.status === "awaiting_confirmation");
+  const waiting = pending.filter(task => task.status === "awaiting_confirmation").length;
+  const requiresAttention = waiting > 0;
   useEffect(() => { if (requiresAttention) setOpened(true); }, [requiresAttention]);
   useEffect(() => {
     const handler = event => {
@@ -712,12 +723,38 @@ export default function EngineeringPanel({ threadId, kind, refreshKey, onDeliver
     window.addEventListener("engineering-task-focus", handler);
     return () => window.removeEventListener("engineering-task-focus", handler);
   }, [threadId, kind, tasks]);
-  function edit(index, key, value) { setDraft(old => ({ ...old, rows: old.rows.map((row, i) => i === index ? { ...row, [key]: value } : row) })); }
+  useEffect(() => {
+    if (!focusNewParameter.current) return;
+    focusNewParameter.current = false;
+    lastParameterName.current?.focus();
+  }, [draft?.rows.length]);
+
+  function addParameter() {
+    focusNewParameter.current = true;
+    setDraft(old => ({ ...old, rows: [...old.rows, { name: "", value: "", unit: "", source: "用户录入" }] }));
+  }
+  function edit(index, key, value) {
+    setDraft(old => ({ ...old, rows: old.rows.map((row, i) => i === index ? { ...row, [key]: value } : row) }));
+  }
+  async function saveParameters() {
+    setSaving(true);
+    setError("");
+    try {
+      await action(threadId, { action: "save_parameters", version: draft.version, rows: draft.rows });
+      setDraft(null);
+      await refresh();
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setSaving(false);
+    }
+  }
   const region = id => ({ id: `${panelId}-${id}`, role: "tabpanel", "aria-labelledby": `${panelId}-tab-${id}`, hidden: tab !== id, tabIndex: 0 });
   return <>
     <details className="engineering-panel" open={opened || Boolean(kind)} onToggle={e => setOpened(e.currentTarget.open)}>
     <summary data-tutorial-target={kind === "wps" ? "wps-task-overview" : "task-overview"}><span className="task-panel-icon"><Icon name="task" /></span><strong>工程任务</strong>
-      {pending > 0 && <span className="task-count">{pending} {requiresAttention ? "待处理" : "进行中"}</span>}
+      {requiresAttention && <span className="task-count" data-attention="true">{waiting} 待确认</span>}
+      {pending.length > waiting && <span className="task-count">{pending.length - waiting} 进行中</span>}
       <Icon name="chevron" />
     </summary>
     <div className="engineering-tabs" role="tablist" aria-label="任务总览"
@@ -738,7 +775,6 @@ export default function EngineeringPanel({ threadId, kind, refreshKey, onDeliver
     </div>
     <div className="engineering-content">
     <section {...region("tasks")}>
-      {!kind && <SolidWorksToolDirectory />}
       {!visible.length && <EmptyState icon="task" title="暂无任务" description="在对话里描述工程需求，任务单会显示在这里。" />}
       {visible.map(task => <button type="button" className="engineering-task task-review-trigger" data-tutorial-task={task.id}
         aria-haspopup="dialog" key={task.id} onClick={() => setReview({ taskId: task.id, view: "plan" })}>
@@ -747,15 +783,39 @@ export default function EngineeringPanel({ threadId, kind, refreshKey, onDeliver
           <strong title={task.plan.outputTitle || kinds[task.kind]}>{task.plan.outputTitle || kinds[task.kind]}</strong>
           <TaskExecutionTime task={task} />
         </span>
-        <span className={`task-status ${task.status}`}>{activeStatuses.includes(task.status) && <span className="progress-spinner" aria-hidden="true" />}{task.reportOutdated ? "旧版报告" : states[task.status]}</span>
+        <TaskStatus task={task} />
         <Icon name="chevron" />
       </button>)}
+      {!kind && <SolidWorksToolDirectory />}
     </section>
-    <section {...region("parameters")}>
-      <h3>共享参数 <small>版本 {parameters.version}</small></h3>
-      <div className="confirmation-scroll"><table><thead><tr><th>参数</th><th>值</th><th>单位</th><th>来源</th>{draft && <th>操作</th>}</tr></thead><tbody>{(draft?.rows || parameters.rows).map((row, index) => <tr key={index}>{["name", "value", "unit", "source"].map(key => <td key={key}>{draft ? <input aria-label={`${{name:"参数名称",value:"参数值",unit:"单位",source:"来源"}[key]} ${index + 1}`} value={row[key]} maxLength={key === "value" ? 1000 : key === "source" ? 500 : key === "unit" ? 40 : 100} onChange={e => edit(index, key, e.target.value)} /> : row[key]}</td>)}{draft && <td><Button variant="danger" size="sm" onClick={() => setDraft(old => ({ ...old, rows: old.rows.filter((_, i) => i !== index) }))}>移除</Button></td>}</tr>)}</tbody></table></div>
-      {!parameters.rows.length && !draft && <EmptyState icon="sliders" title="暂无共享参数" description="确认任务时用到的参数会记录在这里。" />}
-      {draft ? <div className="scope-controls"><Button variant="secondary" size="sm" icon="plus" disabled={saving} onClick={() => setDraft(old => ({ ...old, rows: [...old.rows, { name: "", value: "", unit: "", source: "用户录入" }] }))}>添加参数</Button><Button variant="primary" size="sm" disabled={saving} onClick={async () => { setSaving(true); setError(""); try { await action(threadId, { action: "save_parameters", version: draft.version, rows: draft.rows }); setDraft(null); await refresh(); } catch (e) { setError(e.message); } finally { setSaving(false); } }}>保存为新版本</Button><Button variant="ghost" size="sm" disabled={saving} onClick={() => setDraft(null)}>取消</Button></div> : <Button variant="secondary" size="sm" icon="sliders" onClick={() => setDraft({ version: parameters.version, rows: parameters.rows.map(row => ({ ...row })) })}>编辑共享参数</Button>}
+    <section {...region("parameters")} className="shared-parameters">
+      {(draft || parameters.rows.length > 0) && <h3>共享参数 <small>版本 {draft?.version ?? parameters.version}</small></h3>}
+      {draft ? <>
+        {draft.rows.map((row, index) => <div key={index} className="parameter-row" role="group" aria-label={`参数 ${index + 1}`}>
+          {parameterFields.map(({ key, label, maxLength }) => <label key={key}>{label}
+            <input ref={key === "name" && index === draft.rows.length - 1 ? lastParameterName : null}
+              aria-label={`${label} ${index + 1}`} value={row[key]} maxLength={maxLength} disabled={saving}
+              onChange={event => edit(index, key, event.target.value)} />
+          </label>)}
+          <IconButton icon="close" size="sm" label={`移除参数 ${index + 1}`} disabled={saving}
+            onClick={() => setDraft(old => ({ ...old, rows: old.rows.filter((_, i) => i !== index) }))} />
+        </div>)}
+        <div className="parameter-actions">
+          <Button size="sm" icon="plus" disabled={saving} onClick={addParameter}>添加参数</Button>
+          <Button variant="ghost" size="sm" disabled={saving} onClick={() => setDraft(null)}>取消</Button>
+          <Button variant="primary" size="sm" disabled={saving} onClick={saveParameters}>{saving ? "正在保存…" : "保存为新版本"}</Button>
+        </div>
+      </> : <>
+        {parameters.rows.length ? <div className="confirmation-scroll" role="region" tabIndex={0} aria-label="共享参数表"><table>
+          <thead><tr><th>参数</th><th>值</th><th>单位</th><th>来源</th></tr></thead>
+          <tbody>{parameters.rows.map((row, index) => <tr key={index}>
+            {parameterFields.map(({ key }) => <td key={key}>{row[key]}</td>)}
+          </tr>)}</tbody>
+        </table></div> : <EmptyState icon="sliders" title="暂无共享参数" description="确认任务时用到的参数会记录在这里。" />}
+        <Button size="sm" icon="sliders" onClick={() => setDraft({
+          version: parameters.version, rows: parameters.rows.map(row => ({ ...row })),
+        })}>编辑共享参数</Button>
+      </>}
     </section>
     <section {...region("results")}>
       {results.length ? <ul className="result-list">{results.map(task => <ResultRow task={task} threadId={threadId} key={task.id} currentVersion={parameters.version}
