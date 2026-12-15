@@ -29,6 +29,7 @@ from .configurations import (
     THIS_CONFIGURATION,
     configuration_scope,
 )
+from .cut_preflight import rectangular_cut_misses
 from .default_entities import entity_name
 from .face_selection import plane_from_transform
 
@@ -1708,6 +1709,18 @@ def _create_cut_extrude_impl(
         blind = adapter.constants["swEndCondBlind"]
         through_all = adapter.constants["swEndCondThroughAll"]
         depth_m = normalized.depth / 1000.0
+        if (end_condition == "blind" and depth_m > 0 and not normalized.draft_angle
+                and not params.thin_feature and adapter._attempt(
+                    lambda: rectangular_cut_misses(adapter, target_sketch, depth_m,
+                                                   normalized.both_directions, scope),
+                    default=False,
+                )):
+            raise ValueError(
+                f"Cut preflight: rectangular sketch '{target_sketch}' cannot reach any target solid "
+                f"within {normalized.depth:g} mm from its actual sketch plane. "
+                "Measure the target wall in model coordinates, choose a plane facing it, and transform "
+                "the measured points into sketch coordinates before redrawing."
+            )
         through_one = end_condition in {"throughall", "through all", "through_all"}
         through_both = end_condition in {
             "throughallboth",
@@ -3373,6 +3386,11 @@ def _create_reference_plane_impl(
                 "The reference plane was created but its name could not be "
                 "read, so it cannot be referenced by create_sketch."
             )
+
+        # InsertRefPlane leaves the plane selected and the model unrebuilt; the
+        # next InsertSketch on it can otherwise fail with RPC_E_SERVERFAULT.
+        adapter._attempt(lambda: adapter.currentModel.EditRebuild3(), default=None)
+        adapter._attempt(lambda: adapter.currentModel.ClearSelection2(True), default=None)
 
         return {
             "name": str(name),

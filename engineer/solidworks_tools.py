@@ -276,6 +276,12 @@ async def catalog_for(service):
         return _catalog
 
 
+def is_final_delivery_stage(plan):
+    progress = plan.get("deliveryProgress") or {}
+    current, titles = progress.get("current"), progress.get("titles") or []
+    return not (isinstance(current, int) and 1 <= current < len(titles))
+
+
 def default_assembly_drawing(operations, catalog, request, progress=None):
     """Append a native drawing package for the last assembly delivery."""
     tool = "generate_drawing_package"
@@ -394,9 +400,28 @@ class ResultReferenceError(HTTPException):
         self.spec = spec
 
 
-def validate_arguments(tool, arguments):
+def _allow_unresolved_refs(validator, keyword, validate):
+    def check(instance_validator, constraint, instance, schema):
+        if isinstance(instance, dict) and set(instance) == {"$result"}:
+            return
+        if keyword in {"if", "not", "oneOf", "enum", "const", "uniqueItems"} and any(result_dependencies(instance)):
+            # Substituting a reference can change the conditional branch or equality.
+            if keyword == "oneOf":
+                yield from validator.VALIDATORS["anyOf"](instance_validator, constraint, instance, schema)
+            return
+        yield from validate(instance_validator, constraint, instance, schema)
+    return check
+
+
+def validate_arguments(tool, arguments, *, allow_unresolved=False):
     schema = tool["schema"]
-    errors = validators.validator_for(schema)(schema).iter_errors(arguments)
+    validator = validators.validator_for(schema)
+    if allow_unresolved and any(result_dependencies(arguments)):
+        validator = validators.extend(validator, {
+            key: _allow_unresolved_refs(validator, key, check)
+            for key, check in validator.VALIDATORS.items()
+        })
+    errors = validator(schema).iter_errors(arguments)
     if error := next(errors, None):
         field = "/".join(str(part) for part in error.absolute_path)
         raise HTTPException(422, f"{tool['name']} {field}：{error.message[:600]}")
@@ -440,10 +465,11 @@ def solidworks_output_paths(plan):
     return paths
 
 
-def convert(value, known, outputs, results=None, output_paths=None, workspace=None, *, strict_feature_refs=False):
+def convert(value, known, outputs, results=None, output_paths=None, workspace=None, *,
+            strict_feature_refs=False, preserve_refs=False):
     if isinstance(value, list):
         return [convert(item, known, outputs, results, output_paths, workspace,
-                        strict_feature_refs=strict_feature_refs) for item in value]
+                        strict_feature_refs=strict_feature_refs, preserve_refs=preserve_refs) for item in value]
     if not isinstance(value, dict):
         return value
     if set(value) == {"$output"}:
@@ -479,7 +505,7 @@ def convert(value, known, outputs, results=None, output_paths=None, workspace=No
             if correct := FEATURE_NAME_RESULTS.get(known[step]):
                 raise HTTPException(422, f"{known[step]} 的特征名称应引用 {step}#{correct}。")
         if results is None:
-            return None
+            return value if preserve_refs else None
         item = results[step]
         try:
             for component in pointer.split("/")[1:]:
@@ -489,7 +515,8 @@ def convert(value, known, outputs, results=None, output_paths=None, workspace=No
             raise ResultReferenceError(spec) from exc
         return item
     return {key: convert(item, known, outputs, results, output_paths, workspace,
-                         strict_feature_refs=strict_feature_refs) for key, item in value.items()}
+                         strict_feature_refs=strict_feature_refs, preserve_refs=preserve_refs)
+            for key, item in value.items()}
 
 
 def replace_result_pointer(value, previous, updated):
@@ -870,11 +897,11 @@ def validate_sequence(operations, catalog, *, allow_legacy_planes=False, legacy_
                         producer, _, pointer = face["$result"].partition("#")
                         if seen.get(producer) == "list_faces" and not re.fullmatch(r"/faces/\d+/id", pointer):
                             raise HTTPException(422, f"list_edges.face 需要单个面 ID，例如 {producer}#/faces/0/id。")
-            resolved = convert(args, seen, outputs, strict_feature_refs=index >= legacy_result_prefix)
-            if '"$result"' not in json.dumps(args, ensure_ascii=False):
-                if face_point is not None:
-                    resolved.get("input_data", resolved)["face"] = "F1"
-                validate_arguments(catalog[name], resolved)
+            resolved = convert(args, seen, outputs, strict_feature_refs=index >= legacy_result_prefix,
+                               preserve_refs=True)
+            if face_point is not None:
+                resolved.get("input_data", resolved)["face"] = "F1"
+            validate_arguments(catalog[name], resolved, allow_unresolved=True)
         except HTTPException as exc:
             raise SolidWorksPlanError(step, name, exc.detail) from exc
         if name == "create_reference_plane":
@@ -2177,7 +2204,6 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
     results = {}
     repairs = []
     created_planes = {}
-    checked_documents = {}
     final_check = None
     artifact.parent.mkdir(parents=True, exist_ok=True)
     output_root = Path(plan["outputFolder"])
@@ -2207,14 +2233,17 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
 
         client = catalog = None
         await connect()
+        pristine_working_parts = {}
 
         async def open_working_copy(source, opened=None):
             for attempt in range(2):
                 try:
-                    return await scope.enter_async_context(checkpoint_copy(
+                    copy = await scope.enter_async_context(checkpoint_copy(
                         source, artifact.parent, client, tool, opened=opened, current_client=lambda: client,
                         close_detached="activate_document" in catalog,
                     ))
+                    pristine_working_parts[str(copy).casefold()] = source["digest"]
+                    return copy
                 except Exception as exc:
                     if attempt or not is_transport_error(exc):
                         raise
@@ -2270,8 +2299,76 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
                 await connect(reconnect=True)
                 return await read_active_document()
 
+        async def restore_pristine_source(source, active):
+            if same_document(active, source) and source:
+                return True
+            if active or not source or "open_model" not in catalog:
+                return False
+            path = Path(source)
+            seal = pristine_working_parts.get(source.casefold())
+            if not seal or path.is_symlink() or not path.is_file() or digest(path) != seal:
+                return False
+            check_result(await tool(client, "open_model", wait_seconds=180, input_data={"file_path": source}))
+            return same_document(await read_active_document(), source) and digest(path) == seal
+
+        async def recover_save(name, arguments, source, target, previous_digest):
+            if target is None:
+                return None
+            active = await read_active_document()
+            inputs = arguments.get("input_data", arguments)
+            copy_save = name == "save_as" and inputs.get("as_copy")
+            if target.exists() or target.is_symlink():
+                if target.is_symlink() or not target.is_file():
+                    return None
+                current_digest = digest(target)
+                if current_digest != previous_digest:
+                    if not target.stat().st_size:
+                        return None
+                    if copy_save:
+                        if not await restore_pristine_source(source, active) or not {
+                            "open_model", "close_model", "activate_document"
+                        } <= catalog.keys():
+                            return None
+                        # Verify a detached copy and restore the working document.
+                        try:
+                            async with checkpoint_copy({"path": str(target), "digest": current_digest},
+                                                       artifact.parent, client, tool):
+                                pass
+                        finally:
+                            check_result(await tool(client, "activate_document", wait_seconds=30,
+                                                    input_data={"title_or_path": source}))
+                        if not same_document(await read_active_document(), source) or digest(target) != current_digest:
+                            return None
+                        return {"status": "success", "file_path": str(target), "current_path": source,
+                                "kept_original": True}
+                    if not same_document(active, str(target)):
+                        if "open_model" not in catalog or (active and not same_document(active, source)):
+                            return None
+                        check_result(await tool(client, "open_model", wait_seconds=180,
+                                                input_data={"file_path": str(target)}))
+                    if same_document(await read_active_document(), str(target)) and digest(target) == current_digest:
+                        return {"status": "success", "file_path": str(target),
+                                "data": {"saved_document_path": str(target), "source_document": source}}
+                    return None
+            if not await restore_pristine_source(source, active):
+                return None
+            validate_arguments(catalog[name], arguments)
+            return check_result(await tool(client, name, wait_seconds=DEFAULT_EXECUTOR_TOOL_TIMEOUT, **arguments))
+
         async def invoke(name, arguments, *, document_expected):
             wait_seconds = DEFAULT_EXECUTOR_TOOL_TIMEOUT
+            target = None
+            previous_digest = None
+            if name in SAVE_TOOLS:
+                inputs = arguments.get("input_data", arguments)
+                path = Path(inputs.get("file_path") or document_expected or "")
+                if (path.is_absolute() and path.suffix.casefold() in {".sldprt", ".sldasm", ".slddrw"}
+                        and not path.is_symlink()):
+                    target = path
+                    if path.is_file():
+                        previous_digest = digest(path)
+            elif name not in READ_ONLY and document_expected:
+                pristine_working_parts.pop(document_expected.casefold(), None)
             try:
                 reply = await tool(client, name, wait_seconds=wait_seconds, **arguments)
                 if reply.get("status") == "error" and is_transport_error(reply.get("message", "")):
@@ -2286,11 +2383,22 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
                         raise UnconfirmedModelWrite(502, f"{name} 调用中断。{exc.detail if isinstance(exc, HTTPException) else exc} 重连失败，写入结果未确认。") from reconnect_error
                     raise
                 if name not in READ_ONLY:
-                    raise UnconfirmedModelWrite(502, f"{name} 调用中断。{exc.detail if isinstance(exc, HTTPException) else exc} 已重连，写入结果未确认。") from exc
-                if not same_document(await read_active_document(), document_expected):
-                    raise HTTPException(409, "重连后活动文档与任务目标不同。") from exc
-                validate_arguments(catalog[name], arguments)
-                reply = await tool(client, name, wait_seconds=wait_seconds, **arguments)
+                    recovered = None
+                    if name in SAVE_TOOLS:
+                        try:
+                            with activity("step", "_recover_save"):
+                                recovered = await recover_save(name, arguments, document_expected, target, previous_digest)
+                        except Exception as recovery_error:
+                            detail = getattr(recovery_error, "detail", str(recovery_error))
+                            raise UnconfirmedModelWrite(502, f"{name} 保存恢复失败。{detail} 写入结果未确认。") from recovery_error
+                    if recovered is None:
+                        raise UnconfirmedModelWrite(502, f"{name} 调用中断。{exc.detail if isinstance(exc, HTTPException) else exc} 已重连，写入结果未确认。") from exc
+                    reply = recovered
+                else:
+                    if not same_document(await read_active_document(), document_expected):
+                        raise HTTPException(409, "重连后活动文档与任务目标不同。") from exc
+                    validate_arguments(catalog[name], arguments)
+                    reply = await tool(client, name, wait_seconds=wait_seconds, **arguments)
             if name == "verify_model" and reply.get("status") == "success" and reply.get("verdict") in {"fail", "failed", "inconclusive"}:
                 return reply
             if name == "generate_drawing_package":
@@ -2606,11 +2714,6 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
                     private_document = document_key in part_documents
                     if name not in SAVE_TOOLS:
                         created_planes.clear()
-                document_identity = document_key or expected
-                if name == "verify_model":
-                    checked_documents[document_identity] = arguments.get("input_data", arguments)
-                elif name not in READ_ONLY | DOCUMENT_SWITCHES and not name.startswith("export_"):
-                    checked_documents.pop(document_identity, None)
                 results[step] = result
                 if (can_save_progress and document_key in part_documents
                         and (name in CHECKPOINT_FEATURES or geometry_guard and name in GUARDED_BODY_TOOLS
@@ -2641,6 +2744,7 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
                 native_rejection = failure is exc and any(token in str(detail) for token in {
                     "create_revolve": ("neither a sketch line's id", "Failed to select sketch"),
                     "create_cut_revolve": ("neither a sketch line's id", "Failed to select sketch"),
+                    "create_cut_extrude": ("Cut preflight: rectangular sketch",),
                     "create_sketch": ("Failed to select plane:",),
                     "create_extrusion": ("Failed to select sketch", "failed BossExtrude CheckFeatureUse (",
                                          "SolidWorks feature count unchanged after failed insertion."),
@@ -2735,46 +2839,10 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
                 if on_node:
                     on_node(step, "failed", message)
                 raise HTTPException(status, message) from exc
-        await phase("verifying")
         files = list(dict.fromkeys([str(path) for path in output_paths.values() if path.exists()] + generated_drawings))
         missing = [name for name, path in output_paths.items() if not path.exists()]
         if missing:
             raise HTTPException(502, "已执行的操作没有生成声明的输出：" + "、".join(missing))
-        if "verify_model" in catalog:
-            saved_order = {path: index for index, path in enumerate(written_outputs)}
-            native_outputs = sorted(
-                (path for path in files if Path(path).suffix.casefold() in {".sldprt", ".sldasm"}),
-                key=lambda path: saved_order.get(path.casefold(), -1),
-            )
-            assembly_outputs = [path for path in native_outputs if Path(path).suffix.casefold() == ".sldasm"]
-            target = (assembly_outputs or native_outputs or [expected])[-1]
-            identity = (written_outputs.get(target.casefold(), (None,))[0] or target) if target else None
-            if not target or same_document(target, expected):
-                identity = document_key or expected
-            criteria = plan.get("finalVerification") or {}
-            earlier = checked_documents.get(identity)
-            if earlier is None or any(earlier.get(key) != value for key, value in criteria.items()):
-                inputs = dict(criteria)
-                if (target and Path(target).suffix.casefold() == ".sldasm"
-                        or any(row["id"] == identity and row["tool"] == "create_assembly" for row in operations)):
-                    inputs.setdefault("no_interference", True)
-                with activity("step", "_final_model_check") as event:
-                    try:
-                        active = await inspect_document()
-                        if target and not same_document(active, target):
-                            docs = check_result(await tool(client, "list_open_documents", wait_seconds=30))["documents"]
-                            if any(same_document(doc.get("path"), target) for doc in docs):
-                                await invoke("activate_document", {"input_data": {"title_or_path": target}}, document_expected=active)
-                            else:
-                                await invoke("open_model", {"input_data": {"file_path": target}}, document_expected=active)
-                            active = await inspect_document()
-                        if not active or not same_document(active, target):
-                            raise HTTPException(409, "未能确认要做最终测量的文档。")
-                        final_check = await invoke("verify_model", {"input_data": inputs}, document_expected=target)
-                    except (HTTPException, OSError, TimeoutError, ConnectionError, KeyError, ValueError) as error:
-                        detail = str(getattr(error, "detail", error))
-                        event.update(status="failed", detail=detail)
-                        final_check = {"status": "error", "verdict": "inconclusive", "message": detail}
         checkpoint = None
         if name := plan.get("checkpointFile"):
             path = output_paths[name]
@@ -2795,10 +2863,42 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
                                 break
                             continue
                         await asyncio.to_thread(save_inventory, checkpoint, artifact.parent, section, reading)
-    model_checks = [{"step": row["id"], "tool": row["tool"], "result": results[row["id"]]}
-                    for row in operations if row["tool"] in MODEL_CHECK_TOOLS]
-    if final_check is not None:
-        model_checks.append({"step": "最终验收", "tool": "verify_model", "result": final_check})
+        if is_final_delivery_stage(plan):
+            await phase("verifying")
+            with activity("step", "_final_model_check") as event:
+                try:
+                    if "verify_model" not in catalog:
+                        raise HTTPException(503, "当前 SolidWorks 连接未提供最终模型验收工具。")
+                    saved_order = {path: index for index, path in enumerate(written_outputs)}
+                    native_outputs = sorted(
+                        (path for path in files if Path(path).suffix.casefold() in {".sldprt", ".sldasm"}),
+                        key=lambda path: saved_order.get(path.casefold(), -1),
+                    )
+                    assemblies = [path for path in native_outputs if Path(path).suffix.casefold() == ".sldasm"]
+                    target = (assemblies or native_outputs or [expected])[-1]
+                    identity = (written_outputs.get(target.casefold(), (None,))[0] or target) if target else None
+                    if not target or same_document(target, expected):
+                        identity = document_key or expected
+                    inputs = dict(plan.get("finalVerification") or {})
+                    if (target and Path(target).suffix.casefold() == ".sldasm"
+                            or any(row["id"] == identity and row["tool"] == "create_assembly" for row in operations)):
+                        inputs.setdefault("no_interference", True)
+                    active = await inspect_document()
+                    if target and not same_document(active, target):
+                        docs = check_result(await tool(client, "list_open_documents", wait_seconds=30))["documents"]
+                        if any(same_document(doc.get("path"), target) for doc in docs):
+                            await invoke("activate_document", {"input_data": {"title_or_path": target}}, document_expected=active)
+                        else:
+                            await invoke("open_model", {"input_data": {"file_path": target}}, document_expected=active)
+                        active = await inspect_document()
+                    if not active or not same_document(active, target):
+                        raise HTTPException(409, "未能确认要做最终测量的文档。")
+                    final_check = await invoke("verify_model", {"input_data": inputs}, document_expected=target)
+                except Exception as error:
+                    detail = str(getattr(error, "detail", error))
+                    event.update(status="failed", detail=detail)
+                    final_check = {"status": "error", "verdict": "inconclusive", "message": detail}
+    model_checks = [{"step": "最终验收", "tool": "verify_model", "result": final_check}] if final_check is not None else []
     drawing_checks = []
     for row in operations:
         result = results[row["id"]]

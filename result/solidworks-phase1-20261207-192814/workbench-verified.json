@@ -1,0 +1,51 @@
+{
+  "taskStatus": "completed",
+  "workspace": "C:\\Users\\ptq_0\\Documents\\ChatGPT\\EngineerAgent\\result\\solidworks-phase1-20261207-192814\\workbench-models\\轮毂实机复测.sldprt",
+  "taskArchive": "C:\\Users\\ptq_0\\Documents\\ChatGPT\\EngineerAgent\\engineer\\.data\\solidworks\\157aaf38-1b0d-4fc6-aaca-389882a296a6.sldprt",
+  "downloadType": "application/octet-stream",
+  "size": 92603,
+  "sha256": "c4802abcc7759861231f4d12a7afc74e4823aadc994b12bdaf305b1cae2b34c9",
+  "volumeMm3": 285570.7722,
+  "boundingBoxMm": [
+    150,
+    150,
+    20
+  ],
+  "measuredProfile": [
+    {
+      "x": 0,
+      "y": 0,
+      "radius": 75
+    },
+    {
+      "x": 0,
+      "y": 0,
+      "radius": 30
+    },
+    {
+      "x": 50,
+      "y": 0,
+      "radius": 6
+    },
+    {
+      "x": 15.45085,
+      "y": 47.552826,
+      "radius": 6
+    },
+    {
+      "x": -40.45085,
+      "y": 29.389263,
+      "radius": 6
+    },
+    {
+      "x": -40.45085,
+      "y": -29.389263,
+      "radius": 6
+    },
+    {
+      "x": 15.45085,
+      "y": -47.552826,
+      "radius": 6
+    }
+  ]
+}

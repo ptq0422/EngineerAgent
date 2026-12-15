@@ -179,6 +179,15 @@ DEFAULT_RULES: tuple[ErrorRule, ...] = (
         patterns=(r"no active (model|document)",),
     ),
     ErrorRule(
+        error_type="cut_profile_no_overlap",
+        hint=(
+            "Use list_ray_hits_batch to locate the target wall, then use transform_points "
+            "to map those positions into a sketch on a suitable plane. Replan the profile "
+            "and cut depth using the measured wall entry and exit."
+        ),
+        patterns=(r"cut preflight: rectangular sketch",),
+    ),
+    ErrorRule(
         error_type="feature_not_built",
         hint=(
             "SolidWorks accepted the call but the geometry gave it nothing to "

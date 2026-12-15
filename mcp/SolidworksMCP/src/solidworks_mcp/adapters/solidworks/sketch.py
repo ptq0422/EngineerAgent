@@ -439,18 +439,19 @@ def _create_sketch_impl(
         else:
             _select_sketch_plane(adapter, str(plane or ""))
 
-        adapter.currentSketchManager = adapter.currentModel.SketchManager
+        sketch_manager = adapter.currentModel.SketchManager
         adapter._attempt(
             lambda: _sw_type_info.flag_methods(
-                adapter.currentSketchManager, "ISketchManager"
+                sketch_manager, "ISketchManager"
             ),
             default=0,
         )
+        # The Boolean is required. Retrying without it masks the original COM
+        # error, and InsertSketch can toggle edit mode if a call already took effect.
+        sketch = sketch_manager.InsertSketch(True)
+        adapter.currentSketchManager = sketch_manager
+        adapter.currentSketch = sketch
         adapter._reset_sketch_entity_registry()
-        try:
-            adapter.currentSketch = adapter.currentSketchManager.InsertSketch(True)
-        except Exception:
-            adapter.currentSketch = adapter.currentSketchManager.InsertSketch()
         # Without AddToDB every Create* point snaps to nearby inferred
         # alignments: an end at x=5.2915 landed on x=5 (vertical with an
         # earlier point at x=5) and a 22 mm ring came out 23 mm. Writing

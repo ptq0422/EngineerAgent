@@ -19,7 +19,7 @@ from agent_outputs import drawing_title_for_delivery
 from agent_activity import activity, capture
 from wps_document_workflow import execute_new_document, execute_source_report, execute_template_document
 from solidworks_workflow import RadialPart, build_radial_part
-from solidworks_tools import execute_sequence, primary_solidworks_file, read_resume, resume_manifest, verified_feature_reference
+from solidworks_tools import execute_sequence, is_final_delivery_stage, primary_solidworks_file, read_resume, resume_manifest, verified_feature_reference
 from solidworks_trace import CURRENT_TRACE, SolidWorksTrace
 from cad_request_evidence import assess_request
 from cad_resources import verify_resources
@@ -274,14 +274,14 @@ def solidworks_completion_text(task):
     delivery = task.get("result") or {}
     primary = primary_solidworks_file(delivery.get("files", []))
     name = f"，主要成果为「{primary.name}」" if primary else ""
-    messages = list(filter(None, [
-        # delivery 围栏是给前端的显式标记，让它把交付摘要渲染成卡片而不是散文。
-        "```delivery\n" + "\n".join(filter(None, [
-            delivery_progress_text(task["plan"], "completed"),
-            f"「{title}」已执行 {delivery.get('stepCount', 0)} 个步骤{name}。",
-        ])) + "\n```",
-        "### 验收结果",
-    ]))
+    # delivery 围栏是给前端的显式标记，让它把交付摘要渲染成卡片而不是散文。
+    summary = "```delivery\n" + "\n".join(filter(None, [
+        delivery_progress_text(task["plan"], "completed"),
+        f"「{title}」已执行 {delivery.get('stepCount', 0)} 个步骤{name}。",
+    ])) + "\n```"
+    if not is_final_delivery_stage(task["plan"]):
+        return summary
+    messages = [summary, "### 验收结果"]
     names = {"bounding_box_mm": "包围盒尺寸（X × Y × Z）", "component_count": "组件实例数",
              "no_interference": "装配干涉", "solid_body_count": "实体数量", "volume_mm3": "体积",
              "feature_count": "特征数量", "mass_kg": "质量", "mate_count": "配合数量"}
@@ -336,8 +336,10 @@ def solidworks_completion_text(task):
                                     + (f"，重叠体积 {volume:g} mm³。" if volume is not None else "。"))
                     if count is not None and count > min(len(pairs), 10):
                         rows.append(f"  - 另有 {count - min(len(pairs), 10)} 处干涉未在此展开。")
-        elif result.get("status") == "error":
-            messages.append(f"**{label} · 未完成**。{result.get('message', '')}")
+        elif result.get("status") == "error" or result.get("verdict") == "inconclusive":
+            messages.append(f"**{label} · 未确认**。{result.get('message', '')}")
+        elif result.get("verdict") in {"fail", "failed"}:
+            messages.append(f"**{label} · 未通过**。{result.get('message', '')}")
         else:
             messages.append(f"**{label}** · 测量已完成。")
             if box := (measured.get("bounding_box_mm") or {}).get("size"):

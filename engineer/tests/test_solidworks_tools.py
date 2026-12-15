@@ -33,6 +33,97 @@ def call(step, tool, **arguments):
 
 
 class SolidWorksToolTests(unittest.IsolatedAsyncioTestCase):
+    def test_plan_validates_known_fields_with_nested_result_references(self):
+        catalog = {
+            "list_components": {"name": "list_components", "schema": {"type": "object"}},
+            "set_component_states": {"name": "set_component_states", "schema": {
+                "type": "object", "required": ["input_data"],
+                "properties": {"input_data": {"$ref": "#/$defs/Input"}},
+                "$defs": {"Input": {
+                    "type": "object", "required": ["components"],
+                    "properties": {"components": {"type": "array", "items": {
+                        "type": "object", "required": ["component"],
+                        "properties": {"component": {"type": "string"}, "fixed": {"type": "boolean"}},
+                    }}},
+                }},
+            }},
+        }
+        item = {"component": {"$result": "parts#/instances/0/name"}, "fixed": True}
+        for field, fixed, error in [("states", True, "components"), ("components", "true", "boolean"),
+                                    ("components", True, None)]:
+            with self.subTest(field=field, fixed=fixed):
+                operations = [call("parts", "list_components"), call(
+                    "fixKeys", "set_component_states", input_data={field: [{**item, "fixed": fixed}]},
+                )]
+                if error:
+                    with self.assertRaisesRegex(HTTPException, error):
+                        validate_sequence(operations, catalog)
+                else:
+                    validate_sequence(operations, catalog)
+
+    async def test_delivery_acceptance_only_runs_after_final_stage_and_is_advisory(self):
+        from engineering_runtime import solidworks_completion_text
+
+        for stage, verification in [
+            (1, None),
+            (2, {"status": "success", "verdict": "fail"}),
+            (2, RuntimeError("测量通道中断")),
+        ]:
+            with self.subTest(stage=stage, verification=verification), TemporaryDirectory() as directory:
+                output = Path(directory) / "part.sldprt"
+                active = "Part1"
+                verify_calls = []
+                client = SimpleNamespace(list_tools=AsyncMock(return_value=[
+                    SimpleNamespace(name=name, description=name, input_params={})
+                    for name in ("create_part", "save_file", "list_open_documents", "verify_model")
+                ]))
+
+                @asynccontextmanager
+                async def service(_):
+                    yield client
+
+                async def tool(_, name, **kwargs):
+                    nonlocal active
+                    if name == "list_open_documents":
+                        return {"documents": [{"path": active, "is_active": True}]}
+                    if name == "save_file":
+                        active = kwargs["input_data"]["file_path"]
+                        Path(active).write_bytes(b"model")
+                        return {"status": "success", "file_path": active}
+                    if name == "verify_model":
+                        self.assertTrue(output.is_file())
+                        verify_calls.append(kwargs["input_data"])
+                        if isinstance(verification, Exception):
+                            raise verification
+                        return verification
+                    return {"status": "success"}
+
+                plan = {
+                    "operations": [
+                        call("build", "create_part"),
+                        call("save", "save_file", input_data={"file_path": {"$output": output.name}}),
+                    ],
+                    "outputFolder": directory,
+                    "outputNames": [output.name],
+                    "deliveryProgress": {"titles": ["零件", "交付"], "current": stage},
+                    "finalVerification": {"solid_body_count": 1},
+                }
+                phase = AsyncMock()
+                result = await execute_sequence(plan, Path(directory) / "task.json", service, tool, phase)
+                self.assertEqual([str(output)], result["files"])
+                message = solidworks_completion_text({"plan": plan, "result": result})
+                if stage == 1:
+                    self.assertEqual([], verify_calls)
+                    self.assertNotIn("modelChecks", result)
+                    self.assertNotIn("验收结果", message)
+                    phase.assert_not_awaited()
+                else:
+                    self.assertEqual([{"solid_body_count": 1}], verify_calls)
+                    phase.assert_awaited_once_with("verifying")
+                    expectation = "inconclusive" if isinstance(verification, Exception) else "fail"
+                    self.assertEqual(expectation, result["modelChecks"][0]["result"]["verdict"])
+                    self.assertIn("未确认" if expectation == "inconclusive" else "未通过", message)
+
     def test_default_assembly_delivery(self):
         from solidworks_tools import default_assembly_drawing
 
@@ -1187,6 +1278,111 @@ class SolidWorksToolTests(unittest.IsolatedAsyncioTestCase):
                         await execute_sequence(plan, artifact, service, tool, AsyncMock())
                         self.assertEqual([name, name], attempts)
                 self.assertEqual(2, len(connections))
+
+    async def test_interrupted_save_recovers_from_disk_or_retries_once(self):
+        for mode in ("confirmed", "closed", "retry"):
+            with self.subTest(mode=mode), TemporaryDirectory() as folder:
+                root = Path(folder)
+                artifact, output = root / "report.json", root / "final.sldprt"
+                active, saves = None, []
+                catalog = [card("create_part"), card("open_model")]
+                entry = card("save_file", "input_data")
+                entry.input_params["properties"]["input_data"] = {"type": "object"}
+                catalog.append(entry)
+
+                @asynccontextmanager
+                async def service(_):
+                    client = SimpleNamespace(list_tools=AsyncMock(return_value=catalog), connected=True)
+                    try:
+                        yield client
+                    finally:
+                        client.connected = False
+
+                async def tool(client, name, **args):
+                    nonlocal active
+                    if not client.connected:
+                        raise ConnectionResetError("Connection reset")
+                    if name == "list_open_documents":
+                        return {"documents": [{"path": active, "is_active": True}] if active else []}
+                    if name == "create_part":
+                        active = "Unsaved part"
+                    if name == "open_model":
+                        self.assertEqual(str(output), args["input_data"]["file_path"])
+                        active = str(output)
+                    if name == "save_file":
+                        saves.append(name)
+                        if mode in {"confirmed", "closed"}:
+                            output.write_bytes(b"model")
+                            active = str(output) if mode == "confirmed" else None
+                            raise ConnectionResetError("Connection reset after save")
+                        if len(saves) == 1:
+                            raise ConnectionResetError("Connection reset before save")
+                        output.write_bytes(b"model")
+                        active = str(output)
+                    return {"status": "success"}
+
+                operations = [call("part", "create_part"),
+                              call("save", "save_file", input_data={"file_path": {"$output": output.name}})]
+                plan = {"operations": operations, "outputNames": [output.name], "outputFolder": folder}
+                with patch("solidworks_tools.asyncio.sleep", new_callable=AsyncMock):
+                    await execute_sequence(plan, artifact, service, tool, AsyncMock())
+                self.assertEqual(2 if mode == "retry" else 1, len(saves))
+                self.assertEqual(b"model", output.read_bytes())
+
+    async def test_lost_checkpoint_source_is_reopened_only_if_no_model_write_followed_open(self):
+        for edited in (False, True):
+            with self.subTest(edited=edited), TemporaryDirectory() as folder:
+                root = Path(folder)
+                source = root / "source.sldprt"
+                source.write_bytes(b"original")
+                active, opened, saves = None, [], []
+                calls = ("open_model", "close_model", "list_open_documents", "get_model_info",
+                         "save_as", "create_loft", "set_equation")
+                catalog = [SimpleNamespace(name=name, description=name, input_params={}) for name in calls]
+
+                @asynccontextmanager
+                async def service(_):
+                    yield SimpleNamespace(list_tools=AsyncMock(return_value=catalog))
+
+                async def tool(_, name, **args):
+                    nonlocal active
+                    inputs = args.get("input_data", {})
+                    if name == "list_open_documents":
+                        return {"documents": [{"path": str(active), "is_active": True}] if active else []}
+                    if name == "open_model":
+                        active = Path(inputs["file_path"])
+                        opened.append(active)
+                    elif name == "close_model":
+                        active = None
+                    elif name == "save_as":
+                        saves.append(Path(inputs["file_path"]))
+                        if len(saves) == 1:
+                            active = None
+                            raise ConnectionResetError("Connection reset during checkpoint")
+                        saves[-1].write_bytes(active.read_bytes())
+                    return {"status": "success"}
+
+                operations = [
+                    call("edit", "set_equation", input_data={"name": "Dim", "expression": "2"})
+                    if edited else call("read", "get_model_info")
+                ]
+                operations.append(call("loft", "create_loft", input_data={}))
+                plan = {"operations": operations, "outputNames": [], "outputFolder": folder,
+                        "inputCheckpoint": {"path": str(source), "digest": digest(source)}}
+                with patch("solidworks_tools.asyncio.sleep", new_callable=AsyncMock):
+                    if edited:
+                        with self.assertRaisesRegex(HTTPException, "写入结果未确认"):
+                            await execute_sequence(plan, root / "task.json", service, tool, AsyncMock())
+                    else:
+                        result = await execute_sequence(plan, root / "task.json", service, tool, AsyncMock())
+                        self.assertEqual(2, result["stepCount"])
+                self.assertEqual(1 if edited else 2, len(opened))
+                self.assertEqual(1 if edited else 3, len(saves))
+                if not edited:
+                    self.assertEqual(saves[0], saves[1])
+                    self.assertNotEqual(saves[1], saves[2])
+                self.assertNotEqual(source, opened[0])
+                self.assertEqual(b"original", source.read_bytes())
 
     def test_rigid_body_rotation_tolerates_measured_volume_drift(self):
         before = {"source": ("Source", (0, 0, 0, 1, 2, 3), 315931.12)}
