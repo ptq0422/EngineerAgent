@@ -121,6 +121,8 @@ export default function TaskTimeline({ task, threadId, afterArtifact }) {
   const items = buildTaskSteps(task);
   const done = items.filter(item => item.status === "done").length;
   const completed = task.status === "completed";
+  const unresolved = completed && ["create", "modify"].includes(task.kind)
+    ? (task.result?.requirements || []).filter(item => item.passed !== true) : [];
   const progress = task.kind === "solidworks_mcp" && task.plan?.operations?.length ? designProgress(task) : null;
   const firstFailure = solidWorksFirstFailure(task);
   const belowCompletedArtifact = completed && afterArtifact;
@@ -157,12 +159,15 @@ export default function TaskTimeline({ task, threadId, afterArtifact }) {
         <Icon name="task" />{!task.reportOutdated && task.status === "awaiting_confirmation" ? "核对任务单" : "任务单"}
       </button>
       <span className={`task-timeline-state ${task.status}`}>
-        {task.reportOutdated ? "旧版报告" : statusLabels[task.status] || task.status}
+        {task.reportOutdated ? "旧版报告" : unresolved.length ? "已保存，验收待处理" : statusLabels[task.status] || task.status}
       </span>
     </header>
     {progress && <div className="design-track" aria-hidden="true"><span style={{width: progress.percent + "%"}} /></div>}
     <TaskExecutionTime task={task} details />
     {firstFailure && <p className="task-timeline-error" role="status">{firstFailure}</p>}
+    {unresolved.length > 0 && <p className="task-warning" role="status">
+      DWG 已保存，{unresolved.length} 项验收未通过或待核对。请查看验收详情。
+    </p>}
     {completed || progress ? <details className="task-timeline-details">
       <summary>查看执行过程</summary>
       {timeline}

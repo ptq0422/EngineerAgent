@@ -342,6 +342,7 @@ async def read_visual_sources(images, instruction, *, cad_drawing=False, review_
 
 def source_catalog(files, visual_observations, parameter_sources=None):
     locations = {}
+    sheets = set()
     for file in files:
         if not isinstance(file, dict) or not isinstance(file.get("path"), str):
             continue
@@ -359,5 +360,8 @@ def source_catalog(files, visual_observations, parameter_sources=None):
         for manifest in versions.values():
             for sheet in manifest.get("numeric_cells") or ():
                 locations[(path, sheet)] = None
-    return [{"id": number, "path": path, "location": label}
+                if len(versions) == 1 and manifest["numeric_cells"][sheet]:
+                    sheets.add((path, sheet))
+    return [{"id": number, "path": path, "location": label,
+             **({"numeric_sheet": True} if (path, label) in sheets else {})}
             for number, (path, label) in enumerate(locations, 1)]

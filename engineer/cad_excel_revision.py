@@ -130,6 +130,7 @@ def _plan_excel_revision(base_task, base, attachments, mode):
     plan = deepcopy(original)
     path, previous, current, changed, rows = _replacement(plan, attachments)
     pitch_cell = None
+    pitch_checks = []
     if mode != "direct":
         candidates = [cell for cell in (rows if mode == "extend" else changed) if rows[cell]["kind"] == "linear_dimension_relation"
                       and rows[cell]["expected"].get("axis") == "x"]
@@ -177,6 +178,17 @@ def _plan_excel_revision(base_task, base, attachments, mode):
                         or not math.isclose(binding["value"], before * FACTORS[unit] / FACTORS[dest])):
                     raise ValueError(f"{cell} 与原绑定 {target} 不一致。")
                 value = after * FACTORS[unit] / FACTORS[dest]
+                section, key, field = binding_target(target)
+                if cell == pitch_cell and section == "requirements" and field == "expected.value":
+                    # An acceptance value follows the pitch. Only apply_pitch may move holes.
+                    check = index[section][key]
+                    expected = check["expected"]
+                    if (check["kind"] != "linear_dimension_relation" or expected.get("axis") != "x"
+                            or check.get("view") != rows[cell]["view"] or expected.get("unit", dest) != dest):
+                        raise ValueError(f"{target} 与孔距方向、视图或单位不一致。")
+                    pitch_checks.append((target, expected, value))
+                    binding["value"] = value
+                    continue
                 _resize(index, targets[target], target, value)
                 changes.append(dict(cell=cell, label=fact["label"], path=target, members=targets[target],
                                     before=binding["value"], after=value, unit=dest))
@@ -188,6 +200,16 @@ def _plan_excel_revision(base_task, base, attachments, mode):
         expected = rule["expected"]
         delta = changed.get(pitch_cell, (expected["value"], expected["value"], expected["unit"]))
         movement = apply_pitch(plan["planV2"], rule, delta, mode, original["planV2"])
+        centers = {key + ":center": index["features"][key]["geometry"]["center"]
+                   for key in movement["members"] if key in index["features"]}
+        for target, check, value in pitch_checks:
+            refs = check.get("anchors", [])
+            if len(refs) != 2 or not all(ref in centers for ref in refs):
+                raise ValueError(f"{target} 必须引用被修改阵列的相邻孔心。")
+            first, second = (centers[ref] for ref in refs)
+            if first[1] != second[1] or not math.isclose(abs(first[0] - second[0]), value):
+                raise ValueError(f"{target} 与修订后的实际孔距不一致。")
+            check["value"] = value
         if movement["added"]:
             update_count_labels(plan, movement)
             for target, pinned in targets.items():

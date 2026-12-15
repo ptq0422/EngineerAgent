@@ -84,6 +84,9 @@ class ChatAttachmentTests(unittest.IsolatedAsyncioTestCase):
         attachment_id = UUID(result["attachmentId"])
         manifest, = load_parameter_sources(self.data, self.owner, [attachment_id])["上传/规格.xlsx"].values()
         self.assertEqual({"规格": {"E4": 16, "E5": 4, "AA9": 0}}, manifest["numeric_cells"])
+        catalog = source_catalog([{"path": "外部引用/规格.xlsx", "content": "[规格]\nAA9=0"}],
+                                 [], {"上传/规格.xlsx": {"v1": manifest}})
+        self.assertEqual(["上传/规格.xlsx"], [s["path"] for s in catalog if s.get("numeric_sheet")])
         self.assertEqual({"规格": {"E4": "mm", "E5": "count"}}, manifest["cell_units"])
         self.assertEqual(([], []), load_visuals(self.data, self.owner, [attachment_id]))
 

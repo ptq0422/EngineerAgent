@@ -808,6 +808,15 @@ def _outside_leader_issue(graphics, size, shared):
     return None
 
 
+def straight_edges(name, shape):
+    if name == "draw_line" and "start" in shape and "end" in shape:
+        yield shape["start"], shape["end"]
+    elif name == "draw_polyline" and shape.get("vertices"):
+        for a, b, bulge in profile_segments(shape["vertices"], shape.get("closed"), shape.get("bulges")):
+            if not bulge:
+                yield a, b
+
+
 def check_saved_annotations(calls, outputs, inspected_by_output, geometry_by_output):
     checked = []
     notes = []
@@ -821,11 +830,7 @@ def check_saved_annotations(calls, outputs, inspected_by_output, geometry_by_out
         shape = geometry_by_output.get(output, {})
         if name == "draw_circle" and "center" in shape and "radius" in shape:
             circles[output] = shape
-        if name == "draw_line" and "start" in shape and "end" in shape:
-            geometry_lines.append((output, (shape["start"], shape["end"])))
-        elif name == "draw_polyline" and shape.get("vertices") and not any(shape.get("bulges") or []):
-            pts = shape["vertices"]
-            geometry_lines.extend((output, pair) for pair in zip(pts,pts[1:]+(pts[:1] if shape.get("closed") else [])))
+        geometry_lines.extend((output, line) for line in straight_edges(name, shape))
         if name == "dimension_create" and "annotation_scale" in args:
             if not entity.get("measurement") or not entity.get("dimension_scale"):
                 notes.append(f"{output} 无法确认尺寸数值或标注比例")

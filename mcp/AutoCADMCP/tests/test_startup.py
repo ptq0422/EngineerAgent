@@ -4,6 +4,65 @@ from unittest.mock import Mock, patch
 
 from autocad_mcp import activex as cad
 from autocad_mcp.protocol import CadError
+from autocad_mcp.server import drawing_new
+
+
+class DocumentStartupTests(unittest.TestCase):
+    def setUp(self):
+        self.app = Mock()
+        self.old = SimpleNamespace(Name="old.dwg")
+        self.new = SimpleNamespace(Name="new.dwg", Path="", Saved=False, ReadOnly=False,
+                                   GetVariable=Mock(return_value=0))
+        self.app.ActiveDocument = self.new
+        self.docs = self.app.Documents
+        self.docs.Add.return_value = self.new
+        self.app.GetAcadState.return_value.IsQuiescent = True
+        self.documents = [self.old]
+        self.now = 0
+
+    def run_new(self, advance):
+        def sleep(seconds):
+            self.now += seconds
+            advance()
+        with (patch.object(cad, "ready_application", return_value=self.app),
+              patch.object(cad, "open_documents", side_effect=lambda _: self.documents),
+              patch.object(cad.pythoncom, "PumpWaitingMessages"),
+              patch.object(cad.time, "monotonic", side_effect=lambda: self.now),
+              patch.object(cad.time, "sleep", side_effect=sleep)):
+            return drawing_new.__wrapped__()
+
+    def test_slow_new_document_reordered_and_command_busy(self):
+        def advance():
+            if self.now > 7:
+                self.documents = [self.new, self.old]
+                self.new.GetVariable.return_value = int(self.now < 10)
+        self.assertEqual("new.dwg", self.run_new(advance)["name"])
+        self.assertGreaterEqual(self.now, 10)
+        self.docs.Add.assert_called_once_with("")
+
+    def test_missing_proxy_waits_for_unique_new_active_document(self):
+        self.docs.Add.return_value = None
+        def advance():
+            self.documents = [self.new, self.old]
+            self.app.ActiveDocument = self.old if self.now < 6 else self.new
+        self.assertEqual("new.dwg", self.run_new(advance)["name"])
+        self.assertGreaterEqual(self.now, 6)
+        self.docs.Add.assert_called_once()
+
+    def test_ambiguous_add_never_guesses(self):
+        def advance():
+            self.documents = [self.new, self.old, SimpleNamespace(Name="other.dwg")]
+        with self.assertRaisesRegex(CadError, "多份"):
+            self.run_new(advance)
+        self.docs.Add.assert_called_once()
+
+    def test_read_only_document_never_accepted_or_recreated(self):
+        self.new.ReadOnly = True
+        def advance():
+            self.documents = [self.old, self.new]
+        with self.assertRaisesRegex(CadError, "不可写"):
+            self.run_new(advance)
+        self.docs.Add.assert_called_once()
 
 
 class StartupTests(unittest.TestCase):

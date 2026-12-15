@@ -731,6 +731,7 @@ async def finish_partial_solidworks(task, snapshot, error, *, auto_continue=Fals
 
 
 async def handle_failure(task, exc, artifact_path, started):
+    from cad_create_workflow import DrawingCreationUncertain
     try:
         recovered = STORE.recovered_result(task)
         if recovered:
@@ -754,7 +755,8 @@ async def handle_failure(task, exc, artifact_path, started):
         return
     retryable = (task['kind'] != 'solidworks_mcp' and not task["plan"].get("projectComponents")
                  and started and artifact_unchanged) and (not isinstance(exc, HTTPException) or exc.status_code >= 500)
-    if retryable and not task.get('autoRetried') and task.get('nextAttempt') != 'manual':
+    if (retryable and not isinstance(exc, DrawingCreationUncertain)
+            and not task.get('autoRetried') and task.get('nextAttempt') != 'manual'):
         STORE.state(task, 'queued', error=error, autoRetried=True, nextAttempt='automatic')
     else:
         STORE.state(task, 'failed', error=error, retryable=retryable)

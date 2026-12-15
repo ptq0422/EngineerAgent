@@ -37,24 +37,43 @@ def drawing_new(template_path: str | None = None) -> dict:
     template = str(cad.file_path(template_path, ".dwt", True)) if template_path else ""
     app = cad.ready_application()
     documents = cad.retry_busy(lambda: app.Documents)
-    previous = cad.retry_busy(lambda: int(documents.Count))
+    previous = cad.retry_busy(lambda: {str(doc.Name).casefold() for doc in cad.open_documents(app)})
+    # Add is not idempotent. Only retry reads, including reads of its transitional proxy.
     drawing = documents.Add(template)
-    if drawing is not None:
-        try:
-            return cad.document_info(drawing)
-        except (AttributeError, cad.pywintypes.com_error):
-            pass
-    # AutoCAD can return from Add before its document proxy exposes Name and Path.
-    deadline = time.monotonic() + 4
+    deadline = time.monotonic() + 55
+    reason = "AutoCAD 正忙"
     while time.monotonic() < deadline:
         try:
-            if int(app.Documents.Count) == previous + 1:
-                return cad.document_info(app.Documents.Item(previous))
+            if cad.is_quiescent(app):
+                docs = cad.open_documents(app)
+                new = [doc for doc in docs if str(doc.Name).casefold() not in previous]
+                if len(new) > 1:
+                    raise CadError("同时出现多份新图档，无法确认归属，已停止写入。")
+                reason = "未找到可确认的新图档"
+                if len(new) == 1:
+                    info = cad.document_info(new[0])
+                    name = info["name"].casefold()
+                    # Some versions return no proxy. Require a unique addition
+                    # with all prior documents still present in that case.
+                    matches_add = (len(docs) == len(previous) + 1 if drawing is None
+                                   else str(drawing.Name).casefold() == name)
+                    if not matches_add or not name or info["path"]:
+                        reason = "新增图档与本次新建请求不匹配"
+                    elif info["read_only"]:
+                        reason = "新图档只读，不可写"
+                    elif str(app.ActiveDocument.Name).casefold() != name:
+                        reason = "新图档尚未激活"
+                    elif int(new[0].GetVariable("CMDACTIVE")):
+                        reason = "新图档仍有活动命令"
+                    else:
+                        return info
+            else:
+                reason = "AutoCAD 正忙"
         except (AttributeError, cad.pywintypes.com_error):
-            pass
+            reason = "图档自动化接口尚未就绪"
         cad.pythoncom.PumpWaitingMessages()
         time.sleep(0.2)
-    raise CadError("AutoCAD 已请求新建图档，但尚无法确认图档状态，请检查模板与当前命令状态。")
+    raise CadError(f"已请求新建图档，55 秒内未确认成功（{reason}）。请检查 AutoCAD 的启动提示、模板与当前命令。")
 
 
 @mcp.tool()

@@ -15,7 +15,7 @@ from cad_drawing_style import drawing_layer_lineweights, with_default_text_style
 from cad_revision_checks import comparable, verify_revision
 from cad_geometry_checks import check_geometry
 from cad_plan_contract import PENDING_REQUIREMENT_KINDS, require_executable_checks
-from cad_presentation import check_saved_annotations
+from cad_presentation import check_saved_annotations, straight_edges
 from cad_relations import RELATION_KINDS, evaluate_relation, relation_outputs
 
 logger = logging.getLogger(__name__)
@@ -129,7 +129,7 @@ async def repair_inset_labels(client, tool, drawing, calls, outputs, handles, in
     return False, previous, {}
 
 
-async def repair_created_dimensions(client, tool, drawing, staged, dimensions, texts, targets, matches, circles=()):
+async def repair_created_dimensions(client, tool, drawing, staged, dimensions, texts, targets, matches, circles=(), edges=()):
     """Keep a second placement pass only when the saved DWG has fewer collisions."""
     async def placements(geometry, positions):
         for handle, point in positions.items():
@@ -141,30 +141,39 @@ async def repair_created_dimensions(client, tool, drawing, staged, dimensions, t
                        first=first, second=second, dimension_point=point)
         await tool(client, "drawing_save", drawing=drawing)
 
+    def obstacles(snapshot):
+        return {**snapshot, "geometry": {"annotation_lines": edges}} if edges else snapshot
+
     repaired = set()
     try:
         original = await read_saved_geometry(staged, dimensions)
         for _ in range(2):
-            moves = choose_positions(original, texts, targets, circles)
+            moves = choose_positions(obstacles(original), texts, targets, circles)
             if not moves:
                 break
             await placements(original, moves)
             readback = await read_saved_geometry(staged, dimensions)
+            def measured(value):
+                # DWG readers can serialize the same length as 18 or 18.0000000000001.
+                if isinstance(value, list):
+                    return [measured(item) for item in value]
+                return float(value) if type(value) is int else value
+
             def stable(snapshot):
                 return all(
                     snapshot.get(handle, {}).get("label_boxes")
-                    and all(matches(snapshot[handle].get(key), before[key])
+                    and all(matches(snapshot[handle].get(key), measured(before[key]))
                             for key in ("axis", "witnesses", "measurement") if key in before)
                     for handle, before in original.items() if before.get("label_boxes")
                 )
 
-            previous = set(conflicts(original, texts, targets))
-            if not stable(readback) or not set(conflicts(readback, texts, targets)) < previous:
+            previous = set(conflicts(obstacles(original), texts, targets))
+            if not stable(readback) or not set(conflicts(obstacles(readback), texts, targets)) < previous:
                 restore = {key: (diameter_text_anchor(original[key]) if original[key].get("axis") == "diametric"
                                  else original[key]["dimension_point"]) for key in moves}
                 await placements(original, restore)
                 restored = await read_saved_geometry(staged, dimensions)
-                if not stable(restored) or set(conflicts(restored, texts, targets)) - previous:
+                if not stable(restored) or set(conflicts(obstacles(restored), texts, targets)) - previous:
                     raise HTTPException(502, "回退标注排版后测量数据或碰撞状态异常，已停止交付。")
                 break
             repaired.update(moves)
@@ -172,6 +181,10 @@ async def repair_created_dimensions(client, tool, drawing, staged, dimensions, t
     except (OSError, RuntimeError, ValueError, TimeoutError) as exc:
         raise HTTPException(502, "无法回读 AutoCAD 保存后的尺寸标注。") from exc
     return repaired
+
+
+class DrawingCreationUncertain(HTTPException):
+    """The desktop may already have created a document. Require a manual retry."""
 
 
 async def cad_workflow(service, tool, data_root, calls, unit, unit_code, template, artifact_id=None, phase=None,
@@ -207,7 +220,13 @@ async def cad_workflow(service, tool, data_root, calls, unit, unit_code, templat
                     await asyncio.to_thread(shutil.copyfile, template, copy)
                     opened = await tool(client, "drawing_open", path=str(copy), read_only=False)
                 else:
-                    opened = await tool(client, "drawing_new", **({"template_path": str(template)} if template else {}))
+                    try:
+                        opened = await tool(client, "drawing_new", **({"template_path": str(template)} if template else {}))
+                    except HTTPException as exc:
+                        # No output file does not mean Documents.Add had no side effects.
+                        if exc.status_code < 500:
+                            raise
+                        raise DrawingCreationUncertain(exc.status_code, f"{exc.detail} 为避免重复新建，请确认图档状态后手动重试。") from exc
                 drawing = opened["name"]
                 layers = await tool(client, "layer_list", drawing=drawing) if template else {"layers": []}
                 operation_layers = [(operation["kind"], {"layer": operation.get("layer")})
@@ -358,6 +377,7 @@ async def cad_workflow(service, tool, data_root, calls, unit, unit_code, templat
                         repaired = await repair_created_dimensions(
                             client, tool, drawing, staged_dwg, dimensions, texts, targets, cad_value_matches,
                             circles=[args for name, args in calls if name == "draw_circle"],
+                            edges=[edge for name, args in calls for edge in straight_edges(name, args)],
                         )
                         for handle in repaired:
                             inspected[handle] = await tool(client, "entity_inspect", drawing=drawing, handle=handle)

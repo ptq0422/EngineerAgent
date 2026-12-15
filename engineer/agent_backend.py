@@ -292,7 +292,7 @@ CAD_PROMPT = (
     "视图名称、标题栏和技术说明可分别用 VIEW_LABEL、TITLE_BLOCK、TECHNICAL_NOTE 图层，绑定模板有专用图层时使用模板约定。"
     "按阶段提交时，entity_count 应计入实际生成的几何、尺寸和文字。任务单需列出标注的位置与内容。修改使用来源单位，不改变原文件。"
     "原图未指定单位且请求涉及单位换算时先确认比例。所有明确的修改应放在一次 modify_drawing 调用中。"
-    "create_drawing 和 modify_drawing 提交任务计划，通过检查后自动执行。以实际工具结果描述完成状态。共享参数是已确认数据，无法按它们同时满足明确要求时才澄清。"
+    "create_drawing 和 modify_drawing 只提交任务计划。待确认的计划须在前端确认后执行，不能声称已绘制。以实际任务状态描述完成情况。共享参数是已确认数据，无法按它们同时满足明确要求时才澄清。"
     "创建或修改图纸任务单时，按用户用途为 output_title 拟定简洁文件名，用户指定标题时优先采用。无需扩展名。"
     "按真实工具结果回复，未执行时不得承诺已完成。"
     "parameter_bindings 绑定已确认的工程参数。二维点需要两个分别代表 X 与 Y 的参数。"
@@ -1585,6 +1585,12 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
     sources = source_catalog(context.get("workspace_files", []), visual_observations, parameter_sources)
     if sources:
         context["document_sources"] = sources
+        excel_sources = [source for source in sources if source.get("numeric_sheet")]
+        if excel_sources:
+            context["excel_evidence"] = (
+                "上传表格已解析，直接使用附件内容。Excel 参数只引用 numeric_sheet=true 的工作表 id 和对应单元格，"
+                "勿将工作区副本、路径或正文编号当作工作表。工作区文本工具不能读取 xlsx。"
+            )
     audit.data["stage"] = "validation"
     source_acceptance, source_acceptance_errors = source_rules(parameter_sources)
     start = next((i for i, m in enumerate(body.messages) if m is origin), len(body.messages))

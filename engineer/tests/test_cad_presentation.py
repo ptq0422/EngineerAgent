@@ -38,12 +38,14 @@ class SavedDimensionRepairTests(unittest.IsolatedAsyncioTestCase):
                 for key, r in (("A", 10), ("B", 12))}
 
     async def test_diameter_repair_moves_only_text_and_preserves_manual_neighbors(self):
+        from agent_workflows import cad_value_matches
         original = self.diameters()
-        improved = {**original, "A": {**original["A"], "label_boxes": [[18, 1, 28, 5]]}}
+        improved = {**original, "A": {**original["A"], "measurement": 20.0000000000001,
+                                     "label_boxes": [[18, 1, 28, 5]]}}
         tool = AsyncMock()
         with patch("cad_create_workflow.read_saved_geometry", side_effect=[original, improved]):
             repaired = await repair_created_dimensions(
-                None, tool, "draft", None, {"A", "B"}, {}, {"A"}, lambda actual, expected: actual == expected)
+                None, tool, "draft", None, {"A", "B"}, {}, {"A"}, cad_value_matches)
         self.assertEqual({"A"}, repaired)
         self.assertEqual(["diameter_set_text_position", "drawing_save"], [c.args[1] for c in tool.await_args_list])
         self.assertEqual({"drawing": "draft", "handle": "A", "position": [23, 0]}, tool.await_args_list[0].kwargs)

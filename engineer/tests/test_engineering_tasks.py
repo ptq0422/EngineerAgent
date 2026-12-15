@@ -1810,6 +1810,29 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
              patch.object(self.app, "fetch_document", AsyncMock(return_value={"content": "Reference text"})):
             await self.app.chat(body)
 
+    async def test_unconfirmed_drawing_creation_only_allows_manual_retry(self):
+        from cad_create_workflow import DrawingCreationUncertain, cad_workflow
+        @asynccontextmanager
+        async def service(_):
+            yield object()
+
+        async def tool(_, name, **kwargs):
+            if name == "drawing_new":
+                raise HTTPException(502, "图档正在加载")
+            return {}
+
+        with self.assertRaises(DrawingCreationUncertain) as caught:
+            await cad_workflow(service, tool, self.root, [("draw_circle", {})], "毫米", 4, None)
+        task = await self.planned()
+        request = self.runtime.TaskRequest(user_id=str(self.owner), thread_id="A", task_id=task["id"], action="confirm")
+        with patch("agent_workflows.cad_workflow", AsyncMock(side_effect=caught.exception)) as draw:
+            await self.runtime.request(request)
+            await self.runtime.JOBS[task["id"]]
+            failed = self.store.get(self.owner, task["id"])
+            self.assertEqual(("failed", 1, True), (failed["status"], failed["attempt"], failed["retryable"]))
+            self.assertIn("图档正在加载", failed["error"])
+            draw.assert_awaited_once()
+
     async def test_failed_task_retries_once_then_requires_manual_retry(self):
         task = await self.planned()
         request = self.runtime.TaskRequest(user_id=str(self.owner), thread_id='A', task_id=task['id'], action='confirm')
