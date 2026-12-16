@@ -14,7 +14,7 @@ import ToolCallList from "./tool-call-card";
 import { solidWorksFirstFailure, solidWorksReviewSteps } from "../lib/solidworks-review";
 import useThreadTasks, { activeTaskStatuses, readThreadTasks } from "../hooks/use-thread-tasks";
 import { WebReferences } from "./web-reference";
-import TaskAcceptance, { hasTaskAcceptance, TaskVersion, taskValue } from "./task-acceptance";
+import TaskAcceptance, { CadDeliveryStatus, hasTaskAcceptance, TaskVersion, taskValue } from "./task-acceptance";
 import TaskReviewSummary, { modificationScopes } from "./task-review-summary";
 import { templateProfileSummary } from "../lib/cad-template-profile";
 import { TaskExecutionTime } from "./engineering-time";
@@ -314,6 +314,7 @@ function ResultRow({ task, threadId, currentVersion, onAcceptance }) {
     <span className="result-icon"><Icon name={wps ? "file" : solidworks ? "block" : "drawing"} /></span>
     <div className="result-description">
       <div className="result-name" title={name}>{name}</div>
+      {!wps && !solidworks && <CadDeliveryStatus task={task} compact />}
       {task.reportOutdated && <small className="task-warning">历史报告，仅适用于修订前的图纸</small>}
       {!wps && <TaskVersion task={task} currentVersion={currentVersion} result />}
       {task.result?.desktopOpened && <small>{solidworks ? "已在 SolidWorks 中打开" : "已在 AutoCAD 中打开"}</small>}
@@ -569,7 +570,7 @@ function Plan({ task, threadId, refresh, currentVersion, onConfirmed }) {
               {source.path} · {source.location}{source.cell ? `!${source.cell}` : ` · ${source.locator}`}
               {source.qualifier !== "unread" && ` · ${source.qualifier === "maximum" ? "上限 " : source.qualifier === "minimum" ? "下限 " : ""}${source.value} ${(source.unit || row.unit) === "count" ? "个" : source.unit || row.unit}`}
             </div>)}</td>
-            <td>{row.bindings.map(binding => <div key={binding.path}><code>{binding.path}</code>
+            <td>{!row.bindings.length && <small>仅记录来源，未绑定修订保护</small>}{row.bindings.map(binding => <div key={binding.path}><code>{binding.path}</code>
               {plan.parameterTargets?.[binding.path]?.length > 0 &&
                 <small>已核对 {plan.parameterTargets[binding.path].join("、")}</small>}
             </div>)}</td>

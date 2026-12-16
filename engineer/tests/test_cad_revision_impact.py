@@ -10,6 +10,32 @@ from test_cad_complex_plate import plate
 
 
 class ImpactTests(TestCase):
+    def test_projection_guards_cross_view_edit_and_link_moves_web_end(self):
+        from cad_plan import CadPlanV2
+        plan = dict(
+            views=[dict(id="face", kind="front"), dict(id="edge", kind="top", parent_view="face")],
+            features=[
+                dict(id="step", kind="line", view="face", geometry=dict(points=[[0, 0], [20, 0]])),
+                dict(id="datum", kind="line", view="edge", geometry=dict(points=[[0, 0], [0, 10]])),
+                dict(id="side", kind="line", view="edge", geometry=dict(points=[[20, 0], [20, 10]])),
+                dict(id="web", kind="line", view="edge", geometry=dict(points=[[20, 4], [40, 4]]))],
+            point_links=[dict(id="joint", source="side", segment=0, target="web", vertex=0, axis="y")],
+            requirements=[dict(id="offset", kind="projected_offset_relation", expected=dict(spans=[
+                dict(anchors=["step:start", "step:end"], axis="x"),
+                dict(anchors=["datum:start", "side:start"], axis="x")]))])
+        saved = normalize_plan(None, plan)[0].model_dump(mode="json")
+        edited = deepcopy(saved)
+        shapes = {f["id"]: f["geometry"] for f in edited["features"]}
+        shapes["step"]["points"][1][0] = 24
+        with self.assertRaisesRegex(ValueError, "offset"):
+            normalize_plan(None, CadPlanV2.model_validate(edited))
+        shapes["side"]["points"] = [[24, 0], [24, 10]]
+        model, _ = normalize_plan(None, CadPlanV2.model_validate(edited))
+        web = next(f for f in model.features if f.id == "web")
+        self.assertEqual([[24, 4], [40, 4]], web.geometry["points"])
+        impact = revision_impact(dict(planV2=saved), edited, model, {})
+        self.assertEqual("side", impact["parents"]["web"])
+
     def test_uses_original_excel_plan_and_follows_projection_and_detail(self):
         original = fixture()
         frozen = deepcopy(original)

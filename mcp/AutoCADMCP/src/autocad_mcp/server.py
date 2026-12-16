@@ -147,14 +147,28 @@ def drawing_save(drawing: str | None = None, new_path: str | None = None) -> dic
 
 @mcp.tool()
 @cad.on_sta
-def drawing_close(drawing: str | None = None, discard_changes: bool = False) -> dict:
-    """关闭图档。请先保存未保存更改，或明确允许丢弃这些更改。"""
+def drawing_close(drawing: str | None = None, discard_changes: bool = False,
+                  save_if_dirty: bool = False) -> dict:
+    """关闭图档。save_if_dirty 仅接受可写 DWG 的完整路径，不能同时丢弃更改。"""
+    if save_if_dirty and (discard_changes or not drawing or not Path(drawing).is_absolute()):
+        raise CadError("保存后关闭需要完整的 DWG 路径，不能同时丢弃更改。")
     _, doc = cad.ready_document(drawing)
     info = cad.retry_busy(cad.document_info, doc)
+    saved_on_close = False
+    if save_if_dirty:
+        target = cad.file_path(drawing, ".dwg", True)
+        if info["read_only"] or not info["path"] or Path(info["path"]).resolve() != target:
+            raise CadError("关闭前的图档路径或写入权限与请求不符。")
+        if not info["saved"]:
+            doc.Save()
+            info = cad.retry_busy(cad.document_info, doc)
+            if not info["saved"] or not info["path"] or Path(info["path"]).resolve() != target:
+                raise CadError("无法确认关闭前的图档已保存到指定路径。")
+            saved_on_close = True
     if not info["saved"] and not discard_changes:
         raise CadError("图档有未保存更改。请先保存或明确传入 discard_changes=true。")
     doc.Close(False)
-    return {"closed": info["name"]}
+    return {"closed": info["name"], **({"saved_on_close": saved_on_close} if save_if_dirty else {})}
 
 
 @mcp.tool()

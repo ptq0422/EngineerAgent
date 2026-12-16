@@ -76,7 +76,15 @@ def _workbook_cells(path):
     try:
         cells, units = {}, {}
         acceptance = {}
+        layout = sha256()
+        # The direct replacement path accepts literal cells only. Cached formula
+        # results must never be mistaken for editable engineering inputs.
+        from zipfile import ZipFile
+        with ZipFile(path) as archive:
+            formulas = any(re.search(rb"<(?:\w+:)?f[\s/>]", archive.read(name))
+                           for name in archive.namelist() if name.startswith("xl/worksheets/") and name.endswith(".xml"))
         for sheet in workbook.worksheets:
+            layout.update(json.dumps([sheet.title, sheet.sheet_state]).encode())
             if sheet.title == SHEET_NAME:
                 try:
                     acceptance["drawing_acceptance"] = read_sheet_rules(sheet)
@@ -87,16 +95,22 @@ def _workbook_cells(path):
             value_column = unit_column = None
             for row in sheet.iter_rows():
                 headers = {cell.value.strip().casefold(): index for index, cell in enumerate(row) if isinstance(cell.value, str)}
-                value_header = headers.get("数值", headers.get("value"))
+                value_header = headers.get("数值", headers.get("value", headers.get("规格或数值")))
                 unit_header = headers.get("单位", headers.get("unit"))
                 if value_header is not None and unit_header is not None:
                     value_column, unit_column = value_header, unit_header
                 for index, cell in enumerate(row):
+                    if cell.value is not None:
+                        numeric = type(cell.value) in (int, float)
+                        layout.update(json.dumps([cell.coordinate, cell.data_type, None if numeric else cell.value],
+                                                 default=str).encode())
                     if type(cell.value) in (int, float) and math.isfinite(cell.value):
                         numbers[cell.coordinate] = cell.value
                         if index == value_column and unit_column < len(row):
                             if unit := source_unit(row[unit_column].value):
                                 labels[cell.coordinate] = unit
+        if not formulas and SHEET_NAME not in workbook.sheetnames:
+            acceptance["parameter_layout"] = layout.hexdigest()
         return cells, units, acceptance
     finally:
         workbook.close()
@@ -235,6 +249,7 @@ def load_parameter_sources(data_dir, owner, attachment_ids):
         by_digest[manifest.get("sha256")] = {"sha256": manifest.get("sha256"),
                                               "numeric_cells": manifest.get("numeric_cells"),
                                               "cell_units": manifest.get("cell_units"),
+                                              "parameter_layout": manifest.get("parameter_layout"),
                                               "drawing_acceptance": manifest.get("drawing_acceptance"),
                                               "acceptance_error": manifest.get("acceptance_error")}
     return sources

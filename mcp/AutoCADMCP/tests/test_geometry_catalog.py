@@ -35,6 +35,18 @@ class Entity:
 
 
 class EntityCatalogTests(unittest.TestCase):
+    def test_linear_slide_can_restore_actual_text_position_without_touching_witnesses(self):
+        entity = Mock(Normal=(0, 0, 1), TextPosition=(10, 6, 0))
+        with patch.object(geometry, "_doc"), patch.object(geometry, "_editable_entity", return_value=entity), \
+             patch.object(geometry.cad, "point", side_effect=tuple), \
+             patch.object(geometry.cad, "set_property", side_effect=setattr) as setter:
+            move = geometry.linear_dimension_slide.__wrapped__
+            undo = move("A3", [3, 0], "sample.dwg")
+            self.assertEqual(tuple(entity.TextPosition), (13, 6, 0))
+            move("A3", undo["reverse"], "sample.dwg")
+            self.assertEqual(tuple(entity.TextPosition), (10, 6, 0))
+            self.assertTrue(all(call.args[1] == "TextPosition" for call in setter.call_args_list))
+
     def test_wrapped_text_uses_native_mtext_with_explicit_paragraphs(self):
         entity = Mock(Handle="E4", ObjectName="AcDbMText", Layer="0")
         doc = Mock()

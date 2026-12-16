@@ -38,7 +38,11 @@ export default function TaskReviewSummary({ task, currentVersion, children }) {
   const keyValues = [...primaryValues];
   if (plan.excelRevision) {
     const { path, previousSha256, sha256, changes } = plan.excelRevision;
-    keyValues.push(["验收表版本", `${path} · ${previousSha256.slice(0, 10)} → ${sha256.slice(0, 10)}`]);
+    keyValues.push([plan.excelRevision.ordinary ? "参数表版本" : "验收表版本", `${path} · ${previousSha256.slice(0, 10)} → ${sha256.slice(0, 10)}`]);
+    if (plan.excelRevision.ordinary) keyValues.push(["确认前核对", "请核对其他视图、未绑定说明及原始 PDF 与新版表格的差异。"]);
+    for (const rule of plan.excelRevision.ruleChanges ?? []) {
+      keyValues.push(["同步验收值", `${rule.target}（${rule.id}） ${rule.before} → ${rule.after} ${rule.unit}`]);
+    }
     for (const row of changes) {
       if (row.datum) {
         const format = values => values.map(x => Number(x.toPrecision(10))).join("、");
@@ -51,6 +55,8 @@ export default function TaskReviewSummary({ task, currentVersion, children }) {
         keyValues.push(["左右孔心边距", `${format(row.marginsBefore)} → ${format(row.marginsAfter)} ${row.unit}`]);
         continue;
       }
+      for (const group of row.projectionChanges ?? []) keyValues.push(["请确认投影关联", `${group.view} 视图的 ${group.id} 共 ${group.count} 条隐线将随孔径调整`]);
+      for (const change of row.textChanges ?? []) keyValues.push(["孔组说明", `${change.before} → ${change.after}`]);
       keyValues.push([`${row.label} · ${row.cell}`,
         `${row.before} → ${row.after} ${row.unit} · 直接绑定 ${row.members.length} 个图元（${row.members.join("、")}）`]);
     }

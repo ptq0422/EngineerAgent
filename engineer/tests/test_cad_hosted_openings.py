@@ -122,7 +122,7 @@ class HostedOpeningTests(unittest.TestCase):
         self.assertEqual([60, 60, 60, 40], [stage["entity_count"] for stage in compiled["stages"]])
         authored_features = [{"id": f"line_{index}", "kind": "line",
                               "geometry": {"points": [[0, 0], [100, 0]]}} for index in range(201)]
-        with self.assertRaisesRegex(ValidationError, "at most 200"):
+        with self.assertRaisesRegex(ValidationError, "超过 200 个特征"):
             normalize_plan(None, {"features": authored_features})
 
     def test_one_region_drives_door_swing_and_component_placement_checks(self):

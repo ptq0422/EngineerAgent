@@ -80,12 +80,12 @@ from document_sources import (VISUAL_LIMIT, ChatAttachment, load_visuals, prepar
                               source_catalog, workspace_visuals)
 from web_visuals import web_visuals
 from cad_plan_contract import operation_field_guide
-from cad_draft import DrawingDraft, DraftPatch, DraftRead
+from cad_draft import DrawingDraft, DraftPatch, DraftRead, expand_feature_rows
 from cad_point_links import PlanPointLink
 from cad_request_audit import RequestAudit, UnboundChange
 from cad_revision_checks import prepare_revision_check
 from cad_interval import PositionQuestion
-from cad_excel_revision import excel_revision_mode, plan_excel_revision
+from cad_excel_revision import excel_revision_mode, plan_excel_revision, capture_parameter_tables
 from document_sources import load_parameter_sources
 from wps_document_workflow import (DocumentPlan, ReportPlan, plan_new_document, plan_source_report,
                                    plan_template_document, requests_document)
@@ -152,6 +152,8 @@ CAD_PROMPT = (
     "新建使用 plan.point_links，修改使用 point_links。每项填写 id、target、vertex、source、segment，顶点和边从 0 编号；"
     "后端把目标顶点落到同视图指定直边或圆弧的最近点。需要严格保留 X 或 Y 位置时才填 axis=x 或 y。接合验收自动生成。"
     "连接件两端都要引用实际对应边；两个投影视图各自检查可见接合。"
+    "同一边界在主视和剖视均有表达时用 projected_offset_relation 从同一实物基准校核对应位置，视图内连接线端点可用 point_links 跟随边界。"
+    "孔心或对称槽中心明确位于分布圆时，每个成员用 anchor_contact_relation，expected 设 anchor=孔ID:center 或槽ID:bounds_center、circle=分布圆ID。"
     "要求改变剖切线穿过的一排孔时用 section_view_id 选孔，按图纸主视局部 X/Y 给毫米位移。工具会重算剖切线、剖面填充、边视投影和关联尺寸。"
     "如旧技术说明与修改直接矛盾，可用 note_updates 按说明 ID 提交修订。此类任务无需逐个查剖面填充句柄。"
     "用户说「画一个」「帮我画一张」且未指定沿用现有图纸时，按新建任务处理。当前预览与历史成果不会代替本轮任务。"
@@ -254,7 +256,9 @@ CAD_PROMPT = (
     '孔位尺寸 parameters 必填示例 {"axis":"x","datum":[0,0],"position":[20,-10]}，axis 可选 x 或 y，另两项分别是二维基准点和尺寸线位置。'
     "网格展开的实体 ID 为阵列 ID 加下划线及从 1 开始的序号，先按每行的 x 顺序，再按 y 的顺序。"
     "中心线优先通过 centerline 的 inputs.feature_refs 引用单个圆孔或 properties.role=obround_slot 的槽，"
-    "由后端生成圆孔十字线和圆头槽长轴。显式中心线可用 parameters.segments。中心线省略 outputs。"
+    "由后端生成圆孔十字线和圆头槽长轴。优先用 parameters.overhang 表示每端伸出长度（图纸单位），"
+    "extension 是总长倍率，不能与 overhang 同用。显式中心线只用 parameters.segments。中心线省略 outputs。"
+    "自动排版时让系统放置尺寸文字，用户要求固定文字或尺寸位置时用 presentation.layout=manual。"
     "使用 plan 时，把几何写入 plan.features，并在 plan.annotations 或 plan.operations 中提交所有尺寸和文字实体。"
     "视图名用 view_label，inputs.view 指定视图，parameters.content 填名称，高度和位置可交给后端。其余文字给 content、insertion_point、height。"
     "整图标题、图号和全图技术说明填写 create_drawing 的 sheet.title、sheet.drawing_number、sheet.notes。"
@@ -679,7 +683,7 @@ async def tool(client: StdioClient, tool_name: str, *, wait_seconds=75, **argume
     label = f"{tool_name} · {operation}" if operation else tool_name
     with activity("mcp", label) as event:
         if tool_name == "acad_start" and not arguments:
-            return await ensure_autocad(client, wait_seconds)
+            return await ensure_autocad(client, wait_seconds, event=event)
         session_log = getattr(client, "engineering_trace_session", None)
         trace = CURRENT_TRACE.get() if session_log else None
         if trace:
@@ -696,13 +700,18 @@ async def tool(client: StdioClient, tool_name: str, *, wait_seconds=75, **argume
 _autocad_process = None
 
 
-async def ensure_autocad(client, wait_seconds):
+async def ensure_autocad(client, wait_seconds, *, event=None):
     global _autocad_process
+    if event is None:
+        event = {}
     status = await invoke_mcp(client, "acad_start", 10, {"probe": True})
     if "version" in status:
+        event["cadStartup"] = "reuse"
         return status
+    event["cadStartup"] = "wait"
     if status["state"] == "not_running" and (_autocad_process is None or _autocad_process.poll() is not None):
         exe = Path(status["executable"])
+        event["cadStartup"] = "launch"
         try:
             # Start from the backend, outside the MCP client's Windows cleanup job.
             _autocad_process = subprocess.Popen(
@@ -710,6 +719,7 @@ async def ensure_autocad(client, wait_seconds):
                 env={key: os.environ[key] for key in AUTOCAD_ENV if key in os.environ},
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
+            event["cadLaunchPid"] = _autocad_process.pid
         except OSError as exc:
             raise HTTPException(502, f"AutoCAD 无法启动，请检查安装路径和权限（{getattr(exc, 'winerror', None) or exc.errno}）。") from exc
     try:
@@ -2341,6 +2351,7 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
                 return {"error":str(exc)}
         if isinstance(plan, CadPlanV2):
             plan = plan.model_dump()
+        plan = expand_feature_rows(plan)
         drawing_draft.remember({
             "entities": entities, "dimensions": dimensions, "texts": texts, "unit": unit,
             "parameter_bindings": parameter_bindings, "stages": stages, "output_title": output_title,
@@ -2506,6 +2517,7 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
             payload["designBasis"] = basis
         if resolved_parameters:
             payload["drawingParameters"] = list(resolved_parameters.values())
+            capture_parameter_tables(payload, parameter_sources)
         payload["outputTitle"] = output_title if isinstance(output_title, str) else plan_v2.output_title
         payload["webSources"] = [{key: hit[key] for key in ("title", "url", "host", "date", "official")} for hit in web_hits.values()]
         return save_task("cad", "create", payload, semantic_proposals=semantic_proposals)
@@ -2870,6 +2882,8 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
         "条件、否定和设计假设不得转成无条件候选。返回 planned 后停止提交。"
         "比较后先读 requestReview，eligible 为空时调整方案，不得忽略冲突。若有 swapSearch，说明换位前后的检修距离和其他设备的取舍。"
         "资料已足够时尽快提交 create_drawing，留出轮次处理退回原因。填充操作使用 inputs.boundaries 引用闭合轮廓。"
+        "复杂图按视图分配特征，每视图上限200、整图400，阵列按展开后计。连续同层轮廓优先用多段线，保留须单独引用的对象。"
+        "为缩短输出，plan.features 成员可简写为 [id,kind,view,geometry]，例如 [\"a\",\"line\",\"v\",{\"points\":[[0,0],[5,0]]}]。有 properties 时作为第五项保留。不要重复默认字段。"
         "退回后参考 next_tool，有明确对象 ID 时用 patch_drawing_draft 局部修正，顶层字段或缺失对象需重新提交 create_drawing。"
         "忘记原对象可先 read_drawing_draft，保留已有视图、尺寸和用户要求。"
         "各视图同一位置比较要共用同一物理基准。总尺寸从实际测量基准到极值，用原生关联尺寸验收。"
@@ -3044,6 +3058,7 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
     required_plans = requested_families or (("solidworks",) if native_solidworks or continuing_solidworks else ("cad",) if fresh_drawing or linked_plan_edit else ())
     linked_prompt = ("本轮修改已经发布的二维图纸。已登记的特征、尺寸和说明使用原计划 ID，"
                      "一次读取涉及视图后局部修改，新增验收引用实际图元或由几何链接自动生成。"
+                     "复用已有链接。验收关系只校核，未被链接驱动的关联几何需一并修改。原计划遗漏的明确关系可用 add_requirements 补齐，不能只改验收数值。"
                      "只有需要修改计划之外的实体时才检查 DWG。已有对象可定位且可由资料决定时，提交待确认任务单。")
 
     streamed_prose = []

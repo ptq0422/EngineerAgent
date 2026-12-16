@@ -1,7 +1,7 @@
 """Check the physical meaning of parameter bindings after CAD normalization."""
 import math
 
-from cad_geometry_checks import profile_extrema
+from cad_geometry_checks import profile_extrema, rectangular_plate
 from cad_plan_contract import pattern_members
 from cad_relations import TOLERANCE
 from engineering_parameters import binding_paths, binding_target
@@ -40,6 +40,12 @@ def _measure(item, field):
     name = field.removeprefix("geometry.")
     if name == "diameter":
         return 2 * geometry["radius"]
+    if name == "radius" and geometry.get("points") and geometry.get("closed"):
+        # Normalization replaces the rectangle's corner radius with tangent arcs.
+        plate = rectangular_plate(geometry["points"], geometry.get("bulges"))
+        if plate is None:
+            raise ValueError("无法从轮廓确认矩形圆角半径")
+        return plate[-1]
     # A normalized rectangle can retain its input width even after a vertex edit.
     if geometry.get("points") and geometry.get("closed") and name in {"width", "height", "origin.0", "origin.1"}:
         axis = int(name in {"height", "origin.1"})
@@ -78,8 +84,46 @@ def _index(plan):
             for key in ("features", "annotations", "operations", "requirements", "hole_patterns")}
 
 
+def _explicit_angles(model):
+    for section in ("operations", "annotations"):
+        for op in model.get(section, []):
+            if op.get("kind") != "angular_dimension":
+                continue
+            points = op.get("parameters", {}).get("points")
+            if not isinstance(points, list) or len(points) != 4:
+                continue
+            center, a, b, arc = points
+            if not all(isinstance(p, (list, tuple)) and len(p) >= 2
+                       and all(type(n) in (int, float) for n in p[:2]) for p in points):
+                continue
+            if any(p[:2] == center[:2] for p in (a, b, arc)):
+                continue
+            start, end, marker = [math.atan2(p[1]-center[1], p[0]-center[0]) for p in (a, b, arc)]
+            span = (end - start) % math.tau
+            yield math.degrees(span if (marker - start) % math.tau <= span else math.tau - span)
+
+
+def _check_unbound_angles(original, revised):
+    # Numerical coincidence is not a binding. Flag loss of the final matching
+    # measurement for review, without assigning an object or moving its rays.
+    for fact in original.get("drawingParameters", []):
+        if (fact.get("bindings") or fact.get("unit") != "deg" or fact.get("status") != "resolved"
+                or type(fact.get("value")) not in (int, float)):
+            continue
+        source = next((e for e in fact.get("evidence", []) if e.get("method") == "excel_cell"
+                       and e.get("qualifier") == "exact"), None)
+        if not source:
+            continue
+        def matches(model):
+            return any(math.isclose(a, fact["value"], abs_tol=TOLERANCE) for a in _explicit_angles(model))
+        if matches(original.get("planV2", {})) and not matches(revised):
+            raise ValueError(f"{source.get('location')}!{source.get('cell')} 的 {fact['value']:g}° 未绑定，"
+                             "修订后找不到相符的角度标注，请核对来源并重新规划。")
+
+
 def check_parameter_revision(original, revised):
     """Check expanded members against the recorded value, or the shared parameter's original value."""
+    _check_unbound_angles(original, revised)
     constraints = parameter_constraints(original)
     if not constraints:
         return {}

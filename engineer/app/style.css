@@ -1421,7 +1421,64 @@ body { background: var(--surface-page); color: var(--text-primary); }
 .cad-workspace > .preview { position: relative; display: flex; overflow: hidden; background: var(--surface-panel); }
 .preview-body { position: relative; display: flex; flex: 1; min-width: 0; min-height: 0; }
 .preview-document { min-width: 0; min-height: 0; }
-.preview-document { container: document / inline-size; }
+.preview-document { container: document / inline-size; position: relative; }
+.cad-playback ~ * { visibility: hidden; }
+.cad-playback {
+  position: absolute; inset: 0; z-index: 3; display: flex; flex-direction: column;
+  color: var(--text-primary); font-size: var(--font-size-sm); font-variant-numeric: tabular-nums;
+  background: var(--surface-panel);
+}
+.cad-playback header, .cad-playback footer { display: flex; align-items: center; }
+.cad-playback header { gap: 12px; min-height: 54px; padding: 0 12px 0 18px; border-bottom: 1px solid var(--border-subtle); }
+.cad-playback header span { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-weight: 500; }
+.cad-playback strong { display: flex; align-items: center; gap: 7px; font-weight: 600; color: var(--brand-strong); white-space: nowrap; }
+.cad-playback.is-live strong:before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--brand); box-shadow: 0 0 0 4px var(--brand-soft); }
+.cad-progress { height: 2px; background: linear-gradient(to right,var(--brand) var(--progress),transparent var(--progress)); }
+.cad-stage { position: relative; flex: 1; min-height: 0; margin: 12px 16px; display: grid; place-items: center;
+  background: radial-gradient(color-mix(in srgb,var(--brand) 12%,transparent) .7px,transparent .9px) center / 20px 20px; }
+.cad-stage > svg { position: absolute; width: 100%; height: 100%; inset: 0; }
+.cad-sheet .cad-contour { stroke-width: var(--cad-hairline); }
+.cad-stage > small { position: absolute; bottom: 0; right: 0; padding: 2px 5px; background: var(--surface-panel); }
+.cad-playback small, .cad-stage > span { color: var(--text-tertiary); font-size: var(--font-size-xs); }
+.cad-stage .cad-measure, .cad-sheet text.dwg-readable-dimension {
+  font-weight: 600; fill: var(--brand-strong); stroke: var(--surface-panel) !important;
+  stroke-width: .2em; paint-order: stroke fill; stroke-linejoin: round;
+}
+.cad-playback footer {
+  flex: none; align-self: center; width: min(560px,calc(100% - 32px)); padding: 7px 12px 7px 8px;
+  border: 1px solid var(--border-default); border-radius: 30px; margin: 0 0 16px; gap: 3px;
+  background: var(--surface-panel); box-shadow: 0 4px 16px #142c2210, 0 1px 3px #142c2208;
+}
+.cad-playback button {
+  flex: none; display: grid; place-items: center; width: 32px; height: 32px; padding: 0; border: none;
+  border-radius: 50%; cursor: pointer; color: var(--text-secondary); background: transparent;
+}
+.cad-playback button:hover { background: var(--surface-hover); color: var(--brand-strong); }
+.cad-playback button:disabled { opacity: .32; cursor: default; }
+.cad-playback .cad-play-main { width: 36px; height: 36px; background: var(--brand); color: var(--text-on-brand); margin-right: 3px; }
+.cad-playback .cad-play-main:hover { background: var(--brand-hover); color: var(--text-on-brand); }
+.cad-playback footer span { font-size: var(--font-size-xs); white-space: nowrap; }
+.cad-playback footer button:last-child { width: 44px; border-radius: 16px; font-weight: 600; margin-left: 4px; font-size: var(--font-size-xs); }
+.cad-playback input[type=range] {
+  min-width: 0; flex: 1; margin: 0 10px; appearance: none; height: 28px; cursor: pointer;
+  background: linear-gradient(to right,var(--brand) var(--progress),var(--border-default) var(--progress)) center / 100% 4px no-repeat;
+}
+.cad-playback input::-webkit-slider-thumb { appearance: none; border-radius: 50%; background: var(--brand); width: 12px; height: 12px; }
+@container document (width < 410px) {
+  .cad-playback footer { width: calc(100% - 12px); gap: 0; padding-right: 5px; }
+  .cad-playback footer button:not(:first-child,:last-child) { display: none; }
+  .cad-playback header { gap: 8px; padding-left: 12px; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .cad-stage > svg .cad-ink, .cad-running .cad-ink { animation: cad-ink-in .21s ease-out; }
+  .cad-enter { animation: cad-enter .16s ease-out; }
+  .cad-progress { transition: background .15s; }
+}
+@keyframes cad-enter { from { opacity: .45; } to { opacity: 1; } }
+@keyframes cad-ink-in {
+  from { stroke-dasharray: 1; stroke-dashoffset: 1; stroke: var(--brand); }
+  to { stroke-dasharray: 1; stroke-dashoffset: 0; }
+}
 .asset-title {
   display: flex; flex: none; flex-wrap: wrap; align-items: center; justify-content: space-between;
   gap: 10px 14px; min-height: 56px; padding: 9px var(--space-4); border-bottom: 1px solid var(--border-subtle);
@@ -1575,6 +1632,14 @@ body { background: var(--surface-page); color: var(--text-primary); }
 .dwg-image-stack { width: var(--sheet-width); aspect-ratio: var(--dwg-aspect); background: var(--workbench-paper, var(--surface-panel)); box-shadow: var(--shadow-1); }
 .dwg-vector-preview > svg { color: var(--text-primary); }
 .dwg-vector-preview text { fill: var(--text-primary); }
+.dwg-vector-preview text.dwg-readable-dimension {
+  font-weight: 600;
+  stroke: var(--workbench-paper, var(--surface-panel));
+  stroke-width: .16em;
+  paint-order: stroke fill;
+  stroke-linejoin: round;
+}
+.dwg-toolbar .ui-icon-button[aria-pressed="true"] { background: var(--brand-soft); color: var(--brand-strong); }
 .dwg-viewport { container: drawing / inline-size; }
 .dwg-toolbar, .dwg-readable-notes {
   position: absolute; z-index: 4; bottom: 14px; border: 1px solid var(--border-default); border-radius: var(--radius-lg);

@@ -248,6 +248,7 @@ def task_section(task, current):
         parts.append("<table><thead><tr><th>来源与内容</th><th>状态</th><th>规则</th></tr></thead><tbody>")
         for item in evidence["rows"]:
             proof = [_text('、'.join(item['rules']))]
+            proof.extend(_text(note) for note in item.get("records", []))
             for part in item.get("parts", []):
                 if part["rules"]:
                     proof.append(_text(f"{part['status']} · {part['text']}"))

@@ -7,6 +7,23 @@ from test_cad_excel_revision import attachment, fixture
 
 
 class SpacingTests(TestCase):
+    def test_bound_corner_radius_uses_normalized_arcs(self):
+        from cad_geometry_checks import rounded_rectangle_geometry
+        from cad_parameter_guard import check_parameter_revision
+        plan = fixture()["plan"]
+        model = plan["planV2"]
+        plate = model["features"][0]["geometry"]
+        points, bulges = rounded_rectangle_geometry([0, 0], 240, 140, 10)
+        plate.update(points=points, bulges=bulges)
+        path = "features.plate.geometry.radius"
+        plan["drawingParameters"].append(dict(id="fillet", bindings=[dict(path=path, value=10, unit="mm")]))
+        self.assertEqual(["plate"], check_parameter_revision(plan, model)[path])
+        changed = deepcopy(model)
+        points, bulges = rounded_rectangle_geometry([0, 0], 240, 140, 14)
+        changed["features"][0]["geometry"].update(points=points, bulges=bulges, radius=10)
+        with self.assertRaisesRegex(ValueError, "实际 14"):
+            check_parameter_revision(plan, changed)
+
     def test_rounded_plate_checks_real_edge_clearance(self):
         from cad_array_spacing import apply_pitch
         from cad_geometry_checks import rounded_rectangle_geometry

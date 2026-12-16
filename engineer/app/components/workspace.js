@@ -5,6 +5,8 @@ import { AssistantRuntimeProvider, useAuiState, useLocalRuntime } from "@assista
 import dynamic from "next/dynamic";
 import ConnectionSettings from "./connection-settings";
 import DwgPreview from "./dwg-preview";
+import CadPlayback from "./cad-playback";
+import { cadSequence } from "../lib/cad-sequence.mjs";
 import EntityInspector from "./entity-inspector";
 import { fileReference } from "./reference-chip";
 import Icon from "./ui-icon";
@@ -150,6 +152,17 @@ function Preview({ active, setActive, local, generatedCad, generatedName, onRefe
   const [, nameStart, nameEnd] = /^(.+?)(.{0,4}\.[a-z0-9]{1,8})$/iu.exec(name ?? "") ?? [];
   const sourceKey = local?.path || drawingUrl || cadFile?.name;
   const drawingTask = drawingSourceTask(tasks, generatedCad, local?.path);
+  const [playback, setPlayback] = useState(null);
+  const running = tasks.find(t => t.thread === threadId && t.kind === "create" && ["executing", "verifying"].includes(t.status));
+  const sequence = !tutorialSample && cadSequence(running || (isDrawing && drawingTask));
+  const playing = sequence && (playback?.key === sequence.key ? playback.open && playback.source === sourceKey : sequence.live);
+  function showSequence(open) {
+    setPlayback({ key: sequence.key, open, source: sourceKey });
+  }
+  useEffect(() => {
+    if (sequence?.live) setPlayback({ key: sequence.key, open: true, source: sourceKey });
+    else setPlayback(null);
+  }, [sequence?.key, sequence?.live]);
   const inventory = useDrawingComponentGroups(entityResult?.allEntities, drawingTask?.plan?.componentResources,
     { open: isDrawing && inspectorOpen && inspectorView === "components", sourceKey, binding: componentBinding });
   const componentCount = inventory.reduce((count, group) => count + group.instances.length, 0);
@@ -184,6 +197,7 @@ function Preview({ active, setActive, local, generatedCad, generatedName, onRefe
   return <section id={active ? "workbench-preview" : undefined} className={`preview workspace-panel${isDrawing && inspectorOpen ? " preview-inspector-open" : ""}`} aria-label="成果预览">
     <div className="preview-body">
       <div className={`preview-document${empty ? " preview-document--empty" : ""}`}>
+        {playing && <CadPlayback key={sequence.key} sequence={sequence} drawing={entityResult} close={() => showSequence(false)} />}
         <div className="asset-title" data-tutorial-target="preview-header">
           <div className="asset-heading">
             <Icon name={empty ? "layers" : isDrawing ? "drawing" : "file"} />
@@ -194,6 +208,7 @@ function Preview({ active, setActive, local, generatedCad, generatedName, onRefe
             </h2>
           </div>
           <div className="asset-actions" role="group" aria-label="预览工具">
+            {sequence && <Button size="sm" onClick={() => showSequence(true)}>{sequence.live ? "绘制中" : "绘图回放"}</Button>}
             {isDrawing && <CadDrawingTools value={cadDisplay} onChange={setCadDisplay}
               entities={entityResult?.allEntities || entityResult?.entities}
               disabled={busy || !entityResult?.allEntities} />}

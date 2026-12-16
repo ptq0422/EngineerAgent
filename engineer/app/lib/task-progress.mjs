@@ -4,8 +4,14 @@ export const taskLabels = {
   failed: "失败", interrupted: "中断待核对",
 };
 
+export function reviewed(task) {
+  const receipt = task.cadReviewReceipt;
+  return task.status === "completed" && ["create", "modify"].includes(task.kind) && task.result?.verified &&
+    receipt?.cadId && receipt.cadId === task.result.cadId && receipt.revision === task.revision;
+}
+
 export function unresolvedRequirements(task) {
-  if (task.status !== "completed" || !["create", "modify"].includes(task.kind)) return [];
+  if (task.status !== "completed" || !["create", "modify"].includes(task.kind) || reviewed(task)) return [];
   return (task.result?.requirements ?? []).filter(item => item.passed !== true);
 }
 
@@ -13,6 +19,8 @@ export function taskState(task) {
   const { status } = task;
   if (task.reportOutdated) return { label: "旧版报告", tone: "neutral", icon: "clock" };
   if (status === "completed" && task.result?.saveError) return { label: "保存异常", tone: "warning", icon: "alert" };
+  if (reviewed(task)) return { label: task.result.requirements?.some(item => item.passed === false)
+    ? "已知悉问题" : "已人工复核", tone: "neutral", icon: "check" };
   if (unresolvedRequirements(task).length) return { label: "验收待处理", tone: "warning", icon: "alert" };
   const label = taskLabels[status] || status;
   if (status === "completed") return { label, tone: "success", icon: "check" };

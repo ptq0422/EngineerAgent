@@ -43,12 +43,13 @@ def _rejected(error):
     return isinstance(error, AttributeError) and "<unknown>" in str(error)
 
 
-def _perform(operation, args, kwargs, attempts=8, *, retry_attribute=True):
+def _perform(operation, args, kwargs, attempts=8, *, retry_attribute=True, lookup_only=False):
     for attempt in range(attempts):
         try:
             return operation(*args, **kwargs)
         except Exception as error:
-            if attempt == attempts - 1 or not _rejected(error) or (not retry_attribute and isinstance(error, AttributeError)):
+            transient = _rejected(error) or (lookup_only and isinstance(error, AttributeError))
+            if attempt == attempts - 1 or not transient or (not retry_attribute and isinstance(error, AttributeError)):
                 raise
             pythoncom.PumpWaitingMessages()
             time.sleep(0.4)
@@ -343,7 +344,9 @@ def point(values):
 
 def add_entity(doc, layer, method, *args, properties=None, configure=None):
     target = retry_busy(lambda: str(doc.Layers.Item(layer).Name)) if layer is not None else None
-    create = retry_busy(lambda: getattr(doc.ModelSpace, method))
+    # Dynamic dispatch can temporarily hide members during startup. Resolve
+    # the callable separately so a failed lookup never replays a geometry write.
+    create = _perform(lambda: getattr(doc.ModelSpace, method), (), {}, lookup_only=True)
     # A COM call rejected before execution can be retried without adding a second entity.
     entity = _perform(create, args, {}, retry_attribute=False)
     try:

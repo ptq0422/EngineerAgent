@@ -10,12 +10,13 @@ from starlette.exceptions import HTTPException
 from cad_resources import draw_with_resources
 from agent_activity import activity
 from cad_coverage import read_saved_geometry, verify_saved_coverage
-from cad_dimension_layout import inset_label_shifts, caption_shifts, choose_positions, conflicts, diameter_text_anchor
+from cad_dimension_layout import (inset_label_shifts, note_shifts, caption_shifts, choose_positions,
+                                  conflicts, diameter_text_anchor, linear_slides)
 from cad_drawing_style import drawing_layer_lineweights, with_default_text_style
 from cad_revision_checks import comparable, verify_revision
 from cad_geometry_checks import check_geometry
 from cad_plan_contract import PENDING_REQUIREMENT_KINDS, require_executable_checks
-from cad_presentation import check_saved_annotations, straight_edges
+from cad_presentation import check_saved_annotations, straight_edges, geometry_bounds
 from cad_relations import RELATION_KINDS, evaluate_relation, relation_outputs
 
 logger = logging.getLogger(__name__)
@@ -89,6 +90,7 @@ async def repair_created_captions(client, tool, drawing, inspected, targets):
 async def repair_inset_labels(client, tool, drawing, calls, outputs, handles, inspected, geometry, previous, *, staged):
     """Commit translations only after the saved bounds and collision set improve."""
     moves = inset_label_shifts(calls, outputs, inspected, geometry)
+    note_shifts(calls, outputs, inspected, geometry, moves)
     if not moves:
         return False, previous, {}
     if not drawing or not staged.is_absolute() or Path(drawing).name != staged.name:
@@ -129,7 +131,7 @@ async def repair_inset_labels(client, tool, drawing, calls, outputs, handles, in
     return False, previous, {}
 
 
-async def repair_created_dimensions(client, tool, drawing, staged, dimensions, texts, targets, matches, circles=(), edges=()):
+async def repair_created_dimensions(client, tool, drawing, staged, dimensions, texts, targets, matches, circles=(), edges=(), bounds=None):
     """Keep a second placement pass only when the saved DWG has fewer collisions."""
     async def placements(geometry, positions):
         for handle, point in positions.items():
@@ -147,11 +149,25 @@ async def repair_created_dimensions(client, tool, drawing, staged, dimensions, t
     repaired = set()
     try:
         original = await read_saved_geometry(staged, dimensions)
-        for _ in range(2):
-            moves = choose_positions(obstacles(original), texts, targets, circles)
+        for mode in ("lanes", "lanes", "slide", "margin"):
+            slide = mode == "slide"
+            if mode == "margin" and not bounds:
+                continue
+            if slide:
+                moves = linear_slides(obstacles(original), texts, targets, circles)
+            else:
+                moves = choose_positions(obstacles(original), texts, targets, circles,
+                                         bounds=bounds if mode == "margin" else None)
             if not moves:
-                break
-            await placements(original, moves)
+                continue
+            if slide:
+                reverse = {}
+                for key, delta in moves.items():
+                    result = await tool(client, "linear_dimension_slide", drawing=drawing, handle=key, delta=delta)
+                    reverse[key] = result["reverse"]
+                await tool(client, "drawing_save", drawing=drawing)
+            else:
+                await placements(original, moves)
             readback = await read_saved_geometry(staged, dimensions)
             def measured(value):
                 # DWG readers can serialize the same length as 18 or 18.0000000000001.
@@ -163,7 +179,7 @@ async def repair_created_dimensions(client, tool, drawing, staged, dimensions, t
                 return all(
                     snapshot.get(handle, {}).get("label_boxes")
                     and all(matches(snapshot[handle].get(key), measured(before[key]))
-                            for key in ("axis", "witnesses", "measurement") if key in before)
+                            for key in ("axis", "witnesses", "measurement", "text_override") if key in before)
                     for handle, before in original.items() if before.get("label_boxes")
                 )
 
@@ -171,7 +187,12 @@ async def repair_created_dimensions(client, tool, drawing, staged, dimensions, t
             if not stable(readback) or not set(conflicts(obstacles(readback), texts, targets)) < previous:
                 restore = {key: (diameter_text_anchor(original[key]) if original[key].get("axis") == "diametric"
                                  else original[key]["dimension_point"]) for key in moves}
-                await placements(original, restore)
+                if slide:
+                    for key, delta in reverse.items():
+                        await tool(client, "linear_dimension_slide", drawing=drawing, handle=key, delta=delta)
+                    await tool(client, "drawing_save", drawing=drawing)
+                else:
+                    await placements(original, restore)
                 restored = await read_saved_geometry(staged, dimensions)
                 if not stable(restored) or set(conflicts(obstacles(restored), texts, targets)) - previous:
                     raise HTTPException(502, "回退标注排版后测量数据或碰撞状态异常，已停止交付。")
@@ -370,14 +391,25 @@ async def cad_workflow(service, tool, data_root, calls, unit, unit_code, templat
                                and "text_position" not in args}
                     targets.update(handles_by_id[key].upper() for key in layout.get("auto_diameters", [])
                                    if key in handles_by_id and dimensions.get(handles_by_id[key].upper(), {}).get("kind") == "diametric")
+                    # Auto layouts can contain model-suggested positions in scaled details.
+                    # Manual layouts never enable repair_saved_dimensions.
+                    targets.update(handle for handle, args in dimensions.items()
+                                   if args["kind"] == "diametric" and "annotation_scale" in args
+                                   and "text_position" in args and not args.get("diameter_layout"))
                     if targets:
                         texts = {handle.upper(): [(*info["bounds"][0][:2], *info["bounds"][1][:2])]
                                  for handle, info in inspected.items()
                                  if info.get("type") in {"AcDbText", "AcDbMText"} and info.get("bounds")}
+                        grouped = {}
+                        for view, call in zip(call_views or (), calls):
+                            grouped.setdefault(view, []).append(call)
+                        frames = {view: geometry_bounds(group) for view, group in grouped.items()}
                         repaired = await repair_created_dimensions(
                             client, tool, drawing, staged_dwg, dimensions, texts, targets, cad_value_matches,
                             circles=[args for name, args in calls if name == "draw_circle"],
                             edges=[edge for name, args in calls for edge in straight_edges(name, args)],
+                            bounds={handles_by_id[key].upper(): frames[view]
+                                    for key, view in zip(call_outputs or (), call_views or ()) if key in handles_by_id},
                         )
                         for handle in repaired:
                             inspected[handle] = await tool(client, "entity_inspect", drawing=drawing, handle=handle)
@@ -520,12 +552,11 @@ async def cad_workflow(service, tool, data_root, calls, unit, unit_code, templat
                 geometry_outputs.update(indexed)
                 geometry_handles = {handles_by_id[output] for output in geometry_outputs if output in handles_by_id}
                 geometry_handles.update(handle for handle, _ in data["styled_lines"])
-                if (check_annotations and layout.get("repair_saved_dimensions") and not revision_base
+                if (check_annotations and layout.get("repair_saved_dimensions")
                         and template is None and not component_block
-                        and any(k == "draw_circle" for k, _ in calls)
-                        and any(k == "text_create" and 0 < len(a.get("content","")) <= 3 for k,a in calls)):
+                        and any(k == "text_create" for k, _ in calls)):
                     legends = {k:args for k,(name,args) in zip(call_outputs or [],calls)
-                               if k in handles_by_id and name=="text_create" and 0 < len(args.get("content","")) <= 3}
+                               if k in handles_by_id and name=="text_create" and args.get("content")}
                     preview = await read_saved_geometry(staged_dwg, geometry_handles | {handles_by_id[k] for k in legends})
                     shapes = {k:preview.get(h.upper(),{}) for k,h in handles_by_id.items() if k in geometry_outputs}
                     for key in legends:
@@ -541,7 +572,9 @@ async def cad_workflow(service, tool, data_root, calls, unit, unit_code, templat
                             for key in shifts:
                                 inspected[handles_by_id[key]] = items[key]
                                 geometry_handles.add(handles_by_id[key])
-                await tool(client, "drawing_close", drawing=drawing)
+                # AutoCAD may mark the new drawing dirty again during inspection.
+                # Only flush this workflow's private DWG, then verify the closed file.
+                await tool(client, "drawing_close", drawing=str(staged_dwg.resolve()), save_if_dirty=True)
                 drawing = None
                 if not staged_dwg.is_file() or staged_dwg.stat().st_size < 6:
                     raise HTTPException(502, "AutoCAD 未写出有效的 DWG。")
@@ -561,6 +594,12 @@ async def cad_workflow(service, tool, data_root, calls, unit, unit_code, templat
                         raise HTTPException(502, "关闭后回读未能确认图内文字和位置，已停止交付。")
                 geometry_by_output = {output: saved_geometry.get(handle.upper(), {}) for output, handle in handles_by_id.items()
                                       if output in geometry_outputs}
+                # Retain only what can be tied to a saved entity, never just planned calls.
+                revision_result["drawingReadback"] = {
+                    "dimensions": [key for key, item in geometry_by_output.items() if "measurement" in item],
+                    "diameters": {key: 2 * item["radius"] for key, item in geometry_by_output.items()
+                                  if "center" in item and "radius" in item},
+                }
                 if check_annotations:
                     by_output = {output: inspected[handle] for output, handle in handles_by_id.items()}
                     passed, actual = check_saved_annotations(calls, call_outputs or [], by_output, geometry_by_output)

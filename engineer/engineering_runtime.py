@@ -61,6 +61,7 @@ PlotCoordinate = Annotated[float, Field(ge=0, le=1, allow_inf_nan=False)]
 
 
 class TaskRequest(BaseModel):
+    review_snapshot: str | None = Field(default=None, max_length=64)
     plot_focus: tuple[PlotCoordinate, PlotCoordinate] | None = None
     review_attachment: UUID | None = None
     review_page: int = Field(default=1, ge=1, le=4)
@@ -596,6 +597,10 @@ async def execute_task(task):
                 result['template'] = template['name'] if template else None
                 result['workflow'] = 'create'
                 if plan.get("requestContract"):
+                    if (not task.get("autoExecute") and task.get("confirmedAt")
+                            and task.get("confirmedRevision") == task.get("revision")
+                            and any(e["status"] == "awaiting_confirmation" for e in task.get("events", []))):
+                        result["manualConfirmation"] = task["confirmedAt"]
                     result["requestEvidence"] = assess_request(plan, result)
             elif task['kind'] == 'modify':
                 edits = app.CadModification.model_validate({'source': plan['source'], 'edits': plan['edits']}).edits
@@ -899,6 +904,22 @@ async def request(body: TaskRequest):
     task = STORE.get(body.user_id, body.task_id)
     if task['thread'] != body.thread_id:
         raise HTTPException(404, '该任务不属于当前对话。')
+    if body.action in ('acknowledge_cad', 'reopen_cad'):
+        def record_review(row):
+            result = row.get('result') or {}
+            if (row['kind'] not in ('create', 'modify') or row['status'] != 'completed'
+                    or not result.get('cadId') or not result.get('verified') or result.get('saveError')):
+                raise HTTPException(409, '仅可复核已保存并回读的二维图纸。')
+            if row['revision'] != body.revision or row['updatedAt'] != body.review_snapshot:
+                raise HTTPException(409, '验收记录已更新，请刷新后重新核对。')
+            # Acknowledgement belongs to this delivered version. Keep machine evidence immutable.
+            if body.action == 'reopen_cad':
+                row.pop('cadReviewReceipt', None)
+            else:
+                row['cadReviewReceipt'] = dict(at=now(), revision=row['revision'], cadId=result['cadId'])
+
+        STORE.change(body.user_id, body.task_id, record_review)
+        return {'ok': True}
     if body.action in ('cad_plot', 'cad_review'):
         from cad_visual_review import visual_action
         return await visual_action(STORE, task, body)
