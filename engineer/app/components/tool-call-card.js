@@ -115,7 +115,7 @@ export default function ToolCallList({ run, model, setRun, label, progress = fal
   const id = run?.id;
   const activityId = run?.activityId ?? id;
   const running = run?.status === "running";
-  const [open, setOpen] = useState(progress);
+  const [open, setOpen] = useState(false);
   const [now, setNow] = useState(() => Date.now());
 
   useEffect(() => {
@@ -151,22 +151,25 @@ export default function ToolCallList({ run, model, setRun, label, progress = fal
   const summary = running ? active ? toolLabel(active) : modelRunning ? "模型正在处理请求" : run?.phase || "等待下一步进度"
     : statusLabels[run?.status] || "";
   const elapsed = progress && run?.startedAt ? Math.max(0, Math.floor((now - run.startedAt) / 1000)) : null;
+  const modelName = actualModel || model;
+  const title = [label, modelName].filter((value, index, all) => value && all.indexOf(value) === index).join(" · ");
 
   return <details className={progress ? "tool-calls tool-calls-progress" : "tool-calls"}
-    open={open} onToggle={event => setOpen(event.currentTarget.open)}>
+    data-state={run?.status} open={open} onToggle={event => setOpen(event.currentTarget.open)}>
     <summary>
-      {running && progress ? <span className="progress-spinner" aria-hidden="true" /> : <Icon name="task" />}
-      <span className="tool-calls-title" title={actualModel || model}>
-        {label && (actualModel || (progress && model)) ? `${label} · ${actualModel || model}` : label || actualModel || model || "运行记录"}
+      {running ? <span className="progress-spinner" aria-hidden="true" /> : <Icon name="history" />}
+      <span className="tool-calls-title" title={title || summary} aria-live={running ? "polite" : undefined}>
+        {running ? summary : title || "运行记录"}
       </span>
-      {run && <small className={running ? "activity-running" : ""} aria-live="polite">{summary}</small>}
+      {!running && run && <small>{summary}</small>}
       {elapsed !== null ? <span className="tool-calls-count" aria-label="已用时间">{elapsed} 秒</span>
-        : <span className="tool-calls-count">{events.length}</span>}
+        : <span className="tool-calls-count">{events.length} 条</span>}
       <span className="tool-calls-chevron" aria-hidden="true"><Icon name="chevron" /></span>
       {running && progress && <span className="design-track indeterminate activity-progress" role="progressbar" aria-label={summary}>
         <span />
       </span>}
     </summary>
+    {running && modelName && <p className="tool-call-model">{modelName}</p>}
     {!events.length
       ? <p className="tool-calls-empty">{running ? summary + "，有新进度时会自动更新。" : "本轮未收到工具记录。"}</p>
       : <ul className="tool-call-list" aria-label="执行记录">{events.map(event => <ToolCallCard key={event.id} event={event} />)}</ul>}

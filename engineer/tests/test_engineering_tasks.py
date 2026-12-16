@@ -198,6 +198,28 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.runtime.JOBS.clear()
         self.runtime.QUEUES = {'cad': asyncio.Lock(), 'wps': asyncio.Lock()}
 
+    async def test_cad_acknowledgement_is_reversible_and_bound_to_snapshot(self):
+        task = self.store.create(self.owner, 'A', 'ack', 'create', {})
+        result = dict(verified=True, cadId='file', requirements=[dict(passed=False), dict(passed=None)])
+        task = self.store.state(task, 'completed', result=result)
+        body = self.runtime.TaskRequest(user_id=str(self.owner), thread_id='A', task_id=task['id'],
+                                        action='acknowledge_cad', review_snapshot=task['updatedAt'])
+        for update in [{'thread_id': 'B'}, {'revision': 2}, {'user_id': 'unrelated'}]:
+            with self.assertRaises(HTTPException):
+                await self.runtime.request(body.model_copy(update=update))
+        await self.runtime.request(body)
+        saved = self.store.get(self.owner, task['id'])
+        self.assertEqual(saved['result'], result)
+        self.assertEqual(saved['cadReviewReceipt']['cadId'], 'file')
+        with self.assertRaises(HTTPException):
+            await self.runtime.request(body)
+        await self.runtime.request(body.model_copy(update={'action': 'reopen_cad', 'review_snapshot': saved['updatedAt']}))
+        self.assertNotIn('cadReviewReceipt', self.store.get(self.owner, task['id']))
+        for kind in ['wps', 'create']:
+            row = self.store.change(self.owner, task['id'], lambda t: t.update(kind=kind, result={**result, 'verified': kind=='wps'}))
+            with self.assertRaises(HTTPException):
+                await self.runtime.request(body.model_copy(update={'review_snapshot': row['updatedAt']}))
+
     async def test_cad_confirmation_keeps_workbook_and_blocks_conflicts_before_model(self):
         from base64 import b64encode
         from run_cad_joint_plan import workbook
@@ -1810,6 +1832,29 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
              patch.object(self.app, "fetch_document", AsyncMock(return_value={"content": "Reference text"})):
             await self.app.chat(body)
 
+    async def test_unconfirmed_drawing_creation_only_allows_manual_retry(self):
+        from cad_create_workflow import DrawingCreationUncertain, cad_workflow
+        @asynccontextmanager
+        async def service(_):
+            yield object()
+
+        async def tool(_, name, **kwargs):
+            if name == "drawing_new":
+                raise HTTPException(502, "图档正在加载")
+            return {}
+
+        with self.assertRaises(DrawingCreationUncertain) as caught:
+            await cad_workflow(service, tool, self.root, [("draw_circle", {})], "毫米", 4, None)
+        task = await self.planned()
+        request = self.runtime.TaskRequest(user_id=str(self.owner), thread_id="A", task_id=task["id"], action="confirm")
+        with patch("agent_workflows.cad_workflow", AsyncMock(side_effect=caught.exception)) as draw:
+            await self.runtime.request(request)
+            await self.runtime.JOBS[task["id"]]
+            failed = self.store.get(self.owner, task["id"])
+            self.assertEqual(("failed", 1, True), (failed["status"], failed["attempt"], failed["retryable"]))
+            self.assertIn("图档正在加载", failed["error"])
+            draw.assert_awaited_once()
+
     async def test_failed_task_retries_once_then_requires_manual_retry(self):
         task = await self.planned()
         request = self.runtime.TaskRequest(user_id=str(self.owner), thread_id='A', task_id=task['id'], action='confirm')
@@ -1854,13 +1899,19 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual('completed', self.store.get(self.owner, task['id'])['status'])
 
     async def test_cold_start_launches_from_backend_before_waiting_for_mcp(self):
+        from agent_activity import capture
         ready = {"version": "25.1", "hwnd": 42}
         invoke = AsyncMock(side_effect=[{"state": "not_running", "executable": "C:/AutoCAD/acad.exe"}, ready, ready])
         client = object()
         with patch.object(self.app, "_autocad_process", None), \
              patch.object(self.app, "invoke_mcp", invoke), patch.object(self.app.subprocess, "Popen") as launch:
-            self.assertEqual(ready, await self.app.ensure_autocad(client, 100))
-            self.assertEqual(ready, await self.app.ensure_autocad(client, 100))
+            launch.return_value.pid = 4321
+            events = []
+            with capture(events):
+                self.assertEqual(ready, await self.app.tool(client, "acad_start", wait_seconds=100))
+                self.assertEqual(ready, await self.app.tool(client, "acad_start", wait_seconds=100))
+            self.assertEqual([("launch", 4321), ("reuse", None)],
+                             [(e["cadStartup"], e.get("cadLaunchPid")) for e in events])
         launch.assert_called_once()
         self.assertEqual([{"probe": True}, {"launch": False}, {"probe": True}],
                          [call.args[-1] for call in invoke.await_args_list])

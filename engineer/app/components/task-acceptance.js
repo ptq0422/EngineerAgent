@@ -1,7 +1,11 @@
 "use client";
 
 import Badge from "./ui/badge";
+import Button from "./ui/button";
+import { useState } from "react";
+import { reviewed } from "../lib/task-progress.mjs";
 import EmptyState from "./ui/empty-state";
+import { cadDelivery } from "./cad-delivery.mjs";
 
 const labels = {
   entity_exists: "图元数量", text: "图纸文字", dimension: "尺寸标注",
@@ -18,6 +22,7 @@ const labels = {
   centerline: "中心线", hidden_line: "隐藏线", deferred: "待检查项",
 };
 const fields = {
+  description: "说明",
   count: "数量", minimum: "最少数量", layer: "图层", name: "名称", entity_type: "图元类型",
   content: "文字", value: "尺寸", diameter: "直径", tolerance: "容差", center: "圆心",
   length: "长度", width: "宽度", height: "高度", depth: "深度", thickness: "厚度",
@@ -59,7 +64,7 @@ function validationFailed(task) {
 }
 
 function checkStatus(kind, result) {
-  if (kind === "deferred" || kind === "projection_alignment" || typeof result?.passed !== "boolean") return "pending";
+  if (typeof result?.passed !== "boolean") return "pending";
   return result.passed ? "passed" : "failed";
 }
 
@@ -88,8 +93,10 @@ function reportRows(task) {
         (rule.kind === "generated_geometry" && rule.id?.startsWith("pattern:") ? "阵列成员位置与形状" :
           rule.kind === "generated_geometry" && rule.id?.startsWith("design:") ? "设计图元位置与形状" :
           rule.kind === "generated_geometry" && rule.id?.startsWith("projection:") ? "板件投影轮廓与边线" : labels[rule.kind] || rule.kind),
-      subject: criterion || rule.source ? "" : [rule.view, rule.target || expected.name, rule.id].filter(Boolean).join(" · "),
+      subject: rule.kind === "deferred" && rule.request_quote ? rule.request_quote :
+        criterion || rule.source ? "" : [rule.view, rule.target || expected.name, rule.id].filter(Boolean).join(" · "),
       expected: criterion ? `${criterion.minimum ? "至少 " : ""}${criterion.expected}`
+        : rule.kind === "deferred" && typeof expected.description === "string" && Object.keys(expected).length === 1 ? expected.description
         : rule.kind === "native_linear_dimension" ? `核对两个测量点、方向及实测值 ${expected.value} ${expected.unit}`
         : rule.kind === "detail_diameter_relation" ? `按视图比例折算后与 ${expected.source} 直径相同`
         : rule.kind === "concentric_relation" && expected.circles ? `最大圆心距 ≤ ${expected.tolerance}（${expected.circles.join("、")}）`
@@ -120,10 +127,11 @@ function EvidenceReview({ evidence }) {
   const counts = Object.entries(evidence.counts).map(([name, count]) => name + " " + count).join(" · ");
   return <details open={evidence.rows.length <= 3}>
     <summary>逐条需求核对 · {counts}</summary>
-    <p>仅按独立规则和保存记录判断。没有证据的条目需要核对，不能据此判定漏画。</p>
+    <p>依据独立规则、DWG 回读和确认记录核对。部分关联只证明列出的事实，缺少证据仍需复核。</p>
     <ul>{evidence.rows.map(item => <li key={item.id}>
       <small>{item.id} · {item.category} · {item.status}</small>
       {item.text}
+      {item.records?.map(record => <small key={record}>{record}</small>)}
       {item.subject && <small>绘制对象描述 · {item.subject}</small>}
       {item.parts?.filter(part => part.rules.length > 0).map(part => <small key={"part-" + part.offset}>
         {part.status} · {part.text}
@@ -244,15 +252,61 @@ export function RevisionComparison({ check, result }) {
   </section>;
 }
 
+export function CadDeliveryStatus({ task, compact = false }) {
+  const state = cadDelivery(task, reportRows(task));
+  if (!state) return null;
+  if (compact) return <small className="task-warning">{state.title} · 排版 {state.layout}</small>;
+  return <section className="task-review-checks" role="status">
+    <strong>{state.title}</strong>
+    <p>{task.result?.verified ? "DWG 已保存并回读" : "DWG 回读未确认"} · 排版 {state.layout}</p>
+    <p>自动检查 {state.failed} 项未通过，{state.pending} 项未判定。{state.total
+      ? `需求记录中有 ${state.open} 条缺少完整证据。` : "未记录逐条需求证据。"}</p>
+    {state.layoutIssues.length > 0 && <details><summary>查看排版冲突</summary>
+      <ul>{state.layoutIssues.map((text, i) => <li key={i}>{taskValue(text)}</li>)}</ul></details>}
+  </section>;
+}
+
+function ReviewAction({ task, rows }) {
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const state = cadDelivery(task, rows);
+  if (!state || !task.result?.verified || !task.result.cadId || task.result.saveError) return null;
+  const done = reviewed(task);
+  async function save() {
+    setSaving(true);
+    setError("");
+    try {
+      const res = await fetch("/api/tasks", { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: done ? "reopen_cad" : "acknowledge_cad", thread_id: task.thread,
+          task_id: task.id, revision: task.revision, review_snapshot: task.updatedAt }) });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "复核未保存，请刷新重试。");
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      window.dispatchEvent(new CustomEvent("engineering-task-updated", { detail: task.thread }));
+      setSaving(false);
+    }
+  }
+  return <section className="task-review-checks">
+    {!done && rows.some(row => row.status !== "passed") && <ul>{rows.filter(row => row.status !== "passed").map((row, i) =>
+      <li key={i}>{row.subject || row.title} · {taskValue(row.actual ?? row.expected)}</li>)}</ul>}
+    <p>{done ? "本版复核时间 " + new Date(task.cadReviewReceipt.at).toLocaleString() :
+      "核对下方记录后，可关闭本版提醒。原始检查结果保留，修订版需单独复核。"}</p>
+    <Button size="sm" disabled={saving} variant={done ? "secondary" : "primary"} onClick={save}>
+      {saving ? "保存中…" : done ? "撤销复核" : state.conflict ? "已知悉问题，关闭提醒" : "确认已复核"}</Button>
+    {error && <p role="alert">{error}</p>}
+  </section>;
+}
+
 export default function TaskAcceptance({ task }) {
   const rows = reportRows(task);
   const failed = validationFailed(task);
   const counts = { passed: 0, failed: 0, pending: 0 };
   for (const row of rows) counts[row.status]++;
   return <div className="task-acceptance" data-tutorial-target="acceptance-report">
-    {task.status === "completed" && task.result?.verified && <p role="status">
-      {counts.failed ? `DWG 已保存并回读，${counts.failed} 项验收未通过。` : "DWG 已保存并回读。逐项验收见下方。"}
-    </p>}
+    <CadDeliveryStatus task={task} />
+    <ReviewAction task={task} rows={rows} />
     {task.plan.revisionCheck && <RevisionComparison check={task.plan.revisionCheck} result={task.result?.revisionComparison} />}
     <RequestTrace task={task} rows={rows} />
     {failed && <div className="task-review-error" role="status">

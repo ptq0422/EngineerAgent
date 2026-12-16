@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef } from "react";
-import { panelLimits } from "../lib/workbench-layout";
+import { panelLimits } from "../lib/workbench-layout.mjs";
 
 const labels = { nav: "调整项目导航宽度", files: "调整工程文件宽度", agent: "调整 AI 助手宽度" };
 

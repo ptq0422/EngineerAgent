@@ -1,31 +1,54 @@
 "use client";
 
-import { Children, useState } from "react";
+import { Children, useRef, useState } from "react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import Button from "../ui/button";
+import Icon from "../ui-icon";
+import IconButton from "../ui/icon-button";
+import CopyButton from "./copy-button";
 
 function CodeBlock({ children }) {
-  const [copyState, setCopyState] = useState("");
   const language = /^language-(.+)$/.exec(children?.props?.className || "")?.[1];
   const code = children?.props?.children;
-
-  async function copy() {
-    try {
-      await navigator.clipboard.writeText(code.replace(/\n$/, ""));
-      setCopyState("已复制");
-    } catch {
-      setCopyState("请选中代码后手动复制");
-    }
-  }
-
   return <div className="markdown-code-block">
     <div className="markdown-code-bar">
       <span>{language || "代码"}</span>
-      {typeof code === "string" && <Button size="sm" variant="ghost" onClick={() => void copy()}>复制代码</Button>}
-      {copyState && <span className="markdown-copy-status" role="status">{copyState}</span>}
+      {typeof code === "string" && <CopyButton label="复制代码" getText={() => code.replace(/\n$/, "")} />}
     </div>
     <pre tabIndex={0} aria-label={language ? language + " 代码" : "代码"}>{children}</pre>
+  </div>;
+}
+
+// Use rendered cell text so emphasis, links and inline code paste cleanly into a spreadsheet.
+function MessageTable({ node, ...props }) {
+  const table = useRef(null);
+  const dialog = useRef(null);
+  const [expanded, setExpanded] = useState(false);
+  const rows = node.children.find(child => child.tagName === "tbody")?.children.filter(row => row.tagName === "tr").length ?? 0;
+  const getText = () => Array.from(table.current.rows, row =>
+    Array.from(row.cells, cell => cell.innerText.replace(/[\r\n\t]+/g, " ").trim()).join("\t")).join("\n");
+  return <div className="message-table">
+    <div className="markdown-code-bar">
+      <span className="icon-label"><Icon name="table" />表格 · {rows} 行</span>
+      <CopyButton label="复制表格" getText={getText} />
+      <IconButton size="sm" icon="expand" label="放大表格" aria-haspopup="dialog"
+        onClick={() => { setExpanded(true); dialog.current.showModal(); }} />
+    </div>
+    <div className="markdown-table-scroll" role="region" aria-label="消息表格" tabIndex={0}>
+      <table ref={table} {...props} />
+    </div>
+    <dialog ref={dialog} className="task-review-dialog message-table-dialog" aria-label="完整表格" onClose={() => setExpanded(false)}>
+      <div className="task-review-frame">
+        <header className="task-review-header">
+          <h2>表格 · {rows} 行</h2>
+          <CopyButton label="复制表格" getText={getText} />
+          <IconButton icon="close" label="关闭表格" onClick={() => dialog.current.close()} />
+        </header>
+        {expanded && <div className="markdown-table-scroll" role="region" aria-label="表格内容" tabIndex={0}>
+          <table {...props} />
+        </div>}
+      </div>
+    </dialog>
   </div>;
 }
 
@@ -112,7 +135,7 @@ const components = {
   strong: Emphasis,
   li: CheckItem,
   pre: Pre,
-  table: ({ node, ...props }) => <div className="markdown-table-scroll" role="region" aria-label="消息表格" tabIndex={0}><table {...props} /></div>,
+  table: MessageTable,
   a: ({ node, ...props }) => <a {...props} target="_blank" rel="noopener noreferrer" />,
   img: ({ alt }) => alt ? <span>{alt}</span> : null,
 };

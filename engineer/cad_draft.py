@@ -10,6 +10,20 @@ from pydantic import BaseModel, Field
 DraftSection = Literal["features", "views", "operations", "annotations", "requirements", "point_links", "hole_patterns"]
 
 
+def expand_feature_rows(plan):
+    """Decode short tool input before binding, draft patches and normal validation."""
+    if not isinstance(plan, dict) or not isinstance(plan.get("features"), list):
+        return plan
+    def unpack(row):
+        if isinstance(row, list) and len(row) in (4, 5) and isinstance(row[3], dict):
+            item = dict(id=row[0], kind=row[1], view=row[2], geometry=row[3])
+            if len(row) == 5:
+                item["properties"] = row[4]
+            return item
+        return row
+    return {**plan, "features": [unpack(row) for row in plan["features"]]}
+
+
 class DraftChange(BaseModel):
     section: DraftSection | None = Field(default=None, description="仅在多个分组使用同一 ID 时需要指定。")
     id: str = Field(min_length=1, max_length=100)

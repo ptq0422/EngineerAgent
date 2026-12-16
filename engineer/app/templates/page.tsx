@@ -84,8 +84,7 @@ function TemplateLibrary({ requestedThreadId }: { requestedThreadId: string | nu
     history.replaceState(history.state, "", next === "wps" ? "#wps" : location.pathname + location.search);
   }
 
-  const currentHref = requestedThreadId === null ? undefined : `/templates?${new URLSearchParams({ thread: requestedThreadId })}`;
-  return <ResourcePage page="templates" tutorial currentHref={currentHref} headingAside={<div className="template-thread" title={thread?.title} data-tutorial-target="template-thread">
+  return <ResourcePage page="templates" tutorial headingAside={<div className="template-thread" title={thread?.title} data-tutorial-target="template-thread">
       <Icon name="chat" />
       <span>{requestedThreadId === null ? "当前对话" : "目标对话"}</span>
       {thread ? <strong>{thread.title}</strong> : ready ? <ResourceLink href="/">打开工作台</ResourceLink> : <span>读取中…</span>}

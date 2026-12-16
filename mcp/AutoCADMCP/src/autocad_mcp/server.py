@@ -37,24 +37,43 @@ def drawing_new(template_path: str | None = None) -> dict:
     template = str(cad.file_path(template_path, ".dwt", True)) if template_path else ""
     app = cad.ready_application()
     documents = cad.retry_busy(lambda: app.Documents)
-    previous = cad.retry_busy(lambda: int(documents.Count))
+    previous = cad.retry_busy(lambda: {str(doc.Name).casefold() for doc in cad.open_documents(app)})
+    # Add is not idempotent. Only retry reads, including reads of its transitional proxy.
     drawing = documents.Add(template)
-    if drawing is not None:
-        try:
-            return cad.document_info(drawing)
-        except (AttributeError, cad.pywintypes.com_error):
-            pass
-    # AutoCAD can return from Add before its document proxy exposes Name and Path.
-    deadline = time.monotonic() + 4
+    deadline = time.monotonic() + 55
+    reason = "AutoCAD 正忙"
     while time.monotonic() < deadline:
         try:
-            if int(app.Documents.Count) == previous + 1:
-                return cad.document_info(app.Documents.Item(previous))
+            if cad.is_quiescent(app):
+                docs = cad.open_documents(app)
+                new = [doc for doc in docs if str(doc.Name).casefold() not in previous]
+                if len(new) > 1:
+                    raise CadError("同时出现多份新图档，无法确认归属，已停止写入。")
+                reason = "未找到可确认的新图档"
+                if len(new) == 1:
+                    info = cad.document_info(new[0])
+                    name = info["name"].casefold()
+                    # Some versions return no proxy. Require a unique addition
+                    # with all prior documents still present in that case.
+                    matches_add = (len(docs) == len(previous) + 1 if drawing is None
+                                   else str(drawing.Name).casefold() == name)
+                    if not matches_add or not name or info["path"]:
+                        reason = "新增图档与本次新建请求不匹配"
+                    elif info["read_only"]:
+                        reason = "新图档只读，不可写"
+                    elif str(app.ActiveDocument.Name).casefold() != name:
+                        reason = "新图档尚未激活"
+                    elif int(new[0].GetVariable("CMDACTIVE")):
+                        reason = "新图档仍有活动命令"
+                    else:
+                        return info
+            else:
+                reason = "AutoCAD 正忙"
         except (AttributeError, cad.pywintypes.com_error):
-            pass
+            reason = "图档自动化接口尚未就绪"
         cad.pythoncom.PumpWaitingMessages()
         time.sleep(0.2)
-    raise CadError("AutoCAD 已请求新建图档，但尚无法确认图档状态，请检查模板与当前命令状态。")
+    raise CadError(f"已请求新建图档，55 秒内未确认成功（{reason}）。请检查 AutoCAD 的启动提示、模板与当前命令。")
 
 
 @mcp.tool()
@@ -128,14 +147,28 @@ def drawing_save(drawing: str | None = None, new_path: str | None = None) -> dic
 
 @mcp.tool()
 @cad.on_sta
-def drawing_close(drawing: str | None = None, discard_changes: bool = False) -> dict:
-    """关闭图档。请先保存未保存更改，或明确允许丢弃这些更改。"""
+def drawing_close(drawing: str | None = None, discard_changes: bool = False,
+                  save_if_dirty: bool = False) -> dict:
+    """关闭图档。save_if_dirty 仅接受可写 DWG 的完整路径，不能同时丢弃更改。"""
+    if save_if_dirty and (discard_changes or not drawing or not Path(drawing).is_absolute()):
+        raise CadError("保存后关闭需要完整的 DWG 路径，不能同时丢弃更改。")
     _, doc = cad.ready_document(drawing)
     info = cad.retry_busy(cad.document_info, doc)
+    saved_on_close = False
+    if save_if_dirty:
+        target = cad.file_path(drawing, ".dwg", True)
+        if info["read_only"] or not info["path"] or Path(info["path"]).resolve() != target:
+            raise CadError("关闭前的图档路径或写入权限与请求不符。")
+        if not info["saved"]:
+            doc.Save()
+            info = cad.retry_busy(cad.document_info, doc)
+            if not info["saved"] or not info["path"] or Path(info["path"]).resolve() != target:
+                raise CadError("无法确认关闭前的图档已保存到指定路径。")
+            saved_on_close = True
     if not info["saved"] and not discard_changes:
         raise CadError("图档有未保存更改。请先保存或明确传入 discard_changes=true。")
     doc.Close(False)
-    return {"closed": info["name"]}
+    return {"closed": info["name"], **({"saved_on_close": saved_on_close} if save_if_dirty else {})}
 
 
 @mcp.tool()

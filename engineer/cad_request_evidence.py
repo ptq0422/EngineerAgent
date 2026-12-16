@@ -1,6 +1,7 @@
 """Join frozen user inputs to independent evidence. Never score design quality by rule count."""
 from collections import Counter, defaultdict
 import re
+import math
 
 from cad_clause_measurements import measure_clauses
 from cad_request_trace import trace_rows
@@ -96,6 +97,74 @@ def _clause_evidence(plan, result, saved):
     return evidence
 
 
+def _saved_facts(plan, result):
+    """Index document bindings against physical DWG measurements by output ID."""
+    from cad_plan_contract import pattern_members
+
+    raw = result.get("drawingReadback", {})
+    handles = dict(result.get("geometryHandles", []))
+    dimensions = [k for k in raw.get("dimensions", []) if k in handles]
+    views = Counter(view for key, view in zip(plan.get("callOutputs", []), plan.get("callViews", []))
+                    if view and key in handles)
+    model = plan.get("planV2") or {}
+    groups = pattern_members(model.get("features", []))
+    scales = {v["id"]: v.get("scale", 1) for v in model.get("views", [])}
+    frames = {f["id"]: scales.get(f.get("view"), 1) for f in model.get("features", [])}
+    by_cell = defaultdict(list)
+    for fact in plan.get("drawingParameters", []):
+        sources = fact.get("evidence", [])
+        if len(sources) != 1 or fact.get("status") != "resolved":
+            continue
+        source = sources[0]
+        table = plan.get("parameterTables", {}).get(source.get("path"))
+        if (not table or source.get("method") != "excel_cell" or source.get("qualifier") != "exact"
+                or not source.get("sha256") or source["sha256"] != table["sha256"]
+                or table["numbers"].get(source["location"], {}).get(source["cell"]) != source.get("value")):
+            continue
+        for binding in fact.get("bindings", []):
+            match = re.fullmatch(r"features\.(.+)\.geometry\.diameter", binding["path"])
+            if not match or binding["unit"] != model.get("unit"):
+                continue
+            key = match[1]
+            ids = groups.get(key, [key])
+            if len({handles.get(k) for k in ids if k in handles}) != len(ids):
+                continue
+            values = raw.get("diameters", {})
+            if any(k not in values or k not in frames for k in ids):
+                continue
+            measured = [values[k] / frames[k] for k in ids]
+            passed = all(math.isclose(v, binding["value"], abs_tol=1e-6, rel_tol=0) for v in measured)
+            address = f"{source['location']}!{source['cell']}"
+            by_cell[address].append((passed, f"{address} → {key} 组，{len(ids)} 个直径实测 "
+                                     + "、".join(f"{v:g}" for v in sorted(set(measured))) + " " + binding["unit"]))
+    return dimensions, views, by_cell
+
+
+def _support_clause(row, facts, result, *, current=True):
+    if row["status"] != "无独立证据":
+        return
+    dimensions, views, by_cell = facts
+    text = row["text"].strip()
+    proof = []
+    if current and re.fullmatch(r"(?:请)?先(?:给我|让我)?确认(?:方案|图纸|任务单)?(?:再执行)?", text) and result.get("manualConfirmation"):
+        row.update(status="已核实", records=["执行前人工确认记录 " + result["manualConfirmation"]])
+        return
+    if dimensions and "原生尺寸" in text:
+        proof.append(f"已回读 {len(dimensions)} 个原生尺寸对象")
+    if views and any(word in text for word in ("主视图", "剖视图", "放大图", "俯视图")):
+        proof.append("各视图已索引图元数 " + "、".join(f"{v} {n} 个" for v, n in views.items()))
+    for address, items in by_cell.items():
+        if len(items) == 1 and re.search(re.escape(address) + r"(?![A-Za-z0-9])", text):
+            passed, note = items[0]
+            proof.append(note)
+            if not passed:
+                row["status"] = "冲突"
+    if proof:
+        row["records"] = proof if current else ["当前版本回读　" + note for note in proof]
+        if row["status"] != "冲突":
+            row["status"] = "部分关联"
+
+
 def assess_request(plan, result=None):
     contract = plan.get("requestContract")
     if not contract:
@@ -119,6 +188,7 @@ def assess_request(plan, result=None):
     absent = dict(missing=True, passed=None, id=None)
     measurements = _clause_evidence(plan, result, saved)
     requests = contract["requests"]
+    facts = _saved_facts(plan, result) if saved else None
     reasons = defaultdict(list)
     if len(requests) == 1 and not plan.get("revisionBase") and not contract["inheritedMissing"]:
         for candidate in plan.get("semanticReview", []):
@@ -185,5 +255,38 @@ def assess_request(plan, result=None):
                 rows[-1]["measured"] = saved
             if row.get("subject"):
                 rows[-1]["subject"] = row["subject"]
+            if facts and not contract["inheritedMissing"]:
+                _support_clause(rows[-1], facts, result, current=i == len(requests))
+                if (i == len(requests) and plan.get("excelRevision") and len(req["clauses"]) == 1
+                        and rows[-1]["status"] == "无独立证据"):
+                    _excel_proof(rows[-1], plan, result)
     return dict(rows=rows, counts=dict(Counter(row["status"] for row in rows)),
                 assumptions=plan.get("geometry", {}).get("assumptions") or [])
+
+
+def _excel_proof(row, plan, result):
+    """Require an exact replacement command, verified version and per-member measurements."""
+    from cad_excel_revision import excel_revision_mode
+    try:
+        if excel_revision_mode(row["text"]) != "direct":
+            return
+    except ValueError:
+        return
+    change = plan["excelRevision"]
+    comparison = result.get("revisionComparison") or {}
+    if (not change.get("ordinary") or comparison.get("status") != "passed" or comparison.get("missing")
+            or not change.get("sha256") or change["sha256"] == change.get("previousSha256")
+            or plan.get("parameterTables", {}).get(change["path"], {}).get("sha256") != change["sha256"]):
+        return
+    actual = comparison.get("measures", [])
+    proof = []
+    for edit in change["changes"]:
+        if not edit.get("members") or not edit["path"].endswith(".geometry.diameter"):
+            return
+        for key in edit["members"]:
+            values = [m["actual"] for m in actual if m["id"] == key and m["kind"] == "diameter"]
+            if len(values) != 1 or not math.isclose(values[0], edit["after"], rel_tol=0, abs_tol=1e-6):
+                return
+        proof.append(f"{edit['cell']} 校验了 {len(edit['members'])} 个直径，实测 {edit['after']:g} {edit['unit']}")
+    if proof:
+        row.update(status="已核实", records=proof)

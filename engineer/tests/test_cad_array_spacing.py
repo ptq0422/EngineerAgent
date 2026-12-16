@@ -7,6 +7,57 @@ from test_cad_excel_revision import attachment, fixture
 
 
 class SpacingTests(TestCase):
+    def test_bound_corner_radius_uses_normalized_arcs(self):
+        from cad_geometry_checks import rounded_rectangle_geometry
+        from cad_parameter_guard import check_parameter_revision
+        plan = fixture()["plan"]
+        model = plan["planV2"]
+        plate = model["features"][0]["geometry"]
+        points, bulges = rounded_rectangle_geometry([0, 0], 240, 140, 10)
+        plate.update(points=points, bulges=bulges)
+        path = "features.plate.geometry.radius"
+        plan["drawingParameters"].append(dict(id="fillet", bindings=[dict(path=path, value=10, unit="mm")]))
+        self.assertEqual(["plate"], check_parameter_revision(plan, model)[path])
+        changed = deepcopy(model)
+        points, bulges = rounded_rectangle_geometry([0, 0], 240, 140, 14)
+        changed["features"][0]["geometry"].update(points=points, bulges=bulges, radius=10)
+        with self.assertRaisesRegex(ValueError, "实际 14"):
+            check_parameter_revision(plan, changed)
+
+    def test_rounded_plate_checks_real_edge_clearance(self):
+        from cad_array_spacing import apply_pitch
+        from cad_geometry_checks import rounded_rectangle_geometry
+        plan = fixture()["plan"]
+        model = plan["planV2"]
+        rule = next(row for row in plan["requirements"] if row["id"] == "source_acceptance:1")
+        plate = model["features"][0]["geometry"]
+        points, bulges = rounded_rectangle_geometry([0, 0], 240, 140, 60)
+        plate.update(points=points, bulges=bulges)
+        change = apply_pitch(deepcopy(model), rule, (90, 95, "mm"), "center")
+        self.assertEqual([25, 120, 215], change["columnsAfter"])
+        with self.assertRaisesRegex(ValueError, "孔边"):
+            apply_pitch(deepcopy(model), rule, (90, 110, "mm"), "center")
+        plate["bulges"][1] *= 0.5
+        with self.assertRaisesRegex(ValueError, "矩形底板"):
+            apply_pitch(model, rule, (90, 95, "mm"), "center")
+
+    def test_pitch_check_tracks_movement(self):
+        base = fixture()
+        plan = base["plan"]
+        path = "requirements.spacing.expected.value"
+        plan["planV2"]["requirements"].append(dict(id="spacing", kind="linear_dimension_relation",
+            view="front", target="pitch", expected=dict(value=90, unit="mm", axis="x",
+            anchors=["holes_1:center", "holes_2:center"])))
+        fact = deepcopy(plan["drawingParameters"][0])
+        fact.update(id="spacing", value=90, unit="mm", bindings=[dict(path=path, value=90, unit="mm")])
+        fact["evidence"][0].update(cell="G2", value=90, unit="mm")
+        plan["drawingParameters"].append(fact)
+        plan["geometry"]["parameter_bindings"][path] = "spacing"
+        revised = plan_excel_revision(base, {}, attachment("new", G2=95), "center")
+        self.assertEqual([25, 120, 215], revised["excelRevision"]["changes"][-1]["columnsAfter"])
+        self.assertEqual(95, revised["planV2"]["requirements"][-1]["expected"]["value"])
+        self.assertEqual(90, plan["planV2"]["requirements"][-1]["expected"]["value"])
+
     def test_variable_count_and_nonzero_origin(self):
         for n in range(2, 15):
             xs = [13 + i * 6 for i in range(n)]

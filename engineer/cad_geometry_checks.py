@@ -247,6 +247,13 @@ def _rounded_dimensions(item, frame):
     return values
 
 
+def rectangular_plate(points, bulges):
+    """Recognize an exact rectangular envelope including tangent corner arcs."""
+    dims = _rounded_dimensions({"vertices": points, "bulges": bulges or []}, _frame(None))
+    if dims and (dims[-1] or (not any(bulges or []) and rectangular_vertices(points))):
+        return dims
+
+
 def _frame(view):
     if view is None or view.coordinate_space == "sheet":
         return {"origin": [0, 0], "scale": 1}

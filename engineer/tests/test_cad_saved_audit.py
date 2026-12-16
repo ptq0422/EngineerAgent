@@ -4,11 +4,26 @@ import unittest
 from unittest.mock import patch
 
 from cad_plan import normalize_plan
-from cad_plan_audit import planning_outcome, verify_dwg
+from cad_plan_audit import planning_outcome, startup_attempts, verify_dwg
 from cad_geometry_checks import compiled_geometry
 
 
 class SavedAuditTests(unittest.IsolatedAsyncioTestCase):
+    def test_startup_separates_retries_from_display_and_preserves_unknown_history(self):
+        start = dict(kind="mcp", name="acad_start", status="done")
+        add = dict(kind="mcp", name="drawing_new", status="done")
+        runs = [
+            dict(id="planning", events=[start]),
+            dict(id="one", status="failed", events=[dict(start, cadStartup="launch", status="failed")]),
+            dict(id="two", status="done", events=[dict(start, cadStartup="wait"), add,
+                                                   dict(start, cadStartup="reuse")]),
+            dict(id="legacy", status="done", events=[start, add]),
+        ]
+        for history in (runs, {r["id"]: r for r in runs}):
+            attempts = startup_attempts({"activityRuns": history})
+            self.assertEqual([("冷启动", 0, "failed"), ("等待已有进程", 1, "done"), ("未知", 1, "done")],
+                             [(mode, count, state) for mode, _, count, state in attempts])
+
     def test_planning_outcomes_separate_revision_and_initial_attempts(self):
         events = [{"name": "create_drawing", "status": "rejected"},
                   {"name": "patch_drawing_draft", "status": "done"}]

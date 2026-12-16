@@ -1,6 +1,7 @@
 import { fileURLToPath } from "node:url";
 
 export default {
+  devIndicators: false,
   distDir: process.env.PROTOTYPE_NEXT_DIR || ".next",
   outputFileTracingRoot: fileURLToPath(new URL(".", import.meta.url)),
   // .data 是运行时产物（DWG、模板、索引、日志），不应进入构建追踪；

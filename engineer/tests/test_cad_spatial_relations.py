@@ -9,6 +9,46 @@ from engineering_parameters import DrawingParameter, bind_plan_parameters, resol
 
 
 class SpatialRelationTests(unittest.TestCase):
+    def test_contact_with_circle_tracks_live_radius_in_view_units(self):
+        plan = self.rings()
+        plan["features"].append(dict(id="lug", kind="circle", view="face",
+                                     geometry=dict(center=[3, 0], radius=0.25)))
+        plan["requirements"] = [dict(id="pitch", kind="anchor_contact_relation",
+                                     expected=dict(anchor="lug:center", circle="c", tolerance=0.1))]
+        _, compiled = normalize_plan(None, plan)
+        rule = next(r for r in compiled["requirements"] if r["id"] == "pitch")
+        self.assertEqual({"lug", "c"}, set(relation_outputs(rule)))
+        facts = compiled_geometry(compiled["calls"], compiled["call_outputs"])
+        for delta, passes in [(0.15, True), (0.3, False), (-0.3, False)]:
+            shifted = copy.deepcopy(facts)
+            shifted["c"]["radius"] += delta
+            self.assertEqual(passes, evaluate_relation(rule, shifted)[0])
+        del facts["c"]
+        self.assertFalse(evaluate_relation(rule, facts)[0])
+        plan["requirements"][0]["expected"]["segment"] = ["a:center", "b:center"]
+        with self.assertRaisesRegex(ValueError, "segment"):
+            normalize_plan(None, plan)
+
+    def test_slot_center_on_pitch_circle_survives_plan_roundtrip(self):
+        from cad_plan import CadPlanV2
+        plan = self.rings()
+        plan["features"].append(dict(id="slot", kind="profile", view="face",
+            geometry=dict(points=[[2.5, -1], [3.5, -1], [3.5, 1], [2.5, 1]],
+                          closed=True, bulges=[1, 0, 1, 0])))
+        plan["requirements"] = [dict(id="pitch", kind="anchor_contact_relation",
+                                     expected=dict(anchor="slot:bounds_center", circle="c"))]
+        saved = normalize_plan(None, plan)[0].model_dump(mode="json")
+        features = {f["id"]: f["geometry"] for f in saved["features"]}
+        features["c"]["radius"] = 4
+        with self.assertRaisesRegex(ValueError, "slot:bounds_center"):
+            normalize_plan(None, CadPlanV2.model_validate(saved))
+        for point in features["slot"]["points"]:
+            point[0] += 1
+        normalize_plan(None, CadPlanV2.model_validate(saved))
+        saved["requirements"][0]["expected"]["circle"] = "slot"
+        with self.assertRaisesRegex(ValueError, "必须是圆"):
+            normalize_plan(None, CadPlanV2.model_validate(saved))
+
     def rings(self):
         return {"views": [{"id": "face", "kind": "front", "origin": [100, 20], "scale": 2}],
                 "features": [{"id": name, "kind": "circle", "view": "face",

@@ -1,10 +1,10 @@
-# CadAgent 前端设计规范
+# EngineerAgent 前端设计规范
 
-本文件是工程工作台前端的视觉与尺寸约定。所有取值集中在 `app/style.css` 顶部的 token 块，组件规则只引用变量，不写死具体数值。
+工作台的视觉重心是工程画布和对话输入区。导航使用中性色，翡翠绿用于焦点、状态和图纸细节。浅色主题的主按钮使用炭黑，深色主题使用薄荷绿。
 
-- 唯一来源：`app/style.css` 的 `:root`（浅色）与 `[data-theme="dark"]`（深色）
-- 主题机制：`html[data-theme="dark"]`，由顶栏「深色 / 浅色」按钮切换，选择保存在 `localStorage`
-- 原则：**改主色、边框、文字、圆角、字号、布局尺寸，只改变量**；用户可调的栏宽由 `use-layout.js` 的 `limits` 决定（见 §5.1）
+- 颜色和尺寸集中在 `app/style.css` 的 `:root` 与 `[data-theme="dark"]` 两组变量中。
+- 顶栏的月亮或太阳按钮切换主题，浏览器通过 `localStorage` 记住选择。
+- 面板宽度与上下限由 `app/lib/workbench-layout.mjs` 中的 `panelLimits` 定义，详见 §5.1。
 
 ---
 
@@ -14,23 +14,27 @@
 
 | Token | 浅色 | 深色 | 用途 |
 |---|---|---|---|
-| `--brand` | `#16856f` | `#3dbfa0` | 主按钮、选中态、强调图标、链接 |
-| `--brand-hover` | `#11705d` | `#52d0b2` | 主按钮 hover |
-| `--brand-strong` | `#0f5f4f` | `#6fe0c2` | 品牌色文字（需更高对比时） |
-| `--brand-soft` | `#e9f5f1` | `#12302a` | 选中背景、品牌色浅底、标签底 |
-| `--brand-border` | `#b9e0d6` | `#2a5f52` | 品牌色描边、聚焦边框 |
-| `--text-on-brand` | `#ffffff` | `#06120e` | 落在品牌色背景上的文字 |
+| `--brand` | `#16735b` | `#a8ebcc` | 选中指示、焦点、强调图标和链接 |
+| `--brand-hover` | `#105d49` | `#bbf4da` | 品牌色悬停状态 |
+| `--brand-strong` | `#0a604c` | `#b1efd3` | 品牌色文字（需更高对比时） |
+| `--brand-soft` | `#e3f3eb` | `#1d372e` | 选中背景、品牌色浅底、标签底 |
+| `--brand-border` | `#a6d6c3` | `#385f51` | 品牌色描边、聚焦边框 |
+| `--text-on-brand` | `#ffffff` | `#0c231a` | 落在品牌色背景上的文字 |
+| `--action` | `#202523` | `#bcf0d7` | 打开 DWG、发送、保存等主操作 |
+| `--action-hover` | `#373e3a` | `#d3f9e7` | 主操作悬停状态 |
+| `--action-text` | `#ffffff` | `#0d241b` | 主操作文字和图标 |
 
 ### 1.2 表面（从低到高）
 
 | Token | 浅色 | 深色 | 用途 |
 |---|---|---|---|
-| `--surface-page` | `#f4f6f8` | `#0b1114` | 页面底色，只在最外层用 |
-| `--surface-panel` | `#ffffff` | `#141d21` | 面板、卡片、对话框 |
-| `--surface-subtle` | `#fafbfc` | `#172125` | 面板内的次级区块 |
-| `--surface-hover` | `#f7f9fa` | `#1b262b` | hover 背景、输入框底 |
-| `--surface-active` | `#eef2f5` | `#202c32` | 按下态、当前项 |
-| `--cad-canvas` | `#202a32` | `#202a32` | CAD 图纸画布（**已定义，暂未启用**，见 §7） |
+| `--surface-page` | `#f7f8f7` | `#0f1212` | 页面底色，只在最外层用 |
+| `--surface-panel` | `#ffffff` | `#171b1a` | 面板、卡片、对话框 |
+| `--surface-subtle` | `#f7f8f7` | `#121615` | 面板内的次级区块 |
+| `--surface-hover` | `#f0f2f1` | `#202624` | hover 背景、输入框底 |
+| `--surface-active` | `#e8ebe9` | `#29312e` | 按下态、当前项 |
+| `--workbench-canvas` | `#fafbfa` | `#101514` | 图纸画布底色 |
+| `--workbench-grid` | `#dce1dd` | `#2a3530` | 画布点阵 |
 
 层级使用规则：
 
@@ -43,10 +47,10 @@
 
 | Token | 浅色 | 深色 | 用途 |
 |---|---|---|---|
-| `--text-primary` | `#182230` | `#e3eaf2` | 标题、正文、主要信息 |
-| `--text-secondary` | `#667085` | `#9aa7b8` | 说明文字、次要信息、表头 |
-| `--text-tertiary` | `#8b95a5` | `#75828f` | 占位符、辅助注释 |
-| `--text-quaternary` | `#a9b2c0` | `#5a6675` | 禁用态、极弱提示、图标 |
+| `--text-primary` | `#202422` | `#eef2ef` | 标题、正文、主要信息 |
+| `--text-secondary` | `#4c5450` | `#c0c9c4` | 说明文字、次要信息、表头 |
+| `--text-tertiary` | `#666f6a` | `#9ea9a4` | 占位符、辅助注释 |
+| `--text-quaternary` | `#737b76` | `#909d96` | 禁用态、极弱提示、图标 |
 
 规则：正文不低于 `--text-secondary`，`--text-quaternary` 只用于非关键信息。落在品牌色背景上的文字必须用 `--text-on-brand`，不要用 `--text-primary`。
 
@@ -54,9 +58,9 @@
 
 | Token | 浅色 | 深色 | 用途 |
 |---|---|---|---|
-| `--border-default` | `#e5e9ef` | `#263238` | 面板、卡片、输入框的常规边框 |
-| `--border-subtle` | `#eef1f5` | `#1d282e` | 分隔线、列表项之间 |
-| `--border-strong` | `#d3dae3` | `#35434b` | 需要强调的轮廓、hover 边框 |
+| `--border-default` | `#e3e6e4` | `#303633` | 面板、卡片、输入框的常规边框 |
+| `--border-subtle` | `#edf0ee` | `#272d2b` | 分隔线、列表项之间 |
+| `--border-strong` | `#d1d6d3` | `#414b46` | 需要强调的轮廓、hover 边框 |
 
 ### 1.5 状态色
 
@@ -73,9 +77,9 @@
 
 | Token | 说明 |
 |---|---|
-| `--shadow-1` | 卡片、面板默认阴影 |
-| `--shadow-2` | 浮层、输入框聚焦、对话框 |
-| `--grid-line` | 画布网格线 |
+| `--shadow-1` | 输入框、图纸和弹出菜单的浅阴影 |
+| `--shadow-2` | 抽屉、对话框等浮层 |
+| `--draft-*` | 首页轴测图的线条、剖面与强调色 |
 | `--scrollbar` | 滚动条滑块 |
 | `--focus-ring` | 键盘聚焦轮廓色，默认指向 `--brand` |
 
@@ -88,8 +92,9 @@
 | `--radius-xs` | 4px | 极小标签、徽标 |
 | `--radius-sm` | 6px | 按钮、输入框、列表项、小控件 |
 | `--radius-md` | 8px | 卡片、工具条容器 |
-| `--radius-lg` | 12px | 面板、对话框、输入区 |
-| `--radius-xl` | 16px | 大型浮层（预留） |
+| `--radius-lg` | 12px | 对话建议、浮出菜单 |
+| `--radius-xl` | 16px | 弹窗、资料区域、消息气泡 |
+| `--radius-input` | 22px | 对话输入框 |
 | `--radius-pill` | 999px | 胶囊按钮、状态标签 |
 
 不要出现 `border-radius: 7px`、`9px` 这类中间值。圆形元素（头像、图标底）用 `50%`。
@@ -132,65 +137,60 @@
 
 | Token | 值 | 说明 |
 |---|---|---|
-| `--topbar-height` | 56px | 顶栏高度 |
-| `--sidebar-width` | 220px | 项目导航栏默认宽度 |
-| `--file-panel-width` | 240px | 工程文件栏默认宽度 |
-| `--agent-panel-width` | 360px | AI 助手栏默认宽度 |
+| `--topbar-height` | 60px | 工作台宽度不超过 620px 时为 52px |
+| `--sidebar-width` | 232px | 项目导航默认宽度 |
+| `--file-panel-width` | 244px | 工程文件默认宽度 |
+| `--agent-panel-width` | 420px | AI 助手默认宽度 |
 | `--inspector-width` | 280px | 图元检查器展开宽度 |
 | `--control-height-sm` | 32px | 小按钮、图标按钮 |
-| `--control-height-md` | 36px | 常规按钮（预留） |
-| `--control-height-lg` | 40px | 主操作按钮（预留） |
+| `--control-height-md` | 36px | 工具栏按钮 |
+| `--control-height-lg` | 40px | 画布主操作、文件选择 |
 
-### 5.1 工作台四栏布局
+### 5.1 工作台布局
 
-结构：`导航 / 工程文件 / 画布 / AI 助手`，每个面板都带 `.workspace-panel`（边框、圆角、底色、阴影）并包在 `.panel-slot` 里（承载分隔条）。
+首次在桌面端显示项目导航、画布和助手。顶栏品牌和收起按钮共用固定的布局，导航开关和画布最大化都不改变它们的位置。只有项目和对话列表滚动，「知识库」「模板库」「设置」固定在导航底部。窄屏时这三个入口随项目导航进入抽屉。资料页提供「返回工作台」。
 
-列宽不写死在 CSS，由 `app/hooks/use-layout.js` 通过 inline `gridTemplateColumns` 下发；上面的 `--sidebar-width` 等 token 只作为默认值来源。
+点击「工程文件」可在导航与画布之间打开文件栏。文件名搜索与类型筛选可同时使用，切换目录时重置条件。列表保留文件后缀、引用状态和当前预览标记。底部的「保存位置」可展开查看完整路径。
 
-| 能力 | 实现 |
-|---|---|
-| 折叠面板 | 顶栏 `.layout-switches` 四个按钮，`aria-pressed` 反映状态 |
-| 拖拽调宽 | `.panel-resizer`（8px 热区居中在栏间距上），助手栏方向取反 |
-| 键盘调宽 | 分隔条 `tabIndex=0`，方向键 ±10px、Shift ±40px，带 `aria-valuenow/min/max` |
-| 画布最大化 | 只渲染画布，其余面板让位 |
-| 持久化 | `localStorage["engineering-chat:layout"]`，拖拽时 250ms 防抖写入 |
+| 窗口宽度 | 默认布局 | 工程文件 |
+|---|---|---|
+| ≥1281px | 项目导航、画布和助手 | 可固定为第四栏 |
+| 1025–1280px | 项目导航、画布和助手 | 抽屉 |
+| 821–1024px | 画布和助手并排，项目导航移入抽屉 | 抽屉 |
+| ≤820px | 「图纸」「对话」「模型验收」共用一排页签，项目导航移入抽屉 | 抽屉 |
 
-断点行为：
-
-| 宽度 | 布局 |
-|---|---|
-| ≥1280px | 四栏并排 |
-| 1024–1280px | 自动收起文件栏（仍可手动打开） |
-| <1024px | `.cad-workspace--stacked` 单列堆叠，页面整体滚动，分隔条隐藏 |
-
-新增面板时：给面板根元素加 `workspace-panel`，包一层 `panel-slot` 并放置 `panel-resizer`，再在 `use-layout.js` 的 `limits` / `defaults` / `visible` 里补一项。
+- `app/hooks/use-layout.js` 与 `app/style.css` 共用上述断点。窗口缩小时仅改变显示方式，保留桌面栏宽和开关偏好。
+- `panelLimits` 设置各栏的默认宽度与上限、下限。修改默认值时也要同步 CSS 中的宽度变量，保证首帧一致。
+- `layoutBootstrap` 在页面显示前读取 `engineering-chat:layout`，设置根元素上的宽度变量和隐藏属性。画布最大化暂时隐藏其余面板，再次点击即可还原。
+- `.panel-resizer` 提供 8px 的拖动区域。拖动结束时保存宽度。键盘聚焦分隔条后，用方向键调整 10px，按住 Shift 调整 40px。
+- 教程由「使用教程」、问号按钮或 `/?tutorial=1` 打开。
 
 ### 5.2 对话与任务展示
 
-组件按职责拆在 `app/components/agent/`，聊天框架仍是 assistant-ui：
+对话使用 assistant-ui，主要组件在 `app/components/agent/`。
 
 | 组件 | 职责 |
 |---|---|
-| `agent-panel.js` | 右侧容器：装配头部、消息、工程任务、输入区，并拉取一次任务数据 |
-| `thread-header.js` | 对话名称、当前项目、运行/待处理状态、设置入口 |
-| `message-list.js` | 消息视口与空态；`UserMessage` 也在其中 |
-| `agent-message.js` | 助手消息：工具调用 → 正文 → 任务进度 → 产物 → 来源/校验 |
-| `composer.js` | 多行输入（2–8 行自适应）、附件、模型、联网搜索、发送/停止 |
+| `agent-panel.js` | 组合对话、模型验收、工程任务和输入区，切换页签时保留对话状态 |
+| `thread-header.js` | 承载视图页签、运行状态、教程和对话设置 |
+| `message-list.js` | 渲染消息、快捷任务和回到最新消息按钮 |
+| `agent-message.js` | 展示工具调用和正文，按任务配对成果、执行记录与验收入口 |
+| `markdown-text.js` | 支持代码复制、表格独立滚动、放大和按制表符分列复制 |
+| `workflow-confirmation.js` | 显示填写进度，允许稍后填写 |
+| `composer.js` | 支持 1–8 行输入、附件、模型选择、联网搜索、上下文用量与发送或停止 |
 
-配套组件：`tool-call-card.js`（工具调用卡片 + 列表）、`task-timeline.js`（任务进度）、`artifact-card.js`（DWG/文档产物）。
-
-**任务进度只由真实数据推导**，不做乐观填充：
+`app/lib/task-progress.mjs` 统一推导任务状态和执行阶段。`task-timeline.js` 展示分段进度与可展开的执行记录，`artifact-card.js` 仅提供当前文件可用的操作。
 
 | 阶段 | 依据 |
 |---|---|
-| 需求分析 | `task.events` 出现 `awaiting_confirmation`；文案取 `plan.geometry.entities` / `plan.rows` |
-| 生成图纸 | 出现 `queued`/`executing` 为进行中，出现 `verifying`/`completed` 为完成；文案取 `plan.geometry.stages` |
+| 需求分析 | `awaiting_input` 时等待补充，进入确认或执行时任务单已生成 |
+| 生成图纸 | `queued` 或 `executing` 时进行中，进入校验或完成时结束 |
 | 图纸检查 | 出现 `verifying` 为进行中，`completed` 为完成 |
-| 导出文件 | 仅 `completed` 时显示 `task.result.filename`，否则写"完成后导出" |
+| 导出文件 | 完成后显示文件名，若有 `result.saveError` 则标明自动保存失败，保留下载入口 |
 
-失败或中断时，当前进行中的阶段标红，后续阶段保持待执行。时间戳取自 `task.events` 对应状态的 `at`。
+每次重试从最后一个 `queued` 事件重新计算执行进度和时间。失败或中断时标记最后到达的阶段，后续阶段保持待执行。图纸完成后仍有验收项未通过或待核对时显示「验收待处理」。来源图纸已修订的报告显示「旧版报告」。
 
-任务与消息的关联：`metadata.custom.engineeringTaskId` 优先；历史消息没有该字段时退回用 `cadId` 匹配 `task.result.cadId`。
+回复按 `metadata.custom.engineeringTaskIds` 的顺序展示任务，兼容单个 `engineeringTaskId` 和历史消息的 `cadId`。同一条回复有多张图纸时，按各自的 `task.result.cadId` 关联操作。只有归属明确的图纸使用消息里的保存路径和校验信息。
 
 数据流：`use-thread-tasks.js` 按线程拉 `/api/tasks`，有活跃任务时 1.2s 轮询，并监听 `engineering-task-updated` 事件；结果通过 `ThreadTasks` Context 同时供消息里的进度卡和底部工程任务面板使用，避免两处各自轮询。
 
@@ -203,13 +203,13 @@
 ```css
 :root {
   color-scheme: light;
-  --brand: #16856f;
+  --brand: #16735b;
   /* 颜色 + 尺寸 */
 }
 
 [data-theme="dark"] {
   color-scheme: dark;
-  --brand: #3dbfa0;
+  --brand: #a8ebcc;
   /* 只覆盖颜色，不重复定义尺寸 */
 }
 ```
@@ -224,15 +224,13 @@
 
 ---
 
-## 7. 未接入的 token
+## 7. 画布与示例
 
-以下已定义但尚未套用到规则，接入前请先确认视觉影响：
+`app/components/drawing-start.js` 使用 SVG 绘制轴测装配图。图案、引线和剖面服从当前主题。图纸载入后，真实预览沿用 DWG 渲染器的图层和线条设置。
 
-| Token | 原因 |
-|---|---|
-| `--cad-canvas` | DWG 预览是 `<img>` 位图，线条颜色由文件决定。直接铺深色底，白底图纸会变成白色贴片，需用真实图纸验证 |
-| `--space-1/3/6/8`、`--control-height-md/lg`、`--radius-xl` | 规范预留，新增组件时优先使用 |
-| `--surface-active`、`--warning-border`、`--success-border` | 预留，用于按下态和状态描边 |
+「查看示例」使用内置的 `/samples/tutorial-plate.dwg`，关闭后返回原来的预览。拖入一张 DWG 与点击「打开 DWG」使用相同的导入流程。
+
+单击图纸下方的百分比可选择预设比例。「重置缩放」让图纸重新适应画布，「全部显示」恢复被隐藏的图元。
 
 ---
 
@@ -274,7 +272,7 @@
 
 ## 9. 常见修改
 
-**改主色**：只改 `--brand`、`--brand-hover`、`--brand-strong`、`--brand-soft`、`--brand-border`（两套主题各一份）。全站按钮、选中态、图标、链接同步生效。
+改强调色时同步调整两套主题中的 `--brand` 系列变量。主操作的底色和文字分别由 `--action`、`--action-hover` 和 `--action-text` 控制。
 
 **改圆角风格**：改 `--radius-sm/md/lg` 三个值即可覆盖绝大多数控件。
 
@@ -286,29 +284,9 @@
 
 ## 10. 自检
 
-提交前跑一遍，确认没有绕开 token：
+在 `engineer` 目录运行 `node --test tests/*.test.mjs` 和 `npm run build`。测试覆盖首屏布局与偏好、文件分类、任务重试、保存异常、验收状态和多图纸归属。
 
-```bash
-# 1. 硬编码色值
-grep -nE "#[0-9a-fA-F]{6}" app/style.css | grep -vE "^\s*[0-9]+:\s*--[a-z]"
-
-# 2. 数字圆角
-grep -nE "border-radius: [0-9]" app/style.css
-
-# 3. 非阶梯字号
-grep -nE "font-size: [0-9.]+(rem|px)" app/style.css
-```
-
-**如何判断结果**（当前基线）：
-
-| 命令 | 预期命中 | 说明 |
-|---|---|---|
-| 1 | 仅 `box-shadow` 中的阴影色（`#20283f0a` 等） | 阴影色不随主题切换，可保留；**除阴影外应为零命中** |
-| 2 | `border-radius: 0`、`2px`、`50%` | 画布去圆角、装饰短线、圆形元素属特例 |
-| 3 | `42px` | 空状态大图标，刻意保留 |
-
-第 1 条需先排除 `box-shadow` 行再判断。若希望阴影也走变量，可改用 `--shadow-1` / `--shadow-2`。
-
+手动检查浅色与深色主题，并跨过 1280px、1024px 和 820px 三个断点。收放导航和最大化画布时，核对品牌位置和底部入口。检查文件筛选、示例图纸缩放、对话输入、表格放大和页签键盘操作。将助手栏收窄到 300px，确认宽表仅在表格内滚动，任务核对和执行按钮始终可达。
 
 ---
 
@@ -316,4 +294,4 @@ grep -nE "font-size: [0-9.]+(rem|px)" app/style.css
 
 - 严格 CSP 环境下，`layout.js` 的内联主题脚本需要 nonce，否则会被拦截导致闪白
 - 深色模式不跟随系统偏好，默认浅色，由用户手动切换
-- CAD 图纸颜色不受主题控制（位图），深色模式下图纸区仍按实际渲染效果呈现
+- CAD 图纸的底色和线色由实际预览格式决定，切换界面主题时保留原始图纸内容。

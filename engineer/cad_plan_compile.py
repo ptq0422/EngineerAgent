@@ -695,7 +695,11 @@ def compile_plan(plan: CadPlanV2, *, auto_leaders=False):
                 call_outputs.extend(operation.outputs or generated_outputs)
                 output_views.update(dict.fromkeys(call_outputs[first_output:], operation.view_id))
                 continue
-            extension = parameters.get("extension", 1.2)
+            overhang = parameters.get("overhang")
+            if "overhang" in parameters and ("extension" in parameters or type(overhang) not in (int, float)
+                                              or not math.isfinite(overhang) or overhang < 0):
+                raise ValueError("中心线 overhang 是单端伸出长度，须非负且不能与倍率 extension 同用。")
+            extension = parameters.get("extension", 1.2) if overhang is None else 1
             if refs and (not isinstance(extension, (int, float)) or not math.isfinite(extension) or extension <= 0):
                 raise ValueError(f"中心线操作 {operation.id} 的 extension 必须是正有限数。")
             layer = parameters.get("layer", "CENTER")
@@ -707,7 +711,7 @@ def compile_plan(plan: CadPlanV2, *, auto_leaders=False):
                     extents = [(min(values), max(values)) for values in zip(*profile_extrema(profile))]
                     axis = max(range(2), key=lambda i: extents[i][1] - extents[i][0])
                     center = [(low + high) / 2 for low, high in extents]
-                    half = (extents[axis][1] - extents[axis][0]) * extension / 2
+                    half = (extents[axis][1] - extents[axis][0]) * extension / 2 + (overhang or 0)
                     start, end = center.copy(), center.copy()
                     start[axis] -= half
                     end[axis] += half
@@ -721,7 +725,7 @@ def compile_plan(plan: CadPlanV2, *, auto_leaders=False):
                 if not _finite_point(center) or not isinstance(radius, (int, float)) or not math.isfinite(radius) or radius <= 0:
                     raise ValueError(f"中心线操作 {operation.id} 引用的圆形特征几何无效。")
                 center = _transform_point(center, view)
-                radius = _transform_length(radius * extension, view)
+                radius = _transform_length(radius * extension + (overhang or 0), view)
                 calls.extend([( "draw_line", {"start": [center[0] - radius, center[1]], "end": [center[0] + radius, center[1]], "layer": layer}),
                               ("draw_line", {"start": [center[0], center[1] - radius], "end": [center[0], center[1] + radius], "layer": layer})])
                 generated_outputs.extend([f"{operation.id}.{ref}.x", f"{operation.id}.{ref}.y"])

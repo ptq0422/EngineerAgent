@@ -1,14 +1,14 @@
 .dialog {
-  --paper: #fff;
-  --panel: #f5f5f7;
-  --ink: #1d1d1f;
-  --muted: #626267;
-  --line: #e7e7eb;
-  --accent: #006bd6;
-  --accent-soft: #eaf3ff;
-  --control: #efeff2;
-  --report: #eef7f2;
-  --report-ink: #246246;
+  --paper: var(--surface-panel);
+  --panel: var(--surface-subtle);
+  --ink: var(--text-primary);
+  --muted: var(--text-tertiary);
+  --line: var(--border-default);
+  --accent: var(--brand-strong);
+  --accent-soft: var(--brand-soft);
+  --control: var(--surface-hover);
+  --report: var(--success-soft);
+  --report-ink: var(--success);
   width: min(900px, calc(100vw - 40px));
   max-width: none;
   max-height: none;
@@ -16,26 +16,14 @@
   overflow: hidden;
   color: var(--ink);
   background: var(--paper);
-  border: 1px solid color-mix(in srgb, var(--line), transparent 15%);
-  border-radius: 23px;
-  box-shadow: 0 24px 80px #0e11203d, 0 3px 12px #0e112018;
-  font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-xl);
+  box-shadow: var(--shadow-2);
+  font-size: var(--font-size-base);
+  line-height: 1.45;
 }
 
-:global([data-theme="dark"]) .dialog {
-  --paper: #202024;
-  --panel: #19191c;
-  --ink: #f3f3f5;
-  --muted: #b0b0b7;
-  --line: #37373f;
-  --accent: #7ab7ff;
-  --accent-soft: #24354d;
-  --control: #303037;
-  --report: #22392e;
-  --report-ink: #a8dfbf;
-}
-
-.dialog::backdrop { background: rgb(19 21 31 / 39%); backdrop-filter: blur(7px); }
+.dialog::backdrop { background: rgb(15 23 20 / 32%); backdrop-filter: blur(3px); }
 :global(body):has(.dialog[open]) { overflow: hidden; }
 .frame { display: flex; flex-direction: column; height: min(740px, 85dvh); min-height: 0; }
 .header, .toolbar, .footer { padding-inline: 26px; }
@@ -43,7 +31,7 @@
   display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 8px;
   padding-block: 23px 17px;
 }
-.header h2 { margin: 0; font-size: 25px; font-weight: 670; letter-spacing: -.035em; }
+.header h2 { margin: 0; font-size: var(--font-size-2xl); font-weight: 650; }
 .actions, .pagination { display: flex; align-items: center; gap: 8px; }
 .dialog button, .dialog input, .dialog select { font: inherit; }
 .dialog button { cursor: pointer; }
@@ -53,8 +41,8 @@
   display: inline-flex; align-items: center; justify-content: center; gap: 6px;
   min-height: 32px; padding: 0 12px; border: 0; border-radius: 9px; white-space: nowrap;
 }
-.primary { color: #fff; background: #0064ce; }
-.primary:hover:not(:disabled) { background: #0056b5; }
+.primary { color: var(--action-text); background: var(--action); }
+.primary:hover:not(:disabled) { background: var(--action-hover); }
 .secondary, .close, .pageButton { color: var(--ink); background: var(--control); }
 .secondary:hover:not(:disabled), .close:hover, .pageButton:hover:not(:disabled) { background: var(--line); }
 .close { width: 32px; padding: 0; border-radius: 50%; color: var(--muted); }
@@ -80,7 +68,7 @@
 .searchButton:hover:not(:disabled), .copy:hover { background: var(--control); }
 
 .upload, .report, .error { margin: 0 26px 12px; border-radius: 12px; }
-.upload { display: flex; align-items: end; flex-wrap: wrap; gap: 12px; padding: 12px; background: var(--panel); }
+.upload { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 12px; padding: 12px; background: var(--panel); }
 .upload label { display: grid; flex: 1 1 210px; min-width: 0; gap: 5px; color: var(--muted); font-size: 12px; }
 .upload input { width: 100%; min-width: 0; color: var(--ink); font-size: 12px; }
 .upload input::file-selector-button { padding: 5px 9px; border: 1px solid var(--line); border-radius: 7px; background: var(--paper); color: var(--ink); }
@@ -141,7 +129,7 @@
   .header, .toolbar, .footer { padding-inline: 13px; }
   .header { grid-template-columns: minmax(0, 1fr) auto; padding-block: 14px 11px; }
   .header h2 { font-size: 18px; }
-  .actions { grid-area: 2 / 1 / auto / -1; justify-content: end; flex-wrap: wrap; gap: 5px; }
+  .actions { grid-area: 2 / 1 / auto / -1; justify-content: flex-end; flex-wrap: wrap; gap: 5px; }
   .actions :is(.primary, .secondary) { padding-inline: 7px; font-size: 11px; }
   .header > .close { grid-area: 1 / 2; margin: 0; }
   .toolbar { flex-direction: column; align-items: stretch; gap: 7px; padding-bottom: 11px; }

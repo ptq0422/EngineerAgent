@@ -376,6 +376,22 @@ def polyline_set_vertices(handle: str, vertices: PolylineVertices, bulges: list[
 
 @mcp.tool()
 @cad.on_sta
+def linear_dimension_slide(handle: str, delta: Point, drawing: str) -> dict:
+    """沿标准二维线性尺寸平移文字，保留测量点。"""
+    if not drawing or not re.fullmatch(r"[A-Fa-f0-9]{1,16}", handle):
+        raise CadError("需要指定图纸和有效的线性标注句柄。")
+    entity = _editable_entity(_doc(drawing), handle, {"AcDbRotatedDimension", "AcDbAlignedDimension"})
+    shift = cad.coordinates(delta)
+    before = tuple(entity.TextPosition)
+    if tuple(entity.Normal) != (0, 0, 1) or before[2] != 0 or shift[2] != 0:
+        raise CadError("仅支持标准 XY 平面上的线性标注。")
+    cad.retry_busy(cad.set_property, entity, "TextPosition", cad.point([x+y for x,y in zip(before, shift)]))
+    cad.retry_busy(entity.Update)
+    return {"reverse": [x-y for x,y in zip(before, entity.TextPosition)]}
+
+
+@mcp.tool()
+@cad.on_sta
 def diameter_set_text_position(handle: str, position: Point, drawing: str) -> dict:
     """仅调整模型空间标准二维直径标注的原生文字位置，保留测量与样式。"""
     if not drawing or not re.fullmatch(r"[A-Fa-f0-9]{1,16}", handle):

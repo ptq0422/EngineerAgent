@@ -1,6 +1,8 @@
 "use client";
 
 import Button from "./ui/button";
+import Icon from "./ui-icon";
+import IconButton from "./ui/icon-button";
 import { useRef, useState } from "react";
 
 function ConnectionForm({ mode, current, onSaved, pending, setPending }) {
@@ -84,12 +86,12 @@ export default function ConnectionSettings({ settings, onSaved, onModelConfigure
     settings.models.find(profile => profile.id === editing) ?? settings.modelDefaults;
 
   return <>
-    <button type="button" className="settings-toggle" data-tutorial-target="connect" aria-haspopup="dialog" title="管理大模型连接配置" onClick={() => {
+    <button type="button" className="settings-toggle icon-label" data-tutorial-target="connect" aria-label="模型接入" aria-haspopup="dialog" title="管理大模型连接配置" onClick={() => {
       saved.current = false;
       setNotice("");
       setVersion(value => value + 1);
       dialog.current.showModal();
-    }}>模型接入</button>
+    }}><Icon name="cpu" /><span>模型接入</span></button>
     <dialog ref={dialog} className="settings-dialog" aria-labelledby="settings-heading" onClose={() => {
       if (saved.current) onModelConfigured?.();
     }}
@@ -97,8 +99,7 @@ export default function ConnectionSettings({ settings, onSaved, onModelConfigure
       <div className="settings-dialog-content">
         <div className="settings-heading">
           <h2 id="settings-heading">模型接入设置</h2>
-          <button type="button" aria-label="关闭模型接入设置" disabled={pending}
-            onClick={() => dialog.current.close()}>×</button>
+          <IconButton icon="close" label="关闭模型接入设置" disabled={pending} onClick={() => dialog.current.close()} />
         </div>
         <p className="settings-note">配置加密保存在本地服务中。使用同一浏览器打开此工作台，重启后也可继续使用。</p>
         {mode === "model" && <label className="model-profile-picker">模型配置

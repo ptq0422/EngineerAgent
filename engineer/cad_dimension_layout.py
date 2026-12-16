@@ -29,6 +29,53 @@ def caption_shifts(inspected, targets):
     return moves
 
 
+def note_shifts(calls, outputs, inspected, geometry, moves):
+    """Find nearby whitespace for ordinary horizontal notes in automatic layouts."""
+    from cad_presentation import LAYOUT_TEXT_LAYERS, straight_edges
+
+    boxes, lines, circles, notes = {}, [], [], []
+    for key, (kind, args) in zip(outputs, calls):
+        shape = geometry.get(key, {})
+        lines.extend(straight_edges(kind, shape))
+        lines.extend(shape.get("annotation_lines", []))
+        for i, box in enumerate(shape.get("label_boxes", [])):
+            boxes[key, i] = box
+        if kind == "draw_circle" and shape.get("radius") and shape.get("center"):
+            circles.append((shape["center"][:2], shape["radius"]))
+        if kind != "text_create" or not (bounds := inspected.get(key, {}).get("bounds")):
+            continue
+        dx, dy = moves.get(key, (0, 0))
+        boxes[key] = tuple(v + (dx, dy)[i] for point in bounds for i, v in enumerate(point[:2]))
+        if (len(args.get("content", "").strip()) > 3 and shape.get("text_origin")
+                and shape.get("text") == args["content"] and not args.get("width")
+                and not args.get("rotation") and not args.get("alignment")
+                and str(args.get("layer")).upper() not in LAYOUT_TEXT_LAYERS):
+            notes.append(key)
+
+    def blocked(key, box):
+        return (any(other != key and _boxes_intersect(box, area) for other, area in boxes.items())
+                or any(_line_crosses_label(line, box) for line in lines)
+                or any(_crosses_circle(box, c, r) for c, r in circles))
+
+    # Allow long notes to clear a dense chain by moving above or below it.
+    offsets = sorted(((x, y) for x in range(-12, 13) for y in range(-30, 31) if 0 < x*x+y*y <= 900),
+                     key=lambda p: (p[0]**2 + p[1]**2, abs(p[0])))
+    for key in notes:
+        left, bottom, right, top = boxes[key]
+        height = top - bottom
+        if height <= 0 or not blocked(key, boxes[key]):
+            continue
+        gap = height * .18
+        for x, y in offsets:
+            dx, dy = x * height, y * height
+            padded = (left+dx-gap, bottom+dy-gap, right+dx+gap, top+dy+gap)
+            if not blocked(key, padded):
+                moves[key] = (dx, dy)
+                boxes[key] = padded
+                break
+    return moves
+
+
 def inset_label_shifts(calls, outputs, inspected, geometry):
     """Move a short centered legend only within its enclosing circle.
 
@@ -197,7 +244,42 @@ def _diameter_move(working, texts, handle, baseline):
     return None
 
 
-def choose_positions(dimensions, texts, targets, circles=()):
+def linear_slides(dimensions, texts, targets, circles):
+    """Slide only the label inside its witness interval when moving a lane failed."""
+    work = dict(dimensions)
+    shifts = {}
+    for key in sorted(targets):
+        fact = work.get(key, {})
+        normal = _normal_axis(fact)
+        if (normal is None or fact.get("plane_z") != 0 or len(fact.get("label_boxes", [])) != 1
+                or len(fact.get("witnesses", [])) != 2 or not conflicts(work, texts, [key])):
+            continue
+        axis = 1 - normal
+        lo, hi = sorted(p[axis] for p in fact["witnesses"])
+        box = fact["label_boxes"][0]
+        step = box[normal+2] - box[normal]
+        if step <= 1e-7:
+            continue
+        for n in range(1, 13):
+            for sign in (-1, 1):
+                delta = [0., 0.]
+                delta[axis] = sign * n * step
+                moved = [v + delta[i % 2] for i, v in enumerate(box)]
+                if moved[axis] < lo + 2*step or moved[axis+2] > hi - 2*step:
+                    continue
+                if any(_crosses_circle(moved, c["center"], c["radius"]) for c in circles):
+                    continue
+                work[key] = {**fact, "label_boxes": [moved]}
+                if not conflicts(work, texts, [key]):
+                    shifts[key] = delta
+                    break
+                work[key] = fact
+            if key in shifts:
+                break
+    return shifts
+
+
+def choose_positions(dimensions, texts, targets, circles=(), *, bounds=None):
     working = dict(dimensions)
     positions = {}
     for handle in sorted(targets, key=lambda key: (-len(conflicts(working, texts, [key])),
@@ -227,6 +309,12 @@ def choose_positions(dimensions, texts, targets, circles=()):
         span = sorted(p[1 - axis] for p in fact["witnesses"])
         best = (baseline, float("inf"), float("inf"), True, float("inf"), current)
         move = None
+        if bounds and (frame := bounds.get(handle)):
+            # Last resort for crowded chains: lanes beyond this view's outline.
+            levels = {edge + sign * step * lane for lane in (1, 2, 3, 4)
+                      for edge, sign in ((frame[axis], -1), (frame[axis+2], 1))}
+            levels.update(point + direction * step * lane for lane in range(5, 10)
+                          for point, direction in ((a, -1), (b, 1)))
         for level in sorted(levels):
             if a <= level <= b:
                 continue

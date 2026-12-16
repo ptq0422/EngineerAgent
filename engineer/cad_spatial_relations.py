@@ -45,9 +45,18 @@ def segment_angle(anchors, facts):
 
 class Contact(SpatialInput):
     anchor: str
-    segment: tuple[str, str]
+    segment: tuple[str, str] | None = None
+    circle: str | None = Field(default=None, min_length=1)
     tolerance: FiniteFloat = Field(default=0.1, ge=0)
     follow_profile: bool = False
+
+    @model_validator(mode="after")
+    def contact_target(self):
+        if (self.segment is None) == (self.circle is None):
+            raise ValueError("接合验收须指定 segment 或 circle 其中一项。")
+        if self.circle and self.follow_profile:
+            raise ValueError("follow_profile 只适用于轮廓边。")
+        return self
 
 
 class Span(SpatialInput):
@@ -91,6 +100,8 @@ def spatial_outputs(kind, expected):
     if kind == "anchor_containment_relation":
         return [parse_anchor(expected["anchor"])[0], expected["boundary"]]
     if kind == "anchor_contact_relation":
+        if expected.get("circle"):
+            return [parse_anchor(expected["anchor"])[0], expected["circle"]]
         return [parse_anchor(anchor)[0] for anchor in (expected["anchor"], *expected["segment"])]
     if kind == "projected_offset_relation":
         return [parse_anchor(anchor)[0] for span in expected["spans"] for anchor in span["anchors"]]
@@ -136,6 +147,8 @@ def bind_spatial_rule(rule, owners, views, facts):
             raise ValueError("同心验收须引用同一视图内至少两个不同的圆。")
         expected["view_scale"] = scale
     if kind == "anchor_contact_relation":
+        if expected.get("circle") and not {"center", "radius"} <= facts.get(expected["circle"], {}).keys():
+            raise ValueError(f"接合对象 {expected['circle']} 必须是圆。")
         expected["tolerance"] *= scale
         expected["view_scale"] = scale
     if kind == "path_clearance_relation":
@@ -251,6 +264,13 @@ def evaluate_spatial(rule, facts, profile_clearance):
                 f"{len(circles)} 个圆，最大圆心距 {deviation:.8g}（{first}、{second}），允许 {limit:g}")
         if kind == "anchor_contact_relation":
             point = anchor_point(expected["anchor"], facts)
+            if circle := expected.get("circle"):
+                shape = facts[circle]
+                if not {"center", "radius"} <= shape.keys():
+                    return False, f"接合对象 {circle} 缺少圆心或半径"
+                gap = abs(math.dist(point, shape["center"]) - shape["radius"])
+                return gap <= expected["tolerance"] + 1e-9, (
+                    f"{expected['anchor']} 距 {circle} 圆周 {gap / expected['view_scale']:.8g}")
             a, b = (anchor_point(anchor, facts) for anchor in expected["segment"])
             if math.dist(a, b) <= 1e-6:
                 return False, "接合边的两个端点重合"

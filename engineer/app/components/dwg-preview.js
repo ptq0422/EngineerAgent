@@ -1,12 +1,62 @@
 "use client";
 
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { parseDwgSvg } from "../lib/dwg-svg.mjs";
 import { cadDisplayCategory, cadEntityVisible, defaultCadDisplay } from "./cad-drawing-tools";
 import EntityInspector, { entityShape } from "./entity-inspector";
 import Button from "./ui/button";
 import IconButton from "./ui/icon-button";
+import Icon from "./ui-icon";
 import EmptyState from "./ui/empty-state";
+
+export function enhanceDimensions(svg, entities) {
+  const handles = new Set(entities.filter(e => e.type === "DIMENSION").map(e => String(e.handle)));
+  const labels = new Set();
+  for (const group of svg.querySelectorAll("g[data-dwg-handle]")) {
+    if (!handles.has(group.dataset.dwgHandle)) continue;
+    for (const text of group.querySelectorAll("text[font-size]")) labels.add(text);
+    for (const use of group.querySelectorAll("use[href]")) {
+      const block = svg.getElementById(use.getAttribute("href").slice(1));
+      for (const text of block?.querySelectorAll("text[font-size]") ?? []) labels.add(text);
+    }
+  }
+  // Stacked dimension chains share an axis. Reserve a gap between rows.
+  const stacks = new Map(), clearance = new Map();
+  for (const text of labels) {
+    const rotation = text.parentElement.getAttribute("transform") || "";
+    const vertical = /^rotate\((90|-90|270)\s/.test(rotation);
+    if (rotation && !vertical) continue;
+    const key = (vertical ? "v" : "h") + Math.round(Number(text.getAttribute(vertical ? "y" : "x")) * 1e5);
+    if (!stacks.has(key)) stacks.set(key, []);
+    stacks.get(key).push({ text, pos: Number(text.getAttribute(vertical ? "x" : "y")) });
+  }
+  for (const rows of stacks.values()) {
+    rows.sort((a, b) => a.pos - b.pos);
+    rows.forEach(({ text, pos }, i) => clearance.set(text, Math.min(
+      pos - (rows[i - 1]?.pos ?? -Infinity), (rows[i + 1]?.pos ?? Infinity) - pos
+    ) * 0.9));
+  }
+  function resize() {
+    const scale = svg.getScreenCTM()?.a;
+    if (!(scale > 0)) return;
+    for (const text of labels) {
+      const size = Number(text.getAttribute("font-size"));
+      const desired = Math.min(size * 4, 12 / scale, clearance.get(text) ?? Infinity);
+      if (size > 0 && desired > size) {
+        text.style.fontSize = desired + "px";
+        text.classList.add("dwg-readable-dimension");
+      } else restore(text);
+    }
+  }
+  function restore(text) {
+    text.style.removeProperty("font-size");
+    text.classList.remove("dwg-readable-dimension");
+  }
+  resize();
+  const observer = new ResizeObserver(resize);
+  observer.observe(svg);
+  return () => { observer.disconnect(); labels.forEach(restore); };
+}
 
 const noHighlights = [];
 function isTextEntity(entity) {
@@ -35,6 +85,8 @@ function technicalNotesViewBox(notes) {
 export default function DwgPreview({ file, highlights = noHighlights, inspector, displayFilters, componentResources }) {
   const [result, setResult] = useState({});
   const [zoom, setZoom] = useState(100);
+  const [readDimensions, setReadDimensions] = useState(true);
+  const zoomMenu = useId();
   const [inspect, setInspect] = useState(false);
   const [focusMode, setFocusMode] = useState(null);
   const [retry, setRetry] = useState(0);
@@ -66,8 +118,8 @@ export default function DwgPreview({ file, highlights = noHighlights, inspector,
   const viewBox = (notesFocused && notesViewBox) || result.viewBox;
   const [, , drawingWidth, drawingHeight] = viewBox?.trim().split(/\s+/).map(Number) ?? [];
   const aspectRatio = drawingWidth > 0 && drawingHeight > 0 ? drawingWidth / drawingHeight : 1;
-  const displayResult = useMemo(() => ({ entities: result.entities ? visibleEntities : undefined, allEntities: result.entities,
-    total: visibleEntities.length, error: result.error, renderNote: result.renderNote }), [result.entities, result.error, result.renderNote, visibleEntities]);
+  const displayResult = useMemo(() => ({ entities: result.entities ? visibleEntities : undefined, allEntities: result.entities, svgSource: result.svgSource,
+    total: visibleEntities.length, error: result.error, renderNote: result.renderNote }), [result.entities, result.svgSource, result.error, result.renderNote, visibleEntities]);
   const hitShapes = useMemo(() => visibleEntities.map((entity, index) => {
     const shape = entityShape(entity);
     if (!shape) return null;
@@ -149,6 +201,14 @@ export default function DwgPreview({ file, highlights = noHighlights, inspector,
     // Mount the validated SVG tree without parsing it again as HTML.
     if (result.svgDisplay) vectorRef.current?.replaceChildren(result.svgDisplay);
   }, [result.svgDisplay]);
+
+  // Only change the mounted preview. Keep the original glyph sizes for zoom,
+  // layer switches and print. Native dimension text lives inside SVG blocks.
+  useLayoutEffect(() => {
+    const svg = vectorRef.current?.firstElementChild;
+    if (!svg || !readDimensions || !result.svgDisplay) return;
+    return enhanceDimensions(svg, result.entities);
+  }, [result.svgDisplay, readDimensions]);
 
   useLayoutEffect(() => {
     const canvas = canvasRef.current;
@@ -304,11 +364,25 @@ export default function DwgPreview({ file, highlights = noHighlights, inspector,
         </Button> : !notesVisible && <small>在「显示」中勾选技术说明后即可定位。</small>}
       </details>}
       {result.svgDisplay && <div className="dwg-toolbar" role="group" aria-label="图纸缩放" data-tutorial-target="drawing-zoom">
+        <IconButton icon="ruler" label="增强尺寸文字（仅预览）" aria-pressed={readDimensions}
+          onClick={() => setReadDimensions(value => !value)} />
         {visibleEntities[selected] && ["TEXT", "MTEXT"].includes(visibleEntities[selected].type) &&
           <IconButton icon="expand" label="放大所选文字" onClick={focusSelectedText} />}
         <IconButton icon="minus" label="缩小图纸" disabled={zoom <= 25} onClick={() => zoomAt(Math.max(25, zoom - 25))} />
-        <Button variant="ghost" size="sm" aria-label="重置缩放" title="重置缩放" onClick={resetZoom}>{zoom}%</Button>
+        <Button variant="ghost" size="sm" aria-label={`缩放比例 ${zoom}%`} title="选择缩放比例" popoverTarget={zoomMenu}>
+          {zoom}%<Icon name="down" />
+        </Button>
+        <div id={zoomMenu} popover="auto" className="dwg-zoom-options" role="group" aria-label="预设缩放比例">
+          {[25, 50, 75, 100, 150, 200, 400, 800].map(value => <button key={value} type="button"
+            aria-pressed={zoom === value} onClick={event => {
+              event.currentTarget.parentElement.hidePopover();
+              if (value === 100) resetZoom();
+              else zoomAt(value);
+            }}>{value}%{value === zoom && <Icon name="check" />}</button>)}
+        </div>
         <IconButton icon="plus" label="放大图纸" disabled={zoom >= 2400} onClick={() => zoomAt(Math.min(2400, zoom + 25))} />
+        <span className="zoom-divider" aria-hidden="true" />
+        <IconButton icon="fit" label="重置缩放" title="适应画布 · 重置缩放" onClick={resetZoom} />
       </div>}
     </div>
   </div>;

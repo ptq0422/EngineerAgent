@@ -1,6 +1,8 @@
 "use client";
 
+import { Fragment } from "react";
 import { MessagePrimitive, useAuiState } from "@assistant-ui/react";
+import { drawingOwner } from "../../lib/task-progress.mjs";
 import { fileReference, ReferenceChip } from "../reference-chip";
 import Icon from "../ui-icon";
 import { WebReferences } from "../web-reference";
@@ -12,13 +14,44 @@ import ArtifactCard from "../artifact-card";
 import { FilePreviewDialog } from "../file-preview";
 import WorkflowConfirmation from "./workflow-confirmation";
 import { markdownParts } from "./markdown-text";
+import CopyButton from "./copy-button";
 import { MessageTime } from "../engineering-time";
 
 const unitNames = { mm: "毫米", cm: "厘米", m: "米", in: "英寸", ft: "英尺" };
 
+function DrawingOutput({ task, threadId, drawingId, savedPath, verification, currentVersion }) {
+  const open = useOpenPreview();
+  const path = task?.result?.savedPath || savedPath;
+  const name = task?.result?.filename || (path ? fileReference(path).label : "DWG 图纸");
+  const meta = verification
+    ? [verification.unit, verification.entities != null && `${verification.entities} 个实体`].filter(Boolean).join(" · ")
+    : task?.plan?.unit;
+  const version = task?.result?.parameterVersion ?? task?.parameterVersion;
+  const outdated = version != null && currentVersion != null && version !== currentVersion;
+  return <ArtifactCard name={name} kind="dwg" meta={meta} cadId={drawingId}
+    status={outdated ? `旧参数版本 ${version}` : undefined}
+    onAcceptance={task ? () => openTaskReview(task, threadId, "acceptance") : undefined}
+    onOpen={() => open("cad", null, drawingId, name)} downloadHref={`/api/cad/${encodeURIComponent(drawingId)}`} />;
+}
+
+function FileOutput({ task, threadId }) {
+  const { kind, plan, result } = task;
+  const wps = kind === "wps";
+  const native = kind === "solidworks_mcp";
+  const name = result?.filename || (native ? "SolidWorks 执行报告.json" : wps
+    ? plan?.outputTitle || "WPS 文档" : (plan?.outputTitle || "SolidWorks 零件") + ".sldprt");
+  const type = native ? name.split(".").at(-1)?.toLowerCase() : wps ? "docx" : "sldprt";
+  const meta = native ? (result?.stepCount || 0) + " 个 SolidWorks MCP 步骤已完成" : wps ? "WPS 文档" : undefined;
+  const url = "/api/tasks?" + new URLSearchParams({ thread: threadId || task.thread, file: task.id });
+  return <ArtifactCard kind={type} name={name} downloadHref={url} meta={meta}>
+    {(!native || /\.(sldprt|sldasm|slddrw|step|stp|pdf)$/i.test(name)) &&
+      <FilePreviewDialog name={name} url={url + "&preview=1"} />}
+    <OpenOutput receipt={result?.outputReceipt} />
+  </ArtifactCard>;
+}
+
 // 助手消息：工具调用、正文、任务进度、工程产物、来源与校验信息按阅读顺序排列。
 export default function AgentMessage() {
-  const open = useOpenPreview();
   const live = useLiveActivity();
   const { tasks, parameters } = useThreadTasks();
   const { id, metadata, createdAt, content } = useAuiState(state => state.message);
@@ -51,20 +84,11 @@ export default function AgentMessage() {
     `已准备 ${messageTasks.length} 项工程任务，按指定顺序确认执行。`,
     `已准备 ${messageTasks.length} 项工程任务，可分别确认并并行执行。`,
   ].includes(content[0].text.trim());
-  const task = messageTasks.find(item => item.kind === "create" || item.kind === "modify");
-  const documents = messageTasks.filter(item => item.kind === "wps" && item.status === "completed");
-  const drawingId = task?.kind !== "wps" && task?.status === "completed" ? task.result?.cadId || cadId : cadId;
-  const artifactName = task?.result?.filename
-    || ((task?.result?.savedPath || savedPath) ? fileReference(task?.result?.savedPath || savedPath).label : "DWG 图纸");
-  const artifactMeta = cadVerification
-    ? [cadVerification.unit, `${cadVerification.entities} 个实体`].filter(Boolean).join(" · ")
-    : task?.plan?.unit;
-  const taskArtifact = task?.kind !== "wps" && task?.status === "completed" &&
-    (!task.result?.cadId || task.result.cadId === drawingId);
-  const artifactVersion = taskArtifact ? task.result?.parameterVersion ?? task.parameterVersion : undefined;
-  const oldArtifact = artifactVersion != null && parameters?.version != null && artifactVersion !== parameters.version;
+  const owner = drawingOwner(messageTasks, cadId);
+  const canCopy = !activeReply && !workflowClarification && !cadClarification && !staleConfirmation &&
+    content?.some(part => part.type === "text" && part.text.trim());
 
-  if (!activeReply && !content?.length && !messageTasks.length && !drawingId && !workflowClarification && !cadClarification) {
+  if (!activeReply && !content?.length && !messageTasks.length && !cadId && !workflowClarification && !cadClarification) {
     return null;
   }
   return <MessagePrimitive.Root className={`message assistant agent-message${automatic ? " automation-message" : ""}`}>
@@ -88,44 +112,20 @@ export default function AgentMessage() {
       <FilePreviewDialog name={verificationName} url={verificationUrl + "&preview=1"} />
     </ArtifactCard>}
 
-    {drawingId && <ArtifactCard name={artifactName} kind="dwg" meta={artifactMeta} cadId={drawingId}
-      status={oldArtifact ? `旧参数版本 ${artifactVersion}` : undefined}
-      onAcceptance={taskArtifact ? () => openTaskReview(task, threadId, "acceptance") : undefined}
-      onOpen={() => open("cad", null, drawingId, artifactName)} downloadHref={`/api/cad/${encodeURIComponent(drawingId)}`} />}
-    {messageTasks.filter(item => item.kind === "solidworks" && item.status === "completed").map(part => {
-      const name = part.result?.filename || part.plan.outputTitle + ".sldprt";
-      const url = "/api/tasks?" + new URLSearchParams({ thread: threadId || part.thread, file: part.id });
-      return <ArtifactCard key={part.id} kind="sldprt" name={name} downloadHref={url}>
-        <div className="message-output-actions">
-          <FilePreviewDialog name={name} url={url + "&preview=1"} />
-          <OpenOutput receipt={part.result?.outputReceipt} />
-        </div>
-      </ArtifactCard>;
+    {cadId && !owner && <DrawingOutput drawingId={cadId} savedPath={savedPath} verification={cadVerification} />}
+    {messageTasks.map(task => {
+      const complete = task.status === "completed";
+      const drawingId = complete && ["create", "modify"].includes(task.kind) &&
+        (task.result?.cadId || (owner === task && cadId));
+      const file = complete && ["solidworks", "wps", "solidworks_mcp"].includes(task.kind);
+      return <Fragment key={task.id}>
+        {drawingId && <DrawingOutput task={task} threadId={threadId} drawingId={drawingId}
+          currentVersion={parameters?.version} savedPath={owner === task ? savedPath : undefined}
+          verification={owner === task ? cadVerification : undefined} />}
+        {file && <FileOutput task={task} threadId={threadId} />}
+        <TaskTimeline task={task} threadId={threadId} afterArtifact={Boolean(drawingId || file)} />
+      </Fragment>;
     })}
-    {documents.map(document => {
-      const url = "/api/tasks?" + new URLSearchParams({ thread: threadId || document.thread, file: document.id });
-      return <ArtifactCard key={document.id} kind="docx" name={document.result?.filename || document.plan.outputTitle || "WPS 文档"}
-        meta="WPS 文档" downloadHref={url}>
-        <div className="message-output-actions">
-          <FilePreviewDialog name={document.result?.filename || document.plan.outputTitle || "WPS 文档"} url={url + "&preview=1"} />
-          <OpenOutput receipt={document.result?.outputReceipt} />
-        </div>
-      </ArtifactCard>;
-    })}
-    {messageTasks.filter(item => item.kind === "solidworks_mcp" && item.status === "completed").map(task => {
-      const result = task.result;
-      const name = result?.filename || "SolidWorks 执行报告.json";
-      const kind = name.split(".").at(-1)?.toLowerCase();
-      const url = "/api/tasks?" + new URLSearchParams({ thread: threadId || task.thread, file: task.id });
-      return <ArtifactCard key={task.id} kind={kind} name={name} downloadHref={url}
-        meta={(result?.stepCount || 0) + " 个 SolidWorks MCP 步骤已完成"}>
-        <div className="message-output-actions">
-          {/\.(sldprt|sldasm|slddrw|step|stp|pdf)$/i.test(name) && <FilePreviewDialog name={name} url={url + "&preview=1"} />}
-          <OpenOutput receipt={result?.outputReceipt} />
-        </div>
-      </ArtifactCard>;
-    })}
-    {messageTasks.map(item => <TaskTimeline key={item.id} task={item} threadId={threadId} afterArtifact={item.id === task?.id && Boolean(drawingId)} />)}
 
     <WebReferences sources={webSources} />
     {webWarning && <p role="status" className="agent-note">{webWarning}</p>}
@@ -141,7 +141,7 @@ export default function AgentMessage() {
     {saveError && <p role="status" className="agent-note">{saveError}</p>}
 
     {(savedPath || savedOutputs?.length || cadVerification) && <details className="message-details">
-      <summary>成果详情</summary>
+      <summary><Icon name="chevron" />成果详情</summary>
       {savedPath && <p>保存位置 <code>{savedPath}</code></p>}
       {savedOutputs?.map(output => <div key={output.name}>
         {output.savedPath && <p>{output.name} · <code>{output.savedPath}</code></p>}
@@ -154,5 +154,8 @@ export default function AgentMessage() {
           : ` · 新增 ${cadVerification.entities} 个实体`}
         {cadVerification.template && ` · 模板 ${cadVerification.template}`}</p>}
     </details>}
+    {canCopy && <div className="message-actions">
+      <CopyButton label="复制回复" getText={() => content.filter(part => part.type === "text").map(part => part.text).join("\n")} />
+    </div>}
   </MessagePrimitive.Root>;
 }

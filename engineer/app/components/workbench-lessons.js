@@ -73,7 +73,7 @@ export default function WorkbenchLessons({ rootRef, chapter, step, onStep, onCha
     { title: "打开一张图纸", targets: drawingOpen ? ["preview-header", ...drawingFallback] : drawingFallback,
       description: "可在「图纸」视图打开 DWG，或从工程文件列表点开一张图纸。也可以用内置示例练习。" },
     { title: "缩放并恢复视图", targets: ["drawing-zoom", ...drawingFallback],
-      description: "使用加减按钮缩放，点击中间的比例数值恢复初始视图。也可以用滚轮缩放。" },
+      description: "用加减按钮或滚轮缩放，点击比例数值可选常用比例。最右侧的按钮可恢复初始视图。" },
     { title: "查看图元信息", targets: entityTargets,
       description: "打开「图元信息」，可按类型、图层筛选，也可以在列表里搜索图元。",
       compactDescription: "用搜索或筛选找到图元。" },

@@ -3,7 +3,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { workbenchTutorialChapters } from "../lib/workbench-tutorial-chapters";
 
-export const tutorialSeenKey = "engineering-chat:tutorial-seen";
 const progressKey = "engineering-chat:workbench-tutorial-progress";
 const initialState = { ready: false, active: null, completed: [], resume: null };
 const chapters = new Map(workbenchTutorialChapters.map(chapter => [chapter.id, chapter]));
@@ -63,7 +62,6 @@ export default function useWorkbenchTutorial(threadId) {
   }, []);
 
   const openChapter = useCallback((chapter = "intro") => {
-    try { localStorage.setItem(tutorialSeenKey, "1"); } catch {}
     const active = { threadId, chapter, step: 0, startedAt: Date.now() };
     update(previous => ({ ...previous, active, resume: unfinishedLesson(active, previous.completed) ?? previous.resume }));
   }, [threadId, update]);

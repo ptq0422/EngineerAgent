@@ -19,12 +19,12 @@ function UserMessage() {
     state.thread.messages.findIndex(message => message.id === id) + 1]?.metadata?.custom?.inputReferences);
   const inputReferences = savedReferences ?? (live?.run?.userMessageId === id ? live.run.inputReferences : undefined);
   return <MessagePrimitive.Root className="message user">
-    <header className="user-message-head"><strong>你</strong><MessageTime value={createdAt} /></header>
     {inputReferences?.length > 0 && <div className="reference-list">
       {inputReferences.map(reference => <ReferenceChip key={referenceKey(reference)} reference={reference}
         onOpen={reference.cadId ? () => open("cad", null, reference.cadId) : reference.path ? () => open(null, reference.path) : undefined} />)}
     </div>}
     <div className="user-text"><MessagePrimitive.Parts components={markdownParts} /></div>
+    <MessageTime value={createdAt} />
   </MessagePrimitive.Root>;
 }
 
@@ -64,23 +64,28 @@ function FailureConversationNotes() {
 // 消息列表：独立滚动，空态给出可直接发送的起点。
 export default function MessageList({ prompts, selection, folderBusy, onStartTutorial }) {
   const aui = useAui();
-  const running = useAuiState(state => state.thread.isRunning);
   const attachmentBusy = useAttachmentBusy();
   return <ThreadPrimitive.Viewport className="messages">
     <ThreadPrimitive.Empty>
       <div className="welcome">
-        <span className="welcome-mark" aria-hidden="true"><Icon name="spark" /></span>
-        <h3>从工程需求开始</h3>
-        <p className="welcome-hint">描述尺寸、材料或要修改的图元，助手会先核对参数再生成图纸。</p>
-        <div className="suggestions">{prompts.map(prompt =>
-          <button key={prompt} disabled={folderBusy || !selection || attachmentBusy} onClick={() => {
-            aui.thread().append({ role: "user", content: [{ type: "text", text: prompt }] });
-          }}>{prompt}</button>)}</div>
-        {onStartTutorial && <Button className="welcome-tutorial" variant="ghost" size="sm" icon="books"
-          onClick={onStartTutorial}>使用教程</Button>}
+        <svg className="welcome-mark" viewBox="0 0 48 44" aria-hidden="true" fill="currentColor">
+          <path d="M19 4C20.5 16.5 25.5 21.5 38 23 25.5 24.5 20.5 29.5 19 42 17.5 29.5 12.5 24.5 0 23 12.5 21.5 17.5 16.5 19 4Z" />
+          <path d="M38 0Q39 8 47 9 39 10 38 18 37 10 29 9 37 8 38 0Z" />
+        </svg>
+        <h3>今天想设计什么？</h3>
+        <p className="welcome-hint">描述你的想法，或从以下任务开始。</p>
+        <div className="suggestions">{prompts.map(({ label, text, icon }) =>
+          <button key={label} title={text} disabled={folderBusy || !selection || attachmentBusy} onClick={() => {
+            aui.thread().append({ role: "user", content: [{ type: "text", text }] });
+          }}><Icon name={icon} />{label}<Icon name="arrowCorner" /></button>)}</div>
+        {onStartTutorial && <Button className="welcome-tutorial" variant="ghost" size="sm"
+          onClick={onStartTutorial}>使用教程 <Icon name="chevron" /></Button>}
       </div>
     </ThreadPrimitive.Empty>
     <ThreadPrimitive.Messages components={{ UserMessage, AssistantMessage: AgentMessage }} />
     <FailureConversationNotes />
+    <div className="message-jump">
+      <ThreadPrimitive.ScrollToBottom title="回到最新消息" aria-label="回到最新消息"><Icon name="arrowUp" /></ThreadPrimitive.ScrollToBottom>
+    </div>
   </ThreadPrimitive.Viewport>;
 }

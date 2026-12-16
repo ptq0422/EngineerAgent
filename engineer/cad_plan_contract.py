@@ -39,6 +39,7 @@ _SECTION_DIRECTIONS = {"left": (-1, 0), "right": (1, 0), "up": (0, 1), "down": (
 _SECTION_TOLERANCE = 1e-9
 MAX_STAGE_ENTITIES = 60
 MAX_PLAN_FEATURES = 200
+MAX_DRAWING_FEATURES = MAX_PLAN_FEATURES * 2
 MAX_PLAN_OPERATIONS = 300
 HOSTED_OPENING_KINDS = frozenset({"door_opening", "window_opening"})
 HOSTED_MEASUREMENT_EDGES = {"wall": ("start_cap", "end_cap"),
@@ -59,7 +60,7 @@ OPERATION_CONTRACTS = {
     "plate_section_view": OperationContract(frozenset({"view", "source"}), frozenset({"pattern"})),
     **{kind: OperationContract(frozenset({"view", "angle_anchors"}), frozenset({"content", "insertion_point", "height", "layer", "style"}))
        for kind in _TEXT_KINDS},
-    **{kind: OperationContract(frozenset({"view", "feature_refs"}), frozenset({"extension", "segments", "layer", "linetype"}),
+    **{kind: OperationContract(frozenset({"view", "feature_refs"}), frozenset({"extension", "overhang", "segments", "layer", "linetype"}),
                                same_view_refs="feature_refs")
        for kind in _CENTERLINE_KINDS},
     **{kind: OperationContract(frozenset({"view", "feature_refs"}), frozenset({"lines", "segments", "layer", "linetype"}),
@@ -362,6 +363,8 @@ class PlanOperation(BaseModel):
                 raise ValueError(f"填充操作 {self.id} 的 pattern 必须是非空字符串。")
         elif kind in _CENTERLINE_KINDS:
             segments = self.parameters.get("segments")
+            if segments and "overhang" in self.parameters:
+                raise ValueError("显式中心线已指定端点，请去掉 overhang。")
             if segments is not None and (
                 not isinstance(segments, list) or any(
                     not isinstance(segment, (list, tuple)) or len(segment) != 2
@@ -502,7 +505,8 @@ class CadPlanV2(BaseModel):
 
     plan_version: Literal[2] = 2
     unit: Literal["mm", "cm", "m", "in", "ft"] = "mm"
-    features: list[PlanFeature] = Field(default_factory=list, max_length=MAX_PLAN_FEATURES)
+    features: list[PlanFeature] = Field(default_factory=list, max_length=MAX_DRAWING_FEATURES,
+        description="每视图最多 200 个特征，整图最多 400 个，阵列按展开后计。")
     views: list[PlanView] = Field(default_factory=list, max_length=50)
     operations: list[PlanOperation] = Field(default_factory=list, max_length=MAX_PLAN_OPERATIONS)
     annotations: list[PlanAnnotation] = Field(default_factory=list, max_length=200)
@@ -518,6 +522,13 @@ class CadPlanV2(BaseModel):
 
     @model_validator(mode="after")
     def validate_references(self):
+        if not isinstance(self, CadExecutionPlan) and len(self.features) > MAX_PLAN_FEATURES:
+            counts = {}
+            for feature in self.features:
+                view = feature.view if self.views else None
+                counts[view] = counts.get(view, 0) + 1
+                if counts[view] > MAX_PLAN_FEATURES:
+                    raise ValueError(f"视图 {view or '默认'} 超过 {MAX_PLAN_FEATURES} 个特征，请合并连续轮廓。")
         feature_ids = {feature.id for feature in self.features}
         view_ids = {view.id for view in self.views}
         operation_ids = {operation.id for operation in [*self.operations, *self.annotations]}

@@ -53,9 +53,10 @@ def active_create_task(tasks, drawing, *, workspace_path=None):
     return None
 
 
-def _revise_member_sizes(model, changes, *, diameter=False):
+def _revise_member_sizes(model, changes, *, diameter=False, protected=()):
     """Carry an explicit size edit through matching, unbound checks in the original unit."""
     groups = pattern_members(model["features"])
+    updates = []
     for rule in model.get("requirements", []):
         target = rule.get("target")
         expected = rule["expected"]
@@ -70,6 +71,8 @@ def _revise_member_sizes(model, changes, *, diameter=False):
         fields = [key for key in ("value", "diameter") if key in expected]
         if not touched or not fields:
             continue
+        if rule.get("request_quote") or rule.get("source_sha256") or rule.get("id") in protected:
+            raise ValueError(f"验收规则 {rule['id']} 有独立约束，请先确认其来源及目标值。")
         if len(touched) != len(keys):
             raise ValueError(f"验收规则 {rule['id']} 约束整组 {target}。请修改整组，或先拆分成员验收。")
         factor = FACTORS[source_unit(expected.get("unit", model["unit"]))] / FACTORS[model["unit"]]
@@ -80,7 +83,11 @@ def _revise_member_sizes(model, changes, *, diameter=False):
             after = {changes[key][2] for key in keys}
             if max(after) - min(after) > TOLERANCE:
                 raise ValueError(f"验收规则 {rule['id']} 对应多个新尺寸，请先拆分成员验收。")
-            expected[field] = changes[keys[0]][2] / factor
+            value = changes[keys[0]][2] / factor
+            updates.append(dict(id=rule.get("id") or rule["kind"], target=target, field=field, before=expected[field],
+                                after=value, unit=expected.get("unit", model["unit"])))
+            expected[field] = value
+    return updates
 
 
 def _legacy_coverage(plan):

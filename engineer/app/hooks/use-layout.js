@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
-import { applyWorkbenchLayout, defaultLayout, layoutStorageKey, panelLimits, readWorkbenchLayout } from "../lib/workbench-layout";
+import { applyWorkbenchLayout, defaultLayout, layoutStorageKey, panelLimits, readWorkbenchLayout } from "../lib/workbench-layout.mjs";
 
 const serverMediaSnapshot = () => false;
 
@@ -19,7 +19,8 @@ export default function useLayout() {
   const [state, setState] = useState(defaultLayout);
   const layout = useRef(defaultLayout);
   const compact = useMediaQuery("(max-width: 1280px)");
-  const mobile = useMediaQuery("(max-width: 1024px)");
+  const navDrawer = useMediaQuery("(max-width: 1024px)");
+  const mobile = useMediaQuery("(max-width: 820px)");
 
   useLayoutEffect(() => {
     const restored = readWorkbenchLayout();
@@ -37,7 +38,7 @@ export default function useLayout() {
   }, []);
 
   const toggle = useCallback(key => update(current => ({
-    ...current, maximized: false, [key]: !current[key],
+    ...current, maximized: false, [key]: current.maximized || !current[key],
   })), [update]);
   const toggleMaximized = useCallback(() => update(current => ({ ...current, maximized: !current.maximized })), [update]);
   const showAgent = useCallback(() => {
@@ -46,9 +47,9 @@ export default function useLayout() {
   const resize = useCallback((key, width) => update(current => ({ ...current, [key + "Width"]: width })), [update]);
 
   return {
-    ...state, nav: state.nav && !mobile && !state.maximized,
+    ...state, nav: state.nav && !navDrawer && !state.maximized,
     files: state.files && !compact && !state.maximized,
     agent: mobile || (state.agent && !state.maximized),
-    compact, mobile, toggle, toggleMaximized, showAgent, resize,
+    compact, navDrawer, mobile, toggle, toggleMaximized, showAgent, resize,
   };
 }

@@ -22,7 +22,7 @@ const REPORT_LIMIT = 20;
 
 // 独立验收模块：只针对整个模型，直接调用 SolidWorks COM 读取，不经大模型。
 // 单个零部件的参数从三维预览点选获取。每项检查跑一次存成报告，可随时切换查看。
-export default function AcceptancePanel({ folder, files, currentFile, threadId, selection, messages, references, projectDescription, resolveFile }) {
+export default function AcceptancePanel({ folder, files, currentFile, threadId, selection, messages, references, projectDescription, resolveFile, openFiles, folderBusy }) {
   const models = (files ?? []).filter(file => file.kind === "file" && /\.(sldprt|sldasm)$/i.test(file.name));
   const [path, setPath] = useState("");
   const [includeHidden, setIncludeHidden] = useState(false);
@@ -124,11 +124,15 @@ export default function AcceptancePanel({ folder, files, currentFile, threadId, 
     finally { setCompareBusy(false); }
   }
 
-  if (!folder) return <EmptyState icon="folder" title="先选择工程文件夹"
-    description="验收模块读取工作区中的 SolidWorks 零件与装配体。请在「工程文件」面板选择或绑定文件夹。" />;
+  if (!folder || (!currentFile && !models.length && !reports.length && !busy && !compareBusy && !comparison && !error && !compareError)) {
+    return <EmptyState className="acceptance-empty" icon="component"
+      title={folderBusy ? "正在读取工作区…" : "选择 SolidWorks 模型"}
+      description={folderBusy ? null : "从工程文件中打开零件或装配体，即可检查质量、重心和模型参数。"}
+      action={!folderBusy && openFiles && <Button icon="folder" onClick={openFiles}>浏览工程文件</Button>} />;
+  }
 
   return <section className="sw-acceptance" aria-label="模型验收">
-    <label className="sw-acceptance-model">模型
+    <label className="sw-acceptance-model">SolidWorks 模型
       <select value={path} onChange={event => setPath(event.target.value)} disabled={Boolean(busy)}>
         <option value="">选择零件或装配体</option>
         {currentFile && !models.some(file => absolute(folder, file.path) === currentFile) &&

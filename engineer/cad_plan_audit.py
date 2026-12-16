@@ -235,6 +235,21 @@ def audit_requests(rows):
             print(f"  首轮首次提交通过 {counts['首次通过']}/{len(batch)}", dict(counts))
 
 
+def startup_attempts(task):
+    """Count execution runs, not the second connection used to display the published DWG."""
+    runs = task.get("activityRuns") or {}
+    for run in runs.values() if isinstance(runs, dict) else runs:
+        if run.get("id") == "planning":
+            continue
+        events = [e for e in run.get("events", []) if e.get("kind") == "mcp"]
+        start = next((e for e in events if e.get("name") == "acad_start"), None)
+        if not start:
+            continue
+        mode = {"launch": "冷启动", "reuse": "复用", "wait": "等待已有进程"}.get(start.get("cadStartup"), "未知")
+        adds = [e for e in events if e.get("name") == "drawing_new"]
+        yield mode, start, len(adds), run.get("status")
+
+
 def checkpoint(database):
     with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as db:
         return db.execute("SELECT coalesce(max(rowid), 0) FROM tasks").fetchone()[0]
@@ -242,6 +257,7 @@ def checkpoint(database):
 
 def audit(database, limit, after=None, expected=None, verify=False, report=None):
     sections = []
+    startups = Counter()
     current = Counter()
     first, replay, saved = Counter(), Counter(), Counter()
     threads = Counter()
@@ -254,6 +270,12 @@ def audit(database, limit, after=None, expected=None, verify=False, report=None)
         for (document,) in db.execute(query, (after or 0, limit if after is None else -1)):
             task = json.loads(document)
             payload = task["plan"]
+            for attempt, (mode, start, count, state) in enumerate(startup_attempts(task), 1):
+                startups[(mode, state)] += 1
+                if after is not None:
+                    print("  AutoCAD", payload.get("outputTitle") or task["id"], f"连接记录 {attempt}", mode,
+                          "启动 PID", start.get("cadLaunchPid", "—"), "连接", start.get("status"),
+                          "新建调用", count, "执行", state)
             result = task.get("result") or {}
             revision = bool(payload.get("revisionBase"))
             outcome = "表格直接重编译" if payload.get("excelRevision") else planning_outcome(planning_events(task), revision=revision)
@@ -315,6 +337,8 @@ def audit(database, limit, after=None, expected=None, verify=False, report=None)
         print(f"新建任务涉及 {len(threads)} 个对话，其中 {sum(n > 1 for n in threads.values())} 个对话含多份新建任务")
     if verify:
         print("当前文件几何复核", dict(current))
+    for (mode, state), count in sorted(startups.items(), key=lambda item: str(item[0])):
+        print("AutoCAD 执行记录", mode, state, count)
     for category, counts in outcomes.items():
         if counts:
             print(f"{category}规划（仅已建单）", dict(counts))

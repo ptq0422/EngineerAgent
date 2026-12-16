@@ -5,7 +5,7 @@ import re
 
 from cad_interval import IntervalConflict, solve_interval
 
-from cad_geometry_checks import parse_anchor
+from cad_geometry_checks import parse_anchor, rectangular_plate
 from cad_plan_contract import pattern_members
 from cad_relations import TOLERANCE
 from engineering_parameters import FACTORS
@@ -144,12 +144,11 @@ def apply_pitch(model, rule, change, datum, original=None):
     outline = features[pattern["outline"]]
     geo = outline["geometry"]
     points = geo.get("points", [])
-    if (len({p[0] for p in points}) != 2 or len({p[1] for p in points}) != 2
-            or outline["view"] != rule["view"] or not geo.get("closed") or geo.get("bulges") or len(points) != 4
-            or any(a[0] != b[0] and a[1] != b[1] for a, b in zip(points, points[1:] + points[:1]))
-            or len({tuple(p) for p in points}) != 4):
+    plate = rectangular_plate(points, geo.get("bulges"))
+    if not plate or outline["view"] != rule["view"] or not geo.get("closed"):
         raise ValueError("当前只支持同视图的轴对齐矩形底板。")
-    lo, hi = min(p[0] for p in points), max(p[0] for p in points)
+    lo, bottom, width, height, radius = plate
+    hi = lo + width
     holes = {key: features[key]["geometry"] for key in keys}
     if any(features[k]["view"] != rule["view"] or "center" not in g or "radius" not in g
            or "radius_from" in g for k, g in holes.items()):
@@ -179,8 +178,12 @@ def apply_pitch(model, rule, change, datum, original=None):
         g = holes[key]
         g["center"][0] = mapping[g["center"][0]]
     for key, g in holes.items():
-        x = g["center"][0]
-        if min(x-lo, hi-x) <= g["radius"] + TOLERANCE:
+        x, y = g["center"]
+        # Signed distance to the rectangle inset by its corner radius.
+        dx = max(lo-x, x-hi) + radius
+        dy = max(bottom-y, y-bottom-height) + radius
+        clearance = radius - math.hypot(max(dx, 0), max(dy, 0)) - min(max(dx, dy), 0)
+        if clearance <= g["radius"] + TOLERANCE:
             raise ValueError(f"修改后 {key} 的孔边触及或超出底板。")
         for other in model["features"]:
             circle = other["geometry"]

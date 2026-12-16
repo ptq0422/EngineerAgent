@@ -33,7 +33,7 @@ export default function Composer({ selection, setSelection, settings, folderBusy
     </p>
     {!attachmentBusy && attachmentError && <p className="composer-attachment-error" role="alert">{attachmentError}</p>}
 
-    <input ref={fileInput} className="composer-file-input" type="file" multiple accept={attachments} disabled={attachDisabled}
+    <input ref={fileInput} hidden type="file" multiple accept={attachments} disabled={attachDisabled}
       aria-label="添加附件" onChange={event => {
         const files = Array.from(event.currentTarget.files ?? []);
         if (files.length) void onAttach(files);
@@ -42,11 +42,12 @@ export default function Composer({ selection, setSelection, settings, folderBusy
 
     <ComposerPrimitive.Input className="composer-input" data-tutorial-target="input" aria-label="消息" minRows={1} maxRows={8}
       disabled={inputDisabled} submitMode={attachmentBusy ? "none" : undefined}
-      aria-describedby={attachmentBusy ? attachmentStatusId : undefined} placeholder="描述你要画的图，或说明要修改的位置…" />
+      aria-describedby={attachmentBusy ? attachmentStatusId : undefined}
+      placeholder={hasModel ? "描述绘图需求，或询问图纸细节…" : settings.presetsLoading ? "正在读取模型…" : "请先在「模型接入」中配置模型"} />
 
     <div className="composer-actions">
       <div className="composer-tools">
-        <IconButton icon={attachmentBusy ? <span className="progress-spinner" aria-hidden="true" /> : "clip"}
+        <IconButton icon={attachmentBusy ? <span className="progress-spinner" aria-hidden="true" /> : "plus"}
           label="添加附件" title="添加图纸或资料" disabled={attachDisabled}
           onClick={() => fileInput.current?.click()} />
         <label className="composer-model">
@@ -55,6 +56,7 @@ export default function Composer({ selection, setSelection, settings, folderBusy
             {!hasModel && <option value="">{settings.presetsLoading ? "正在读取模型…" : "暂无可用模型"}</option>}
             {modelChoices(settings).map(({ value, name }) => <option key={value} value={value}>{name}</option>)}
           </select>
+          <Icon name="down" />
         </label>
         <IconButton icon="web" label="联网搜索" aria-pressed={webSearch} disabled={running}
           title={webSearch ? "联网搜索已开启，按需搜索" : "开启后按需联网搜索"}
@@ -63,8 +65,8 @@ export default function Composer({ selection, setSelection, settings, folderBusy
       <div className="composer-send-group">
         <ContextMeter threadId={threadId} usage={contextUsage} onChange={onCompactChange} />
         {running
-          ? <ComposerPrimitive.Cancel className="ui-button ui-button--primary composer-send"><Icon name="stop" />停止</ComposerPrimitive.Cancel>
-          : <ComposerPrimitive.Send className="ui-button ui-button--primary composer-send" data-tutorial-target="send" disabled={sendDisabled} aria-describedby={attachmentBusy ? attachmentStatusId : undefined}><Icon name="check" />发送</ComposerPrimitive.Send>}
+          ? <ComposerPrimitive.Cancel className="ui-button ui-button--primary composer-send composer-stop" aria-label="停止" title="停止生成"><Icon name="stop" /></ComposerPrimitive.Cancel>
+          : <ComposerPrimitive.Send className="ui-button ui-button--primary composer-send" title="发送" aria-label="发送" data-tutorial-target="send" disabled={sendDisabled} aria-describedby={attachmentBusy ? attachmentStatusId : undefined}><Icon name="arrowUp" /></ComposerPrimitive.Send>}
       </div>
     </div>
   </ComposerPrimitive.Root>;
