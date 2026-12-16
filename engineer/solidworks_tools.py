@@ -19,6 +19,7 @@ from pydantic import BaseModel, Field
 from starlette.exceptions import HTTPException
 
 from agent_activity import activity
+from agent_outputs import INTERMEDIATE_FOLDER, OUTPUT_FOLDERS, output_subfolder
 from engineering_tasks import digest
 from solidworks_graph import result_dependencies
 
@@ -446,22 +447,19 @@ def primary_solidworks_file(files):
 
 
 def is_intermediate_output(path):
-    return path.parent.name == "过程文件" or bool(re.search(
-        r"(?:^|[ _-])checkpoint(?:$|[ _-])|检查点|保存点", path.stem, re.I
+    return path.parent.name in {INTERMEDIATE_FOLDER, "过程文件"} or bool(re.search(
+        r"(?:^|[ _-])checkpoint(?:$|[ _-])|检查点|保存点|部分成果", path.stem, re.I
     ))
 
 
 def solidworks_output_paths(plan):
     root = Path(plan["outputFolder"])
-    names = plan["outputNames"]
-    paths = {name: root / name for name in names}
+    paths = {name: root / name for name in plan["outputNames"]}
     if plan.get("organizeOutputs"):
-        assembly = any(path.suffix.lower() == ".sldasm" for path in paths.values())
         for name, path in paths.items():
-            if is_intermediate_output(path) and path.suffix.lower() in {".sldprt", ".sldasm", ".slddrw"}:
-                paths[name] = root / "过程文件" / name
-            elif assembly and path.suffix.lower() == ".sldprt":
-                paths[name] = root / "零件" / name
+            folder = INTERMEDIATE_FOLDER if is_intermediate_output(path) else output_subfolder(name)
+            if folder:
+                paths[name] = root / folder / name
     return paths
 
 
@@ -2513,13 +2511,15 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
                     stem = Path(inputs["model_path"]).stem
                     revision = (inputs.get("revision") or "A").strip()
                     number = inputs.get("drawing_number") or f"{stem.upper().replace(' ', '-')}-Rev{revision}-01"
-                    package_paths = {key: output_root / output_name(number + ext) for key, ext in (
+                    package_folder = output_root / OUTPUT_FOLDERS[".slddrw"]
+                    package_paths = {key: package_folder / output_name(number + ext) for key, ext in (
                         ("drawing_path", ".SLDDRW"), ("pdf_path", ".pdf")
                     )}
                     for path in package_paths.values():
                         if path.exists() or path.is_symlink():
                             raise HTTPException(409, f"输出已存在：{path.name}。请重新规划文件名。")
-                    inputs = {**inputs, "output_dir": str(output_root)}
+                    package_folder.mkdir(parents=True, exist_ok=True)
+                    inputs = {**inputs, "output_dir": str(package_folder)}
                     arguments = {**arguments, "input_data": inputs} if "input_data" in arguments else inputs
                 face_point = edge_query_face_point(arguments.get("input_data", arguments)) if name == "list_edges" else None
                 if face_point is None:

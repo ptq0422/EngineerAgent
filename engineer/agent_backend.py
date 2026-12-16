@@ -103,7 +103,7 @@ from context_budget import compact_capability_index, compact_tool_definition
 from workflow_intent import (
     WORKFLOW_NAMES, catalog_assembly_request, existing_cad_edit, separate_catalog_assembly, standalone_cad_creation, workflow_intent,
 )
-from agent_outputs import conversation_directory, drawing_title_for_delivery, open_location, output_directory, pick_folder, publish_output
+from agent_outputs import conversation_directory, delivery_directory, drawing_title_for_delivery, open_location, output_directory, pick_folder, publish_output
 from cad_wps_report import plan_cad_record, requests_cad_record
 from cad_parameter_guard import check_shared_snapshot, guard_handle_edits, parameter_constraints
 from cad_plan_revision import (
@@ -3341,8 +3341,9 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
         drawing_id = artifact["cadId"]
         folder = body.workspace_path or conversation_directory(await output_folder(body.user_id), body.user_id, body.thread_id)
         prefix = "修改图纸" if artifact.get("workflow") == "modify" else "图纸"
+        name = f"{prefix}-{drawing_id}.dwg"
         destination = await publish_output(DATA / "cad" / f"{drawing_id}.dwg",
-                                           folder, f"{prefix}-{drawing_id}.dwg")
+                                           delivery_directory(folder, name), name)
         response.update({"cadId": drawing_id, "cadVerification": {
             "template": artifact.get("template"), "unit": artifact["unit"], "entities": artifact["entities"],
             "workflow": artifact.get("workflow", "create"), "source": artifact.get("source"),

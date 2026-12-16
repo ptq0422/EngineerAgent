@@ -34,6 +34,31 @@ def conversation_directory(setting, user_id, thread_id):
     return str(output_directory(setting) / f"对话-{key}")
 
 
+INTERMEDIATE_FOLDER = "90_中间文件"
+OUTPUT_FOLDERS = {
+    ".sldprt": "02_零件",
+    ".sldasm": "03_装配",
+    ".slddrw": "04_工程图",
+    ".dwg": "04_工程图",
+    ".pdf": "04_工程图",
+    ".docx": "01_设计依据",
+    ".step": "05_交换文件", ".stp": "05_交换文件", ".stl": "05_交换文件",
+    ".iges": "05_交换文件", ".igs": "05_交换文件", ".x_t": "05_交换文件", ".x_b": "05_交换文件",
+    ".dxf": "05_交换文件",
+    ".png": INTERMEDIATE_FOLDER, ".jpg": INTERMEDIATE_FOLDER, ".jpeg": INTERMEDIATE_FOLDER,
+    ".webp": INTERMEDIATE_FOLDER, ".bmp": INTERMEDIATE_FOLDER,
+}
+
+
+def output_subfolder(name: str) -> str | None:
+    return OUTPUT_FOLDERS.get(Path(name).suffix.lower())
+
+
+def delivery_directory(setting: str | None, name: str) -> str | None:
+    folder = output_subfolder(name)
+    return str(Path(setting) / folder) if setting and folder else setting
+
+
 def artifact_filename(title, fallback, extension):
     name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "-", title or "").strip(" .-")
     name = re.sub(r"\.(?:dwg|dwt|docx|pdf|sldprt)$", "", name, flags=re.I).rstrip(" .")

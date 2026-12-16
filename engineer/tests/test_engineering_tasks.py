@@ -2483,7 +2483,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(failed["retryable"])
         self.assertIn("镜像失败", failed["error"])
         self.assertEqual("放样体_部分成果_前1步.sldprt", failed["partialResult"]["filename"])
-        self.app.publish_output.assert_awaited_once_with(model, str(self.root), failed["partialResult"]["filename"])
+        self.app.publish_output.assert_awaited_once_with(model, str(self.root / "90_中间文件"), failed["partialResult"]["filename"])
         self.assertFalse(artifact.exists())
         request = SimpleNamespace(headers={}, json=AsyncMock(return_value={
             "user_id": str(self.owner), "thread_id": "A", "task_id": task["id"], "action": "partial",

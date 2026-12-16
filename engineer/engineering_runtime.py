@@ -15,7 +15,7 @@ from starlette.responses import FileResponse
 
 from engineering_tasks import TaskStore, digest, now
 from agent_outputs import artifact_filename, register_saved_output
-from agent_outputs import drawing_title_for_delivery
+from agent_outputs import INTERMEDIATE_FOLDER, delivery_directory, drawing_title_for_delivery
 from agent_activity import activity, capture
 from wps_document_workflow import execute_new_document, execute_source_report, execute_template_document
 from solidworks_workflow import RadialPart, build_radial_part
@@ -723,7 +723,9 @@ async def finish_partial_solidworks(task, snapshot, error, *, auto_continue=Fals
     else:
         try:
             with activity("step", "_deliver_partial"):
-                delivery = await app.publish_output(Path(model['path']), task['plan'].get('outputFolder'), filename)
+                folder = task['plan'].get('outputFolder')
+                delivery = await app.publish_output(Path(model['path']),
+                                                    str(Path(folder) / INTERMEDIATE_FOLDER) if folder else None, filename)
         except Exception:
             logger.warning("Could not publish partial SolidWorks artifact for task %s", task['id'], exc_info=True)
             delivery = {"saveError": "工作区自动保存失败，部分模型仍可下载。"}
@@ -808,7 +810,7 @@ async def deliver(task, result):
     else:
         filename = artifact_filename(drawing_title_for_delivery(plan.get('outputTitle')),
                                      ('修改图纸-' if task['kind'] == 'modify' else '图纸-') + task['id'], '.dwg')
-    delivery = await app.publish_output(path, plan.get('outputFolder'), filename)
+    delivery = await app.publish_output(path, delivery_directory(plan.get('outputFolder'), filename), filename)
     saved_path = delivery.get('savedPath')
     if task["kind"] in ("create", "modify", "solidworks") and saved_path and Path(saved_path).is_file():
         try:

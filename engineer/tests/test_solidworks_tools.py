@@ -19,6 +19,7 @@ from solidworks_tools import (active_document, apply_repair_proposal, concentric
 from workflow_intent import workflow_intent
 from solidworks_tools import SolidWorksSequence, SolidWorksToolQuery, normalize_plane_arguments, tool_definition
 from solidworks_tools import body_reference_arguments, guarded_targets, unique_native_output_paths
+from solidworks_tools import is_intermediate_output, primary_solidworks_file, solidworks_output_paths
 
 
 def card(name, argument=None):
@@ -1868,3 +1869,42 @@ class SolidWorksToolTests(unittest.IsolatedAsyncioTestCase):
             call("open", "open_model", path="saved.sldprt"),
             call("sketch", "create_sketch", plane="基准面4"),
         ], catalog))
+
+
+class OutputOrganizationTests(unittest.TestCase):
+    def test_outputs_are_grouped_into_numbered_folders(self):
+        plan = {"outputFolder": "W:/对话", "organizeOutputs": True, "outputNames": [
+            "壳体.SLDPRT", "总装.SLDASM", "总装.SLDDRW", "总装.pdf",
+            "总装.step", "预览.png", "说明.docx", "检查点_1.SLDPRT", "放样体_部分成果_前3步.sldprt",
+        ]}
+        paths = solidworks_output_paths(plan)
+        self.assertEqual({
+            "壳体.SLDPRT": "W:/对话/02_零件/壳体.SLDPRT",
+            "总装.SLDASM": "W:/对话/03_装配/总装.SLDASM",
+            "总装.SLDDRW": "W:/对话/04_工程图/总装.SLDDRW",
+            "总装.pdf": "W:/对话/04_工程图/总装.pdf",
+            "总装.step": "W:/对话/05_交换文件/总装.step",
+            "预览.png": "W:/对话/90_中间文件/预览.png",
+            "说明.docx": "W:/对话/01_设计依据/说明.docx",
+            "检查点_1.SLDPRT": "W:/对话/90_中间文件/检查点_1.SLDPRT",
+            "放样体_部分成果_前3步.sldprt": "W:/对话/90_中间文件/放样体_部分成果_前3步.sldprt",
+        }, {name: str(path).replace("\\", "/") for name, path in paths.items()})
+
+    def test_single_part_is_still_grouped_without_assembly(self):
+        paths = solidworks_output_paths({"outputFolder": "W:/对话", "organizeOutputs": True,
+                                         "outputNames": ["零件.SLDPRT"]})
+        self.assertEqual("02_零件", paths["零件.SLDPRT"].parent.name)
+
+    def test_unorganized_plan_keeps_flat_paths(self):
+        paths = solidworks_output_paths({"outputFolder": "W:/对话", "outputNames": ["零件.SLDPRT"]})
+        self.assertEqual(Path("W:/对话/零件.SLDPRT"), paths["零件.SLDPRT"])
+
+    def test_intermediate_detection_covers_legacy_and_partial_outputs(self):
+        self.assertTrue(is_intermediate_output(Path("W:/对话/过程文件/保存点.SLDPRT")))
+        self.assertTrue(is_intermediate_output(Path("W:/对话/90_中间文件/母体.SLDPRT")))
+        self.assertTrue(is_intermediate_output(Path("W:/对话/放样体_部分成果_前2步.sldprt")))
+        self.assertFalse(is_intermediate_output(Path("W:/对话/02_零件/壳体.SLDPRT")))
+
+    def test_primary_delivery_skips_partial_models(self):
+        files = ["W:/对话/90_中间文件/放样体_部分成果_前2步.sldprt", "W:/对话/02_零件/放样体.SLDPRT"]
+        self.assertEqual(Path("W:/对话/02_零件/放样体.SLDPRT"), primary_solidworks_file(files))
