@@ -14,7 +14,7 @@ function prepareDimensionGraphics(database) {
   let padding = 0;
 
   for (const block of blocks) {
-    if (!blockNames.has(block.name)) continue;
+    const dimension = blockNames.has(block.name);
     block.entities = block.entities.map(entity => {
       if (entity.type === "SOLID") {
         // SOLID stores corners 3 and 4 in the opposite order to a polygon.
@@ -23,7 +23,7 @@ function prepareDimensionGraphics(database) {
         arrows.add(entity.handle);
         return { ...entity, type: "LWPOLYLINE", flag: 512, vertices };
       }
-      if (entity.type === "TEXT" || entity.type === "MTEXT") {
+      if (dimension && (entity.type === "TEXT" || entity.type === "MTEXT")) {
         labels.set(entity.handle, entity);
         if (Number.isFinite(entity.textHeight)) padding = Math.max(padding, entity.textHeight * 2);
       }
@@ -88,7 +88,7 @@ function linearHatchGraphics(entity) {
   const patternId = `dwg-hatch-${entity.handle}`;
   const outline = paths.join(" ");
   const stroke = "var(--dwg-default-stroke, #242c38)";
-  const pattern = `<pattern id="${patternId}" patternUnits="userSpaceOnUse" width="${spacing}" height="${spacing}" patternTransform="translate(${line.base.x} ${line.base.y}) rotate(${angle})"><path d="M 0 0 H ${spacing} M 0 ${spacing} H ${spacing}" fill="none" stroke="${stroke}" stroke-width="0.18" stroke-linecap="square"/></pattern>`;
+  const pattern = `<pattern id="${patternId}" patternUnits="userSpaceOnUse" width="${spacing}" height="${spacing}" patternTransform="translate(${line.base.x} ${line.base.y}) rotate(${angle}) translate(0 ${-spacing/2})"><path d="M 0 ${spacing/2} H ${spacing}" fill="none" stroke="${stroke}" stroke-width="0.18" stroke-linecap="square"/></pattern>`;
   return { outline, pattern, group: `<g id="${entity.handle}"><path d="${outline}" fill="url(#${patternId})" fill-rule="evenodd" stroke="none"/></g>` };
 }
 
@@ -122,11 +122,13 @@ self.onmessage = async ({ data }) => {
     for (const block of database.tables.BLOCK_RECORD.entries) {
       for (const entity of block.entities) recordLineType(entity);
     }
+    const layerColors = new Map(database.tables.LAYER.entries.map(layer => [layer.name, layer.colorIndex]));
     const entities = database.entities.map(entity => {
       const hatch = linearHatchGraphics(entity);
       if (hatch) hatchGraphics.set(entity.handle, hatch);
       const result = Object.fromEntries(fields.filter(field => entity[field] !== undefined).map(field =>
         [field, Array.isArray(entity[field]) ? entity[field].slice(0, 200) : entity[field]]));
+      result.layerColor = layerColors.get(entity.layer);
       if (hatch) result.hatchOutline = hatch.outline;
       const linetype = recordLineType(entity);
       if (linetype) result.effectiveLineType = linetype;
@@ -142,7 +144,7 @@ self.onmessage = async ({ data }) => {
       // from text so enlarged glyphs stay crisp instead of becoming filled blobs.
       .replace(/<text\b([^>]*)>/gi, (match, attributes) => {
         const clean = attributes.replace(/\s(?:stroke|fill)="[^"]*"/gi, "");
-        return `<text${clean} stroke="none" fill="#242c38" font-family="Microsoft YaHei, SimHei, sans-serif" font-weight="400">`;
+        return `<text${clean} stroke="none" fill="currentColor" font-family="Microsoft YaHei, SimHei, sans-serif" font-weight="400">`;
       })
       // Dense library blocks are often exported as solid black geometry. Keep text fills intact,
       // while rendering geometric primitives as readable outlines in the preview.
@@ -179,7 +181,15 @@ self.onmessage = async ({ data }) => {
       self.postMessage({ entities, total: database.entities.length, renderNote: "这张图纸可读取部分属性，当前预览器无法绘制其图元。" });
       return;
     }
-    self.postMessage({ svg, entities, total: database.entities.length });
+    // Keep BYBLOCK and layer 0 inheritance local to each <use> instance.
+    const inherited = {};
+    for (const block of database.tables.BLOCK_RECORD.entries) {
+      for (const e of block.entities) {
+        if (e.colorIndex === 0) inherited[e.handle] = "block";
+        else if (e.layer === "0" && e.colorIndex === 256) inherited[e.handle] = "layer";
+      }
+    }
+    self.postMessage({ svg, entities, inherited, total: database.entities.length });
   } catch {
     self.postMessage({ error: "无法解析 DWG，请检查文件是否损坏，或尝试从 CAD 另存为 DWG。" });
   } finally {

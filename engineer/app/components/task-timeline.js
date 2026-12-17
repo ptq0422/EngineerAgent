@@ -116,6 +116,19 @@ export default function TaskTimeline({ task, threadId, afterArtifact }) {
         {item.time && <time className="task-step-time">{item.time}</time>}
       </li>)}
     </ol>;
+  if (belowCompletedArtifact && ["create", "modify"].includes(task.kind)) {
+    return <section className="task-timeline task-timeline--after-artifact cad-result-history" aria-label="图纸交付记录">
+      {task.result?.saveError && <p role="status" className="task-timeline-error">{task.result.saveError}</p>}
+      {task.error && !task.failureNoteInChat && <p className="task-timeline-error">{task.error}</p>}
+      <details className="task-timeline-details">
+        <summary><Icon name="chevron" />执行记录 <TaskStatus task={task} /></summary>
+        {timeline}
+        <TaskExecutionTime task={task} details />
+      </details>
+      <Button variant="ghost" size="sm" data-tutorial-task={task.id} aria-haspopup="dialog"
+        onClick={() => openTaskReview(task, threadId)}>任务单<Icon name="chevron" /></Button>
+    </section>;
+  }
   return <section className={`task-timeline${belowCompletedArtifact ? " task-timeline--after-artifact" : ""}`}
     aria-label={completed ? "工程任务执行记录" : "工程任务进度"}>
     <header className="task-timeline-head">

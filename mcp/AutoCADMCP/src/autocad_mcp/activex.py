@@ -60,6 +60,11 @@ def retry_busy(operation, *args, **kwargs):
     return _perform(operation, args, kwargs)
 
 
+def lookup_member(obj, name):
+    """Retry late-bound COM lookup only, never replay the method itself."""
+    return _perform(getattr, (obj, name), {}, lookup_only=True)
+
+
 def _work():
     # COM 对象及事件连接都保留在此线程，空闲时也处理 Windows 消息。
     try:

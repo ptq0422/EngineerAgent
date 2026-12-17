@@ -1,6 +1,6 @@
 "use client";
 
-import { useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { ThreadPrimitive, useAuiState } from "@assistant-ui/react";
 import EngineeringPanel from "../engineering-panel";
 import AcceptancePanel from "../acceptance-panel";
@@ -24,7 +24,7 @@ const mobileModes = [{ id: "preview", label: "图纸", icon: "drawing" }, ...des
 
 // 右侧智能体面板：头部、消息列表、工程任务、输入区，任务数据在此拉取一次向下共享。
 // 顶部页签切到验收模块时对话只是隐藏，运行中的请求、滚动位置与已保存的报告都保留。
-export default function AgentPanel({ threadId, selection, setSelection, settings, folderBusy, project,
+export default function AgentPanel({ referenceIntent, threadId, selection, setSelection, settings, folderBusy, project,
   openSettings, references, attachments, attachmentBusy, attachmentError, onAttach, removeReference,
   onDelivered, threadTasks, webSearch, setWebSearch, folder, files, acceptanceFile, resolveFile, contextUsage, setCompactContext,
   onStartTutorial, onTutorial, mobileView, setMobileView, openFiles }) {
@@ -41,6 +41,16 @@ export default function AgentPanel({ threadId, selection, setSelection, settings
   const mode = mobileView ?? desktopMode;
   const setMode = mobileView ? setMobileView : setDesktopMode;
   const panelId = useId();
+  const lastIntent = useRef(0);
+  useEffect(() => {
+    if (!referenceIntent || lastIntent.current === referenceIntent) return;
+    setDesktopMode("chat");
+    const frame = requestAnimationFrame(() => {
+      lastIntent.current = referenceIntent;
+      document.getElementById(panelId + "-chat")?.querySelector(".composer-input")?.focus({preventScroll:true});
+    });
+    return () => cancelAnimationFrame(frame);
+  },[referenceIntent,panelId]);
 
   return <ThreadPrimitive.Root className="chat workspace-panel agent-panel">
     <ThreadTasks.Provider value={threadTasks}>

@@ -9,6 +9,26 @@ import IconButton from "./ui/icon-button";
 import Icon from "./ui-icon";
 import EmptyState from "./ui/empty-state";
 
+// The forgiving hit area often covers multiple concentric circles. Prefer the
+// closest actual edge, without changing pointer targets during hover.
+function pickEdge(event) {
+  const {clientX:x,clientY:y,currentTarget:overlay,target} = event;
+  const hits = document.elementsFromPoint(x,y).filter(n =>
+    n.ownerSVGElement === overlay && n.classList.contains("dwg-hit-shape"));
+  if (hits.length < 2) return target.getAttribute("data-entity");
+  const points = hits.map(shape => new DOMPoint(x,y).matrixTransform(shape.getScreenCTM().inverse()));
+  try {
+    for (const width of [1,2,4,7,10]) {
+      for (const shape of hits) shape.style.strokeWidth = String(width);
+      const index = hits.findIndex((shape,i) => shape.isPointInStroke(points[i]));
+      if (index >= 0) return hits[index].dataset.entity;
+    }
+  } finally {
+    for (const shape of hits) shape.style.removeProperty("stroke-width");
+  }
+  return target.getAttribute("data-entity");
+}
+
 export function enhanceDimensions(svg, entities) {
   const handles = new Set(entities.filter(e => e.type === "DIMENSION").map(e => String(e.handle)));
   const labels = new Set();
@@ -97,6 +117,30 @@ export default function DwgPreview({ file, highlights = noHighlights, inspector,
   const paperRef = useRef(null);
   const vectorRef = useRef(null);
   const zoomAnchor = useRef(null);
+  // Preserve the model point in the centre when the inspector or a side panel changes width.
+  useLayoutEffect(() => {
+    const canvas = canvasRef.current, paper = paperRef.current;
+    if (!canvas || !paper) return;
+    let center, width, height;
+    const remember = () => {
+      const a = canvas.getBoundingClientRect(), b = paper.getBoundingClientRect();
+      if (!b.width || !b.height) return;
+      width = a.width; height = a.height;
+      center = [(a.left + width/2 - b.left)/b.width, (a.top + height/2 - b.top)/b.height];
+    };
+    const observer = new ResizeObserver(() => {
+      const a = canvas.getBoundingClientRect(), b = paper.getBoundingClientRect();
+      if (center && a.width && a.height && (width !== a.width || height !== a.height)) {
+        canvas.scrollLeft += b.left + center[0]*b.width - a.left - a.width/2;
+        canvas.scrollTop += b.top + center[1]*b.height - a.top - a.height/2;
+      }
+      remember();
+    });
+    remember();
+    observer.observe(canvas);
+    canvas.addEventListener("scroll", remember);
+    return () => { observer.disconnect(); canvas.removeEventListener("scroll",remember); };
+  }, [result.svgDisplay,zoom]);
   const dragRef = useRef(null);
   const movedRef = useRef(false);
   const selected = inspector ? inspector.selected : internalSelection;
@@ -108,7 +152,9 @@ export default function DwgPreview({ file, highlights = noHighlights, inspector,
     setInternalSelection(index);
     setInternalLocateVersion(version => version + 1);
   }, []);
-  const filters = displayFilters || defaultCadDisplay;
+  const {dimensions,viewLabels,titleBlock,technicalNotes: showNotes} = displayFilters || defaultCadDisplay;
+  const filters = useMemo(() => ({dimensions,viewLabels,titleBlock,technicalNotes:showNotes}),
+    [dimensions,viewLabels,titleBlock,showNotes]);
   const visibleEntities = useMemo(() => (result.entities || []).filter(entity => cadEntityVisible(entity, filters, layer)),
     [result.entities, filters, layer]);
   const technicalNotes = useMemo(() => (result.entities || []).filter(isTechnicalNote), [result.entities]);
@@ -118,8 +164,8 @@ export default function DwgPreview({ file, highlights = noHighlights, inspector,
   const viewBox = (notesFocused && notesViewBox) || result.viewBox;
   const [, , drawingWidth, drawingHeight] = viewBox?.trim().split(/\s+/).map(Number) ?? [];
   const aspectRatio = drawingWidth > 0 && drawingHeight > 0 ? drawingWidth / drawingHeight : 1;
-  const displayResult = useMemo(() => ({ entities: result.entities ? visibleEntities : undefined, allEntities: result.entities, svgSource: result.svgSource,
-    total: visibleEntities.length, error: result.error, renderNote: result.renderNote }), [result.entities, result.svgSource, result.error, result.renderNote, visibleEntities]);
+  const displayResult = useMemo(() => ({ entities: result.entities ? visibleEntities : undefined, allEntities: result.entities, svgSource: result.svgSource, sheetBox: result.viewBox,
+    total: visibleEntities.length, error: result.error, renderNote: result.renderNote }), [result.entities, result.svgSource, result.viewBox, result.error, result.renderNote, visibleEntities]);
   const hitShapes = useMemo(() => visibleEntities.map((entity, index) => {
     const shape = entityShape(entity);
     if (!shape) return null;
@@ -127,13 +173,15 @@ export default function DwgPreview({ file, highlights = noHighlights, inspector,
     return <Shape key={index} {...props} data-entity={index} className="dwg-hit-shape" vectorEffect="non-scaling-stroke" />;
   }), [visibleEntities]);
   const { tag: SelectedShape, ...selectedShapeProps } = visibleEntities[selected] && entityShape(visibleEntities[selected]) || {};
-  const selectedInsert = visibleEntities[selected]?.type === "INSERT" ? visibleEntities[selected].handle : null;
+  const selectedHandle = !SelectedShape && visibleEntities[selected]?.handle;
+  const pick = inspector?.pick ?? onSelect;
+  const related = inspector?.related || [];
 
   useEffect(() => {
     onResult?.(displayResult);
     return () => onResult?.(null);
   }, [onResult, displayResult]);
-  useEffect(() => { onSelect(null); }, [displayFilters, layer, onSelect]);
+  useEffect(() => { onSelect(null); }, [filters.dimensions,filters.viewLabels,filters.titleBlock,filters.technicalNotes,layer,onSelect]);
   useEffect(() => { setFocusMode(null); }, [layer, notesVisible]);
   useEffect(() => {
     setResult({});
@@ -147,7 +195,7 @@ export default function DwgPreview({ file, highlights = noHighlights, inspector,
       setResult({ error: "DWG 超出 50 MB 预览上限。" });
       return;
     }
-    const worker = new Worker("/dwg-worker.js?v=svg-validation", { type: "module" });
+    const worker = new Worker("/dwg-worker.js?v=paper-2", { type: "module" });
     let active = true;
     const timeout = setTimeout(() => {
       worker.terminate();
@@ -162,7 +210,7 @@ export default function DwgPreview({ file, highlights = noHighlights, inspector,
     worker.onmessage = ({ data }) => {
       const { svg, ...drawing } = data;
       if (svg === undefined) return finish(drawing);
-      const svgSource = parseDwgSvg(svg);
+      const svgSource = parseDwgSvg(svg, drawing.entities, drawing.inherited);
       if (!svgSource) return finish({ error: "图纸已读取，但生成的 SVG 无法显示。可以尝试重新解析或在 CAD 中另存后再打开。" });
       finish({ ...drawing, svgSource, viewBox: svgSource.getAttribute("viewBox") });
     };
@@ -199,7 +247,34 @@ export default function DwgPreview({ file, highlights = noHighlights, inspector,
 
   useLayoutEffect(() => {
     // Mount the validated SVG tree without parsing it again as HTML.
-    if (result.svgDisplay) vectorRef.current?.replaceChildren(result.svgDisplay);
+    const svg = result.svgDisplay;
+    if (!svg || !vectorRef.current) return;
+    vectorRef.current.replaceChildren(svg);
+    // Sparse linework is hard to hit at sheet scale. Give each inserted symbol
+    // its own transparent pick area, leaving the original block definition intact.
+    const inserts = new Set(result.entities.filter(e => e.type === "INSERT").map(e => e.handle));
+    if (inserts.size) {
+      for (const group of svg.querySelectorAll("g[data-dwg-handle]")) {
+        if (!inserts.has(group.dataset.dwgHandle) || group.closest("defs") || group.querySelector(".cad-block-hit")) continue;
+        const {x,y,width,height} = group.getBBox();
+        if (!(width > 0 && height > 0) || width * height > svg.viewBox.baseVal.width * svg.viewBox.baseVal.height * .25) continue;
+        const hit = document.createElementNS("http://www.w3.org/2000/svg","rect");
+        for (const [key,value] of Object.entries({x,y,width,height})) hit.setAttribute(key,String(value));
+        hit.setAttribute("class","cad-block-hit");
+        group.prepend(hit);
+      }
+    }
+    // Some exporters include invisible formatting codes in the text extent.
+    // Fit the complete rendered sheet once, before hiding any layers.
+    if (result.fitted || !inspector?.modelHandles || layer || focusMode || visibleEntities.length !== result.total) return;
+    const {x,y,width,height} = svg.getBBox();
+    if (width <= 0 || height <= 0 || !Number.isFinite(width+height+x+y)) return;
+    const box = svg.viewBox.baseVal;
+    const margin = Math.max(width,height)*.012;
+    if (box.width < width*1.08 && box.height < height*1.08) return;
+    const fitted = [x-margin,y-margin,width+2*margin,height+2*margin].join(" ");
+    if (svg.querySelectorAll("g[data-dwg-handle]").length < 2) return;
+    setResult(current => current.svgDisplay === svg ? {...current, fitted:true, viewBox:fitted} : current);
   }, [result.svgDisplay]);
 
   // Only change the mounted preview. Keep the original glyph sizes for zoom,
@@ -223,20 +298,21 @@ export default function DwgPreview({ file, highlights = noHighlights, inspector,
 
   useLayoutEffect(() => {
     const canvas = canvasRef.current;
-    if (!selectedInsert || !canvas || !result.svgDisplay) return;
+    const target = inspector?.auditHandle || selectedHandle;
+    if (!target || !canvas || !result.svgDisplay) return;
     const group = Array.from(paperRef.current?.querySelectorAll(".dwg-vector-preview g[data-dwg-handle]") ?? [])
-      .find(node => node.getAttribute("data-dwg-handle") === String(selectedInsert));
+      .find(node => node.getAttribute("data-dwg-handle") === String(target));
     if (!group) return;
     let box;
     try { box = group.getBBox(); }
     catch { return; }
     const { x, y, width, height } = box;
     if (![x, y, width, height].every(Number.isFinite) || (!width && !height)) return;
-    const padding = Math.max(width, height) * 0.12;
+    const padding = Math.max(width, height) * 0.035;
     const outline = document.createElementNS("http://www.w3.org/2000/svg", "rect");
     for (const [key, value] of Object.entries({ x: x - padding, y: y - padding,
       width: width + 2 * padding, height: height + 2 * padding })) outline.setAttribute(key, String(value));
-    outline.setAttribute("class", "dwg-component-highlight");
+    outline.setAttribute("class", inspector?.auditHandle ? "dwg-audit-highlight" : "dwg-component-highlight");
     outline.setAttribute("vector-effect", "non-scaling-stroke");
     group.append(outline);
     const bounds = outline.getBoundingClientRect(), viewport = canvas.getBoundingClientRect();
@@ -245,7 +321,7 @@ export default function DwgPreview({ file, highlights = noHighlights, inspector,
         top: (bounds.top + bounds.bottom - viewport.top - viewport.bottom) / 2 });
     }
     return () => outline.remove();
-  }, [result.svgDisplay, selectedInsert, locateVersion]);
+  }, [result.svgDisplay, selectedHandle, locateVersion, inspector?.auditHandle]);
 
   const zoomAt = useCallback((next, x, y) => {
     const canvas = canvasRef.current;
@@ -280,6 +356,30 @@ export default function DwgPreview({ file, highlights = noHighlights, inspector,
     zoomAnchor.current = null;
     canvasRef.current?.scrollTo(0, 0);
     setZoom(100);
+  }
+
+  function fitModel() {
+    const svg = vectorRef.current?.firstElementChild, canvas = canvasRef.current;
+    if (!svg || !canvas) return;
+    const handles = new Set(inspector.modelHandles.map(([,handle]) => handle.toUpperCase()));
+    const groups = [...svg.querySelectorAll("g[data-dwg-handle]")].filter(g =>
+      !g.closest("defs") && handles.has(g.dataset.dwgHandle.toUpperCase()));
+    const rects = groups.map(g => g.getBoundingClientRect()).filter(b => b.width || b.height);
+    if (!rects.length) return;
+    const bounds = rects.reduce((a,b) => ({left: Math.min(a.left,b.left), top: Math.min(a.top,b.top),
+      right: Math.max(a.right,b.right), bottom: Math.max(a.bottom,b.bottom)}));
+    const paper = paperRef.current.getBoundingClientRect();
+    const u = ((bounds.left+bounds.right)/2-paper.left)/paper.width;
+    const v = ((bounds.top+bounds.bottom)/2-paper.top)/paper.height;
+    const next = Math.floor(zoom * .88 * Math.min(canvas.clientWidth/(bounds.right-bounds.left),
+      (canvas.clientHeight-60)/(bounds.bottom-bounds.top)));
+    setZoom(Math.min(2400,Math.max(100,next)));
+    requestAnimationFrame(() => {
+      if (!paperRef.current) return;
+      const b = paperRef.current.getBoundingClientRect(), a = canvas.getBoundingClientRect();
+      canvas.scrollLeft += b.left + u*b.width - a.left - canvas.clientWidth/2;
+      canvas.scrollTop += b.top + v*b.height - a.top - (canvas.clientHeight-50)/2;
+    });
   }
 
   function focusSelectedText() {
@@ -343,13 +443,26 @@ export default function DwgPreview({ file, highlights = noHighlights, inspector,
       }}>
         {result.svgDisplay ? <div className="dwg-stage" style={{ "--dwg-scale": zoom / 100, "--dwg-aspect": aspectRatio }}>
           <div className="dwg-image-stack" ref={paperRef}>
-            <div className="dwg-vector-preview" ref={vectorRef} role="img" aria-label={file.name} />
+            <div className="dwg-vector-preview" ref={vectorRef} role="img" aria-label={file.name}
+              onClick={event => {
+                const handle = event.target.closest("g[data-dwg-handle]")?.dataset.dwgHandle;
+                if (!handle) return;
+                const index = visibleEntities.findIndex(e => e.handle === handle);
+                if (index >= 0) pick(index);
+              }} />
             {viewBox && <svg className="dwg-pick-layer" viewBox={viewBox} preserveAspectRatio="xMinYMin meet"
               fill="none" aria-label="图元定位" onClick={event => {
-                const index = event.target.getAttribute("data-entity");
-                if (index !== null) onSelect(Number(index));
+                const index = pickEdge(event);
+                if (index !== null) pick(Number(index));
               }}>
               {hitShapes}
+              {related.map(h => {
+                const entity = visibleEntities.find(e => e.handle === h);
+                const shape = entity && entityShape(entity);
+                if (!shape) return null;
+                const {tag: Shape,...props} = shape;
+                return <Shape key={h} {...props} className="cad-related" vectorEffect="non-scaling-stroke" />;
+              })}
               {SelectedShape && <SelectedShape {...selectedShapeProps} data-entity={selected}
                 className="dwg-selected-shape" vectorEffect="non-scaling-stroke" />}
             </svg>}
@@ -364,6 +477,9 @@ export default function DwgPreview({ file, highlights = noHighlights, inspector,
         </Button> : !notesVisible && <small>在「显示」中勾选技术说明后即可定位。</small>}
       </details>}
       {result.svgDisplay && <div className="dwg-toolbar" role="group" aria-label="图纸缩放" data-tutorial-target="drawing-zoom">
+        {inspector?.modelHandles?.length > 0 && !notesFocused && !layer && visibleEntities.length === result.total &&
+          <Button size="sm" variant="ghost" className="cad-fit-model" title="放大本次绘制的主体，重置缩放可返回整图"
+            onClick={fitModel}>看主体</Button>}
         <IconButton icon="ruler" label="增强尺寸文字（仅预览）" aria-pressed={readDimensions}
           onClick={() => setReadDimensions(value => !value)} />
         {visibleEntities[selected] && ["TEXT", "MTEXT"].includes(visibleEntities[selected].type) &&

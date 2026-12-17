@@ -66,13 +66,34 @@ def normalize_plan(geometry, plan=None, *, include_title_block=True, layout_anno
     previous_annotations = len(plan.annotations)
     plan, fields = add_sheet_annotations(plan, sheet, template_profile, getattr(geometry, "output_title", None))
     execution_plan, hosted_outputs, hosted_requirements = expand_hosted_openings(plan)
-    execution_plan = resolve_view_layout(execution_plan, sheet_area)
     layout = plan.presentation.get("layout")
-    auto_leaders = layout_annotations and layout != "manual" and template_profile is None and not sheet_area
+    movable = bool(sheet_area and layout != "manual" and all(
+        v.coordinate_space == "view" and v.origin is None for v in execution_plan.views if v.kind != "sheet"))
+    execution_plan = resolve_view_layout(execution_plan, None if movable and len(execution_plan.views) > 1 else sheet_area)
+    auto_leaders = layout_annotations and layout != "manual" and (template_profile is None or movable)
     compiled = compile_plan(execution_plan, auto_leaders=auto_leaders)
     views = [view for view in execution_plan.views if view.kind != "sheet"]
     text_size = None
-    if (auto_leaders
+    if movable and views:
+        footprints, text_size = annotated_view_footprints(compiled, views)
+        reason = ''
+        for below in (False, True):
+            if below and not any(v.kind.casefold() in {"section", "partial_section"} for v in views):
+                continue
+            try:
+                placed = resolve_view_layout(execution_plan, sheet_area, footprints=footprints or None,
+                                             clearance=text_size * 2 if text_size else None, section_below=below)
+                candidate = compile_plan(placed, auto_leaders=auto_leaders)
+                preview = {**candidate, "calls": list(candidate["calls"]), "requirements": []}
+                arrange_annotations(preview, multiple_views=len(views) > 1, sheet_area=sheet_area,
+                                    text_size=text_size, allow_note_columns=False, fit_dimensions=True)
+                execution_plan, compiled = placed, candidate
+                break
+            except ValueError as exc:
+                reason = str(exc)
+        else:
+            raise ValueError(f"模板可用空间不足或布局不匹配，请更换图幅或调整视图。{reason}")
+    elif (auto_leaders
             and len(views) > 1 and all(view.coordinate_space == "view" and view.origin is None for view in views)):
         footprints, text_size = annotated_view_footprints(compiled, views)
         if footprints:
@@ -128,7 +149,7 @@ def normalize_plan(geometry, plan=None, *, include_title_block=True, layout_anno
             compiled["requirements"].append(rule)
     require_executable_checks(compiled["requirements"])
     if layout_annotations:
-        auto_sheet = template_profile is None and not sheet_area
+        auto_sheet = (template_profile is None and not sheet_area) or movable
         if layout == "manual":
             generated = {op.id for op in plan.annotations[previous_annotations:]}
             if generated:
@@ -136,8 +157,10 @@ def normalize_plan(geometry, plan=None, *, include_title_block=True, layout_anno
                                     generated_only=generated)
         elif len(views) > 1:
             arrange_annotations(compiled, multiple_views=True, sheet_area=sheet_area, text_size=text_size,
-                                repair_saved_dimensions=auto_sheet, allow_note_columns=auto_sheet)
+                                repair_saved_dimensions=auto_sheet, allow_note_columns=auto_sheet,
+                                fit_dimensions=movable)
         elif auto_sheet or not plan.views or layout == "auto" or sheet is not None or sheet_layout or hosted_outputs:
             arrange_annotations(compiled, sheet_area=sheet_area, sheet_layout=sheet is not None or sheet_layout,
-                                repair_saved_dimensions=auto_sheet, allow_note_columns=auto_sheet)
+                                repair_saved_dimensions=auto_sheet, allow_note_columns=auto_sheet,
+                                text_size=text_size, fit_dimensions=movable)
     return plan, compiled

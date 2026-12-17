@@ -2,7 +2,7 @@
 
 import math
 
-from cad_presentation import _boxes_intersect, _line_crosses_label, circle_intersections
+from cad_presentation import _boxes_intersect, _cuts, _line_crosses_label, circle_intersections
 
 
 def caption_shifts(inspected, targets):
@@ -322,7 +322,10 @@ def choose_positions(dimensions, texts, targets, circles=(), *, bounds=None):
             count = len(conflicts(working, texts, [handle]))
             same_side = (current - mid) * (level - mid) > 0
             hits = circle_intersections(circles, axis, level, span, step / 3)
-            rank = (count, hits, round(abs(level - mid), 8), crosses_text and same_side, abs(level - current), level)
+            edges = working.get("geometry", {}).get("annotation_lines", ())
+            crossings = sum(_cuts(line, edge) for line in candidate["annotation_lines"] for edge in edges)
+            rank = (count, hits, round(abs(level - mid) + crossings * step, 8),
+                    crosses_text and same_side, abs(level - current), level)
             if count < baseline and rank < best:
                 best, move = rank, candidate
         working[handle] = move or fact

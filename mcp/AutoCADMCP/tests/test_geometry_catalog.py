@@ -60,6 +60,19 @@ class EntityCatalogTests(unittest.TestCase):
         set_property.assert_any_call(entity, "AttachmentPoint", 1)
         set_property.assert_any_call(entity, "Height", 5)
 
+    def test_template_dimension_disables_inherited_tolerances_on_new_entity_only(self):
+        doc = Mock()
+        entity = doc.ModelSpace.AddDimRotated.return_value
+        entity.Handle, entity.ToleranceDisplay = "D2", 1
+        with patch.object(geometry, "_doc", return_value=doc), \
+             patch.object(geometry.cad, "point", side_effect=tuple), \
+             patch.object(geometry.cad, "set_property", side_effect=setattr):
+            geometry.dimension_create.__wrapped__("rotated", [[0, 0], [16, 0], [8, 20]],
+                                                  nominal_only=True, annotation_scale=1.2)
+        self.assertEqual(0, entity.ToleranceDisplay)
+        self.assertEqual(1.2, entity.ScaleFactor)
+        self.assertEqual(2.5, entity.TextHeight)
+
     def test_diametric_dimension_sets_text_position_without_replacing_measurement(self):
         entity = Mock(Handle="D4", ObjectName="AcDbDiametricDimension", Layer="0")
         doc = Mock()

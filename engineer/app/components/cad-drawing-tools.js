@@ -62,6 +62,11 @@ export default function CadDrawingTools({ value, onChange, entities, disabled })
       <div className="display-options-head"><strong>图纸显示</strong>
         <button type="button" disabled={disabled || !hiddenCount} onClick={() => onChange({ ...display, ...defaultCadDisplay })}>全部显示</button>
       </div>
+      <div className="cad-palette" role="group" aria-label="图纸配色">
+        {["彩色审图","单色阅读"].map((label,i) => <button type="button" key={label}
+          aria-pressed={Boolean(display.mono) === Boolean(i)} disabled={disabled}
+          onClick={() => onChange({...display, mono: Boolean(i)})}>{label}</button>)}
+      </div>
       {items.map(([key, label, icon]) => {
         const count = counts[key] || 0;
         return <label key={key} className="cad-display-option">

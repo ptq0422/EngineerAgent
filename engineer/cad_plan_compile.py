@@ -424,7 +424,10 @@ def _execution_features(plan):
 
 def resolve_view_layout(plan: CadPlanV2, sheet_area=None, *, footprints=None, clearance=None, section_below=False):
     views = {view.id: view for view in plan.views if view.coordinate_space == "view"}
-    if len(views) < 2 or (footprints is None and all(view.origin_point is not None for view in views.values())):
+    if not views or (len(views) < 2 and not sheet_area):
+        return plan
+    if footprints is None and all(view.origin is not None or (not sheet_area and view.origin_point is not None)
+                                  for view in views.values()):
         return plan
     features = _execution_features(plan)
     local_views = {key: view.model_copy(update={"origin": [0, 0]}) for key, view in views.items()}
@@ -519,6 +522,7 @@ def compile_plan(plan: CadPlanV2, *, auto_leaders=False):
             parent_view.id, [key for key, (name, _) in zip(section_outputs, section_calls) if name == "draw_line"])
 
     operations = _ordered_operations([*plan.operations, *plan.annotations])
+    dimension_placements = {}
     operation_by_id = {operation.id: operation for operation in operations}
     labeled_views = _labeled_view_ids(operations, views)
     include_labels = "view_labels" not in _as_list(plan.presentation.get("omit_annotations"))
@@ -600,6 +604,8 @@ def compile_plan(plan: CadPlanV2, *, auto_leaders=False):
             if not linear_distance(first, second, axis):
                 raise ValueError(f"尺寸操作 {operation.id} 的两个测量点在标注方向上重合。")
             placement = parameters.get("position")
+            if placement and placement != "auto":
+                dimension_placements[len(calls)] = "fixed" if _finite_point(placement) else placement
             if _finite_point(placement):
                 position = _transform_point(placement, view)
             else:
@@ -837,6 +843,7 @@ def compile_plan(plan: CadPlanV2, *, auto_leaders=False):
             if rule.get("view") and output_views.get(target) != rule["view"]:
                 raise ValueError(f"验收规则 {rule['id']} 的 {target} 不属于视图 {rule['view']}。")
     return {"calls": calls, "call_outputs": call_outputs, "runtime_operations": runtime_operations,
+            "dimension_placements": dimension_placements,
             "leader_outputs": leader_outputs,
             "call_views": [output_views.get(output) for output in call_outputs],
             "view_outputs": {view.id: [output for output, owner in output_views.items()

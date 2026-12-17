@@ -198,7 +198,7 @@ function openTaskDrawing(task, threadId, name) {
   }));
 }
 
-function TaskReviewDialog({ task, threadId, currentVersion, view, setView, refresh, onClose }) {
+export function TaskReviewDialog({ task, threadId, currentVersion, view, setView, refresh, onClose }) {
   const dialog = useRef(null);
   const heading = useRef(null);
   const titleId = useId();
@@ -216,7 +216,7 @@ function TaskReviewDialog({ task, threadId, currentVersion, view, setView, refre
     dialog.current?.querySelector(".task-review-content")?.scrollTo(0, 0);
   }, [view]);
 
-  return <dialog className="task-review-dialog engineering-review-dialog" ref={dialog} aria-labelledby={titleId} data-tutorial-task={task.id}
+  return <dialog data-cad-review={["create","modify"].includes(task.kind) || undefined} className="task-review-dialog engineering-review-dialog" ref={dialog} aria-labelledby={titleId} data-tutorial-task={task.id}
     onClose={event => { if (!event.currentTarget.open) onClose(); }}>
     <div className="task-review-frame">
       <header className="task-review-header">
@@ -234,7 +234,7 @@ function TaskReviewDialog({ task, threadId, currentVersion, view, setView, refre
             <CadVisualReview task={task} threadId={threadId} refresh={refresh} />}
           <TaskAcceptance task={task} />
         </> : <Plan key={task.revision} task={task} threadId={threadId} currentVersion={currentVersion} refresh={refresh}
-          onConfirmed={() => dialog.current?.close()} />}
+          onClosePlan={() => dialog.current?.close()} />}
       </div>
       {(canViewAcceptance || acceptance) && <footer className="task-review-footer">
         <Button size="sm" data-tutorial-target={!acceptance ? "acceptance-view" : undefined}
@@ -344,7 +344,7 @@ async function action(threadId, body) {
   return data;
 }
 
-function Plan({ task, threadId, refresh, currentVersion, onConfirmed }) {
+function Plan({ task, threadId, refresh, currentVersion, onClosePlan }) {
   const [agreed, setAgreed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -368,7 +368,7 @@ function Plan({ task, threadId, refresh, currentVersion, onConfirmed }) {
     setBusy(true); setError(""); setAgreed(false);
     try {
       await action(threadId, { task_id: task.id, revision: task.revision, ...body });
-      if (body.action === "confirm") onConfirmed();
+      if (body.action === "confirm") onClosePlan();
     }
     catch (e) {
       setError(e.message);
@@ -386,6 +386,11 @@ function Plan({ task, threadId, refresh, currentVersion, onConfirmed }) {
   }, [previewOpen, fileUrl, task.kind, plan.source]);
   const confirm = canConfirm && <div className="task-confirm" data-tutorial-target="task-confirm">
     <label><input type="checkbox" checked={agreed} disabled={busy || scopeChanged} onChange={e => setAgreed(e.target.checked)} />我已核对本版本参数、目标及影响范围</label>
+    {task.kind === "create" && <Button variant="ghost" disabled={busy} className="cad-return-chat"
+      onClick={() => {
+        onClosePlan();
+        requestAnimationFrame(() => document.querySelector(".cad-workspace:not([hidden]) .composer-input")?.focus());
+      }}>返回调整</Button>}
     <Button variant="primary" icon="check" disabled={!agreed || busy || scopeChanged}
       onClick={() => void run({ action: "confirm" })}>{busy ? "提交中…" : "确认并执行此版本"}</Button>
   </div>;
@@ -712,7 +717,9 @@ export default function EngineeringPanel({ threadId, kind, refreshKey, onDeliver
   const results = visible.filter(task => task.status === "completed");
   const waiting = pending.filter(task => task.status === "awaiting_confirmation").length;
   const requiresAttention = waiting > 0;
-  useEffect(() => { if (requiresAttention) setOpened(true); }, [requiresAttention]);
+  const [dismissed, setDismissed] = useState(false);
+  useEffect(() => { if (!requiresAttention) setDismissed(false); }, [requiresAttention]);
+  const expanded = Boolean(kind) || opened || (requiresAttention && !dismissed);
   useEffect(() => {
     const handler = event => {
       const detail = event.detail;
@@ -752,8 +759,12 @@ export default function EngineeringPanel({ threadId, kind, refreshKey, onDeliver
   }
   const region = id => ({ id: `${panelId}-${id}`, role: "tabpanel", "aria-labelledby": `${panelId}-tab-${id}`, hidden: tab !== id, tabIndex: 0 });
   return <>
-    <details className="engineering-panel" open={opened || Boolean(kind)} onToggle={e => setOpened(e.currentTarget.open)}>
-    <summary data-tutorial-target={kind === "wps" ? "wps-task-overview" : "task-overview"}><span className="task-panel-icon"><Icon name="task" /></span><strong>工程任务</strong>
+    <details className="engineering-panel" open={expanded}>
+    <summary onClick={event => {
+      event.preventDefault();
+      setOpened(!expanded);
+      setDismissed(expanded && requiresAttention);
+    }} data-tutorial-target={kind === "wps" ? "wps-task-overview" : "task-overview"}><span className="task-panel-icon"><Icon name="task" /></span><strong>工程任务</strong>
       {requiresAttention && <span className="task-count" data-attention="true">{waiting} 待确认</span>}
       {pending.length > waiting && <span className="task-count">{pending.length - waiting} 进行中</span>}
       <Icon name="chevron" />

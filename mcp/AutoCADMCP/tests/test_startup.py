@@ -101,6 +101,19 @@ class DocumentStartupTests(unittest.TestCase):
 
 
 class StartupTests(unittest.TestCase):
+    def test_lookup_retries_missing_com_member_before_invocation(self):
+        method = Mock(return_value=7)
+        class Document:
+            attempts = 0
+            @property
+            def GetVariable(self):
+                self.attempts += 1
+                if self.attempts == 1:
+                    raise AttributeError("Item.GetVariable")
+                return method
+        self.assertEqual(7, cad.lookup_member(Document(), "GetVariable")("USERI5"))
+        method.assert_called_once_with("USERI5")
+
     @patch.object(cad.pythoncom, "PumpWaitingMessages")
     @patch.object(cad.time, "sleep")
     @patch.object(cad, "launch_autocad")

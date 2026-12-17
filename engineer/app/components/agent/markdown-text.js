@@ -3,6 +3,7 @@
 import { Children, useRef, useState } from "react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { keepMeasurements } from "../../lib/engineering-measures.mjs";
 import Icon from "../ui-icon";
 import IconButton from "../ui/icon-button";
 import CopyButton from "./copy-button";
@@ -143,5 +144,5 @@ const components = {
 export const markdownParts = { Text: MarkdownText };
 
 function MarkdownText({ text }) {
-  return <div lang="zh-CN" className="message-markdown"><Markdown remarkPlugins={[remarkGfm, removeEmptyLists, joinPunctuation]} components={components} skipHtml>{text}</Markdown></div>;
+  return <div lang="zh-CN" className="message-markdown"><Markdown rehypePlugins={[keepMeasurements]} remarkPlugins={[remarkGfm, removeEmptyLists, joinPunctuation]} components={components} skipHtml>{text}</Markdown></div>;
 }

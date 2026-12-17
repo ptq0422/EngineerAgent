@@ -1008,6 +1008,9 @@ def prepare_cad_sheet(body):
         if profile.get("dwg_sha256") and profile["dwg_sha256"] != binding["digest"]:
             raise ValueError("CAD 图框档案与已固定的模板版本不一致。")
         binding = {**binding, "profile": profile, "profileDigest": sha256(data).hexdigest()}
+    if binding.get("profile", {}).get("model_area") is None:
+        from cad_sheet import infer_template_profile
+        binding = {**binding, "profile": {**binding.get("profile", {}), **infer_template_profile(binding)}}
     area, _, _, _ = sheet_metadata(binding.get("profile", {}), {})
     targets = sheet_field_targets(binding.get("profile", {}))
     sheet_metadata(binding.get("profile", {}), {key: "0" for keys in targets.values() for key in keys})
@@ -2409,9 +2412,11 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
             if draft_plan is not None and (bindings or geometry.source_parameters):
                 draft_plan = bind_plan_parameters(draft_plan, bindings, resolved_parameters, parameter_snapshot)
             template_profile = (cad_template_binding or {}).get("profile", {})
+            if template_profile.get("units") not in (None, 0, UNITS[drawing_unit_code][1]):
+                raise ValueError("模板模型空间单位与绘图单位不一致，请选择单位一致的模板。")
             plan_v2, compiled = normalize_plan(
                 geometry, draft_plan, include_title_block=not cad_template_binding,
-                layout_annotations=not cad_template_binding or geometry.sheet is not None,
+                layout_annotations=not cad_template_binding or geometry.sheet is not None or bool(cad_sheet_area),
                 sheet=geometry.sheet, template_profile=template_profile if cad_template_binding else None,
                 sheet_area=cad_sheet_area,
             )
@@ -3296,8 +3301,16 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
     if batch:
         audit.data["stage"] = "publish_plan"
         solidworks_batch = all(kind in {"solidworks", "solidworks_mcp"} for _, kind, _, _ in batch)
+        # Preserve the existing policy for non-CAD steps in mixed batches.
+        # New DWGs require explicit confirmation independently of intent and model text.
+        cad_review = any(kind == "create" and (
+            payload.get("componentResources") or
+            any(name == "component_insert" for name, _ in payload.get("calls", [])) or
+            re.search(r"待确认|确认后|确认执行|等待.{0,6}确认", "".join(streamed_prose) + (reply or ""))
+        ) for _, kind, payload, _ in batch)
         auto_execute = not re.search(r"待确认|确认后|先.{0,12}确认", latest_request) and (solidworks_batch or (
-            not (linked_plan_edit or excel_update or cad_record or source_acceptance or parameter_sources or component_drafts)
+            any(kind != "create" for _, kind, _, _ in batch)
+            and not (linked_plan_edit or excel_update or cad_record or source_acceptance or parameter_sources or component_drafts or cad_review)
             and not fresh_drawing
             and (not requested_families or ordered)
             and all(kind in {"create", "solidworks", "solidworks_mcp", "wps"} for _, kind, _, _ in batch)
@@ -3313,7 +3326,8 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
                                   auto_execute=auto_execute, conversation_intro=intro)
         if auto_execute and not any(delivery_progress_text(task["plan"], "queued") for task in tasks):
             for task in tasks:
-                spawn(task)
+                if task["status"] == "queued":
+                    spawn(task)
         response["engineeringTasks"] = tasks
         response["engineeringTask"] = tasks[0]
         if len(tasks) > 1:
@@ -3323,7 +3337,9 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
             response["text"] = ("已准备 WPS 文档任务单。核对后点击确认执行，完成后可在对话中下载 DOCX。"
                                 if tasks[0]["kind"] == "wps"
                                 else "已生成工程任务单，请核对参数、目标和影响范围后点击确认执行。")
-        if auto_execute:
+        if auto_execute and any(t["kind"] == "create" and t["status"] == "awaiting_confirmation" for t in tasks):
+            response["text"] = "已提交多项工程任务。新建 DWG 须在任务单中点击确认执行，其他任务按各自状态和依赖关系执行。"
+        elif auto_execute:
             notice = next(filter(None, (delivery_progress_text(task["plan"], "queued") for task in tasks)),
                           "已生成并提交工程任务，系统将自动执行。")
             response["text"] = "\n\n".join(filter(None, dict.fromkeys((intro, notice))))
@@ -3411,7 +3427,8 @@ async def invoke_request(body, workflow):
                 if tasks:
                     if not any(delivery_progress_text(task["plan"], "queued") for task in tasks):
                         for task in tasks:
-                            spawn(task)
+                            if task["status"] == "queued":
+                                spawn(task)
                     notice = next(filter(None, (delivery_progress_text(task["plan"], "queued")
                                                  for task in tasks if task["status"] == "queued")), "")
                     intro = next((task["conversationIntro"] for task in tasks if task.get("conversationIntro")), "")

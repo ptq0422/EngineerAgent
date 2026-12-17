@@ -198,6 +198,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.runtime.JOBS.clear()
         self.runtime.QUEUES = {'cad': asyncio.Lock(), 'wps': asyncio.Lock()}
 
+    @patch("engineering_tasks.now", new=lambda: "2026-12-17T00:00:00.123456+00:00")
     async def test_cad_acknowledgement_is_reversible_and_bound_to_snapshot(self):
         task = self.store.create(self.owner, 'A', 'ack', 'create', {})
         result = dict(verified=True, cadId='file', requirements=[dict(passed=False), dict(passed=None)])
@@ -349,7 +350,9 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.owner, "A", [("cad:r", "create", {}, None), ("wps:r", "wps", {}, "cad:r")],
             self.store.parameters(self.owner, "A"), auto_execute=True,
         )
-        self.assertEqual(["queued", "queued"], [task["status"] for task in (first, second)])
+        self.assertEqual(["awaiting_confirmation", "queued"], [task["status"] for task in (first, second)])
+        self.assertNotIn("confirmedAt", first)
+        first = self.store.confirm(self.owner, first["id"], first["revision"])
         executed = []
 
         async def execute(task):
@@ -617,7 +620,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(self.app, 'ability', lambda fn, *_: fn), patch.object(self.app, 'run_react', model):
             result = await self.app.chat(body)
         self.assertNotIn('cadId', result)
-        self.assertEqual('queued', result['engineeringTask']['status'])
+        self.assertEqual('awaiting_confirmation', result['engineeringTask']['status'])
         return result['engineeringTask']
 
     async def test_bound_workspace_is_the_direct_output_folder(self):
@@ -625,7 +628,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         task = await self.planned(workspace)
         self.assertEqual(workspace, Path(task['plan']['outputFolder']))
 
-    async def test_task_submission_preserves_streamed_intro_and_replays_it(self):
+    async def test_cad_streamed_confirmation_and_replay_cannot_authorize_drawing(self):
         async def model(query, instructions, *tools, **kwargs):
             sink = self.app.TEXT_STREAM.get()
             await sink({"delta": "先绘制零件外轮廓。"})
@@ -643,8 +646,14 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                 replay = await self.app.invoke_request(body, self.app.chat)
         finally:
             self.app.TEXT_STREAM.reset(token)
-        self.assertEqual("先绘制零件外轮廓。\n\n方案已确认。\n\n已生成并提交工程任务，系统将自动执行。", result['text'])
-        self.assertTrue(replay['text'].startswith("先绘制零件外轮廓。\n\n方案已确认。"))
+        self.app.spawn.assert_not_called()
+        self.assertIn("点击确认执行", result["text"])
+        for response in (result, replay):
+            task = response["engineeringTask"]
+            self.assertEqual("awaiting_confirmation", task["status"])
+            self.assertNotIn("autoExecute", task)
+            self.assertNotIn("confirmedRevision", task)
+            self.assertNotIn("confirmedAt", task)
         self.assertEqual(result['engineeringTask']['id'], replay['engineeringTask']['id'])
     async def test_cad_first_submission_schema_units_and_audit(self):
         from contextlib import redirect_stdout
@@ -722,7 +731,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         (directory / "frame.dwg").write_bytes(b"AC1032unregistered frame")
         with patch.object(self.app, "TEMPLATE_ROOT", directory), patch.object(self.app, "ability", lambda fn, *_: fn):
             blank = await submit("blank", None)
-            framed = await submit("frame", "frame.dwg")
+            with patch("cad_sheet.infer_template_profile", return_value={"model_area": [-100, -120, 500, 270]}):
+                framed = await submit("frame", "frame.dwg")
             templated = await submit("template", "test.dwt", fields=["图名", "工程索引"])
             manual = await submit("manual", None, manual=True)
         self.assertEqual({}, blank["geometry"]["title_fields"])
@@ -1019,7 +1029,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             result = await self.app.chat(body)
 
         task = result['engineeringTask']
-        self.assertEqual('queued', task['status'])
+        self.assertEqual('awaiting_confirmation', task['status'])
         self.assertEqual('world', task['plan']['planV2']['coordinate_system']['model'])
         self.assertEqual('paper', task['plan']['planV2']['coordinate_system']['sheet'])
         self.assertEqual(['bore', 'axis.bore.x', 'axis.bore.y'], task['plan']['callOutputs'])
@@ -1173,7 +1183,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                                     messages=[{'role': 'user', 'content': 'Create a circle.'}])
         with patch.object(self.app, 'ability', lambda fn, *_: fn), patch.object(self.app, 'run_react', model):
             response = await self.app.chat(body)
-        self.assertEqual('queued', response['engineeringTask']['status'])
+        self.assertEqual('awaiting_confirmation', response['engineeringTask']['status'])
         self.assertNotIn('cadId', response)
 
     async def test_fresh_drawing_request_cannot_return_a_previous_preview_as_its_result(self):
@@ -1731,7 +1741,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(HTTPException, '线型验收未通过.*HIDDEN'):
             await draw()
 
-    async def test_submitted_plan_auto_executes_exactly_once(self):
+    async def test_new_drawing_waits_then_executes_exactly_once(self):
         writes = []
         async def draw(*args, artifact_id=None, phase=None, **kwargs):
             writes.append(artifact_id)
@@ -1747,6 +1757,11 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         with patch('agent_workflows.cad_workflow', draw), patch.object(self.app, 'spawn', self.runtime.spawn):
             task = await self.planned()
             self.runtime.spawn(task)
+            self.assertNotIn(task['id'], self.runtime.JOBS)
+            self.assertFalse(writes)
+            task = self.store.confirm(self.owner, task["id"], task["revision"])
+            self.runtime.spawn(task)
+            self.runtime.spawn(task)
             await self.runtime.JOBS[task['id']]
         self.assertEqual([task['id']], writes)
         result = self.store.get(self.owner, task['id'])
@@ -1755,7 +1770,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("done", run["status"])
         self.assertEqual([("drawing_save", "done"), ("deliver", "done")],
                          [(event["name"], event["status"]) for event in run["events"]])
-        self.assertEqual(['queued', 'executing', 'verifying', 'completed'], [event['status'] for event in result['events']])
+        self.assertEqual(['awaiting_confirmation', 'queued', 'executing', 'verifying', 'completed'], [event['status'] for event in result['events']])
 
     async def test_search_reads_documents_without_archiving_and_chat_manages_workspace(self):
         hit = {"url": "https://help.autodesk.com/example", "title": "CAD reference",
@@ -2646,7 +2661,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         part, drawing = response["engineeringTasks"]
         self.assertEqual(["solidworks", "create"], [part["kind"], drawing["kind"]])
         self.assertEqual(part["id"], drawing["plan"]["dependsOn"])
-        self.assertEqual("queued", drawing["status"])
+        self.assertEqual("awaiting_confirmation", drawing["status"])
         self.assertTrue(self.store.is_dependency_pending(drawing))
         self.store.state(part, "completed")
         self.assertFalse(self.store.is_dependency_pending(drawing))
@@ -2714,7 +2729,32 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(3, len(self.store.list(self.owner, "A")))
         self.assertEqual(tasks[0]["id"], tasks[1]["plan"]["dependsOn"])
         self.assertEqual(tasks[1]["id"], tasks[2]["plan"]["dependsOn"])
-        self.assertEqual({"queued"}, {task["status"] for task in tasks})
+        self.assertEqual(["awaiting_confirmation", "queued", "queued"], [task["status"] for task in tasks])
+
+    async def test_existing_catalog_blocks_wait_for_confirmation_even_without_cad_keywords(self):
+        component_id = "a" * 24
+        async def catalog(body, sink, **kwargs):
+            sink[component_id] = {"component_id": component_id, "name": "图例"}
+            return {"total": 1, "components": [sink[component_id]]}
+
+        async def model(query, instructions, *tools, **kwargs):
+            tool = {fn.__name__: fn for fn in tools}
+            await tool["search_components"]("图例")
+            result = await tool["create_drawing"](output_title="库图例", entities=[
+                {"kind": "block", "points": [[0, 0]], "component_id": component_id}])
+            self.assertEqual("planned", result["status"], result)
+            return "已准备图例。"
+
+        body = self.app.ChatRequest(user_id=self.owner, thread_id="A", request_id="library-review",
+            messages=[{"role": "user", "content": "在库里随便用一个组件，画一幅图"}])
+        with patch.object(self.app, "components", catalog), patch.object(self.app, "ability", lambda fn, *_: fn), \
+                patch.object(self.app, "run_react", model):
+            result = await self.app.chat(body)
+        task = result["engineeringTask"]
+        self.assertEqual("awaiting_confirmation", task["status"])
+        self.assertNotIn("confirmedAt", task)
+        self.assertNotIn("自动执行", result["text"])
+        self.app.spawn.assert_not_called()
 
     async def test_component_drafts_and_assembly_publish_one_reviewable_task(self):
         async def model(query, instructions, *tools, **_):

@@ -240,9 +240,12 @@ export function RevisionComparison({ check, result }) {
     </div>)}
     {result?.status === "partial" && <p className="task-warning">仅完成部分对照，请人工核对缺证据或移除项。</p>}
     <details><summary>可比几何明细（含排版引起的坐标变化）</summary>
-      {changed.map(([id, fields]) => <div key={id}>{id} · {result
-        ? Object.entries(fields).map(([key, pair]) => key + " " + pair.map(format).join(" → ")).join("、")
-        : fields.join("、")}</div>)}
+      {result && changed.length > 0 ? <div className="cad-revision-data" tabIndex={0} aria-label="两版几何对照">
+        <table><thead><tr><th>图元 · 属性</th><th>修订前</th><th>修订后</th></tr></thead>
+          <tbody>{changed.flatMap(([id, fields]) => Object.entries(fields).map(([key, pair]) =>
+            <tr key={JSON.stringify([id,key])}><th scope="row">{id} · {names[key] || key}</th>
+              <td>{format(pair[0])}</td><td>{format(pair[1])}</td></tr>))}</tbody></table>
+      </div> : changed.map(([id, fields]) => <div key={id}>{id} · {fields.join("、")}</div>)}
       {kept.length > 0 && <div>保持 · {kept.join("、")}</div>}
       {added.length > 0 && <div>新增 · {added.join("、")}</div>}
       {check.remove.length > 0 && <div>移除待核对 · {check.remove.join("、")}</div>}
@@ -258,6 +261,11 @@ export function CadDeliveryStatus({ task, compact = false }) {
   if (compact) return <small className="task-warning">{state.title} · 排版 {state.layout}</small>;
   return <section className="task-review-checks" role="status">
     <strong>{state.title}</strong>
+    {task.result?.template && task.kind === "create" && <p>
+      {task.result.sheetAreaVerified ? "新增图元已核对模板绘图区" : "未核实模板绘图区，请检查图框和标题栏。"}
+      {task.result.nominalDimensionsVerified ? " · 已核对新增标注无附加公差" :
+        task.plan.calls?.some(([name]) => name === "dimension_create") && " · 请核对模板是否附加了公差。"}
+    </p>}
     <p>{task.result?.verified ? "DWG 已保存并回读" : "DWG 回读未确认"} · 排版 {state.layout}</p>
     <p>自动检查 {state.failed} 项未通过，{state.pending} 项未判定。{state.total
       ? `需求记录中有 ${state.open} 条缺少完整证据。` : "未记录逐条需求证据。"}</p>
@@ -301,9 +309,12 @@ function ReviewAction({ task, rows }) {
 
 export default function TaskAcceptance({ task }) {
   const rows = reportRows(task);
+  const [filter,setFilter] = useState("");
+  const cad = ["create","modify"].includes(task.kind);
   const failed = validationFailed(task);
   const counts = { passed: 0, failed: 0, pending: 0 };
   for (const row of rows) counts[row.status]++;
+  const activeFilter = cad && counts[filter] ? filter : "";
   return <div className="task-acceptance" data-tutorial-target="acceptance-report">
     <CadDeliveryStatus task={task} />
     <ReviewAction task={task} rows={rows} />
@@ -316,10 +327,15 @@ export default function TaskAcceptance({ task }) {
     </div>}
     {rows.length ? <>
       <div className="task-report-counts" aria-label="验收统计" data-tutorial-target="acceptance-counts">{Object.entries(statuses).map(([key, [label, tone]]) =>
-        <Badge key={key} tone={tone}>{label} {counts[key]}</Badge>)}</div>
+        cad ? <button key={key} type="button" disabled={!counts[key]} aria-pressed={activeFilter === key}
+          title={activeFilter === key ? "显示全部验收项" : "只看" + label} onClick={() => setFilter(activeFilter === key ? "" : key)}>
+          <Badge tone={tone}>{label} {counts[key]}</Badge></button> :
+          <Badge key={key} tone={tone}>{label} {counts[key]}</Badge>)}
+          {activeFilter && <button type="button" onClick={() => setFilter("")}>显示全部</button>}</div>
       <ul className="task-report-list" aria-label="验收项目">{rows.map((row, index) => {
+        if (activeFilter && row.status !== activeFilter) return null;
         const [label, tone] = statuses[row.status];
-        return <li key={index} className="task-report-item" data-tutorial-target="acceptance-item">
+        return <li key={index} data-status={row.status} className="task-report-item" data-tutorial-target="acceptance-item">
           <div className="task-report-heading"><div><strong>{row.title}</strong>{row.subject && <small>{row.subject}</small>}</div>
             <Badge tone={tone}>{label}</Badge></div>
           <dl className="task-report-values">

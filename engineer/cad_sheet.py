@@ -20,6 +20,21 @@ _FIELD_ALIASES = {
 }
 
 
+def infer_template_profile(binding):
+    """Read only the pinned copy, using the same DWG decoder as final verification."""
+    import json
+    import subprocess
+    from pathlib import Path
+    try:
+        result = subprocess.run(["node", str(Path(__file__).with_name("read-dwg-geometry.mjs")),
+                                 binding["snapshot"], "--sheet"], timeout=25, capture_output=True,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=True)
+        profile = json.loads(result.stdout)
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        raise ValueError("无法可靠识别模板内框和标题栏，请登记 model_area 或选择其他模板。") from exc
+    return {**profile, "dwg_sha256": binding["digest"], "inferred": True}
+
+
 def registered_title_keys(profile):
     block = profile.get("title_block") or {}
     if not isinstance(block, dict):

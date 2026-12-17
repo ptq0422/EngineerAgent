@@ -1,5 +1,5 @@
 :root {
-  font-family: "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
+  font-family: "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Noto Sans SC", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
   color: var(--text-primary);
   background: var(--surface-page);
   -webkit-font-smoothing: antialiased;
@@ -1121,7 +1121,7 @@ body { background: var(--surface-page); color: var(--text-primary); }
   /* The header keeps its saved width when the actual sidebar track closes. */
   --heading-width: var(--workbench-nav-width, var(--sidebar-width));
   --nav-track: var(--heading-width);
-  --files-track: minmax(180px, var(--workbench-files-width, var(--file-panel-width)));
+  --files-track: 0px;
   --agent-track: minmax(300px, var(--workbench-agent-width, var(--agent-panel-width)));
   height: 100dvh;
   min-height: 0;
@@ -1172,7 +1172,7 @@ body { background: var(--surface-page); color: var(--text-primary); }
 .workbench-top .theme-toggle .theme-label { display: none; }
 .workbench-top .ui-icon-button, .workbench-top .theme-toggle { padding: 0; width: var(--control-height-md); justify-content: center; }
 .workbench-top .ui-icon { width: 18px; height: 18px; }
-.workbench-top .files-toggle[aria-pressed="true"] { background: var(--brand-soft); color: var(--brand-strong); }
+.workbench-top .files-toggle[aria-expanded="true"] { background: var(--brand-soft); color: var(--brand-strong); }
 .workbench-top :is(.theme-toggle, .settings-toggle, .files-toggle, .ui-icon-button):hover:not(:disabled) {
   background: var(--surface-hover); color: var(--text-primary);
 }

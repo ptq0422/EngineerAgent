@@ -16,7 +16,7 @@ from cad_drawing_style import drawing_layer_lineweights, with_default_text_style
 from cad_revision_checks import comparable, verify_revision
 from cad_geometry_checks import check_geometry
 from cad_plan_contract import PENDING_REQUIREMENT_KINDS, require_executable_checks
-from cad_presentation import check_saved_annotations, straight_edges, geometry_bounds
+from cad_presentation import check_saved_annotations, straight_edges, geometry_bounds, saved_lane_warnings
 from cad_relations import RELATION_KINDS, evaluate_relation, relation_outputs
 
 logger = logging.getLogger(__name__)
@@ -149,14 +149,15 @@ async def repair_created_dimensions(client, tool, drawing, staged, dimensions, t
     repaired = set()
     try:
         original = await read_saved_geometry(staged, dimensions)
-        for mode in ("lanes", "lanes", "slide", "margin"):
+        for mode in ("linear", "lanes", "slide", "margin"):
             slide = mode == "slide"
             if mode == "margin" and not bounds:
                 continue
             if slide:
                 moves = linear_slides(obstacles(original), texts, targets, circles)
             else:
-                moves = choose_positions(obstacles(original), texts, targets, circles,
+                eligible = {h for h in targets if mode != "linear" or original.get(h, {}).get("axis") != "diametric"}
+                moves = choose_positions(obstacles(original), texts, eligible, circles,
                                          bounds=bounds if mode == "margin" else None)
             if not moves:
                 continue
@@ -196,7 +197,10 @@ async def repair_created_dimensions(client, tool, drawing, staged, dimensions, t
                 restored = await read_saved_geometry(staged, dimensions)
                 if not stable(restored) or set(conflicts(obstacles(restored), texts, targets)) - previous:
                     raise HTTPException(502, "回退标注排版后测量数据或碰撞状态异常，已停止交付。")
-                break
+                if not stable(readback):
+                    break
+                original = restored
+                continue
             repaired.update(moves)
             original = readback
     except (OSError, RuntimeError, ValueError, TimeoutError) as exc:
@@ -216,13 +220,14 @@ async def cad_workflow(service, tool, data_root, calls, unit, unit_code, templat
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
     from agent_workflows import execute, prepare_components, prepare_call_layers, prepare_text_style, cad_source_copy, cad_value_matches
-    if template is None:
-        calls = with_default_text_style(calls)
+    # A template may default to a single-byte SHX font. Preserve explicit styles.
+    calls = with_default_text_style(calls)
     drawing_id = artifact_id or uuid4()
     target = data_root / "cad" / f"{drawing_id}.dwg"
     target.parent.mkdir(parents=True, exist_ok=True)
     drawing = None
     area, title_handle, title_values, text_slots = sheet or (None, None, {}, {})
+    unicode_slots = {key for key, (text, _) in text_slots.items() if not text.isascii()}
     line_layers = {args["layer"].upper(): args["layer"] for command, args in calls
                    if command in {"draw_line", "draw_circle", "draw_polyline"}
                    and not args.get("_styling") and str(args.get("layer")).upper() in {"CENTER", "HIDDEN"}}
@@ -255,7 +260,12 @@ async def cad_workflow(service, tool, data_root, calls, unit, unit_code, templat
                 if text_slots:
                     operation_layers.append(("text_create", {"layer": "TITLE_BLOCK"}))
                 created_layers = await prepare_call_layers(client, tool, drawing, [*data["calls"], *operation_layers])
-                await prepare_text_style(client, tool, drawing, data["calls"])
+                if unicode_slots or (template and any(name == "dimension_create" and "annotation_scale" in args
+                                                     for name, args in data["calls"])):
+                    await tool(client, "text_style_create", drawing=drawing, name="ENGINEER_CN",
+                               font_file=r"C:\Windows\Fonts\simhei.ttf", reuse_existing=True)
+                else:
+                    await prepare_text_style(client, tool, drawing, data["calls"])
                 await tool(client, "system_variable", name="INSUNITS", value=unit_code, drawing=drawing)
                 if template is None:
                     weights = drawing_layer_lineweights([*data["calls"], *operation_layers])
@@ -286,6 +296,8 @@ async def cad_workflow(service, tool, data_root, calls, unit, unit_code, templat
                                 length = math.dist(arguments["start"], arguments["end"])
                                 arguments = {**arguments, "linetype_scale": min(1.0, length / (2 * cycle))}
                             output_id = stage_outputs[index] if index < len(stage_outputs) else None
+                            if template and name == "dimension_create":
+                                arguments = {**arguments, "nominal_only": True}
                             if name == "component_insert":
                                 inserted = await tool(client, name, drawing=drawing, **arguments)
                                 generated = [inserted["handle"]]
@@ -339,10 +351,10 @@ async def cad_workflow(service, tool, data_root, calls, unit, unit_code, templat
                 if title_handle:
                     await tool(client, "sheet_title_attributes", drawing=drawing, handle=title_handle, values=title_values)
                 inserted = []
-                for text, slot in text_slots.values():
+                for key, (text, slot) in text_slots.items():
                     x, y, _, _, height = slot
                     item = await tool(client, "text_create", drawing=drawing, content=text, insertion_point=[x, y],
-                                      height=height, layer="TITLE_BLOCK")
+                                      height=height, layer="TITLE_BLOCK", **({"style": "ENGINEER_CN"} if key in unicode_slots else {}))
                     actual = await tool(client, "entity_inspect", drawing=drawing, handle=item["handle"])
                     cell = (x - 0.2, y - height * 0.3, slot[2], slot[3])
                     if not inside_sheet(cell, actual.get("bounds")):
@@ -376,12 +388,14 @@ async def cad_workflow(service, tool, data_root, calls, unit, unit_code, templat
                 inspected = {}
                 for handle in data["handles"]:
                     actual = await tool(client, "entity_inspect", drawing=drawing, handle=handle)
+                    if area and not actual.get("bounds"):
+                        actual = await tool(client, "entity_inspect", drawing=drawing, handle=handle)
                     inspected[handle] = actual
                     if area and not inside_sheet(area, actual.get("bounds")):
-                        raise HTTPException(502, "保存后图元未通过图框区域核验。")
+                        raise HTTPException(502, f"图元 #{handle} 边界 {actual.get('bounds')} 未通过模板绘图区 {area} 核验。")
                 layout = next((rule["expected"] for rule in data["requirements"]
                                if rule["kind"] == "annotation_check" and rule["id"] == "__auto_layout"), {})
-                if template is None and not component_block and layout.get("repair_saved_dimensions"):
+                if (template is None or area) and not component_block and layout.get("repair_saved_dimensions"):
                     dimensions = {
                         handles_by_id[output].upper(): args for output, (name, args) in zip(call_outputs or [], calls)
                         if output in handles_by_id and name == "dimension_create"
@@ -396,6 +410,8 @@ async def cad_workflow(service, tool, data_root, calls, unit, unit_code, templat
                     targets.update(handle for handle, args in dimensions.items()
                                    if args["kind"] == "diametric" and "annotation_scale" in args
                                    and "text_position" in args and not args.get("diameter_layout"))
+                    targets.difference_update(handles_by_id[key].upper() for key in layout.get("fixed_dimensions", [])
+                                              if key in handles_by_id)
                     if targets:
                         texts = {handle.upper(): [(*info["bounds"][0][:2], *info["bounds"][1][:2])]
                                  for handle, info in inspected.items()
@@ -553,7 +569,7 @@ async def cad_workflow(service, tool, data_root, calls, unit, unit_code, templat
                 geometry_handles = {handles_by_id[output] for output in geometry_outputs if output in handles_by_id}
                 geometry_handles.update(handle for handle, _ in data["styled_lines"])
                 if (check_annotations and layout.get("repair_saved_dimensions")
-                        and template is None and not component_block
+                        and (template is None or area) and not component_block
                         and any(k == "text_create" for k, _ in calls)):
                     legends = {k:args for k,(name,args) in zip(call_outputs or [],calls)
                                if k in handles_by_id and name=="text_create" and args.get("content")}
@@ -572,6 +588,17 @@ async def cad_workflow(service, tool, data_root, calls, unit, unit_code, templat
                             for key in shifts:
                                 inspected[handles_by_id[key]] = items[key]
                                 geometry_handles.add(handles_by_id[key])
+                if area and any(not inside_sheet(area, item.get("bounds")) for item in inspected.values()):
+                    raise HTTPException(502, "标注调整后图元超出模板绘图区，已停止交付。")
+                template_dims = {handles_by_id[key].upper() for key, (name, _) in zip(call_outputs or [], calls)
+                                 if template and name == "dimension_create" and key in handles_by_id}
+                geometry_handles.update(template_dims)
+                template_labels = {handles_by_id[key].upper() for key, (name, args) in zip(call_outputs or [], calls)
+                                   if template and name == "text_create" and args.get("style") == "ENGINEER_CN"
+                                   and key in handles_by_id}
+                template_labels.update(item["handle"].upper() for item in data.get("titleTexts", [])
+                                       if not item["text"].isascii())
+                geometry_handles.update(template_labels)
                 # AutoCAD may mark the new drawing dirty again during inspection.
                 # Only flush this workflow's private DWG, then verify the closed file.
                 await tool(client, "drawing_close", drawing=str(staged_dwg.resolve()), save_if_dirty=True)
@@ -586,6 +613,10 @@ async def cad_workflow(service, tool, data_root, calls, unit, unit_code, templat
                 except (OSError, RuntimeError, ValueError) as exc:
                     logger.warning("Could not read saved DWG geometry", exc_info=True)
                     raise HTTPException(502, "DWG 已保存到临时位置，但无法读取验收所需的几何图元。") from exc
+                if any(not saved_geometry.get(h, {}).get("tolerance_free") for h in template_dims):
+                    raise HTTPException(502, "保存后无法排除模板附加的尺寸公差，已停止交付。")
+                if any(str(saved_geometry.get(h, {}).get("style")).upper() != "ENGINEER_CN" for h in template_labels):
+                    raise HTTPException(502, "保存后未能确认新增中文文字样式，已停止交付。")
                 for key, delta in revision_result.get("labelShifts",{}).items():
                     moved = saved_geometry.get(handles_by_id[key].upper(),{})
                     expected_point = [x+d for x,d in zip(shapes[key]["text_origin"],delta)]
@@ -603,6 +634,12 @@ async def cad_workflow(service, tool, data_root, calls, unit, unit_code, templat
                 if check_annotations:
                     by_output = {output: inspected[handle] for output, handle in handles_by_id.items()}
                     passed, actual = check_saved_annotations(calls, call_outputs or [], by_output, geometry_by_output)
+                    lane_checks = saved_lane_warnings(calls, call_outputs or [], geometry_by_output)
+                    for number, warning in enumerate(lane_checks):
+                        key = warning["output"]
+                        requirement_results.append({"id": f"lane:{key}:{number}", "kind": "annotation_check",
+                                                    "passed": False if warning.get("conflict") else None, "target": key,
+                                                    "actual": warning["message"]})
                     requirement_results.append({"id": "__auto_layout", "kind": "annotation_check", "passed": passed, "actual": actual})
                 geometry_errors = []
                 for rule in relations:
@@ -648,8 +685,10 @@ async def cad_workflow(service, tool, data_root, calls, unit, unit_code, templat
                                                 "actual": style["linetype"]})
                 return {"cadId": str(drawing_id), "entities": len(data["handles"]), "unit": unit,
                         "verified": True, "template": template.name if template else None,
+                        **({"nominalDimensionsVerified": True} if template_dims else {}),
                         **({"sheetAreaVerified": bool(area), "sheetTitleVerified": bool(title_handle or text_slots)}
                            if area or title_handle or text_slots else {}),
+                        **({"laneAuditVersion": 1} if check_annotations else {}),
                         "geometryIndexVersion": 1,
                         "geometryHandles": [[key, handle.upper()] for key, handle in handles_by_id.items()
                                             if key in geometry_outputs],

@@ -97,6 +97,39 @@ class SavedDimensionRepairTests(unittest.IsolatedAsyncioTestCase):
 
 
 class DrawingPresentationTests(unittest.TestCase):
+    def test_radius_leader_reserves_space_beyond_rim_without_moving_pinned_text(self):
+        calls = [("dimension_create", {"kind": "radial", "points": [[50, 30], [50, 40]],
+                                        "leader_length": 4}),
+                 ("dimension_create", {"kind": "radial", "points": [[10, 10], [13, 14]],
+                                        "text_position": [19, 22]})]
+        footprints = {}
+        _arrange_dimensions(calls, range(2), (0, 0, 60, 40), 2, 4, move=True, footprints=footprints)
+        self.assertGreater(footprints[0][1], 44)
+        self.assertEqual(50, calls[0][1]["text_position"][0])
+        self.assertEqual([19, 22], calls[1][1]["text_position"])
+
+    def test_unannotated_views_use_frame_coordinates_and_preserve_local_spacing(self):
+        draft = {"views": [{"id": "a", "kind": "front"}, {"id": "b", "kind": "top"}],
+                 "features": [{"id": name, "kind": "circle", "view": view,
+                               "geometry": {"center": [10, 10], "radius": 5}}
+                              for name, view in (("outer", "a"), ("end", "b"))]}
+        _, result = normalize_plan(None, draft, sheet_area=[100, 200, 400, 360],
+                                   template_profile={}, layout_annotations=True)
+        for _, args in result["calls"]:
+            self.assertEqual(250, args["center"][0])
+            self.assertGreater(args["center"][1], 205)
+
+    def test_single_view_auto_origin_respects_shifted_frame(self):
+        draft = {"views": [{"id": "main", "kind": "front"}],
+                 "features": [{"id": "rim", "kind": "circle", "view": "main",
+                               "geometry": {"center": [15, 25], "radius": 12}}]}
+        area = [100, 200, 400, 360]
+        _, result = normalize_plan(None, draft, sheet_area=area, template_profile={"model_area": area},
+                                   layout_annotations=True)
+        self.assertEqual([250, 280], result["calls"][0][1]["center"])
+        with self.assertRaisesRegex(ValueError, "超出模板|空间不足"):
+            normalize_plan(None, draft, sheet_area=[0, 0, 20, 20], template_profile={}, layout_annotations=True)
+
     def test_sheet_notes_use_free_space_below_a_secondary_view(self):
         content = "装配前按图纸核对孔径与中心距，清理锐边。"
         calls = [("text_create", {"content": content}) for _ in range(12)]

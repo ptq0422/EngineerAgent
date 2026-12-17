@@ -584,6 +584,11 @@ async def execute_task(task):
             elif task['kind'] == 'create':
                 from cad_create_workflow import sheet_metadata
                 profile = (template or {}).get("profile", {})
+                if template and not profile.get("model_area") and not profile.get("inferred"):
+                    from cad_sheet import infer_template_profile
+                    profile = {**profile, **infer_template_profile(template)}
+                if profile.get("units") not in (None, 0, plan["unitCode"]):
+                    raise HTTPException(409, "模板单位与任务不符，请重新规划。")
                 if profile.get("dwg_sha256") and profile["dwg_sha256"] != template["digest"]:
                     raise HTTPException(409, "CAD 图框档案与已固定的模板版本不一致。")
                 sheet = sheet_metadata(profile, plan["geometry"].get("title_fields", {}))

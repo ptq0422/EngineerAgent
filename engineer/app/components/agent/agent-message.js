@@ -129,7 +129,7 @@ export default function AgentMessage() {
 
     <WebReferences sources={webSources} />
     {webWarning && <p role="status" className="agent-note">{webWarning}</p>}
-    {drawingUnit && <small className="agent-note">默认图纸单位：{unitNames[drawingUnit] || drawingUnit}</small>}
+    {drawingUnit && !messageTasks.some(task => task.kind === "create" && task.plan?.unit) && <small className="agent-note">默认图纸单位：{unitNames[drawingUnit] || drawingUnit}</small>}
 
     {sources?.length > 0 && <div className="reference-list" aria-label="规范来源">
       {sources.map(({ kind, name, section }) => <ReferenceChip key={`${kind}/${name}/${section}`}

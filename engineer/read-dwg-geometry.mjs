@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { Dwg_File_Type, LibreDwg } from "@mlightcad/libredwg-web";
 import { resolveDwgLineType } from "./public/dwg-line-types.mjs";
+import { templateArea } from "./cad-template-area.mjs";
 
 const [filename, ...handles] = process.argv.slice(2);
 const requested = new Set(handles.map(handle => handle.toUpperCase()));
@@ -12,6 +13,9 @@ if (!drawing) throw new Error("Cannot read the saved DWG");
 
 try {
   const database = reader.convert(drawing);
+  if (handles[0] === "--sheet") {
+    process.stdout.write(JSON.stringify({model_area:templateArea(database.entities), units:database.header?.INSUNITS}));
+  } else {
   const linetype = resolveDwgLineType(database);
   const geometry = {};
   const point = value => Number.isFinite(value?.x) && Number.isFinite(value?.y);
@@ -26,8 +30,10 @@ try {
         closed: Boolean(entity.flag & 0x200), layer: entity.layer };
     } else if (entity.type === "CIRCLE" && point(entity.center) && Number.isFinite(entity.radius)) {
       geometry[handle] = { center: xy(entity.center), radius: entity.radius };
-    } else if (entity.type === "TEXT" && point(entity.startPoint) && !entity.halign && !entity.valign) {
-      geometry[handle] = { text: entity.text, text_origin: xy(entity.startPoint) };
+    } else if (entity.type === "TEXT" || entity.type === "MTEXT") {
+      geometry[handle] = { text: entity.text, style: entity.styleName };
+      if (entity.type === "TEXT" && point(entity.startPoint) && !entity.halign && !entity.valign)
+        geometry[handle].text_origin = xy(entity.startPoint);
     } else if (entity.type === "INSERT" && point(entity.insertionPoint)) {
       geometry[handle] = { insertion_point: xy(entity.insertionPoint), layer: entity.layer };
     } else if (entity.type === "HATCH") {
@@ -64,6 +70,9 @@ try {
           : Math.abs(Math.cos(entity.rotationAngle)) <= 1e-7 ? "y" : null;
       }
       const graphics = blocks.get(entity.name) ?? [];
+      const labels = graphics.filter(item => ["TEXT","MTEXT"].includes(item.type));
+      geometry[handle].tolerance_free = labels.length > 0 &&
+        labels.every(label => !/±|%%p|\\U\+00B1|\\S|[+-]\s*\d/i.test(label.text ?? ""));
       geometry[handle].diameter_prefix = graphics.some(label =>
         label.type === "MTEXT" && /%%c|[Øø⌀]|\\U\+2205/i.test(label.text ?? ""));
       geometry[handle].label_boxes = graphics.flatMap(label => {
@@ -86,6 +95,7 @@ try {
     }
   }
   process.stdout.write(JSON.stringify(geometry));
+  }
 } finally {
   reader.dwg_free(drawing);
 }
