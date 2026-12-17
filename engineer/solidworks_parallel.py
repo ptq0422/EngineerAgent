@@ -19,9 +19,9 @@ from solidworks_background import SolidWorksWorkers, parallel_worker_count
 from solidworks_graph import compile_graph, group_native_calls
 from solidworks_live_preview import LivePartPreview, live_mesh_path
 from solidworks_tools import (
-    COMMON_PART_TOOLS, GUARDED_BODY_TOOLS, SAVE_TOOLS, SolidWorksOperation, SolidWorksToolQuery,
-    catalog_for, capability_index, execute_sequence, output_name, same_document, search_catalog,
-    solidworks_output_paths, stage_checks_passed, tool_definition, validate_arguments,
+    CHECKPOINT_FEATURES, COMMON_PART_TOOLS, GUARDED_BODY_TOOLS, SAVE_TOOLS, SolidWorksOperation, SolidWorksToolQuery,
+    catalog_for, capability_index, execute_sequence, is_transport_error, output_name, read_resume, resume_manifest,
+    same_document, search_catalog, solidworks_output_paths, stage_checks_passed, tool_definition, validate_arguments,
     validate_guarded_sequence, validate_sequence,
 )
 from solidworks_trace import CURRENT_TRACE, SolidWorksTrace
@@ -81,6 +81,10 @@ class ParallelAssemblyOperations(ParallelUnitOperations):
     final_verification: dict = Field(default_factory=dict, description="总装的 verify_model 数值验收项。")
 
 
+class ParallelRecoveryOperations(ParallelUnitOperations):
+    use_checkpoint: bool = Field(default=False, description="从可信保存点的独立副本续建；首步核对已有实体或特征。")
+
+
 def parallel_plan_manifest(plan):
     ids, filenames = set(), set()
     for part in plan.parts:
@@ -108,11 +112,16 @@ def scoped_catalog(catalog, assembly):
     return {name: schema for name, schema in catalog.items() if allowed(name) and not schema.get("blocked")}
 
 
-def validate_unit(draft, native_catalog, scope, filename, component_files):
+def validate_unit(draft, native_catalog, scope, filename, component_files, *, checkpoint=None):
     rows = [row.model_dump(exclude_none=True) for row in draft.operations]
     assembly = bool(component_files)
     start = "create_assembly" if assembly else "create_part"
-    if rows[0]["tool"] != start or sum(row["tool"] == start for row in rows) != 1:
+    if checkpoint:
+        if assembly or any(row["tool"] in {"create_part", "create_assembly"} for row in rows):
+            raise HTTPException(422, "续建工作单只能编辑已恢复的零件副本。")
+        if rows[0]["tool"] not in {"list_features", "list_bodies", "get_model_info"}:
+            raise HTTPException(422, "从保存点续建时，首个节点须读取当前副本的特征或实体。")
+    elif rows[0]["tool"] != start or sum(row["tool"] == start for row in rows) != 1:
         raise HTTPException(422, f"任务须从 {start} 开始，且只新建一个目标文档。")
     outside_scope = sorted({row["tool"] for row in rows if row["tool"] not in scope})
     if outside_scope:
@@ -157,7 +166,7 @@ def validate_unit(draft, native_catalog, scope, filename, component_files):
     plan = {"operations": rows, "taskGraph": graph, "outputNames": outputs,
             "geometryGuard": guarded}
     if not assembly:
-        return plan
+        return {**plan, **({"inputCheckpoint": checkpoint} if checkpoint else {})}
     checks = {**draft.final_verification, "component_count": sum(counts.values()), "no_interference": True}
     if "verify_model" not in native_catalog:
         raise HTTPException(503, "当前 SolidWorks MCP 缺少模型验收工具。")
@@ -165,19 +174,23 @@ def validate_unit(draft, native_catalog, scope, filename, component_files):
     return {**plan, "finalVerification": checks, "assemblyInventory": inventory}
 
 
-async def plan_unit(job, manifest, catalog, *, components=()):
+async def plan_unit(job, manifest, catalog, *, components=(), recovery=None):
     scope = scoped_catalog(catalog, bool(components))
-    schema = ParallelAssemblyOperations if components else ParallelUnitOperations
+    checkpoint = (recovery or {}).get("model")
+    schema = (ParallelAssemblyOperations if components else
+              ParallelRecoveryOperations if checkpoint else ParallelUnitOperations)
     accepted = None
 
     async def find_solidworks_tools(query="", names=None, queries=None):
         return search_catalog(scope, query, names, queries)
 
-    async def submit_solidworks_unit(operations, final_verification=None):
+    async def submit_solidworks_unit(operations, final_verification=None, use_checkpoint=False):
         nonlocal accepted
         try:
-            draft = schema.model_validate({"operations": operations, "final_verification": final_verification or {}})
-            accepted = validate_unit(draft, catalog, scope, job["filename"], components)
+            draft = schema.model_validate({"operations": operations, "final_verification": final_verification or {},
+                                           "use_checkpoint": use_checkpoint})
+            accepted = validate_unit(draft, catalog, scope, job["filename"], components,
+                                     checkpoint=checkpoint if use_checkpoint else None)
         except HTTPException as exc:
             return {"error": exc.detail, **({"node": exc.step} if hasattr(exc, "step") else {})}
         except ValueError as exc:
@@ -190,6 +203,8 @@ async def plan_unit(job, manifest, catalog, *, components=()):
     )
     query = json.dumps({"job": job, "shared_requirements": manifest["shared_requirements"],
                         "engineering_parameters": manifest.get("engineering_parameters", []),
+                        **({"retry_evidence": {key: value for key, value in recovery.items() if key != "model"},
+                            "checkpoint_available": bool(checkpoint)} if recovery else {}),
                         "saved_components": [{"file_path": item["path"], "quantity": item["quantity"]} for item in components],
                         "available_tools": capability_index(scope),
                         "schemas": [tool_definition(scope[name]) for name in sorted(initial_tools) if name in scope]},
@@ -204,6 +219,10 @@ async def plan_unit(job, manifest, catalog, *, components=()):
         "用 $result 引用本工作单之前的节点，依赖不能跨工作单。圆角须明确目标边。"
         + ("将可用 verify_model 表达的总装验收项提交到 final_verification。" if components else
            "零件任务在原生文件成功保存后结束。")
+        + ("本次是失败后的重规划。结合实际错误修改失败处，保留设计要求和输出文件名。"
+           "如已有可用保存点，可提交 use_checkpoint=true。后端会打开独立副本，首步核对已有实体或特征，"
+           "随后只创建缺少的特征，禁止引用上一工作单节点 ID。若保存点不适合，则从 create_part 开始重建该零件。"
+           if recovery else "")
         + "调用 submit_solidworks_unit 后结束。"
     ), ability(find_solidworks_tools, "查询本工作单可用的 SolidWorks 工具参数。", SolidWorksToolQuery),
         ability(submit_solidworks_unit, "提交总装操作和验收项。" if components else "提交零件建模及保存操作。", schema),
@@ -245,7 +264,27 @@ def verify_assembly_references(report_file, node, assembly_path, components):
         raise HTTPException(422, "保存后的总装引用与已保存零件或预期用量不一致。")
 
 
-async def execute_parallel_build(task, artifact, service, tool, phase, update):
+def unit_recovery(plan, report_file, trace, failure, *, use_checkpoint):
+    rows = plan["operations"]
+    index = next((i for i, row in enumerate(rows) if row["id"] == failure["node"]), 0)
+    evidence = {"failed_node": rows[index], "error": failure["error"],
+                "nearby_operations": rows[max(0, index - 5):index + 7]}
+    try:
+        evidence.update(trace.failure_details(rows[index]["id"], rows[index]["tool"]))
+        if use_checkpoint and (reference := resume_manifest(report_file)):
+            state = read_resume(reference, rows)
+            anchor = rows[state["completed"] - 1]
+            model = state["model"]
+            if (anchor["tool"] in CHECKPOINT_FEATURES - {"create_section_profiles"}
+                    and Path(model["path"]).resolve().is_relative_to(report_file.with_suffix(".resume").resolve())):
+                evidence.update(model=model, saved_through=anchor["id"],
+                                saved_steps=rows[max(0, state["completed"] - 7):state["completed"]])
+    except (HTTPException, OSError, ValueError, KeyError):
+        logger.info("Saved repair evidence was unavailable for %s", report_file.name, exc_info=True)
+    return evidence
+
+
+async def execute_parallel_build(task, artifact, service, tool, phase, update, *, repair_callback=None):
     manifest = {**task["plan"]["parallelBuild"], "engineering_parameters": task.get("parameters", [])}
     root = Path(task["plan"]["outputFolder"]).resolve()
     title = artifact_filename(manifest["output_title"], "SolidWorks", "")[:55].rstrip(" .")
@@ -267,40 +306,77 @@ async def execute_parallel_build(task, artifact, service, tool, phase, update):
     async def build(job, key, *, components=()):
         trace = SolidWorksTrace(report_folder / f"{key}.trace")
         token = CURRENT_TRACE.set(trace)
+        repair_calls = 0
+        propose = repair_callback(task["plan"].get("repairProfile"), trace) if repair_callback else None
+
+        async def propose_repair(context):
+            nonlocal repair_calls
+            repair_calls += 1
+            return await propose(context)
+
         try:
-            async with preparation:
-                update(key, status="planning")
-                draft = await plan_unit(job, manifest, catalog, components=components)
-            plan = {**draft, "outputFolder": str(folder), "organizeOutputs": True, "verifyFinalModel": bool(components)}
-            (report_folder / f"{key}.plan.json").write_text(json.dumps(plan, ensure_ascii=False), encoding="utf-8")
-            update(key, status="queued", operations=[{"id": row["id"], "tool": row["tool"],
-                "description": row.get("description")} for row in plan["operations"]], total=len(plan["operations"]),
-                verification=plan.get("finalVerification"), done=0)
-            done = set()
+            recovery = None
+            previous_steps = None
+            for attempt in (1, 2):
+                async with preparation:
+                    update(key, status="repairing" if recovery else "planning", attempt=attempt)
+                    draft = await plan_unit(job, manifest, catalog, components=components,
+                                            **({"recovery": recovery} if recovery else {}))
+                plan = {**draft, "outputFolder": str(folder), "organizeOutputs": True, "verifyFinalModel": bool(components)}
+                steps = [(row["tool"], row.get("arguments", {})) for row in plan["operations"]]
+                if recovery and not plan.get("inputCheckpoint") and steps == previous_steps:
+                    raise HTTPException(422, "续建未修改失败的建模方案。已保留执行记录。")
+                plan_file = report_folder / (f"{key}.plan.json" if attempt == 1 else f"{key}.retry.plan.json")
+                report_file = report_folder / (f"{key}.json" if attempt == 1 else f"{key}.retry.json")
+                done, failure = set(), {}
 
-            def on_node(node, status, detail):
-                trace.step = node
-                if status == "completed":
-                    done.add(node)
-                update(key, operation=node, operationStatus=status, done=len(done))
+                def track_plan():
+                    plan_file.write_text(json.dumps(plan, ensure_ascii=False), encoding="utf-8")
+                    update(key, operations=[{"id": row["id"], "tool": row["tool"], "description": row.get("description")}
+                                            for row in plan["operations"]], total=len(plan["operations"]))
 
-            async with WORKERS.lease(f"{manifest['output_title']} · {job['filename']}") as worker:
-                update(key, status="modeling", worker=worker)
-                worker_service = partial(service, solidworks_worker=worker)
+                track_plan()
+                update(key, status="queued", operation=None, done=0, verification=plan.get("finalVerification"))
+
+                def on_node(node, status, detail):
+                    trace.step = node
+                    if status == "completed":
+                        done.add(node)
+                    elif status == "failed":
+                        failure.update(node=node, error=str(detail))
+                    elif status == "replanned":
+                        plan.update(operations=detail["operations"], taskGraph=detail["taskGraph"])
+                        track_plan()
+                    next_status = "repairing" if status in {"repairing", "replanned"} else "modeling"
+                    update(key, operation=node, operationStatus=status, done=len(done), status=next_status)
 
                 async def verification_phase(status):
                     if status == "verifying":
                         update(key, status="verifying")
 
-                if components:
-                    await asyncio.to_thread(verify_saved_files, components)
-                report_file = report_folder / f"{key}.json"
-                preview = None if components else LivePartPreview(live_mesh_path(artifact, key), tool,
-                                                                  lambda mesh: update(key, preview=mesh))
-                result = await execute_sequence(
-                    plan, report_file, worker_service, tool, verification_phase if components else ignore_phase,
-                    on_node=on_node, **({"on_part_preview": preview.snapshot} if preview else {}),
-                )
+                try:
+                    async with WORKERS.lease(f"{manifest['output_title']} · {job['filename']}") as worker:
+                        update(key, status="modeling", worker=worker)
+                        worker_service = partial(service, solidworks_worker=worker)
+                        if components:
+                            await asyncio.to_thread(verify_saved_files, components)
+                        preview = None if components else LivePartPreview(live_mesh_path(artifact, key), tool,
+                                                                          lambda mesh: update(key, preview=mesh))
+                        result = await execute_sequence(
+                            plan, report_file, worker_service, tool, verification_phase if components else ignore_phase,
+                            on_node=on_node, **({"on_part_preview": preview.snapshot} if preview else {}),
+                            **({"propose_repair": propose_repair, "agent_attempts": repair_calls} if propose else {}),
+                        )
+                except HTTPException as exc:
+                    outputs = solidworks_output_paths(plan).values()
+                    if (attempt != 1 or not failure or is_transport_error(exc)
+                            or any(path.exists() or path.is_symlink() for path in outputs)):
+                        raise
+                    update(key, status="repairing", error=None)
+                    previous_steps = [(row["tool"], row.get("arguments", {})) for row in plan["operations"]]
+                    recovery = await asyncio.to_thread(unit_recovery, plan, report_file, trace, failure,
+                                                       use_checkpoint=not components)
+                    continue
                 output = await asyncio.to_thread(saved_output, plan, job["filename"], result)
                 if components:
                     require_verified(result)
@@ -398,6 +474,9 @@ async def execute_parallel_build(task, artifact, service, tool, phase, update):
                             for job, item in zip(manifest["parts"], parts, strict=True)],
                   "modelChecks": [check for result in results for check in result.get("modelChecks", ())],
                   "drawingChecks": [check for result in results for check in result.get("drawingChecks", ())]}
+        if assembly:
+            report["assemblyReference"] = {"path": finished["path"], "digest": finished["digest"],
+                                           "parts": [item["path"] for item in parts]}
         pending = artifact.with_suffix(".pending")
         pending.write_text(json.dumps(report, ensure_ascii=False), encoding="utf-8")
         pending.replace(artifact)

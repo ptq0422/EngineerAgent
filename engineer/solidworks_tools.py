@@ -324,7 +324,8 @@ def default_assembly_drawing(operations, catalog, request, progress=None):
 
 def planning_tool_names(query):
     if (not SOLIDWORKS_REQUEST.search(query) or re.search(r"怎么|如何|为什么|\b(?:how|why)\b", query, re.I)
-            or not re.search(r"创建|设计|生成|建模|拉伸|挤出|出图|导出|装配|修改|制作|画|保存|建一|做一|"
+            or not re.search(r"创建|设计|生成|建模|拉伸|挤出|出图|导出|装配(?!体|件|文件|关系|干涉|尺寸|数量)|修改|制作|画|"
+                             r"另存|(?<!已)(?<!已经)(?<!已被)保存(?!的|版本)|建一|做一|"
                              r"\b(?:create|design|build|model|extrude|export|assemble|save|modify|generate)\b", query, re.I)):
         return ()
     groups = [names for pattern, names in PLANNING_GROUPS if re.search(pattern, query, re.I)]
@@ -1812,15 +1813,22 @@ async def checkpoint_copy(checkpoint, folder, client, tool, *, cleanup_options=N
 
 
 def inventory_path(checkpoint, folder, section):
-    identity = json.dumps([str(Path(checkpoint["path"]).resolve()), checkpoint["digest"]])
-    key = hashlib.sha256(identity.encode("utf-8")).hexdigest()
+    identity = [str(Path(checkpoint["path"]).resolve()), checkpoint["digest"]]
+    if checkpoint.get("dependencies"):
+        identity.append(checkpoint["dependencies"])
+    if isinstance(section, tuple):
+        section, feature = section
+        if feature is not None:
+            identity.append({"feature": feature.casefold()})
+    key = hashlib.sha256(json.dumps(identity).encode("utf-8")).hexdigest()
     return folder / "stage-inventory-v1" / f"{key}.{section}.json"
 
 
 def load_inventory(checkpoint, folder, section):
     try:
         value, count = json.loads(inventory_path(checkpoint, folder, section).read_text(encoding="utf-8"))
-        if isinstance(value, list) and isinstance(count, int) and count >= len(value):
+        expected = dict if section in ("geometry", ("geometry", None)) else list
+        if isinstance(value, expected) and isinstance(count, int) and count >= len(value):
             return value, count
     except (OSError, ValueError, TypeError):
         pass
@@ -1898,6 +1906,10 @@ async def _open_saved_model(reference, _folder, client, tool, *, cleanup_options
             if not same_document(info.get("path"), source) or info.get("is_dirty") is not False:
                 raise HTTPException(409, "该文档已有未保存的修改，或无法确认其保存状态。请先处理窗口中的修改再检查磁盘成果。")
         yield Path(source)
+        if already_open:
+            info = check_result(await tool(client, "get_model_info", wait_seconds=60)).get("model_info") or {}
+            if not same_document(info.get("path"), source) or info.get("is_dirty") is not False:
+                raise HTTPException(409, "已打开的模型在检查期间发生变化，请重新核对。")
     finally:
         try:
             if same_document(await active_document(client, tool, **cleanup_options), source):
@@ -1911,23 +1923,19 @@ async def _open_saved_model(reference, _folder, client, tool, *, cleanup_options
 
 
 async def inspect_saved_model(reference, service, tool, *, sections=("features",),
-                              dimension_features=(), cache=None):
-    result = await _inspect_model_inventory(
-        reference, None, service, tool, _open_saved_model, sections=sections,
-        dimension_features=dimension_features, cache=cache, cache_only=False, disk_cache=False,
-    )
+                              dimension_features=(), cache=None, inventory_folder=None):
     try:
-        await asyncio.to_thread(verified_checkpoint_path, reference)
+        return await _inspect_model_inventory(
+            reference, inventory_folder, service, tool, _open_saved_model, sections=sections,
+            dimension_features=dimension_features, cache=cache, cache_only=False, disk_cache=inventory_folder is not None,
+        )
     except HTTPException:
         if cache is not None:
             cache.clear()
         raise
-    return result
 
 
-async def _inspect_model_inventory(checkpoint, folder, service, tool, open_model, *, sections,
-                                   dimension_features, cache, cache_only, disk_cache):
-    readings = cache if cache is not None else {}
+def inspection_queries(sections, dimension_features):
     queries = {
         **{(section, None): query for section, query in STAGE_INVENTORY.items()},
         ("geometry", None): ("verify_model", {"input_data": {}}, ("measured",), None),
@@ -1938,35 +1946,66 @@ async def _inspect_model_inventory(checkpoint, folder, service, tool, open_model
             queries["dimensions", feature] = (
                 "list_model_dimensions", {"input_data": params}, ("data", "dimensions"), 100,
             )
-    requested = [key for key in queries if key[0] in sections]
-    for key in requested:
-        if disk_cache and key not in readings and key[0] in STAGE_INVENTORY:
-            if reading := await asyncio.to_thread(load_inventory, checkpoint, folder, key[0]):
-                readings[key] = reading
-    if any(key in readings for key in requested):
-        await asyncio.to_thread(verified_checkpoint_path, checkpoint)
+    return {key: query for key, query in queries.items() if key[0] in sections}
+
+
+def check_inventory_version(reference):
+    source = verified_checkpoint_path(reference)
+    for dependency in reference.get("dependencies", ()):
+        verified_checkpoint_path(dependency)
+    return source
+
+
+async def _inspect_model_inventory(checkpoint, folder, service, tool, open_model, *, sections,
+                                   dimension_features, cache, cache_only, disk_cache, session=None):
+    readings = cache if cache is not None else {}
+    queries = inspection_queries(sections, dimension_features)
+    requested = list(queries)
+    await asyncio.to_thread(check_inventory_version, checkpoint)
+    if disk_cache:
+        for key in requested:
+            if key not in readings:
+                if reading := await asyncio.to_thread(load_inventory, checkpoint, folder, key):
+                    readings[key] = reading
+        if any(section == "dimensions" and feature and (section, feature) not in readings for section, feature in requested):
+            full = readings.get(("dimensions", None)) or await asyncio.to_thread(
+                load_inventory, checkpoint, folder, ("dimensions", None),
+            )
+            if full and full[1] == len(full[0]):
+                for key in requested:
+                    section, feature = key
+                    if section == "dimensions" and feature and key not in readings:
+                        rows = [row for row in full[0] if str(row.get("feature", "")).casefold() == feature.casefold()]
+                        if rows:
+                            readings[key] = (rows, len(rows))
     pending = [key for key in requested if key not in readings]
     errors = {}
     guard_options = {"wait_seconds": 8}
     if pending and not cache_only:
+        fresh = {}
         try:
-            async with service("solidworks") as client:
+            async with AsyncExitStack() as stack:
+                client = await session() if session else await stack.enter_async_context(service("solidworks"))
                 async with open_model(checkpoint, folder, client, tool, cleanup_options=guard_options) as copy:
                     for key in pending:
                         try:
-                            reading = await read_checkpoint_section(client, tool, copy, key[0], queries[key])
-                            readings[key] = reading
-                            if disk_cache and key[0] in STAGE_INVENTORY:
-                                await asyncio.to_thread(save_inventory, checkpoint, folder, key[0], reading)
+                            fresh[key] = await read_checkpoint_section(client, tool, copy, key[0], queries[key])
                         except (HTTPException, TimeoutError, ConnectionError, EOFError) as exc:
                             errors[key] = exc.detail if isinstance(exc, HTTPException) else f"{queries[key][0]} 读取中断。"
                             if (isinstance(exc, HTTPException) and exc.status_code == 409) or is_transport_error(exc):
                                 raise
         except (HTTPException, OSError, EOFError, ValueError, KeyError) as exc:
             message = exc.detail if isinstance(exc, HTTPException) else "无法读取阶段模型。"
+            if isinstance(exc, HTTPException) and exc.status_code == 409:
+                fresh.clear()
             for key in pending:
-                if key not in readings:
+                if key not in fresh:
                     errors.setdefault(key, message)
+        await asyncio.to_thread(check_inventory_version, checkpoint)
+        readings.update(fresh)
+        if disk_cache:
+            for key, reading in fresh.items():
+                await asyncio.to_thread(save_inventory, checkpoint, folder, key, reading)
 
     result = {}
     counts = {}
@@ -1987,6 +2026,38 @@ async def _inspect_model_inventory(checkpoint, folder, service, tool, open_model
             for (section, feature), message in errors.items()
         ]
     return result
+
+
+async def inspect_saved_models(requests, service, tool, *, inventory_folder):
+    """Inspect prepared model requests, borrowing one session for cache misses."""
+    results = []
+    client = None
+    connection_error = None
+    async with AsyncExitStack() as stack:
+        async def session():
+            nonlocal client, connection_error
+            if connection_error:
+                raise connection_error
+            if client is None:
+                try:
+                    client = await stack.enter_async_context(service("solidworks"))
+                except (HTTPException, OSError, EOFError) as exc:
+                    connection_error = exc
+                    raise
+            return client
+
+        for item in requests:
+            reference = item["reference"]
+            try:
+                result = await _inspect_model_inventory(
+                    reference, inventory_folder, service, tool, _open_saved_model, sections=item["sections"],
+                    dimension_features=item["dimension_features"], cache=None, cache_only=False,
+                    disk_cache=item["persist"], session=session,
+                )
+            except (HTTPException, OSError, ValueError, KeyError) as exc:
+                result = {"error": exc.detail if isinstance(exc, HTTPException) else "无法读取阶段模型。"}
+            results.append({"model_path": reference["path"], **result})
+    return results
 
 
 def legacy_rounding_pick(arguments, error):
@@ -2963,6 +3034,19 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
                     if not active or not same_document(active, target):
                         raise HTTPException(409, "未能确认要做最终测量的文档。")
                     final_check = await invoke("verify_model", {"input_data": inputs}, document_expected=target)
+                    saved = written_outputs.get(target.casefold())
+                    measured = final_check.get("measured")
+                    if (saved and Path(target).suffix.casefold() == ".sldprt" and isinstance(measured, dict)
+                            and measured and final_check.get("status") == "success" and "get_model_info" in catalog):
+                        try:
+                            info = check_result(await tool(client, "get_model_info", wait_seconds=15)).get("model_info") or {}
+                            reference = {"path": target, "digest": saved[1]}
+                            if same_document(info.get("path"), target) and info.get("is_dirty") is False:
+                                await asyncio.to_thread(verified_checkpoint_path, reference)
+                                await asyncio.to_thread(save_inventory, reference, artifact.parent,
+                                                        ("geometry", None), (measured, len(measured)))
+                        except Exception:
+                            logger.debug("Could not cache the saved SolidWorks verification", exc_info=True)
                 except Exception as error:
                     detail = str(getattr(error, "detail", error))
                     event.update(status="failed", detail=detail)

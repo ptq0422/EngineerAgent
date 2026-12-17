@@ -629,7 +629,8 @@ async def execute_task(task):
                         row.setdefault("parallelProgress", {}).setdefault(key, {}).update(values)
                     STORE.change(task["owner"], task["id"], update)
 
-                result = await execute_parallel_build(task, artifact_path, app.service, app.tool, phase, update_parallel)
+                result = await execute_parallel_build(task, artifact_path, app.service, app.tool, phase, update_parallel,
+                                                     repair_callback=app.solidworks_repair_callback)
             elif task['kind'] == 'solidworks_mcp':
                 trace = SolidWorksTrace(artifact_path.with_suffix(".trace"))
                 def on_node(step, status, detail):
@@ -637,6 +638,12 @@ async def execute_task(task):
                         trace.step = step
                     def update(row):
                         states = row.setdefault("nodeStates", {})
+                        if status == "replanned":
+                            row["plan"].update(operations=detail["operations"], taskGraph=detail["taskGraph"])
+                        elif status == "repair_draft":
+                            row["repairDraft"] = {"node": step, **detail}
+                        elif status == "repairing":
+                            row["agentRepairCalls"] = row.get("agentRepairCalls", 0) + 1
                         if status == "restored":
                             for op in plan["operations"]:
                                 key = op["id"]
@@ -659,7 +666,8 @@ async def execute_task(task):
                 try:
                     mode = app.configured_mode(app.DATA / "solidworks")
                     task_service = partial(app.service, solidworks_mode=mode)
-                    result = await execute_sequence(plan, artifact_path, task_service, app.tool, phase, on_node=on_node)
+                    result = await execute_sequence(plan, artifact_path, task_service, app.tool, phase, on_node=on_node,
+                                                    propose_repair=app.solidworks_repair_callback(plan.get("repairProfile"), trace))
                 finally:
                     CURRENT_TRACE.reset(trace_token)
             elif task['kind'] == 'solidworks':

@@ -54,6 +54,7 @@ export const toolNames = {
   submit_node_repair: "整批校验节点修订",
   cannot_repair: "记录无法继续的原因",
   inspect_solidworks_stage: "检查上一阶段模型",
+  inspect_solidworks_stages: "批量检查已保存模型",
   find_solidworks_tools: "核对 SolidWorks 工具参数",
   search_workspace_files: "检索工作区文件",
   inspect_workspace_images: "识读工作区图片",

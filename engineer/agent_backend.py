@@ -96,7 +96,7 @@ from solidworks_background import (SolidWorksMode, background_pid, configured_mo
 from solidworks_instances import SolidWorksInstanceRequest, SolidWorksInstances
 from solidworks_parallel import WORKERS, SolidWorksParallelPlan, parallel_plan_manifest
 from solidworks_tools import (DEFAULT_PLANNING_TOOLS, EXPLICIT_DOCUMENT_START, GUARDED_BODY_TOOLS, MAX_TOOL_QUERY, SolidWorksOperation, SolidWorksSequence, SolidWorksToolQuery, active_document, capability_index, catalog_for, is_transport_error,
-                              SolidWorksPlanError, inspect_saved_model, planning_tool_names,
+                              SolidWorksPlanError, inspect_saved_model, inspect_saved_models, planning_tool_names,
                               search_catalog, stage_body_evidence,
                               revise_pending_operations, solidworks_output_paths, tool_definition, validate_guarded_sequence, validate_sequence)
 from solidworks_graph import compile_graph, result_dependencies, group_native_calls
@@ -935,6 +935,7 @@ async def propose_solidworks_repair(context, profile, *, inspect_model=None, rea
     selected = profile if profile in available_models() else None
     token = REQUEST_MODEL.set(selected)
     stream = TEXT_STREAM.set(None)
+    deadline = PLANNING_DEADLINE.set(None)
     try:
         actions = [
             ability(submit_node_repair, "整批修订失败和后续节点，可替换操作或在待执行节点前插入修复操作。诊断模式下填写 blocked_on 以保存草案。", SolidWorksRepairBatch),
@@ -972,9 +973,22 @@ async def propose_solidworks_repair(context, profile, *, inspect_model=None, rea
         if not candidate:
             raise
     finally:
+        PLANNING_DEADLINE.reset(deadline)
         TEXT_STREAM.reset(stream)
         REQUEST_MODEL.reset(token)
     return candidate
+
+
+def solidworks_repair_callback(profile, trace):
+    async def propose(context):
+        async def read_logs(source, node=None, session=None, offset=0, limit=12000):
+            query = SolidWorksLogQuery(source=source, node=node, session=session, offset=offset, limit=limit)
+            return await asyncio.to_thread(trace.read, query.source, node=query.node, session=query.session,
+                                           offset=query.offset, limit=query.limit)
+
+        return await propose_solidworks_repair(context, profile, inspect_model=context.get("_inspect_live"),
+                                               read_solidworks_logs=read_logs)
+    return propose
 
 
 async def explain_solidworks_failure(facts, profile):
@@ -1966,54 +1980,108 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
             description="dimensions 要查询的真实特征名。仅需特定特征时填写，留空扫描全模型。",
         )
 
+    class StageInspectionBatch(BaseModel):
+        models: list[StageInspection] = Field(min_length=1, max_length=20,
+            description="每个文件列出本次需要的所有查询项，多个文件共享一个 SolidWorks 会话。")
+
     saved_model_inspections = {}
     body_alignment = bool(re.search(r"对齐|偏移|平移|居中|\balign\b|\btranslate\b", latest_request, re.I))
 
+    async def inspection_target(task_id, model_path, sections, dimension_features):
+        task = STORE.get(body.user_id, task_id) if task_id else None
+        root = Path(await workspace_source_root()).resolve()
+        candidates = []
+        if task:
+            if task["thread"] != body.thread_id or task["kind"] not in {"solidworks", "solidworks_mcp"}:
+                raise HTTPException(404, "当前对话没有这项 SolidWorks 任务。")
+            if output_folder := task["plan"].get("outputFolder"):
+                root = Path(output_folder).resolve()
+            candidates = [Path(item).resolve() for item in saved_solidworks_paths(task) if Path(item).is_absolute()]
+            if continuation and task["id"] == continuation["task"]["id"]:
+                candidates.extend(Path(model["path"]) for model in continuation["progress"]["models"])
+            candidates = [p for p in dict.fromkeys(candidates) if p.is_relative_to(root) and p.is_file()]
+            if not candidates:
+                raise HTTPException(404, "该任务没有可用的已保存零件或装配体。可先查找工作区文件，再直接指定完整路径。")
+            if not model_path and len(candidates) != 1:
+                return {"status": "select_model", "model_paths": [str(path) for path in candidates],
+                        "message": "选择相关成果的完整路径作为 model_path 再检查。"}
+            model_path = model_path or str(candidates[0])
+        if not model_path or not Path(model_path).is_absolute():
+            raise HTTPException(422, "请提供已保存成果的完整路径，或提供任务 ID 以列出成果。")
+        source = Path(model_path).resolve()
+        if not source.is_relative_to(root) or (task and source not in candidates):
+            raise HTTPException(403, "该路径不属于当前工作区或所选任务成果。")
+        if source.suffix.casefold() not in {".sldprt", ".sldasm"} or not source.is_file():
+            raise HTTPException(404, "找不到该 SolidWorks 零件或装配体。")
+        reference = {"path": str(source), "digest": await asyncio.to_thread(saved_file_digest, source)}
+        persist = source.suffix.casefold() == ".sldprt"
+        assembly = ((task or {}).get("result") or {}).get("assemblyReference") or {}
+        if not persist and assembly.get("path") == str(source) and assembly.get("digest") == reference["digest"]:
+            parts = [Path(path).resolve() for path in assembly.get("parts", ())]
+            if parts and all(path.is_relative_to(root) and path.suffix.casefold() == ".sldprt" and path.is_file() for path in parts):
+                reference["dependencies"] = [{"path": str(path), "digest": await asyncio.to_thread(saved_file_digest, path)}
+                                             for path in parts]
+                persist = True
+        selected = list(sections or (["bodies"] if body_alignment else ["features"]))
+        features = tuple(dict.fromkeys(name.strip() for name in dimension_features or () if name.strip()))
+        if features and "dimensions" not in selected:
+            selected.append("dimensions")
+        return {"reference": reference, "sections": selected, "dimension_features": features,
+                "persist": persist, "task": task if len(candidates) == 1 else None}
+
+    def with_body_evidence(result, target):
+        task = target.get("task")
+        if task and task["status"] == "completed" and "bodies" in result:
+            report = DATA / "solidworks" / (task["id"] + ".json")
+            if evidence := stage_body_evidence(report, task["plan"].get("operations", []), result["bodies"]):
+                result["body_evidence"] = evidence
+        return result
+
     async def inspect_solidworks_stage(task_id=None, sections=None, dimension_features=None, model_path=None):
         try:
-            task = STORE.get(body.user_id, task_id) if task_id else None
-            root = Path(await workspace_source_root()).resolve()
-            if task:
-                if task["thread"] != body.thread_id or task["kind"] not in {"solidworks", "solidworks_mcp"}:
-                    raise HTTPException(404, "当前对话没有这项 SolidWorks 任务。")
-                if output_folder := task["plan"].get("outputFolder"):
-                    root = Path(output_folder).resolve()
-                candidates = [Path(item).resolve() for item in saved_solidworks_paths(task) if Path(item).is_absolute()]
-                if continuation and task["id"] == continuation["task"]["id"]:
-                    candidates.extend(Path(model["path"]) for model in continuation["progress"]["models"])
-                candidates = [p for p in dict.fromkeys(candidates) if p.is_relative_to(root) and p.is_file()]
-                if not candidates:
-                    raise HTTPException(404, "该任务没有可用的已保存零件或装配体。可先查找工作区文件，再直接指定完整路径。")
-                if not model_path:
-                    if len(candidates) > 1:
-                        return {"status": "select_model", "model_paths": [str(path) for path in candidates],
-                                "message": "选择相关成果的完整路径作为 model_path 再检查。"}
-                    model_path = str(candidates[0])
-            if not model_path or not Path(model_path).is_absolute():
-                raise HTTPException(422, "请提供已保存成果的完整路径，或提供任务 ID 以列出成果。")
-            source = Path(model_path).resolve()
-            if not source.is_relative_to(root) or (task and source not in candidates):
-                raise HTTPException(403, "该路径不属于当前工作区或所选任务成果。")
-            if source.suffix.casefold() not in {".sldprt", ".sldasm"} or not source.is_file():
-                raise HTTPException(404, "找不到该 SolidWorks 零件或装配体。")
-            reference = {"path": str(source), "digest": await asyncio.to_thread(saved_file_digest, source)}
-            selected = list(sections or (["bodies"] if body_alignment else ["features"]))
-            features = tuple(dict.fromkeys(name.strip() for name in dimension_features or () if name.strip()))
-            if features and "dimensions" not in selected:
-                selected.append("dimensions")
-            cache = saved_model_inspections.setdefault((source, reference["digest"]), {})
+            target = await inspection_target(task_id, model_path, sections, dimension_features)
+            if "reference" not in target:
+                return target
+            reference = target["reference"]
+            cache_key = json.dumps(reference, sort_keys=True)
+            cache = saved_model_inspections.setdefault(cache_key, {}) if target["persist"] else None
             with activity("step", "inspect_solidworks_stage"):
-                result = await inspect_saved_model(reference, service, tool, sections=selected,
-                                                   dimension_features=features, cache=cache)
-            result["model_path"] = str(source)
-            if task and task["status"] == "completed" and len(candidates) == 1 and "bodies" in result:
-                report = DATA / "solidworks" / (task["id"] + ".json")
-                evidence = stage_body_evidence(report, task["plan"].get("operations", []), result["bodies"])
-                if evidence:
-                    result["body_evidence"] = evidence
-            return result
+                result = await inspect_saved_model(reference, service, tool, sections=target["sections"],
+                                                   dimension_features=target["dimension_features"], cache=cache,
+                                                   inventory_folder=DATA / "solidworks" if target["persist"] else None)
+            return with_body_evidence({**result, "model_path": reference["path"]}, target)
         except (HTTPException, OSError, ValueError, KeyError) as exc:
             return {"error": exc.detail if isinstance(exc, HTTPException) else "无法读取上一阶段模型。"}
+
+    async def inspect_solidworks_stages(models):
+        targets, notices = {}, []
+        for item in models:
+            spec = StageInspection.model_validate(item)
+            try:
+                target = await inspection_target(spec.task_id, spec.model_path, spec.sections, spec.dimension_features)
+            except (HTTPException, OSError, ValueError) as exc:
+                notices.append({"model_path": spec.model_path, "error": getattr(exc, "detail", "无法读取保存的模型。")})
+                continue
+            if "reference" not in target:
+                notices.append(target)
+                continue
+            source = target["reference"]["path"]
+            prior = targets.get(source)
+            if prior is None:
+                targets[source] = target
+                continue
+            if prior["reference"]["digest"] != target["reference"]["digest"]:
+                notices.append({"model_path": source, "error": "模型在整理检查清单时发生变化，请重新检查。"})
+                continue
+            prior_full = "dimensions" in prior["sections"] and not prior["dimension_features"]
+            target_full = "dimensions" in target["sections"] and not target["dimension_features"]
+            features = () if prior_full or target_full else tuple(dict.fromkeys((*prior["dimension_features"], *target["dimension_features"])))
+            prior.update(sections=list(dict.fromkeys((*prior["sections"], *target["sections"]))), dimension_features=features)
+            if target["persist"] and not prior["persist"]:
+                prior.update(reference=target["reference"], persist=True, task=target["task"])
+        with activity("step", "inspect_solidworks_stages"):
+            results = await inspect_saved_models(targets.values(), service, tool, inventory_folder=DATA / "solidworks")
+        return {"models": [with_body_evidence(result, targets[result["model_path"]]) for result in results], "notices": notices}
 
     def scoped_solidworks_task(task_id):
         task = STORE.get(body.user_id, task_id)
@@ -2851,6 +2919,7 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
         ability(plan_solidworks_operations, "提交 SolidWorks 设计任务图。用 depends_on 或 $result 表示依赖。已明确的最终验收指标放入 final_verification，由后台自动核对并回报。", SolidWorksSequence),
         ability(revise_solidworks_operations, "修订本轮已提交的任务单，只替换指定节点并重新校验。需在节点前插入操作时，可提交新节点和原节点。", SolidWorksPlanRevision),
         ability(inspect_solidworks_stage, "按完整路径只读打开工作区已保存的 SolidWorks 成果，读取实体、特征、几何或尺寸。只传 task_id 时，若有多份成果会返回完整路径供选择。", StageInspection),
+        ability(inspect_solidworks_stages, "一次核对多个已保存的零件或装配体。每个文件列齐尚缺的实体、特征、几何或尺寸项目；优先复用相同保存版本的结果，缺项共享一个 MCP 会话。", StageInspectionBatch),
         ability(find_solidworks_task_nodes, "从任务保存的原始任务图查找真实节点 ID，支持按 ID、工具、说明和参数值搜索。读节点日志前先查这里。", SolidWorksTaskNodeQuery),
         ability(read_solidworks_task_logs, "分页读取当前对话的 MCP 或 COM 日志。节点必须用 find_solidworks_task_nodes 返回的原任务图 ID；续读用 next_offset。", SolidWorksTaskLogQuery),
     )
@@ -2902,7 +2971,7 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
                 "空查询表示当前没有匹配结果，不能引用空列表的第一个元素。"
                 "为同一需求提交一份新的自包含续建任务单。本轮只输出当前这一个阶段的建模任务单，提交后立即停止规划；"
                 "后续阶段由后台在本阶段完成后自动续建，禁止在本轮规划或提交后续阶段的任务单。"
-                "优先复用与目标一致的已保存模型，先检查完整路径与真实特征。"
+                "优先用已提供的完整路径、真实特征和相同保存版本的实测记录复用现有模型。"
                 "保存的部分模型如果包含错误几何，优先从合适的母件或更早的已保存成果重新构建那一部分。"
                 "对装配实例使用当前装配中的完整引用路径，重复实例配合已核实的 Name2。重新打开、另存、替换或切换配置后重新核对。"
                 "如果现有成果无法使用，只重建所需部分。不要重做已经完成且可复用的文档，也不要靠旧节点的结果引用运行。"
@@ -2914,7 +2983,7 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
                 "装配图上的介绍文字、技术要求与标题栏填写一律用简体中文，来源为英文时译成中文，代号与单位保留原文。"
                 "提交前根据本阶段的目标或实际失败定位需要核对的几何，用读取原任务图工具查缺失信息。"
                 "用户要求依据本地标准或设计资料时，先用 search_standards 查对应库并在设计依据中写明实际采用的文件和章节。"
-                "先阅读已提供的证据和工具定义，只在缺少信息时补查；尽早用 plan_solidworks_operations 提交整份任务单。"
+                "先阅读已提供的证据和工具定义。确有缺项时，用 inspect_solidworks_stages 一次列齐相关文件及各自缺项；尽早提交整份续建任务单。"
                 "如果提交校验失败，修正后重新提交整份任务单。只使用目录中现有的工具；缺少必要能力时，说明具体阻塞。",
                 *solidworks_tools[1:3], *solidworks_tools[4:], workspace_tool, standards_tool,
                 ability(read_workspace_file, "只读工作区材料。输入工作区内相对路径。", ContinuationFileRead),
@@ -3106,7 +3175,7 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
         "仅在要修改来源模型或用户明确要求交付副本时另存。后台在最后一个阶段保存成果后执行最终验收。"
         "仅在最后一个阶段用 final_verification 填写明确的验收指标，格式与 verify_model 的 input_data 一致。"
         "验收结果只反馈到前端，请勿添加单独的交付验收节点。"
-        "只在缺少必要数据时用 inspect_solidworks_stage 按完整路径补查已保存成果。有多份成果时先获取路径清单，选择相关文件；尺寸优先指定 dimension_features。"
+        "已保存成果优先使用已有实测结果。缺项用 inspect_solidworks_stages 一次列齐所有相关文件及各文件所需项目，尺寸优先指定 dimension_features。仅需单件时也可用 inspect_solidworks_stage。有多份成果且路径未知时先获取路径清单。"
         "核对节点日志时先用 find_solidworks_task_nodes 读原任务图，再使用返回的 id 调用 read_solidworks_task_logs。"
         "工作区文件名、草图名和任务图 ID 分别查找，不用文件名或草图名推测节点 ID。"
         "某项失败时使用其他已读数据，可另行补查必要项；不重复执行同样的全量查询。不得把只读核对做成建模里程碑或添加包围盒特征。"
@@ -3146,6 +3215,7 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
     )
     solidworks_prompt = (
         "你是当前对话的 SolidWorks 工程助手。逐一处理用户要求，沿用工作区资料与已确认的工程参数。"
+        "用户仅要求检查已保存文件时，直接报告实测结果，无需创建建模任务单。"
         "建模所需信息足够时提交任务单，检查通过后自动执行。遵守用户明确要求的确认步骤。"
         + solidworks_instructions + web_prompt
     )

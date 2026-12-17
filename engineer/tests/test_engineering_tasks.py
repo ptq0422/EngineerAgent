@@ -2443,6 +2443,37 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(["open", "features", "cut", "save"], [op["id"] for op in plan["operations"]])
         self.assertEqual(str(gear), inspection.await_args.args[0]["path"])
 
+    async def test_solidworks_chat_merges_queries_for_the_same_saved_model(self):
+        front, back = (self.root / name for name in ("front.sldprt", "back.sldprt"))
+        for path in (front, back):
+            path.write_bytes(path.name.encode())
+
+        async def read_batch(targets, *_args, **_kwargs):
+            combined = list(targets)
+            self.assertEqual([str(front), str(back)], [row["reference"]["path"] for row in combined])
+            self.assertEqual(["features", "dimensions"], combined[0]["sections"])
+            self.assertEqual(("Boss", "Bore"), combined[0]["dimension_features"])
+            return [{"model_path": item["reference"]["path"], "counts": {}} for item in combined]
+
+        async def model(_query, _instructions, *tools, **_kwargs):
+            batch = next(tool for tool in tools if tool.__name__ == "inspect_solidworks_stages")
+            result = await batch([
+                {"model_path": str(front), "sections": ["features"]},
+                {"model_path": str(front), "dimension_features": ["Boss", "Bore"]},
+                {"model_path": str(back), "sections": ["bodies", "geometry"]},
+            ])
+            self.assertEqual(2, len(result["models"]))
+            self.assertFalse(result["notices"])
+            return "已检查。"
+
+        body = self.app.ChatRequest(user_id=self.owner, thread_id="A", request_id="sw-batch-inspect",
+            workspace_path=str(self.root), messages=[{"role": "user", "content": "核对 SolidWorks 前后两个已保存零件"}])
+        with (patch.object(self.app, "catalog_for", AsyncMock(return_value={})),
+              patch.object(self.app, "inspect_saved_models", read_batch),
+              patch.object(self.app, "ability", lambda fn, *_: fn), patch.object(self.app, "run_react", model)):
+            response = await self.app.chat(body)
+        self.assertIn("已检查", response["text"])
+
     async def test_chat_can_find_unselected_native_model_in_project(self):
         models = self.root / "models"
         models.mkdir()

@@ -6,15 +6,15 @@ const ModelPreview = dynamic(() => import("./model-preview"), { ssr: false });
 
 const statuses = {
   pending: "待规划", waiting: "等待前置成果", planning: "准备参数和建模方案", queued: "等待执行器",
-  modeling: "执行中", verifying: "验收中", completed: "已保存", failed: "失败", interrupted: "已停止", blocked: "未执行",
+  modeling: "执行中", repairing: "修复中", verifying: "验收中", completed: "已保存", failed: "失败", interrupted: "已停止", blocked: "未执行",
 };
 
 function ParallelUnit({ job, state, task, showPlan }) {
   let status = state.status || (job.dependent ? "waiting" : "pending");
   if (["failed", "interrupted", "superseded"].includes(task.status) && !["completed", "failed"].includes(status)) {
-    status = ["modeling", "planning", "verifying", "interrupted"].includes(status) ? "interrupted" : "blocked";
+    status = ["modeling", "planning", "repairing", "verifying", "interrupted"].includes(status) ? "interrupted" : "blocked";
   }
-  const active = ["planning", "modeling", "verifying"].includes(status);
+  const active = ["planning", "modeling", "repairing", "verifying"].includes(status);
   const current = state.operations?.find(operation => operation.id === state.operation);
   const label = status === "completed" ? job.completedLabel || statuses.completed : statuses[status];
   return <li className="sw-parallel-unit" data-status={status}>
@@ -26,6 +26,7 @@ function ParallelUnit({ job, state, task, showPlan }) {
     {state.total > 0 && <progress aria-label={`${job.label || job.filename}建模进度`} max={state.total}
       value={Math.min(state.done || 0, state.total)} />}
     {state.total > 0 && <small>{state.done || 0} / {state.total} 步{active && current ? ` · ${current.description || current.tool}` : ""}</small>}
+    {state.attempt > 1 && <small>自动续建 · 第 {state.attempt} 次执行</small>}
     {state.error && <p className="task-warning">{state.error}</p>}
     {state.preview && <FilePreviewDialog className="sw-live-preview-button" name={job.filename} triggerLabel="建模预览"
       description={`最近快照 · ${state.operations?.find(part => part.id === state.preview.step)?.description || state.preview.tool}`}
@@ -49,10 +50,13 @@ export default function SolidWorksParallelProgress({ task, showPlan = false }) {
   const finished = build.parts.filter(part => progress[part.id]?.status === "completed").length;
   const modeling = build.parts.filter(part => progress[part.id]?.status === "modeling").length;
   const planning = build.parts.filter(part => progress[part.id]?.status === "planning").length;
+  const repairing = build.parts.filter(part => progress[part.id]?.status === "repairing").length;
   return <section className="sw-parallel-progress" aria-label="SolidWorks 并行建模进度">
     <div className="sw-parallel-summary" role="status">
       <strong>零件 {finished} / {build.parts.length} 已保存</strong>
-      {(planning > 0 || modeling > 0) && <span>{planning} 项规划中 · {modeling} 项建模中</span>}
+      {(planning > 0 || modeling > 0 || repairing > 0) && <span>{[
+        planning && `${planning} 项规划中`, modeling && `${modeling} 项建模中`, repairing && `${repairing} 项修复中`,
+      ].filter(Boolean).join(" · ")}</span>}
     </div>
     {showPlan && <details><summary>共享设计要求</summary><p>{build.shared_requirements}</p></details>}
     <ul className="sw-parallel-units">

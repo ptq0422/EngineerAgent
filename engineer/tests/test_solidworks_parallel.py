@@ -7,8 +7,10 @@ import pytest
 from starlette.exceptions import HTTPException
 
 import solidworks_parallel as parallel
+from engineering_tasks import digest
 from solidworks_background import SolidWorksWorkers
-from solidworks_tools import solidworks_output_paths
+from solidworks_tools import prefix_digest, solidworks_output_paths
+from solidworks_trace import SolidWorksTrace
 
 
 def manifest():
@@ -51,6 +53,27 @@ def test_part_plan_does_not_require_the_model_verification_tool():
     plan = parallel.validate_unit(draft, catalog, catalog, "base.sldprt", ())
     assert plan["outputNames"] == ["base.sldprt"]
     assert "finalVerification" not in plan
+
+
+def test_parallel_recovery_only_offers_a_checkpoint_with_a_matching_saved_prefix(tmp_path):
+    report = tmp_path / "part.json"
+    directory = report.with_suffix(".resume")
+    directory.mkdir()
+    model = directory / "saved.sldprt"
+    model.write_bytes(b"saved native model")
+    steps = [{"id": "extrude", "tool": "create_extruded_profile"}, {"id": "bore", "tool": "create_cut_profile"}]
+    record = directory / "receipt.json"
+    reference = {"path": str(model), "digest": digest(model)}
+    record.write_text(json.dumps({"completed": 1, "prefix": prefix_digest(steps[:1]), "results": {"extrude": {}},
+                                  "model": reference}), encoding="utf-8")
+    (directory / "latest.json").write_text(json.dumps({"record": str(record), "digest": digest(record)}), encoding="utf-8")
+    trace = SolidWorksTrace(tmp_path / "part.trace")
+    failure = {"node": "bore", "error": "failed cut"}
+    result = parallel.unit_recovery({"operations": steps}, report, trace, failure, use_checkpoint=True)
+    assert result["model"] == reference
+    assert result["saved_through"] == "extrude"
+    model.write_bytes(b"changed checkpoint")
+    assert "model" not in parallel.unit_recovery({"operations": steps}, report, trace, failure, use_checkpoint=True)
 
 
 def test_assembly_reference_receipt_must_match_files_and_quantities(tmp_path):
@@ -108,7 +131,7 @@ def test_service_serializes_only_the_requested_worker(tmp_path):
     asyncio.run(check())
 
 
-@pytest.mark.parametrize("failure", [None, "part_save", "assembly_verification"])
+@pytest.mark.parametrize("failure", [None, "part_save", "part_node", "assembly_verification"])
 def test_parallel_instances_and_delivery_dependencies(tmp_path, failure):
     asyncio.run(check_parallel_delivery(tmp_path, failure))
 
@@ -120,9 +143,12 @@ async def check_parallel_delivery(tmp_path, failure):
     planned_both, started_both = asyncio.Event(), asyncio.Event()
     updates = {}
     bound = {}
+    recovery_requests = []
     phase = AsyncMock()
 
-    async def plan_unit(unit, _manifest, _catalog, *, components=()):
+    async def plan_unit(unit, _manifest, _catalog, *, components=(), recovery=None):
+        if recovery:
+            recovery_requests.append((unit["id"], recovery["failed_node"]["id"], recovery["error"]))
         if components:
             assert failure != "part_save"
             assert all(updates[key]["status"] == "completed" for key in ("base", "pin"))
@@ -132,7 +158,8 @@ async def check_parallel_delivery(tmp_path, failure):
             if len(planning) == 2:
                 planned_both.set()
             await asyncio.wait_for(planned_both.wait(), 2)
-        return {"operations": [{"id": "nativeStep", "tool": "save_file"}], "outputNames": [unit["filename"]],
+        return {"operations": [{"id": "nativeStep", "tool": "save_file", **({"arguments": {"repaired": True}} if recovery else {})}],
+                "outputNames": [unit["filename"]],
                 **({"assemblyInventory": "inventory"} if components else {})}
 
     async def service(_name, *, solidworks_worker):
@@ -147,6 +174,9 @@ async def check_parallel_delivery(tmp_path, failure):
             if len(started) == 2:
                 started_both.set()
             await asyncio.wait_for(started_both.wait(), 2)
+        if failure == "part_node" and report_file.stem == "pin":
+            on_node("nativeStep", "failed", "草图轮廓需要修复")
+            raise HTTPException(422, "草图轮廓需要修复")
         files = list(solidworks_output_paths(plan).values())
         if report_file.stem == "_drawing":
             assert updates["_assembly"]["status"] == "completed"
@@ -191,4 +221,7 @@ async def check_parallel_delivery(tmp_path, failure):
             assert len(result["files"]) == 5
             assert [check["document"] for check in result["modelChecks"]] == ["fixture.sldasm"]
             assert updates["_assembly"]["status"] == updates["_drawing"]["status"] == "completed"
+            if failure == "part_node":
+                assert recovery_requests == [("pin", "nativeStep", "草图轮廓需要修复")]
+                assert "pin.retry" in bound and "base.retry" not in bound
         assert bound["base"] != bound["pin"]
