@@ -377,6 +377,11 @@ class _ComSessionCoordinator:
             self._adapter.swApp = app
             self._adapter._background_instance = True
             return app
+        if not _headless_requested() and "ENGINEER_SW_FOREGROUND_EXE" in os.environ:
+            from .background import acquire_foreground
+            app = await acquire_foreground(os.environ["ENGINEER_SW_FOREGROUND_EXE"])
+            self._adapter.swApp = app
+            return app
         last_error: Exception | None = None
         # Force late binding (dynamic.Dispatch) — the gen_py wrapper provides
         # method-name lookup for flag_methods but early-bound dispatches

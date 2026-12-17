@@ -141,25 +141,23 @@ def _compare(expectation, data):
 
 async def _measure(path, service, tool):
     """One COM pass: the document itself and each top-level component."""
-    from engineering_runtime import QUEUES
     assembly = path.suffix.casefold() == ".sldasm"
-    async with QUEUES["solidworks"]:
-        async with solidworks_document(path, service, tool) as (call, _opened, _directory):
-            whole = {"mass": None, "properties": None, "dimensions": None, "bounding_box_mm": None}
-            whole["mass"] = _flat_mass((await call("get_mass_properties"))["mass_properties"])
-            whole["properties"] = ((await call("get_custom_properties")).get("data") or {}).get("properties")
-            whole["dimensions"] = (await call("list_model_dimensions")).get("data") or []
-            measured = {}
-            instances = []
-            if assembly:
-                instances = (await call("list_components")).get("instances") or []
-                for instance in instances[:COMPONENT_LIMIT]:
-                    try:
-                        measured[instance["name"]] = (await call("inspect_component", component=instance["name"]))["data"]
-                    except HTTPException as exc:
-                        logger.info("Could not inspect %s: %s", instance["name"], exc.detail)
-                        measured[instance["name"]] = None
-            return assembly, whole, measured, len(instances)
+    async with solidworks_document(path, service, tool) as (call, _opened, _directory):
+        whole = {"mass": None, "properties": None, "dimensions": None, "bounding_box_mm": None}
+        whole["mass"] = _flat_mass((await call("get_mass_properties"))["mass_properties"])
+        whole["properties"] = ((await call("get_custom_properties")).get("data") or {}).get("properties")
+        whole["dimensions"] = (await call("list_model_dimensions")).get("data") or []
+        measured = {}
+        instances = []
+        if assembly:
+            instances = (await call("list_components")).get("instances") or []
+            for instance in instances[:COMPONENT_LIMIT]:
+                try:
+                    measured[instance["name"]] = (await call("inspect_component", component=instance["name"]))["data"]
+                except HTTPException as exc:
+                    logger.info("Could not inspect %s: %s", instance["name"], exc.detail)
+                    measured[instance["name"]] = None
+        return assembly, whole, measured, len(instances)
 
 
 def _flat_mass(props):

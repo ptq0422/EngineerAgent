@@ -73,7 +73,7 @@ from cad_request_contract import attach_contract, capture_request, planning_brie
 from cad_coverage import check_drawing_coverage, coverage_errors, drawing_criteria
 from cad_source_checks import compile_source_rules, reconcile_sources, source_rules
 from cad_plan import MAX_STAGE_ENTITIES, CadPlanV2, normalize_plan
-from engineering_runtime import CHAT_JOBS, QUEUES, STORE, TaskRequest, request as task_request, file_request, recover, edit_rows, spawn, task_artifact, delivery_progress_text
+from engineering_runtime import CHAT_JOBS, STORE, TaskRequest, request as task_request, file_request, recover, edit_rows, spawn, task_artifact, delivery_progress_text
 from engineering_tasks import digest as saved_file_digest
 from solidworks_trace import CURRENT_TRACE, SolidWorksTrace
 from solidworks_tools import SOLIDWORKS_REQUEST, default_assembly_drawing
@@ -91,7 +91,8 @@ from document_sources import load_parameter_sources
 from wps_document_workflow import (DocumentPlan, ReportPlan, plan_new_document, plan_source_report,
                                    plan_template_document, requests_document)
 from solidworks_workflow import RadialPart, part_template, server_config
-from solidworks_background import SolidWorksMode, background_pid, configured_mode, save_mode
+from solidworks_background import SolidWorksMode, background_pid, configured_mode, managed_pids, save_mode, worker_state
+from solidworks_parallel import SolidWorksParallelPlan, parallel_plan_manifest
 from solidworks_tools import (DEFAULT_PLANNING_TOOLS, EXPLICIT_DOCUMENT_START, GUARDED_BODY_TOOLS, MAX_TOOL_QUERY, SolidWorksOperation, SolidWorksSequence, SolidWorksToolQuery, active_document, capability_index, catalog_for, is_transport_error,
                               SolidWorksPlanError, inspect_saved_model, planning_tool_names,
                               search_catalog, stage_body_evidence,
@@ -124,7 +125,7 @@ COMPONENT_ROOT = Path(os.environ.get("CAD_COMPONENT_ROOT", DATA / "cad-component
 TEMPLATE_ROOT = Path(os.environ.get("CAD_TEMPLATE_ROOT", DATA / "cad-templates")).resolve()
 SERVERS = {"autocad": ("AutoCADMCP", "autocad_mcp.server"), "wps": ("WpsMCP", "wps_mcp")}
 LOCKS = {name: asyncio.Lock() for name in SERVERS}
-LOCKS["solidworks"] = asyncio.Lock()
+SOLIDWORKS_CONNECTIONS = {instance: asyncio.Lock() for instance in range(5)}
 CHAT_HEARTBEAT_SECONDS = 15
 AUTOCAD_ENV = ("APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "ALLUSERSPROFILE", "PUBLIC",
                "USERPROFILE", "TEMP", "TMP", "SYSTEMROOT", "WINDIR", "PATH", "COMSPEC",
@@ -617,7 +618,8 @@ def authorize(authorization: str | None) -> None:
 
 
 @asynccontextmanager
-async def service(name: str, *, component_library=None, component_root=None, solidworks_mode: SolidWorksMode | None = None):
+async def service(name: str, *, component_library=None, component_root=None,
+                  solidworks_mode: SolidWorksMode | None = None, solidworks_worker: int | None = None):
     if name == "solidworks":
         folder = "SolidWorks MCP（SOLIDWORKS_MCP_EXE）"
         python, args = server_config(ENGINEER)
@@ -657,18 +659,29 @@ async def service(name: str, *, component_library=None, component_root=None, sol
     session_log = trace.new_session() if trace else None
     if session_log:
         env["ENGINEER_SOLIDWORKS_TRACE"] = str(session_log)
-    async with LOCKS[name]:
+    if name == "solidworks":
+        mode = "background" if solidworks_worker is not None else (solidworks_mode or configured_mode(DATA / "solidworks"))
+        instance = (solidworks_worker or 1) if mode == "background" else 0
+        lock = SOLIDWORKS_CONNECTIONS[instance]
+    else:
+        lock = LOCKS[name]
+    async with lock:
         if name == "solidworks":
-            mode = solidworks_mode or configured_mode(DATA / "solidworks")
-            env["SOLIDWORKS_MCP_HEADLESS"] = "1" if mode == "background" else "0"
-            if mode == "background":
+            env["SOLIDWORKS_MCP_HEADLESS"] = "1" if instance else "0"
+            if instance:
                 try:
-                    pid = await asyncio.to_thread(background_pid, DATA / "solidworks" / "background.json",
+                    pid = await asyncio.to_thread(background_pid, worker_state(DATA / "solidworks", instance),
                                                   desktop_executable("solidworks"))
                 except (OSError, RuntimeError) as exc:
                     raise HTTPException(503, f"无法启动独立 SolidWorks 后台实例。{exc}") from exc
                 env["ENGINEER_SW_INSTANCE"] = str(pid)
-            logger.info("SolidWorks MCP connection mode=%s managed_pid=%s", mode, env.get("ENGINEER_SW_INSTANCE"))
+            else:
+                executable = desktop_executable("solidworks")
+                env["ENGINEER_SW_FOREGROUND_EXE"] = str(executable) if executable else ""
+                pids = await asyncio.to_thread(managed_pids, DATA / "solidworks")
+                env["ENGINEER_SW_EXCLUDED_PIDS"] = ",".join(map(str, pids))
+            logger.info("SolidWorks MCP connection mode=%s worker=%s managed_pid=%s",
+                        mode, instance, env.get("ENGINEER_SW_INSTANCE"))
         client = StdioClient(McpServerConfig(
             server_name=name, server_path=f"stdio://{name}", client_type="stdio",
             params={"command": str(python), "args": args, "cwd": str(project), "env": env},
@@ -780,7 +793,9 @@ def saved_solidworks_paths(task):
     if task["kind"] not in {"solidworks", "solidworks_mcp"}:
         return []
     result = (task.get("result") if task["status"] == "completed" else task.get("partialResult")) or {}
-    return list(dict.fromkeys(path for path in [*(result.get("files") or []), result.get("savedPath")]
+    verified_units = (row.get("savedPath") for row in task.get("parallelProgress", {}).values()
+                      if row.get("status") == "completed")
+    return list(dict.fromkeys(path for path in [*(result.get("files") or []), result.get("savedPath"), *verified_units]
                              if path and Path(path).suffix.casefold() in {".sldprt", ".sldasm"}))
 
 
@@ -1228,6 +1243,8 @@ def current_request(messages):
 
 async def ensure_delivery_plan(plan, request):
     """Complete a missing schedule without regenerating the accepted geometry graph."""
+    if plan.get("parallelBuild"):
+        return
     progress = plan.pop("deliveryProgress", None) or {}
     plan.pop("autoAdvance", None)
     if re.search(r"(?:不要|无需|不必|取消|不再|不需要)分(?:阶段|多步|任务单)|只做(?:第?一阶段|阶段1)", request):
@@ -1952,9 +1969,8 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
                 selected.append("dimensions")
             cache = saved_model_inspections.setdefault((source, reference["digest"]), {})
             with activity("step", "inspect_solidworks_stage"):
-                async with QUEUES["solidworks"]:
-                    result = await inspect_saved_model(reference, service, tool, sections=selected,
-                                                       dimension_features=features, cache=cache)
+                result = await inspect_saved_model(reference, service, tool, sections=selected,
+                                                   dimension_features=features, cache=cache)
             result["model_path"] = str(source)
             if task and task["status"] == "completed" and len(candidates) == 1 and "bodies" in result:
                 report = DATA / "solidworks" / (task["id"] + ".json")
@@ -1998,6 +2014,25 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
     solidworks_draft = None
     rejected_solidworks_node = None
     solidworks_revision_count = 0
+
+    async def plan_solidworks_parallel(output_title, parts, shared_requirements, assembly=None):
+        if guard := plan_guard("solidworks"):
+            return guard
+        try:
+            manifest = parallel_plan_manifest(SolidWorksParallelPlan.model_validate({
+                "output_title": output_title, "parts": parts, "shared_requirements": shared_requirements,
+                "assembly": assembly,
+            }))
+        except (HTTPException, ValidationError) as exc:
+            return {"error": exc.detail if isinstance(exc, HTTPException) else exc.errors(include_input=False)[0]["msg"]}
+        folder = body.workspace_path or conversation_directory(await output_folder(body.user_id), body.user_id, body.thread_id)
+        profile, effort = REQUEST_MODEL.get(), REQUEST_REASONING_EFFORT.get()
+        return save_task("solidworks", "solidworks_mcp", {
+            "outputTitle": manifest["output_title"], "parallelBuild": manifest,
+            "operations": [], "outputFolder": folder, "organizeOutputs": True,
+            **({"repairProfile": profile} if isinstance(profile, str) else {}),
+            **({"reasoningEffort": effort} if effort else {}),
+        })
 
     async def plan_solidworks_operations(output_title, operations, expected_document=None, final_verification=None,
                                          delivery_progress=None, **_legacy_stage_options):
@@ -2777,6 +2812,7 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
     solidworks_tool = ability(create_solidworks_part, "规划 SolidWorks 圆盘、轮毂或法兰零件，单位毫米。", RadialPart)
     solidworks_tools = (
         solidworks_tool,
+        *((ability(plan_solidworks_parallel, "提交从零创建多个独立零件的任务。写明各零件尺寸和共享接口，可选总装和出图。各零件由后台单独规划、并行建模，全部通过后才总装。", SolidWorksParallelPlan),) if not continuation else ()),
         ability(find_solidworks_tools, f"根据已提供的工具名称和用途补查细节。一次最多指定 {MAX_TOOL_QUERY} 个工具名，返回 MCP 参数结构及已整理的返回字段。already_provided 表示本轮已有定义。", SolidWorksToolQuery),
         ability(plan_solidworks_operations, "提交 SolidWorks 设计任务图。用 depends_on 或 $result 表示依赖。已明确的最终验收指标放入 final_verification，由后台自动核对并回报。", SolidWorksSequence),
         ability(revise_solidworks_operations, "修订本轮已提交的任务单，只替换指定节点并重新校验。需在节点前插入操作时，可提交新节点和原节点。", SolidWorksPlanRevision),
@@ -3005,6 +3041,7 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
         "放样主体先用 list_edges 识别顶底轮廓的锐边，排除光顺接缝；选面会处理整圈边，应先核对整个边界。"
         "FeatureFillet3 返回成功但没有新增特征，按几何构建失败处理；先核对边组和局部曲率，保留已确认的半径。"
         "一次提交本阶段完整 SolidWorks 任务图。按实际依赖用 depends_on 和 $result 串联节点，按需要保存零件、装配体和工程图。"
+        "若本轮需从零创建两个或更多独立零件，优先调用 plan_solidworks_parallel。先从用户、附件和资料核实规格，把跨件接口、尺寸、原点、装配位置和公差写入共享要求，再为每个零件填写规格和用量。若要求总装则填 assembly，出图默认启用。并行任务只需提交一份清单，后台负责各件规划、执行和最后的总装及出图。修改已有模型或依赖前件未保存几何时，使用原任务图。"
         "工具 verification 说明实机已验证的范围。未登记表示缺少验证记录。已暂停的工具应改用满足同一要求的可用方法或明确报告阻塞。"
         "新建任务先估算操作节点数：单个任务单预计超过约 50 个节点时，按每阶段约 50 节点拆成多个阶段（阶段数约为总节点数除以 50 向上取整）。"
         "本轮只提交第一阶段这一个任务单，其余阶段只把标题填入 delivery_progress；禁止继续为后续阶段调用 plan_solidworks_operations，后续阶段由后台自动续建。"

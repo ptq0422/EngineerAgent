@@ -2927,7 +2927,7 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
                                 break
                             continue
                         await asyncio.to_thread(save_inventory, checkpoint, artifact.parent, section, reading)
-        if is_final_delivery_stage(plan):
+        if plan.get("verifyFinalModel", True) and is_final_delivery_stage(plan):
             await phase("verifying")
             with activity("step", "_final_model_check") as event:
                 try:

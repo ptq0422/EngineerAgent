@@ -2324,6 +2324,34 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("checkpointFile", plan)
         self.assertEqual(["large.sldprt"], plan["outputNames"])
 
+    async def test_chat_queues_parallel_parts_with_one_assembly_barrier(self):
+        async def model(_query, _instructions, *tools, **_kwargs):
+            submit = next(tool for tool in tools if tool.__name__ == "plan_solidworks_parallel")
+            result = await submit("Fixture", [
+                {"id": "base", "filename": "base.sldprt", "requirements": "20 mm plate"},
+                {"id": "pin", "filename": "pin.sldprt", "requirements": "10 mm pin", "quantity": 2},
+            ], "Use millimetres and align the pin axes with the base holes.", {
+                "filename": "fixture.sldasm", "requirements": "Install two pins.", "include_bom": True,
+            })
+            self.assertEqual({"status": "planned"}, result)
+            return "已提交并行建模方案。"
+
+        body = self.app.ChatRequest(user_id=self.owner, thread_id="A", request_id="sw-parallel",
+            workspace_path=str(self.root), messages=[{
+                "role": "user", "content": "使用 SolidWorks 分阶段并行创建底座和销，完成总装及出图",
+            }])
+        with (patch.object(self.app, "catalog_for", AsyncMock(return_value={})),
+              patch.object(self.app, "ability", lambda fn, *_: fn), patch.object(self.app, "run_react", model)):
+            response = await self.app.chat(body)
+        task = response["engineeringTask"]
+        self.assertEqual("queued", task["status"])
+        self.assertEqual([], task["plan"]["operations"])
+        manifest = task["plan"]["parallelBuild"]
+        self.assertEqual(["base", "pin"], [unit["id"] for unit in manifest["parts"]])
+        self.assertTrue(manifest["assembly"]["drawing"])
+        self.assertTrue(manifest["assembly"]["include_bom"])
+        self.assertNotIn("autoAdvance", task["plan"])
+
     async def test_solidworks_rejects_output_path_escape_without_stage_validation(self):
         names = ("create_part", "create_extrusion", "save_as")
         catalog = {name: {"name": name, "description": "", "schema": {"type": "object"}} for name in names}

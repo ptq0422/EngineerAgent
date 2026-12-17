@@ -4,7 +4,7 @@ import json
 import logging
 import re
 import os
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from functools import partial
 from uuid import UUID, uuid4
 from typing import Annotated
@@ -22,6 +22,7 @@ from wps_document_workflow import execute_new_document, execute_source_report, e
 from solidworks_workflow import RadialPart, build_radial_part
 from solidworks_tools import execute_sequence, is_final_delivery_stage, primary_solidworks_file, read_resume, resume_manifest, verified_feature_reference
 from solidworks_trace import CURRENT_TRACE, SolidWorksTrace
+from solidworks_parallel import execute_parallel_build
 from cad_request_evidence import assess_request
 from cad_resources import verify_resources
 from cad_plan_revision import verify_revision_base
@@ -37,7 +38,7 @@ FAILURE_NOTE_JOBS = {}
 CONTINUATION_JOBS = {}
 CHAT_JOBS = {}
 MAX_SOLIDWORKS_CONTINUATIONS = 3
-QUEUES = {name: asyncio.Lock() for name in ('cad', 'wps', 'solidworks')}
+QUEUES = {name: asyncio.Lock() for name in ('cad', 'wps')}
 STOPPED_BY_USER = '已停止。已校验的成果保留，当前写入结果以保存记录为准。'
 
 
@@ -308,7 +309,7 @@ def solidworks_completion_text(task):
     for entry in model_checks:
         result = entry["result"]
         measured = result.get("measured") or {}
-        label = "最终模型验收" if entry["step"] == "最终验收" else f"节点 `{entry['step']}`"
+        label = entry.get("document") or ("最终模型验收" if entry["step"] == "最终验收" else f"节点 `{entry['step']}`")
         checks = result.get("checks") or []
         interference = measured.get("interference") or ((result.get("data") or {}) if entry["tool"] == "check_interference" else {})
         count = interference.get("interference_count")
@@ -529,7 +530,8 @@ async def execute_task(task):
     from agent_workflows import (cad_workflow, modify_cad_workflow, verify_component_resources,
                                  prepare_components, wps_workflow)
     category = 'solidworks' if task['kind'] == 'solidworks_mcp' else task['kind'] if task['kind'] in ('wps', 'solidworks') else 'cad'
-    async with QUEUES[category]:
+    # SolidWorks sessions are serialized on their own desktop instance by service().
+    async with QUEUES.get(category, nullcontext()):
         task = STORE.get(task['owner'], task['id'])
         if task['status'] != 'queued':
             return
@@ -618,6 +620,13 @@ async def execute_task(task):
                 result = await modify_cad_workflow(scoped_cad_service, app.tool, app.DATA, Path(plan['sourcePath']), plan['sourceDigest'],
                                                    edits, plan['calls'], app.UNITS, artifact_id=task['id'], phase=phase,
                                                    repair_dimension_layout=plan.get('repairDimensionLayout', False))
+            elif task['kind'] == 'solidworks_mcp' and plan.get("parallelBuild"):
+                def update_parallel(key, **values):
+                    def update(row):
+                        row.setdefault("parallelProgress", {}).setdefault(key, {}).update(values)
+                    STORE.change(task["owner"], task["id"], update)
+
+                result = await execute_parallel_build(task, artifact_path, app.service, app.tool, phase, update_parallel)
             elif task['kind'] == 'solidworks_mcp':
                 trace = SolidWorksTrace(artifact_path.with_suffix(".trace"))
                 def on_node(step, status, detail):
@@ -697,7 +706,7 @@ def wps_input_unchanged(plan, path):
 
 
 def partial_solidworks_snapshot(task, artifact):
-    if task['kind'] != 'solidworks_mcp':
+    if task['kind'] != 'solidworks_mcp' or task['plan'].get('parallelBuild'):
         return None
     try:
         plan = task['plan']

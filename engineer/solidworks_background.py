@@ -1,13 +1,43 @@
 """Keep the private SolidWorks process outside the disposable MCP stdio process tree."""
+import asyncio
 import json
 import os
 from pathlib import Path
 import subprocess
+from contextlib import asynccontextmanager
 from typing import Literal
 from uuid import uuid4
 
 
 SolidWorksMode = Literal["background", "foreground"]
+
+
+class SolidWorksWorkers:
+    """Lease private SolidWorks instances for the full lifetime of a modeling job."""
+
+    def __init__(self, count: int):
+        self.available = asyncio.Queue()
+        for worker in range(1, count + 1):
+            self.available.put_nowait(worker)
+
+    @asynccontextmanager
+    async def lease(self):
+        worker = await self.available.get()
+        try:
+            yield worker
+        finally:
+            self.available.put_nowait(worker)
+
+
+def parallel_worker_count() -> int:
+    try:
+        return max(1, min(4, int(os.getenv("ENGINEER_SOLIDWORKS_WORKERS", "2"))))
+    except ValueError:
+        return 2
+
+
+def worker_state(directory: Path, worker: int) -> Path:
+    return directory / ("background.json" if worker == 1 else f"background-worker-{worker}.json")
 
 
 def configured_mode(directory: Path) -> SolidWorksMode:
@@ -57,11 +87,28 @@ def background_pid(state: Path, exe: Path | None) -> int:
     startup = subprocess.STARTUPINFO()
     startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
     startup.wShowWindow = 0
-    process = subprocess.Popen([str(exe), "/r", "/b", "-Embedding"],
+    # Start a full SolidWorks process. OLE embedding activation can reuse an
+    # existing COM server or exit before registering its own PID in the ROT.
+    process = subprocess.Popen([str(exe)], cwd=exe.parent,
                                startupinfo=startup, stdin=subprocess.DEVNULL,
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
     pid = process.pid
     tmp = state.with_suffix(".tmp")
     tmp.write_text(json.dumps({"pid": pid, "created": _created(pid)}), encoding="utf-8")
     tmp.replace(state)
     return pid
+
+
+def managed_pids(directory: Path) -> list[int]:
+    import pywintypes
+    pids = []
+    for worker in range(1, 5):
+        try:
+            item = json.loads(worker_state(directory, worker).read_text(encoding="utf-8"))
+            pid = item["pid"]
+            if isinstance(pid, int) and pid > 0 and _created(pid) == item["created"]:
+                pids.append(pid)
+        except (OSError, ValueError, TypeError, KeyError, pywintypes.error):
+            continue
+    return pids

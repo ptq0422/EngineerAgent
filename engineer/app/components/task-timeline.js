@@ -3,6 +3,7 @@
 import Icon from "./ui-icon";
 import { hasTaskAcceptance } from "./task-acceptance";
 import { solidWorksReviewSteps } from "../lib/solidworks-review";
+import SolidWorksParallelProgress from "./solidworks-parallel-progress";
 import { designProgress } from "../lib/design-progress";
 import TaskStatus from "./task-status";
 import Button from "./ui/button";
@@ -105,6 +106,7 @@ export default function TaskTimeline({ task, threadId, afterArtifact }) {
       </strong>
       <TaskStatus task={task} />
     </header>
+    {task.plan?.parallelBuild ? <SolidWorksParallelProgress task={task} /> : <>
     {progress?.percent != null
       ? <div className="design-track" aria-hidden="true"><span style={{ width: progress.percent + "%" }} /></div>
       : !completed && <div className="task-segments" aria-hidden="true">
@@ -117,6 +119,7 @@ export default function TaskTimeline({ task, threadId, afterArtifact }) {
       </summary>
       {timeline}
     </details>
+    </>}
     {unresolved.length > 0 && <p className="task-warning" role="status">
       {unresolved.length} 项验收未通过或待核对。请查看验收详情。
     </p>}

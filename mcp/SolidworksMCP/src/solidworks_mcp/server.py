@@ -420,7 +420,7 @@ class SolidWorksMCPServer:
                 logger.info("Connected to SolidWorks")
             except Exception as e:
                 logger.warning(f"Could not connect to SolidWorks: {e}")
-                if os.getenv("ENGINEER_SW_INSTANCE") and not self.config.mock_solidworks:
+                if (os.getenv("ENGINEER_SW_INSTANCE") or "ENGINEER_SW_FOREGROUND_EXE" in os.environ) and not self.config.mock_solidworks:
                     raise RuntimeError(f"Managed SolidWorks instance is not ready: {e}") from e
                 if not self.config.mock_solidworks:
                     logger.warning("Continuing with mock adapter for testing")

@@ -68,33 +68,31 @@ async def run_operation(body: SolidWorksAcceptanceRequest, service, tool):
     if body.op == "interference" and not assembly:
         raise HTTPException(422, "干涉检查需要装配体（.sldasm）。")
 
-    from engineering_runtime import QUEUES
-    async with QUEUES["solidworks"]:
-        async with solidworks_document(path, service, tool) as (call, _opened, _directory):
-            result = {"op": body.op, "path": str(path), "kind": kind,
-                      "target": body.component if assembly else None}
-            if body.op == "components":
-                inventory = await call("list_components") if assembly else {}
-                result["components"] = inventory.get("instances") or []
-                return result
-            if body.op == "interference":
-                result["interference"] = (await call("check_interference", components=body.components,
-                                                     include_hidden=body.include_hidden))["data"]
-                return result
-            if assembly and body.component:
-                data = (await call("inspect_component", component=body.component,
-                                   include_mass=body.op in {"inspect", "mass"},
-                                   include_properties=body.op == "inspect",
-                                   include_dimensions=body.op in {"inspect", "dimensions"}))["data"]
-                result.update(name=data.get("name"), file_path=data.get("file_path"),
-                              mass=_component_mass(data["mass"]) if data.get("mass") else None,
-                              properties=data.get("properties"), dimensions=data.get("dimensions"),
-                              bounding_box_mm=data.get("bounding_box_mm"))
-                return result
-            if body.op in {"inspect", "mass"}:
-                result["mass"] = _document_mass((await call("get_mass_properties"))["mass_properties"])
-            if body.op == "inspect":
-                result["properties"] = ((await call("get_custom_properties")).get("data") or {}).get("properties")
-            if body.op in {"inspect", "dimensions"}:
-                result["dimensions"] = (await call("list_model_dimensions")).get("data") or []
+    async with solidworks_document(path, service, tool) as (call, _opened, _directory):
+        result = {"op": body.op, "path": str(path), "kind": kind,
+                  "target": body.component if assembly else None}
+        if body.op == "components":
+            inventory = await call("list_components") if assembly else {}
+            result["components"] = inventory.get("instances") or []
             return result
+        if body.op == "interference":
+            result["interference"] = (await call("check_interference", components=body.components,
+                                                 include_hidden=body.include_hidden))["data"]
+            return result
+        if assembly and body.component:
+            data = (await call("inspect_component", component=body.component,
+                               include_mass=body.op in {"inspect", "mass"},
+                               include_properties=body.op == "inspect",
+                               include_dimensions=body.op in {"inspect", "dimensions"}))["data"]
+            result.update(name=data.get("name"), file_path=data.get("file_path"),
+                          mass=_component_mass(data["mass"]) if data.get("mass") else None,
+                          properties=data.get("properties"), dimensions=data.get("dimensions"),
+                          bounding_box_mm=data.get("bounding_box_mm"))
+            return result
+        if body.op in {"inspect", "mass"}:
+            result["mass"] = _document_mass((await call("get_mass_properties"))["mass_properties"])
+        if body.op == "inspect":
+            result["properties"] = ((await call("get_custom_properties")).get("data") or {}).get("properties")
+        if body.op in {"inspect", "dimensions"}:
+            result["dimensions"] = (await call("list_model_dimensions")).get("data") or []
+        return result

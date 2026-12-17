@@ -3,6 +3,7 @@
 import { useEffect, useId, useRef, useState } from "react";
 import CadVisualReview from "./cad-visual-review";
 import SolidWorksToolDirectory from "./solidworks-tool-directory";
+import SolidWorksParallelProgress from "./solidworks-parallel-progress";
 import { WorkbenchPreviewButton } from "./file-preview";
 import { useOpenPreview } from "../lib/chat-context";
 import Icon from "./ui-icon";
@@ -426,7 +427,7 @@ function Plan({ task, threadId, refresh, currentVersion, closeReview }) {
       <h4>建议默认参数</h4>
       <ul>{plan.geometry.assumptions.map((value, index) => <li key={index}>{value}</li>)}</ul>
     </section>}
-    {!plan.reportRows && <WorkflowSteps task={task} />}
+    {plan.parallelBuild ? <SolidWorksParallelProgress task={task} showPlan /> : !plan.reportRows && <WorkflowSteps task={task} />}
     <WebReferences sources={plan.webSources} />
     {plan.projectComponents?.length > 0 && <section className="task-resources" aria-label="待创建的项目组件">
       <h4>待创建的项目组件</h4>

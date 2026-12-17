@@ -772,6 +772,21 @@ body { background: var(--surface-page); color: var(--text-primary); }
 }
 .task-timeline-details > summary .ui-icon, .message-details > summary .ui-icon { width: 14px; height: 14px; }
 .task-timeline-details > summary span { margin-left: auto; color: var(--text-tertiary); font-size: var(--font-size-xs); font-variant-numeric: tabular-nums; }
+.sw-parallel-progress { display: grid; gap: 8px; margin: 12px 0; min-width: 0; }
+.sw-parallel-summary { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.sw-parallel-summary span, .sw-parallel-unit-head span, .sw-parallel-unit small {
+  color: var(--text-secondary); font-size: var(--font-size-xs); font-variant-numeric: tabular-nums;
+}
+.sw-parallel-units { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr)); gap: 6px; padding: 0; margin: 0; list-style: none; }
+.sw-parallel-unit { display: grid; gap: 5px; align-content: start; padding: 8px; border: 1px solid var(--border-default); border-radius: var(--radius-sm); min-width: 0; }
+.sw-parallel-unit-head { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 6px; }
+.sw-parallel-unit-head .ui-icon { width: 14px; height: 14px; color: var(--text-tertiary); }
+.sw-parallel-unit-head strong { overflow-wrap: anywhere; }
+.sw-parallel-unit[data-status="completed"] .ui-icon { color: var(--success); }
+.sw-parallel-unit[data-status="failed"] .ui-icon { color: var(--danger); }
+.sw-parallel-unit progress { width: 100%; height: 6px; accent-color: var(--brand); }
+.sw-parallel-progress summary { cursor: pointer; color: var(--text-secondary); }
+.sw-parallel-progress p { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .task-steps, .engineering-plan .workflow-steps { display: grid; list-style: none; margin: 0; padding: 8px 0; }
 .task-step, .workflow-step {
   position: relative; display: grid; grid-template-columns: 20px minmax(0, 1fr);

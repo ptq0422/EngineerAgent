@@ -59,6 +59,8 @@ export const toolNames = {
   inspect_workspace_images: "识读工作区图片",
   manage_workspace_files: "管理工作区文件",
   plan_solidworks_operations: "整理建模任务单",
+  plan_solidworks_parallel: "划分并行零件任务",
+  submit_solidworks_unit: "提交独立建模任务单",
   revise_solidworks_operations: "修订建模节点",
   list_features: "读取模型特征树",
   list_bodies: "读取逐实体包络",

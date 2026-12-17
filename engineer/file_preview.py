@@ -308,9 +308,7 @@ async def render_preview(path, service, tool, index=0):
     if kind in STEP_FORMATS:
         return await step_preview(path)
     if kind in SOLIDWORKS_DOCUMENTS:
-        from engineering_runtime import QUEUES
-        async with QUEUES["solidworks"]:
-            return await solidworks_preview(path, service, tool, kind, index)
+        return await solidworks_preview(path, service, tool, kind, index)
     if kind == "pdf":
         return JSONResponse(await asyncio.to_thread(pdf_preview, path, index))
     return JSONResponse(await asyncio.to_thread(office_preview, path, kind, index))
