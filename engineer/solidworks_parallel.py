@@ -74,7 +74,10 @@ class SolidWorksParallelPlan(BaseModel):
 
 class ParallelUnitOperations(BaseModel):
     operations: list[SolidWorksOperation] = Field(min_length=2, max_length=180)
-    final_verification: dict = Field(default_factory=dict, description="verify_model 的明确数值验收项。")
+
+
+class ParallelAssemblyOperations(ParallelUnitOperations):
+    final_verification: dict = Field(default_factory=dict, description="总装的 verify_model 数值验收项。")
 
 
 def parallel_plan_manifest(plan):
@@ -131,13 +134,13 @@ def validate_unit(draft, native_catalog, scope, filename, component_files):
             components = inputs.get("components") if row["tool"] == "insert_components" else [inputs]
             if not isinstance(components, list) or any(not isinstance(item, dict) or
                     not isinstance(item.get("file_path"), str) for item in components):
-                raise HTTPException(422, "请用已验收零件的完整文件路径插入每个实例。")
+                raise HTTPException(422, "请用已保存零件的完整文件路径插入每个实例。")
             inserted.extend(PureWindowsPath(item["file_path"]) for item in components)
         elif row["tool"] not in SAVE_TOOLS and any(key in json.dumps(arguments) for key in ('"$workspace"', '"$output"')):
             raise HTTPException(422, "零件工作单须自包含，外部零件路径只用于总装插入节点。")
     counts = Counter({PureWindowsPath(item["path"]): item["quantity"] for item in component_files})
     if Counter(inserted) != counts:
-        raise HTTPException(422, "总装必须按用量引用每个已验收的零件文件。")
+        raise HTTPException(422, "总装必须按用量引用每个已保存的零件文件。")
     outputs = validate_sequence(rows, native_catalog, prepare_loft_splines=True)
     if outputs != [filename]:
         raise HTTPException(422, "工作单只能声明自己的原生成果文件。")
@@ -150,22 +153,20 @@ def validate_unit(draft, native_catalog, scope, filename, component_files):
     guarded = any(row["tool"] in GUARDED_BODY_TOOLS for row in rows)
     if guarded:
         validate_guarded_sequence(rows)
-    checks = dict(draft.final_verification)
-    if assembly:
-        checks.update(component_count=sum(counts.values()), no_interference=True)
-    else:
-        checks.setdefault("solid_body_count", 1)
-        if not isinstance(checks["solid_body_count"], int) or checks["solid_body_count"] < 1:
-            raise HTTPException(422, "建模零件至少需要一个可验证的实体。")
+    plan = {"operations": rows, "taskGraph": graph, "outputNames": outputs,
+            "geometryGuard": guarded}
+    if not assembly:
+        return plan
+    checks = {**draft.final_verification, "component_count": sum(counts.values()), "no_interference": True}
     if "verify_model" not in native_catalog:
         raise HTTPException(503, "当前 SolidWorks MCP 缺少模型验收工具。")
     validate_arguments(native_catalog["verify_model"], {"input_data": checks})
-    return {"operations": rows, "taskGraph": graph, "outputNames": outputs, "finalVerification": checks,
-            "geometryGuard": guarded, **({"assemblyInventory": inventory} if assembly else {})}
+    return {**plan, "finalVerification": checks, "assemblyInventory": inventory}
 
 
 async def plan_unit(job, manifest, catalog, *, components=()):
     scope = scoped_catalog(catalog, bool(components))
+    schema = ParallelAssemblyOperations if components else ParallelUnitOperations
     accepted = None
 
     async def find_solidworks_tools(query="", names=None, queries=None):
@@ -174,7 +175,7 @@ async def plan_unit(job, manifest, catalog, *, components=()):
     async def submit_solidworks_unit(operations, final_verification=None):
         nonlocal accepted
         try:
-            draft = ParallelUnitOperations.model_validate({"operations": operations, "final_verification": final_verification or {}})
+            draft = schema.model_validate({"operations": operations, "final_verification": final_verification or {}})
             accepted = validate_unit(draft, catalog, scope, job["filename"], components)
         except HTTPException as exc:
             return {"error": exc.detail, **({"node": exc.step} if hasattr(exc, "step") else {})}
@@ -188,7 +189,7 @@ async def plan_unit(job, manifest, catalog, *, components=()):
     )
     query = json.dumps({"job": job, "shared_requirements": manifest["shared_requirements"],
                         "engineering_parameters": manifest.get("engineering_parameters", []),
-                        "verified_components": [{"file_path": item["path"], "quantity": item["quantity"]} for item in components],
+                        "saved_components": [{"file_path": item["path"], "quantity": item["quantity"]} for item in components],
                         "available_tools": capability_index(scope),
                         "schemas": [tool_definition(scope[name]) for name in sorted(initial_tools) if name in scope]},
                        ensure_ascii=False)
@@ -197,12 +198,14 @@ async def plan_unit(job, manifest, catalog, *, components=()):
         "共享要求约束当前工作单。仅对本单所需的设计做决策，保留确定的尺寸与材料。"
         "未提供的工具参数先查询。将本单保存为指定的 $output 文件名，保存节点放在最后。"
         "零件单只调用 create_part 新建自身文档；不得打开、改写或依赖其他零件。"
-        "总装单只调用 create_assembly 新建自身文档；按完整路径、数量、接口和位置插入已验收零件。"
+        "总装单只调用 create_assembly 新建自身文档；按完整路径、数量、接口和位置插入已保存零件。"
         "insert_components 的 XYZ 是零件原点毫米坐标，配合引用实测实例名。"
         "用 $result 引用本工作单之前的节点，依赖不能跨工作单。圆角须明确目标边。"
-        "将可用 verify_model 表达的数值验收项提交到 final_verification。调用 submit_solidworks_unit 后结束。"
+        + ("将可用 verify_model 表达的总装验收项提交到 final_verification。" if components else
+           "零件任务在原生文件成功保存后结束。")
+        + "调用 submit_solidworks_unit 后结束。"
     ), ability(find_solidworks_tools, "查询本工作单可用的 SolidWorks 工具参数。", SolidWorksToolQuery),
-        ability(submit_solidworks_unit, "提交当前零件或总装的操作和验收项。", ParallelUnitOperations),
+        ability(submit_solidworks_unit, "提交总装操作和验收项。" if components else "提交零件建模及保存操作。", schema),
         completed=lambda: accepted is not None)
     if accepted is None:
         raise HTTPException(422, "模型未提交通过校验的工作单。")
@@ -216,20 +219,20 @@ def require_verified(result):
         raise HTTPException(422, f"模型验收未通过：{message}")
 
 
-def verified_output(plan, filename, result):
+def saved_output(plan, filename, result):
     path = solidworks_output_paths(plan)[filename]
     root = Path(plan["outputFolder"]).resolve()
     if (not any(same_document(value, str(path)) for value in result.get("files", ()))
             or not path.resolve().is_relative_to(root) or path.is_symlink() or not path.is_file() or not path.stat().st_size):
-        raise HTTPException(409, f"未取得可用的已验收成果：{filename}。")
+        raise HTTPException(409, f"未取得可用的已保存成果：{filename}。")
     return {"path": str(path.resolve()), "digest": digest(path)}
 
 
-def verify_components(files):
+def verify_saved_files(files):
     for item in files:
         path = Path(item["path"])
         if path.is_symlink() or not path.is_file() or digest(path) != item["digest"]:
-            raise HTTPException(409, f"已验收的零件发生变化：{path.name}。")
+            raise HTTPException(409, f"已保存的 SolidWorks 文件发生变化：{path.name}。")
 
 
 def verify_assembly_references(report_file, node, assembly_path, components):
@@ -238,7 +241,7 @@ def verify_assembly_references(report_file, node, assembly_path, components):
     paths = Counter(PureWindowsPath(item.get("file_path") or "") for item in receipt.get("instances") or ())
     expected = Counter({PureWindowsPath(item["path"]): item["quantity"] for item in components})
     if not same_document(receipt.get("assembly_path"), assembly_path) or paths != expected:
-        raise HTTPException(422, "保存后的总装引用与已验收零件或预期用量不一致。")
+        raise HTTPException(422, "保存后的总装引用与已保存零件或预期用量不一致。")
 
 
 async def execute_parallel_build(task, artifact, service, tool, phase, update):
@@ -267,7 +270,7 @@ async def execute_parallel_build(task, artifact, service, tool, phase, update):
             async with preparation:
                 update(key, status="planning")
                 draft = await plan_unit(job, manifest, catalog, components=components)
-            plan = {**draft, "outputFolder": str(folder), "organizeOutputs": True}
+            plan = {**draft, "outputFolder": str(folder), "organizeOutputs": True, "verifyFinalModel": bool(components)}
             (report_folder / f"{key}.plan.json").write_text(json.dumps(plan, ensure_ascii=False), encoding="utf-8")
             update(key, status="queued", operations=[{"id": row["id"], "tool": row["tool"],
                 "description": row.get("description")} for row in plan["operations"]], total=len(plan["operations"]),
@@ -288,15 +291,17 @@ async def execute_parallel_build(task, artifact, service, tool, phase, update):
                     if status == "verifying":
                         update(key, status="verifying")
 
-                await asyncio.to_thread(verify_components, components)
-                report_file = report_folder / f"{key}.json"
-                result = await execute_sequence(plan, report_file, worker_service, tool, verification_phase, on_node=on_node)
-                require_verified(result)
-                output = await asyncio.to_thread(verified_output, plan, job["filename"], result)
                 if components:
+                    await asyncio.to_thread(verify_saved_files, components)
+                report_file = report_folder / f"{key}.json"
+                result = await execute_sequence(plan, report_file, worker_service, tool,
+                                                verification_phase if components else ignore_phase, on_node=on_node)
+                output = await asyncio.to_thread(saved_output, plan, job["filename"], result)
+                if components:
+                    require_verified(result)
                     await asyncio.to_thread(verify_assembly_references, report_file, plan["assemblyInventory"], output["path"], components)
-                    await asyncio.to_thread(verify_components, components)
-                result["modelChecks"] = [{**item, "document": job["filename"]} for item in result["modelChecks"]]
+                    await asyncio.to_thread(verify_saved_files, components)
+                    result["modelChecks"] = [{**item, "document": job["filename"]} for item in result["modelChecks"]]
                 update(key, status="completed", filename=job["filename"], savedPath=output["path"], digest=output["digest"])
                 return {**output, "quantity": job.get("quantity", 1), "result": result}
         except asyncio.CancelledError:
@@ -316,7 +321,7 @@ async def execute_parallel_build(task, artifact, service, tool, phase, update):
         try:
             async with WORKERS.lease() as worker:
                 update(key, status="modeling", worker=worker)
-                await asyncio.to_thread(verify_components, [output])
+                await asyncio.to_thread(verify_saved_files, [output])
                 drawing_inputs = {"model_path": output["path"], "write_model_properties": False,
                                   "include_bom": assembly.get("include_bom", False)}
                 if specification := assembly.get("drawing_spec"):
@@ -344,7 +349,7 @@ async def execute_parallel_build(task, artifact, service, tool, phase, update):
                 report = json.loads((report_folder / "_drawing.json").read_text(encoding="utf-8"))
                 if not stage_checks_passed([row["result"] for row in report["steps"]]):
                     raise HTTPException(422, "装配工程图检查发现未解决的问题。")
-                await asyncio.to_thread(verify_components, [output])
+                await asyncio.to_thread(verify_saved_files, [output])
                 update(key, status="completed", filename=Path(result["files"][0]).name)
                 return result
         except asyncio.CancelledError:
@@ -367,19 +372,20 @@ async def execute_parallel_build(task, artifact, service, tool, phase, update):
             raise HTTPException(503, "当前 SolidWorks MCP 缺少总装出图工具。")
         parts = await asyncio.gather(*(build(job, job["id"]) for job in manifest["parts"]))
         if None in parts:
-            raise HTTPException(422, "部分零件未通过建模或验收。已验收的零件保存在本次输出目录。")
-        verified_models = list(parts)
+            raise HTTPException(422, "部分零件未能完成建模或保存。已保存的零件保留在本次输出目录。")
+        saved_models = list(parts)
         results = [item["result"] for item in parts]
         if assembly:
             finished = await build(assembly, ASSEMBLY_JOB, components=parts)
             if not finished:
-                raise HTTPException(422, "总装未通过建模或验收。已验收的零件已保存。")
-            verified_models.append(finished)
+                raise HTTPException(422, "总装未通过建模或验收。零件文件已保存。")
+            saved_models.append(finished)
             results.append(finished["result"])
             if assembly["drawing"]:
                 results.append(await draw(assembly, finished))
-        await phase("verifying")
-        await asyncio.to_thread(verify_components, verified_models)
+        if assembly:
+            await phase("verifying")
+        await asyncio.to_thread(verify_saved_files, saved_models)
         files = list(dict.fromkeys(file for result in results for file in result["files"]))
         report = {"workflow": "solidworks_mcp", "parallel": True, "files": files,
                   "stepCount": sum(result.get("stepCount", 0) for result in results),

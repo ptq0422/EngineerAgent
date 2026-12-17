@@ -286,7 +286,7 @@ def solidworks_completion_text(task):
         delivery_progress_text(task["plan"], "completed"),
         f"「{title}」已执行 {delivery.get('stepCount', 0)} 个步骤{name}。",
     ])) + "\n```"
-    if not is_final_delivery_stage(task["plan"]):
+    if not is_final_delivery_stage(task["plan"]) or (delivery.get("parallel") and not delivery.get("modelChecks")):
         return summary
     messages = [summary, "### 验收结果"]
     names = {"bounding_box_mm": "包围盒尺寸（X × Y × Z）", "component_count": "组件实例数",

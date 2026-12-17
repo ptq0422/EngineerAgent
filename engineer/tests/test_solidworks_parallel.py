@@ -42,6 +42,17 @@ def test_part_catalog_includes_native_profiles_and_excludes_drawing_and_document
     assert set(parallel.scoped_catalog(candidates, False)) == {"create_extruded_profile", "save_file"}
 
 
+def test_part_plan_does_not_require_the_model_verification_tool():
+    catalog = {name: {"name": name, "schema": {"type": "object"}} for name in ("create_part", "save_file")}
+    draft = parallel.ParallelUnitOperations.model_validate({"operations": [
+        {"id": "part", "tool": "create_part"}, {"id": "save", "tool": "save_file",
+         "arguments": {"input_data": {"file_path": {"$output": "base.sldprt"}}}},
+    ]})
+    plan = parallel.validate_unit(draft, catalog, catalog, "base.sldprt", ())
+    assert plan["outputNames"] == ["base.sldprt"]
+    assert "finalVerification" not in plan
+
+
 def test_assembly_reference_receipt_must_match_files_and_quantities(tmp_path):
     assembly = str(tmp_path / "fixture.SLDASM")
     a, b = (str(tmp_path / filename) for filename in ("a.sldprt", "b.sldprt"))
@@ -97,12 +108,12 @@ def test_service_serializes_only_the_requested_worker(tmp_path):
     asyncio.run(check())
 
 
-@pytest.mark.parametrize("fail_part", [False, True])
-def test_parallel_instances_and_delivery_dependencies(tmp_path, fail_part):
-    asyncio.run(check_parallel_delivery(tmp_path, fail_part))
+@pytest.mark.parametrize("failure", [None, "part_save", "assembly_verification"])
+def test_parallel_instances_and_delivery_dependencies(tmp_path, failure):
+    asyncio.run(check_parallel_delivery(tmp_path, failure))
 
 
-async def check_parallel_delivery(tmp_path, fail_part):
+async def check_parallel_delivery(tmp_path, failure):
     task = {"id": "parallel-test", "plan": {"parallelBuild": manifest(), "outputFolder": str(tmp_path)}}
     planning = set()
     started = set()
@@ -113,7 +124,7 @@ async def check_parallel_delivery(tmp_path, fail_part):
 
     async def plan_unit(unit, _manifest, _catalog, *, components=()):
         if components:
-            assert not fail_part
+            assert failure != "part_save"
             assert all(updates[key]["status"] == "completed" for key in ("base", "pin"))
             assert [item["quantity"] for item in components] == [1, 2]
         else:
@@ -130,6 +141,7 @@ async def check_parallel_delivery(tmp_path, fail_part):
     async def execute(plan, report_file, service, _tool, phase, on_node):
         bound[report_file.stem] = await service("solidworks")
         if report_file.stem in {"base", "pin"}:
+            assert plan["verifyFinalModel"] is False
             started.add(report_file.stem)
             if len(started) == 2:
                 started_both.set()
@@ -140,13 +152,18 @@ async def check_parallel_delivery(tmp_path, fail_part):
             files = [tmp_path / "Fixture-parallel" / filename for filename in ("fixture.SLDDRW", "fixture.pdf")]
         for path in files:
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(b"native file")
+            if failure != "part_save" or report_file.stem != "pin":
+                path.write_bytes(b"native file")
         report_file.write_text('{"steps": []}', encoding="utf-8")
         on_node("nativeStep", "completed", {})
-        await phase("verifying")
-        return {"files": [str(file) for file in files], "modelChecks": [{"step": "final", "result": {
-            "verdict": "fail" if fail_part and report_file.stem == "pin" else "pass",
-        }}]}
+        result = {"files": [str(file) for file in files]}
+        if report_file.stem == "_assembly":
+            assert plan["verifyFinalModel"] is True
+            await phase("verifying")
+            result["modelChecks"] = [{"step": "final", "result": {
+                "verdict": "fail" if failure == "assembly_verification" else "pass",
+            }}]
+        return result
 
     def update(key, **values):
         updates.setdefault(key, {}).update(values)
@@ -156,14 +173,21 @@ async def check_parallel_delivery(tmp_path, fail_part):
           patch.object(parallel, "validate_sequence"), patch.object(parallel, "verify_assembly_references"),
           patch.object(parallel, "WORKERS", SolidWorksWorkers(2))):
         pending = parallel.execute_parallel_build(task, tmp_path / "report.json", service, None, phase, update)
-        if fail_part:
+        if failure == "part_save":
             with pytest.raises(HTTPException, match="部分零件"):
                 await pending
             assert updates["base"]["status"] == "completed"
             assert updates["pin"]["status"] == "failed"
             assert updates["_assembly"]["status"] == updates["_drawing"]["status"] == "waiting"
+        elif failure == "assembly_verification":
+            with pytest.raises(HTTPException, match="总装未通过"):
+                await pending
+            assert updates["base"]["status"] == updates["pin"]["status"] == "completed"
+            assert updates["_assembly"]["status"] == "failed"
+            assert updates["_drawing"]["status"] == "waiting"
         else:
             result = await pending
             assert len(result["files"]) == 5
+            assert [check["document"] for check in result["modelChecks"]] == ["fixture.sldasm"]
             assert updates["_assembly"]["status"] == updates["_drawing"]["status"] == "completed"
         assert bound["base"] != bound["pin"]

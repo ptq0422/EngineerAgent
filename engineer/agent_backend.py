@@ -2812,7 +2812,7 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
     solidworks_tool = ability(create_solidworks_part, "规划 SolidWorks 圆盘、轮毂或法兰零件，单位毫米。", RadialPart)
     solidworks_tools = (
         solidworks_tool,
-        *((ability(plan_solidworks_parallel, "提交从零创建多个独立零件的任务。写明各零件尺寸和共享接口，可选总装和出图。各零件由后台单独规划、并行建模，全部通过后才总装。", SolidWorksParallelPlan),) if not continuation else ()),
+        *((ability(plan_solidworks_parallel, "提交从零创建多个独立零件的任务。写明各零件尺寸和共享接口，可选总装和出图。各零件由后台单独规划、并行建模，全部保存成功后才总装。", SolidWorksParallelPlan),) if not continuation else ()),
         ability(find_solidworks_tools, f"根据已提供的工具名称和用途补查细节。一次最多指定 {MAX_TOOL_QUERY} 个工具名，返回 MCP 参数结构及已整理的返回字段。already_provided 表示本轮已有定义。", SolidWorksToolQuery),
         ability(plan_solidworks_operations, "提交 SolidWorks 设计任务图。用 depends_on 或 $result 表示依赖。已明确的最终验收指标放入 final_verification，由后台自动核对并回报。", SolidWorksSequence),
         ability(revise_solidworks_operations, "修订本轮已提交的任务单，只替换指定节点并重新校验。需在节点前插入操作时，可提交新节点和原节点。", SolidWorksPlanRevision),
