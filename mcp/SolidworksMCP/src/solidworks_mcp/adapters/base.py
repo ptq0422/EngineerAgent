@@ -706,14 +706,15 @@ class SolidWorksAdapter(ABC):
         pass
 
     @abstractmethod
-    async def close_model(self, save: bool = False) -> AdapterResult[None]:
+    async def close_model(self, save: bool = False, *, file_path: str | None = None) -> AdapterResult[dict[str, Any] | None]:
         """Close the current model.
 
         Args:
             save (bool): The save value. Defaults to False.
+            file_path: Absolute path of a saved, unmodified part to close.
 
         Returns:
-            AdapterResult[None]: The result produced by the operation.
+            A close result, with the window disposition for a targeted close.
         """
         pass
 

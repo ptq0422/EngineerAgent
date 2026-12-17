@@ -6,7 +6,7 @@ import Button from "../components/ui/button";
 import Icon from "../components/ui-icon";
 import ResourcePage from "../components/resource-page";
 import { ResourceLink } from "../components/workbench-navigation";
-import { conversationScope, conversationsKey } from "../lib/local-workspace";
+import { conversationScope, conversationsKey, updateConversation } from "../lib/conversation-state.mjs";
 import CadTemplates from "./cad-templates";
 import WpsTemplates from "./wps-templates";
 
@@ -74,8 +74,9 @@ function TemplateLibrary({ requestedThreadId }: { requestedThreadId: string | nu
     const target = conversationScope(state, requestedThreadId ?? undefined).thread;
     if (!thread || target?.id !== thread.id) throw new Error(requestedThreadId !== null
       ? "指定的对话已不存在。请返回工作台重新打开对话设置。" : "当前对话已切换，请在新对话中重新选择。");
-    state.list = state.list.map((item: { id: string }) => item.id === thread.id ? { ...item, [field]: id } : item);
-    localStorage.setItem(conversationsKey, JSON.stringify(state));
+    localStorage.setItem(conversationsKey, JSON.stringify(updateConversation(
+      state, thread.id, (item: { id: string }) => ({ ...item, [field]: id }),
+    )));
     setThread({ ...thread, [field]: id });
   }
 

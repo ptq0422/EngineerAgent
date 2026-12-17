@@ -15,7 +15,8 @@ export async function GET(request) {
     }
   } catch {}
   const presets = Array.isArray(health?.models) ? health.models.filter(name => typeof name === "string") : [];
-  return Response.json({ presets, preferredPreset: typeof health?.model === "string" ? health.model : undefined },
+  return Response.json({ presets, preferredPreset: typeof health?.model === "string" ? health.model : undefined,
+    reasoningEfforts: health?.reasoningEfforts },
     { headers: { "Cache-Control": "no-store" } });
 }
 

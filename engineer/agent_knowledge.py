@@ -1,4 +1,4 @@
-"""File-backed semantic index for the workbench's CAD and WPS references."""
+"""Shared semantic index for the workbench's standards and design references."""
 
 import asyncio
 import hashlib
@@ -9,6 +9,7 @@ import os
 from functools import lru_cache
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from typing import Literal
 from zipfile import ZipFile
 
 import pdfplumber
@@ -27,6 +28,10 @@ MODEL = "text-embedding-v2"
 URL = "https://dashscope.aliyuncs.com/compatible-mode/v1/embeddings"
 DIMENSIONS = 1536
 FORMATS = {".md", ".txt", ".docx", ".pdf", ".xlsx", ".csv", ".tsv", ".json", ".xml", ".log", ".rst"}
+LibraryKind = Literal["standards", "design", "all", "cad", "wps"]
+# Keep existing files and their indexed vectors accessible in the new libraries.
+LIBRARY_FOLDERS = {"standards": ("standards", "cad"), "design": ("design", "wps")}
+LEGACY_LIBRARY = {"cad": "standards", "wps": "design"}
 _lock = asyncio.Lock()
 logger = logging.getLogger(__name__)
 
@@ -145,24 +150,34 @@ async def embed(texts):
     except HTTPException:
         raise
     except Exception as exc:
-        logger.warning("Standards embedding failed (%s)", type(exc).__name__)
-        raise HTTPException(502, "百炼 text-embedding-v2 调用失败，规范检索暂不可用。") from exc
+        logger.warning("Library embedding failed (%s)", type(exc).__name__)
+        raise HTTPException(502, "百炼 text-embedding-v2 调用失败，资料库正文检索暂不可用。") from exc
 
 
-async def search(query: str, kind: str):
+def library_files(kind):
+    names = set()
+    for category in LIBRARY_FOLDERS[kind]:
+        directory = ROOT / category
+        for path in sorted(directory.iterdir()) if directory.is_dir() else ():
+            name = path.name.casefold()
+            if (name in names or path.suffix.lower() not in FORMATS or path.is_symlink()
+                    or not path.is_file() or path.stat().st_size > 20_000_000):
+                continue
+            names.add(name)
+            yield category, path
+
+
+async def search(query: str, kind: LibraryKind):
+    kind = LEGACY_LIBRARY.get(kind, kind)
     async with _lock:
         previous = await asyncio.to_thread(read_cache)
         updated = dict(previous)
         selected = []
         skipped = []
-        for category in (("cad", "wps") if kind == "all" else (kind,)):
-            directory = ROOT / category
-            paths = sorted(directory.iterdir()) if directory.is_dir() else []
-            updated = {key: value for key, value in updated.items() if not key.startswith(category + "/")}
-            for path in paths:
-                if (path.suffix.lower() not in FORMATS or path.is_symlink() or not path.is_file()
-                        or path.stat().st_size > 20_000_000):
-                    continue
+        for library in (LIBRARY_FOLDERS if kind == "all" else (kind,)):
+            prefixes = tuple(folder + "/" for folder in LIBRARY_FOLDERS[library])
+            updated = {key: value for key, value in updated.items() if not key.startswith(prefixes)}
+            for category, path in await asyncio.to_thread(lambda: list(library_files(library))):
                 key = f"{category}/{path.name}"
                 digest = hashlib.sha256(await asyncio.to_thread(path.read_bytes)).hexdigest()
                 entry = previous.get(key)
@@ -179,7 +194,7 @@ async def search(query: str, kind: str):
                 updated[key] = entry
                 if not entry["chunks"]:
                     skipped.append(path.name)
-                selected.extend((category, path.name, chunk) for chunk in entry["chunks"])
+                selected.extend((library, path.name, chunk) for chunk in entry["chunks"])
         if updated != previous:
             await asyncio.to_thread(write_cache, updated)
     if not selected:

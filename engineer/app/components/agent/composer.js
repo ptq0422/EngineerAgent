@@ -6,20 +6,27 @@ import Icon from "../ui-icon";
 import IconButton from "../ui/icon-button";
 import { ReferenceChip, referenceKey } from "../reference-chip";
 import { useAttachmentBusy } from "../../lib/chat-context";
-import { modelChoices } from "../../lib/model-choices";
 import ContextMeter from "./context-meter";
+import ModelPicker from "./model-picker";
 
 const attachments = ".dwg,.pdf,.docx,.xlsx,.txt,.md,.csv,.tsv,.json,.xml,.yaml,.yml,.toml,.ini,.log,.html,.css,.svg,.js,.jsx,.ts,.tsx,.py,.sql,.dxf,.png,.jpg,.jpeg,.webp,.gif,.bmp,.avif";
 
+export function StopRunButton({ stopping, onStop }) {
+  return <button type="button" className="ui-button ui-button--primary composer-stop" disabled={stopping}
+    aria-label={stopping ? "正在停止" : "停止"} title="停止当前对话的运行和任务" onClick={onStop}>
+    {stopping ? <span className="progress-spinner" aria-hidden="true" /> : <span className="composer-stop-square" aria-hidden="true" />}
+  </button>;
+}
+
 // 输入区：多行输入 + 附件 + 模型 + 联网搜索 + 发送/停止，固定在对话底部。
-export default function Composer({ selection, setSelection, settings, folderBusy, running, references, removeReference,
-  attachmentError, onAttach, webSearch, setWebSearch, threadId, contextUsage, onCompactChange }) {
+export default function Composer({ selection, setSelection, settings, reasoningEffort, setReasoningEffort, visible, folderBusy, running, references, removeReference,
+  attachmentError, onAttach, webSearch, setWebSearch, contextUsage, canStop, stopping, onStop }) {
   const fileInput = useRef(null);
   const attachmentStatusId = useId();
   const attachmentBusy = useAttachmentBusy();
   const hasModel = Boolean(selection);
   const inputDisabled = folderBusy || !hasModel;
-  const sendDisabled = inputDisabled || attachmentBusy;
+  const sendDisabled = inputDisabled || attachmentBusy || stopping;
   const attachDisabled = running || folderBusy || attachmentBusy;
 
   return <ComposerPrimitive.Root className="composer" data-tutorial-protect
@@ -41,7 +48,7 @@ export default function Composer({ selection, setSelection, settings, folderBusy
       }} />
 
     <ComposerPrimitive.Input className="composer-input" data-tutorial-target="input" aria-label="消息" minRows={1} maxRows={8}
-      disabled={inputDisabled} submitMode={attachmentBusy ? "none" : undefined}
+      disabled={inputDisabled} submitMode={attachmentBusy || stopping ? "none" : undefined}
       aria-describedby={attachmentBusy ? attachmentStatusId : undefined}
       placeholder={hasModel ? "描述绘图需求，或询问图纸细节…" : settings.presetsLoading ? "正在读取模型…" : "请先在「模型接入」中配置模型"} />
 
@@ -50,23 +57,16 @@ export default function Composer({ selection, setSelection, settings, folderBusy
         <IconButton icon={attachmentBusy ? <span className="progress-spinner" aria-hidden="true" /> : "plus"}
           label="添加附件" title="添加图纸或资料" disabled={attachDisabled}
           onClick={() => fileInput.current?.click()} />
-        <label className="composer-model">
-          <select data-tutorial-target="model" aria-label="对话模型" value={selection} disabled={running || !hasModel}
-            onChange={event => setSelection(event.target.value)}>
-            {!hasModel && <option value="">{settings.presetsLoading ? "正在读取模型…" : "暂无可用模型"}</option>}
-            {modelChoices(settings).map(({ value, name }) => <option key={value} value={value}>{name}</option>)}
-          </select>
-          <Icon name="down" />
-        </label>
+        <ModelPicker settings={settings} selection={selection} setSelection={setSelection}
+          reasoningEffort={reasoningEffort} setReasoningEffort={setReasoningEffort} disabled={running || !visible} />
         <IconButton icon="web" label="联网搜索" aria-pressed={webSearch} disabled={running}
           title={webSearch ? "联网搜索已开启，按需搜索" : "开启后按需联网搜索"}
           onClick={() => setWebSearch(enabled => !enabled)} />
       </div>
       <div className="composer-send-group">
-        <ContextMeter threadId={threadId} usage={contextUsage} onChange={onCompactChange} />
-        {running
-          ? <ComposerPrimitive.Cancel className="ui-button ui-button--primary composer-send composer-stop" aria-label="停止" title="停止生成"><Icon name="stop" /></ComposerPrimitive.Cancel>
-          : <ComposerPrimitive.Send className="ui-button ui-button--primary composer-send" title="发送" aria-label="发送" data-tutorial-target="send" disabled={sendDisabled} aria-describedby={attachmentBusy ? attachmentStatusId : undefined}><Icon name="arrowUp" /></ComposerPrimitive.Send>}
+        <ContextMeter usage={contextUsage} />
+        {!running && !stopping && <ComposerPrimitive.Send className="ui-button ui-button--primary composer-send" title="发送" aria-label="发送" data-tutorial-target="send" disabled={sendDisabled} aria-describedby={attachmentBusy ? attachmentStatusId : undefined}><Icon name="arrowUp" /></ComposerPrimitive.Send>}
+        {canStop && <StopRunButton stopping={stopping} onStop={onStop} />}
       </div>
     </div>
   </ComposerPrimitive.Root>;

@@ -11,3 +11,13 @@ export function defaultSelection(settings) {
   const choices = modelChoices(settings);
   return (choices.find(item => item.value === `model:preset/${settings.preferredPreset}`) ?? choices[0])?.value || "";
 }
+
+export const reasoningLabels = new Map([
+  ["", "默认"], ["low", "低"], ["medium", "中"], ["high", "高"], ["xhigh", "极高"],
+]);
+
+export function reasoningOptions(settings, selection) {
+  if (!selection.startsWith("model:preset/")) return [];
+  const options = settings.reasoningEfforts?.[selection.slice("model:preset/".length)];
+  return Array.isArray(options) ? options.filter(effort => effort && reasoningLabels.has(effort)) : [];
+}

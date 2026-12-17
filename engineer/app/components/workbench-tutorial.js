@@ -73,7 +73,7 @@ export default function WorkbenchTutorial({ threadId, threadTasks, folder, folde
       : "在「工程文件」中选择目录。如果沿用默认保存位置，直接点「下一步」。";
   } else if (step === 1) {
     description = placement?.slot?.closest(".settings-dialog") ? "填写模型地址、名称和密钥，然后保存配置。"
-      : selection ? "可以在对话输入框下方切换模型。" : settings.presetsLoading
+      : selection ? "点击输入框下方的模型按钮，可切换模型和可用的推理强度。" : settings.presetsLoading
       ? "正在读取可用模型。"
       : "在「模型接入」中添加模型配置，保存后即可在对话中使用。";
   } else if (step === 2) {

@@ -3,7 +3,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { isId } from "./wps-library";
 
-// A binding can only be created after the local Windows picker returns a path.
+// The caller supplies a folder chosen locally or created under the output root.
 export async function registerWorkspace(userId: string, path: string) {
   const id = randomUUID();
   const dir = resolve(".data/workspace-bindings", userId);

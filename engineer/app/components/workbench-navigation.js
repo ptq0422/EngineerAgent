@@ -2,7 +2,7 @@ import Link from "next/link";
 import Icon from "./ui-icon";
 
 export const resourcePages = [
-  { id: "library", label: "知识库", icon: "books" },
+  { id: "library", label: "资料库", icon: "books" },
   { id: "templates", label: "模板库", icon: "layout" },
   { id: "settings", label: "设置", icon: "settings", title: "工作台设置 · 图纸单位、成果保存位置和 CAD 资源" },
 ];

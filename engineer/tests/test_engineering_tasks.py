@@ -198,6 +198,36 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.runtime.JOBS.clear()
         self.runtime.QUEUES = {'cad': asyncio.Lock(), 'wps': asyncio.Lock()}
 
+    async def test_solidworks_settings_change_new_mcp_sessions(self):
+        client = SimpleNamespace(connect=AsyncMock(return_value=True), disconnect=AsyncMock())
+        executable = self.root / "solidworks-mcp.exe"
+        executable.touch()
+        request = self.app.Preferences(user_id=self.owner)
+        with (patch.dict(self.app.os.environ, {"SOLIDWORKS_MCP_HEADLESS": "1"}),
+              patch.object(self.app, "cad_template", AsyncMock(return_value=None)),
+              patch.object(self.app, "server_config", return_value=(executable, [])),
+              patch.object(self.app, "desktop_executable", return_value=None),
+              patch.object(self.app, "background_pid", return_value=123) as launch,
+              patch.object(self.app, "StdioClient", return_value=client) as connect,
+              patch.dict(self.app.LOCKS, {"solidworks": asyncio.Lock()})):
+            self.assertEqual("background", (await self.app.preferences(request))["solidworksMode"])
+            updated = request.model_copy(update={"solidworks_mode": "foreground"})
+            self.assertEqual("foreground", (await self.app.preferences(updated))["solidworksMode"])
+            self.assertEqual("foreground", (await self.app.preferences(request))["solidworksMode"])
+            async with self.app.service("solidworks"):
+                env = connect.call_args.args[0].params["env"]
+                self.assertEqual("0", env["SOLIDWORKS_MCP_HEADLESS"])
+                self.assertNotIn("ENGINEER_SW_INSTANCE", env)
+                launch.assert_not_called()
+
+            updated = request.model_copy(update={"solidworks_mode": "background"})
+            await self.app.preferences(updated)
+            async with self.app.service("solidworks"):
+                env = connect.call_args.args[0].params["env"]
+                self.assertEqual("1", env["SOLIDWORKS_MCP_HEADLESS"])
+                self.assertEqual("123", env["ENGINEER_SW_INSTANCE"])
+                launch.assert_called_once()
+
     async def test_cad_acknowledgement_is_reversible_and_bound_to_snapshot(self):
         task = self.store.create(self.owner, 'A', 'ack', 'create', {})
         result = dict(verified=True, cadId='file', requirements=[dict(passed=False), dict(passed=None)])
@@ -393,18 +423,25 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             "operations": [{"id": "create", "tool": "create_part", "arguments": {}}],
             "autoAdvance": True, "deliveryProgress": progress, "finalVerification": {"solid_body_count": 1},
         }, "queued")
+        default_tools = self.app.DEFAULT_PLANNING_TOOLS
         catalog = {name: {"name": name, "description": "", "schema": {"type": "object"}}
-                   for name in ("open_model", "save_file")}
+                   for name in (*default_tools, "create_assembly", "generate_drawing_package")}
+        source_hit = {"kind": "design", "name": "试件设计手册.md", "section": "母曲面", "text": "连接面取切线过渡。"}
 
         async def execute(row):
             self.assertTrue(self.store.claim(row))
             self.store.state(row, "completed", result={"files": [str(source)]})
 
         async def model(query, instructions, *tools, **kwargs):
-            context = json.loads(query)["continuation"]
+            payload = json.loads(query)
+            self.assertEqual(default_tools, tuple(tool["name"] for tool in payload["solidworks_tool_schemas"]))
+            self.assertIn("create_assembly", payload["solidworks_capabilities"])
+            context = payload["continuation"]
             self.assertEqual(2, context["next_stage"])
             self.assertEqual("母曲面", context["next_stage_title"])
             self.assertEqual(str(source), context["models"][0]["path"])
+            locate = next(fn for fn in tools if fn.__name__ == "search_standards")
+            self.assertEqual([source_hit], (await locate("母曲面连接", "design"))["hits"])
             submit = next(fn for fn in tools if fn.__name__ == "plan_solidworks_operations")
             accepted = await submit("母曲面", [
                 {"id": "open", "tool": "open_model", "arguments": {"input_data": {"file_path": str(source)}}},
@@ -415,15 +452,27 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
 
         with (patch.object(self.runtime, "execute_task", execute), patch.object(self.runtime, "spawn") as dispatch,
               patch.object(self.app, "catalog_for", AsyncMock(return_value=catalog)),
+              patch.object(self.app, "search_knowledge", AsyncMock(return_value={"hits": [source_hit]})),
               patch.object(self.app, "ability", lambda fn, *_: fn), patch.object(self.app, "run_react", model)):
             await self.runtime.run(task)
             await self.runtime.CONTINUATION_JOBS[task["id"]]
         previous = self.store.get(self.owner, task["id"])
         child = self.store.get(self.owner, previous["continuation"]["taskId"])
         self.assertEqual({**progress, "current": 2}, child["plan"]["deliveryProgress"])
+        self.assertEqual([{key: source_hit[key] for key in ("kind", "name", "section")}], child["plan"]["librarySources"])
         self.assertNotIn("finalVerification", child["plan"])
         self.assertEqual("queued", child["status"])
         dispatch.assert_called_once_with(child)
+        completion_id = f"{task['id']}:{task['revision']}:complete"
+        self.assertEqual([completion_id], list(previous["progressNotes"]))
+
+        def add_legacy_notes(row):
+            self.runtime.record_continuation_note(row, "planning", "正在自动规划第 2/2 阶段「母曲面」。")
+            self.runtime.record_continuation_note(row, "queued", "已生成续建任务单「母曲面」，正在自动执行。")
+
+        self.store.change(self.owner, task["id"], add_legacy_notes)
+        snapshot = await self.runtime.request(self.runtime.TaskRequest(user_id=str(self.owner), thread_id="A", action="list"))
+        self.assertEqual([completion_id], [note["id"] for note in snapshot["conversationNotes"]])
 
     async def test_continuation_retries_connection_errors_only_before_submission(self):
         from agent_react import ModelTemporarilyUnavailable, temporary_model_failure
@@ -564,7 +613,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         recorded = []
 
         @asynccontextmanager
-        async def service(_):
+        async def service(_, *, solidworks_mode):
+            self.assertIn(solidworks_mode, ("background", "foreground"))
             yield client
 
         async def tool(_, name, **params):
@@ -1968,7 +2018,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                 active, geometry, writes, saved = None, b'', [], 0
 
                 @asynccontextmanager
-                async def service(_):
+                async def service(_, *, solidworks_mode):
+                    self.assertIn(solidworks_mode, ("background", "foreground"))
                     yield client
 
                 async def tool(_, name, **kwargs):
@@ -2076,19 +2127,21 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                      patch.object(self.app, "publish_output", AsyncMock(return_value={"savedPath": str(published)})):
                     await self.runtime.deliver(task, {"verified": True})
                 result = self.store.get(self.owner, task["id"])["result"]
-                self.assertTrue(result["desktopOpened"])
-                self.assertEqual([server], services)
                 if server == "autocad":
+                    self.assertTrue(result["desktopOpened"])
+                    self.assertEqual([server], services)
                     self.assertEqual(["acad_start", "drawing_open"], [name for name, _ in calls])
                     self.assertEqual({"path": str(published), "read_only": False}, calls[-1][1])
                 else:
-                    self.assertEqual([("open_model", {"input_data": {"file_path": str(published)}})], calls)
+                    self.assertNotIn("desktopOpened", result)
+                    self.assertEqual([], services)
+                    self.assertEqual([], calls)
                 self.assertEqual(b"verified archive", archive.read_bytes())
 
     async def test_desktop_open_failure_retains_completed_delivery(self):
-        published = self.root / "workspace.sldprt"
+        published = self.root / "workspace.dwg"
         published.write_bytes(b"verified copy")
-        task = self.store.create(self.owner, "keep-open", "opening-fails", "solidworks", {"outputTitle": "成果"})
+        task = self.store.create(self.owner, "keep-open", "opening-fails", "create", {"outputTitle": "成果"})
         open_failure = AsyncMock(side_effect=HTTPException(502, "workspace file could not be opened"))
         with patch.object(self.runtime, "open_published_geometry", open_failure), \
              patch.object(self.app, "publish_output", AsyncMock(return_value={"savedPath": str(published)})), \
@@ -2126,12 +2179,13 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(b'original-template', document.read_bytes())
 
     async def test_solidworks_focused_retry_reuses_tool_schemas_and_repairs_plan(self):
+        default_tools = set(self.app.DEFAULT_PLANNING_TOOLS)
         catalog = {
             name: {"name": name, "description": name, "schema": {
                 "type": "object", "properties": {"value": {"type": "string"}} if name == "add_rectangle" else {},
                 "required": ["value"] if name == "add_rectangle" else [],
             }}
-            for name in ("create_part", "add_rectangle", "verify_model")
+            for name in (*self.app.DEFAULT_PLANNING_TOOLS, "add_rectangle")
         }
         catalog_for = AsyncMock(return_value=catalog)
         workflow_passes = []
@@ -2144,11 +2198,11 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("create_drawing", tools)
             self.assertNotIn("create_wps_document", tools)
             if len(workflow_passes) == 1:
-                self.assertEqual(set(catalog), schemas)
+                self.assertEqual(default_tools, schemas)
                 self.assertEqual(set(catalog), set(context["solidworks_capabilities"]))
                 found = await tools["find_solidworks_tools"](names=["verify_model", "add_rectangle"])
-                self.assertEqual([], found["tools"])
-                self.assertEqual(["verify_model", "add_rectangle"], found["already_provided"])
+                self.assertEqual(["add_rectangle"], [tool["name"] for tool in found["tools"]])
+                self.assertEqual(["verify_model"], found["already_provided"])
                 return "planning"
             self.assertEqual(set(catalog), schemas)
             self.assertEqual(12, _["max_iterations"])
@@ -2188,8 +2242,10 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({"value": "12"}, saved[1]["arguments"])
         self.assertEqual(["sketch"], saved[2]["depends_on"])
 
-    async def test_compact_context_replaces_tool_schemas_with_an_index(self):
-        from context_budget import estimate_tokens
+    async def test_solidworks_schemas_can_be_reloaded_after_automatic_compaction(self):
+        from agent_react import CONTEXT_USAGE
+        from context_budget import ContextBudget
+        from openjiuwen.core.foundation.llm import UserMessage
 
         prose = "用法与注意事项的长段说明。" * 40
         catalog = {
@@ -2202,31 +2258,39 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         seen = []
 
         async def model(query, _instructions, *tools, **_kwargs):
-            context = json.loads(query)
+            messages, measured = ContextBudget("gpt-4o").fit([UserMessage(content=query)], [])
+            CONTEXT_USAGE.set(measured)
+            context = json.loads(messages[0].content)
             seen.append(context["solidworks_tool_schemas"])
-            submit = next(tool for tool in tools if tool.__name__ == "plan_solidworks_operations")
-            await submit("安装板", [{"id": "part", "tool": "create_part"}])
+            self.assertEqual("请用 SolidWorks 创建矩形安装板", context["messages"][-1]["content"])
+            actions = {tool.__name__: tool for tool in tools}
+            if "schema" not in seen[-1][0]:
+                found = await actions["find_solidworks_tools"](names=["create_part"])
+                self.assertEqual(["create_part"], [tool["name"] for tool in found["tools"]])
+                self.assertIn("schema", found["tools"][0])
+            await actions["plan_solidworks_operations"]("安装板", [{"id": "part", "tool": "create_part"}])
             return "planned"
 
         async def run(compact):
             seen.clear()
+            history = [{"role": "assistant", "content": " measurement" * 110_000}] if compact else []
             body = self.app.ChatRequest(user_id=self.owner, thread_id="compact", request_id=f"compact-{compact}",
-                workspace_path=str(self.root), compact_context=compact,
-                messages=[{"role": "user", "content": "请用 SolidWorks 创建矩形安装板"}])
+                workspace_path=str(self.root), messages=[*history, {"role": "user", "content": "请用 SolidWorks 创建矩形安装板"}])
             with patch.object(self.app, "catalog_for", AsyncMock(return_value=catalog)), \
                  patch.object(self.app, "ability", lambda fn, *_: fn), \
                  patch.object(self.app, "run_react", model):
                 response = await self.app.chat(body)
-            return estimate_tokens(seen[0]), response
+            return response
 
-        full_tokens, full = await run(False)
-        compact_tokens, compact = await run(True)
+        full = await run(False)
+        self.assertIn("schema", seen[0][0])
+        compact = await run(True)
         self.assertNotIn("schema", seen[0][0])
         self.assertEqual("find_solidworks_tools", seen[0][0]["full_schema_via"])
         self.assertEqual({"value": "number"}, seen[0][0]["required_inputs"])
-        self.assertLess(compact_tokens, full_tokens / 4)
-        self.assertTrue(compact["compactContext"])
-        self.assertFalse(full["compactContext"])
+        self.assertLess(compact["contextUsage"]["tokens"], 100_000)
+        self.assertTrue(compact["contextUsage"]["compacted"])
+        self.assertFalse(full["contextUsage"].get("compacted"))
 
     async def test_large_solidworks_plan_ignores_legacy_stage_options_and_queues(self):
         names = ("create_part", "create_extrusion", "save_as")
@@ -2545,6 +2609,38 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             model.write_bytes(b"changed")
             with self.assertRaisesRegex(HTTPException, "保存点不可用或已变化"):
                 await self.runtime.file_request(request)
+
+    async def test_stop_thread_cancels_only_its_chat_and_engineering_jobs(self):
+        thread = "stop-chat"
+        scope = (str(self.owner), thread)
+        queued = self.store.create(self.owner, thread, "queued", "wps", {}, status="queued")
+        failed = self.store.create(self.owner, thread, "failed", "solidworks_mcp", {}, status="failed")
+        note_id = f"{failed['id']}:1:failure"
+        self.store.change(self.owner, failed["id"], lambda row: row.update(
+            continuation={"status": "planning"}, failureNotes={note_id: {"status": "pending"}}))
+
+        chat, worker, continuation, note, other = [
+            asyncio.create_task(asyncio.Event().wait()) for _ in range(5)
+        ]
+        try:
+            with (patch.dict(self.runtime.CHAT_JOBS, {scope: {chat}, (str(self.owner), "other"): {other}}),
+                  patch.dict(self.runtime.JOBS, {queued["id"]: worker}),
+                  patch.dict(self.runtime.CONTINUATION_JOBS, {failed["id"]: continuation}),
+                  patch.dict(self.runtime.FAILURE_NOTE_JOBS, {note_id: note})):
+                body = self.runtime.TaskRequest(user_id=str(self.owner), thread_id=thread, action="stop_thread")
+                self.assertCountEqual([queued["id"], failed["id"]], (await self.runtime.request(body))["stopped"])
+                await asyncio.gather(chat, worker, continuation, note, return_exceptions=True)
+                self.assertTrue(all(job.cancelled() for job in (chat, worker, continuation, note)))
+                self.assertFalse(other.done())
+                self.assertEqual("interrupted", self.store.get(self.owner, queued["id"])["status"])
+                stopped = self.store.get(self.owner, failed["id"])
+                self.assertEqual("stopped", stopped["continuation"]["status"])
+                self.assertEqual("stopped", stopped["failureNotes"][note_id]["status"])
+                self.assertEqual([], (await self.runtime.request(body))["stopped"])
+        finally:
+            for job in (chat, worker, continuation, note, other):
+                job.cancel()
+            await asyncio.gather(chat, worker, continuation, note, other, return_exceptions=True)
 
     async def test_terminal_solidworks_failure_generates_one_model_note_in_its_chat(self):
         from agent_activity import activity

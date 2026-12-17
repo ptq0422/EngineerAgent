@@ -55,7 +55,7 @@ uv sync --locked --no-dev --python 3.12
 
 - **CAD 资源目录**在工作台的「设置 → CAD 资源」分别选择 DWG 组件、PAT 填充图案和 LIN 线型目录。列表递归读取子目录，显示资源数量及相对路径。自动搜索同时支持内置组件、已配置的组件目录和当前项目的 `compenent` 文件夹。DWG 可搭配同名 `.components.json` 保存元数据。自定义 PAT 的文件名需与图案名一致，一个 LIN 可以包含多个线型。未指定共享组件目录时，默认使用 `engineer/.data/cad-components`，也可以用 `CAD_COMPONENT_ROOT` 指定默认位置。
 - **WPS 模板库**使用 `engineer/.data/wps-shared/templates`。通过 WPS 模板库上传和选用 DOCX，成品保存在独立任务目录。启动前可用 `WPS_TEMPLATE_ROOT` 更换模板目录。
-- **规范资料**保存在 `engineer/.data/standards/cad` 和 `engineer/.data/standards/wps`，父目录可用 `ENGINEER_STANDARDS_ROOT` 配置。网页可上传、检索和下载来源。支持文本 PDF、DOCX、XLSX、Markdown 和 TXT。第一次检索或文件有变化时更新本地索引，内容片段和查询使用百炼 `text-embedding-v2`，共用 `DASHSCOPE_API_KEY`。
+- **资料库**包含规范库和设计知识库。新文件分别保存到 `engineer/.data/standards/standards` 和 `engineer/.data/standards/design`，父目录可用 `ENGINEER_STANDARDS_ROOT` 配置。旧 `cad` 目录在规范库可见，旧 `wps` 目录在设计知识库可见。两个库的正文和查询都使用百炼 `text-embedding-v2`，共用本地索引和 `DASHSCOPE_API_KEY`。网页可上传、检索和下载原文，支持文本 PDF、DOCX、XLSX、Markdown 和常见文本格式。
 
 长期记忆使用 agent-core 的用户变量和本地持久化 KV，规范向量索引保存在 `engineer/.data/standards-index.json`。这两项功能无需单独启动数据库服务。已附带项目 CAD 制图约定，企业规范或国家标准正文可通过工程资料库加入。
 

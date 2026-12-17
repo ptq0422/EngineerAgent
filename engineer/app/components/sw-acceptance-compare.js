@@ -50,7 +50,7 @@ export default function SwAcceptanceCompare({ result }) {
         : "未读到任何引用文件正文，期望值仅来自对话与知识库。"}
     </p>
     {knowledge?.length > 0 && <p className="sw-note">
-      知识库依据：{knowledge.map(hit => `${hit.name} · ${hit.section}`).join("；")}
+      资料库依据：{knowledge.map(hit => [({ standards: "规范库", design: "设计知识库" })[hit.kind], hit.name, hit.section].filter(Boolean).join(" · ")).join("；")}
     </p>}
     {rows.length === 0
       ? <p className="sw-note">对话、引用和知识库中没有找到明确指定的参数，因此没有可对照的条目。请先在对话中说明目标参数。</p>

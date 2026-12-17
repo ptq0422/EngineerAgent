@@ -2,8 +2,7 @@
 
 import Icon from "./ui-icon";
 import { hasTaskAcceptance } from "./task-acceptance";
-import { solidWorksFirstFailure, solidWorksReviewSteps } from "../lib/solidworks-review";
-import { TaskExecutionTime } from "./engineering-time";
+import { solidWorksReviewSteps } from "../lib/solidworks-review";
 import { designProgress } from "../lib/design-progress";
 import TaskStatus from "./task-status";
 import Button from "./ui/button";
@@ -18,17 +17,9 @@ const steps = [
   { key: "export", title: "导出文件" },
 ];
 
-const stepStatuses = {
-  analyze: ["awaiting_confirmation", "awaiting_input"],
-  generate: ["queued", "executing"],
-  verify: ["verifying"],
-  export: ["completed"],
-};
-
 // 阶段状态只由真实事件推导：没发生过的阶段保持 pending，不做乐观填充。
 export function buildTaskSteps(task) {
-  const events = task.events ?? [];
-  const { states, attemptEvents } = taskStages(task);
+  const { states } = taskStages(task);
   const plan = task.plan ?? {};
   const geometry = plan.geometry ?? {};
   const stages = geometry.stages ?? [];
@@ -69,16 +60,7 @@ export function buildTaskSteps(task) {
       : step.key === "verify" && nativeTools ? "核对输出" : step.title,
     status: states[index],
     detail: details[step.key],
-    time: stepTime(step.key === "analyze" ? events : attemptEvents, step.key),
   }));
-}
-
-// 每个阶段真实发生的时间，来自 events 里对应状态的时间戳。
-function stepTime(events, key) {
-  const event = events.findLast(item => stepStatuses[key].includes(item.status));
-  if (!event?.at) return null;
-  const date = new Date(event.at);
-  return Number.isNaN(date.getTime()) ? null : date.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" });
 }
 
 export function openTaskReview(task, threadId, view = "plan") {
@@ -94,7 +76,6 @@ export default function TaskTimeline({ task, threadId, afterArtifact }) {
   const completed = task.status === "completed";
   const unresolved = unresolvedRequirements(task);
   const progress = task.kind === "solidworks_mcp" && task.plan?.operations?.length ? designProgress(task) : null;
-  const firstFailure = solidWorksFirstFailure(task);
   const belowCompletedArtifact = completed && afterArtifact;
   const current = items.find(item => item.status === "failed" || item.status === "running");
   const needsReview = !task.reportOutdated && task.status === "awaiting_confirmation";
@@ -113,7 +94,6 @@ export default function TaskTimeline({ task, threadId, afterArtifact }) {
           <strong>{item.title}</strong>
           <p>{item.detail}</p>
         </div>
-        {item.time && <time className="task-step-time">{item.time}</time>}
       </li>)}
     </ol>;
   return <section className={`task-timeline${belowCompletedArtifact ? " task-timeline--after-artifact" : ""}`}
@@ -136,13 +116,7 @@ export default function TaskTimeline({ task, threadId, afterArtifact }) {
         <span>{progress?.percent != null ? `${progress.done} / ${progress.total} 项 · ${progress.percent}%` : `${done} / ${items.length} 步完成`}</span>
       </summary>
       {timeline}
-      <TaskExecutionTime task={task} details />
     </details>
-    {firstFailure && <p className="task-timeline-error" role="status">{firstFailure}</p>}
-    {task.error && !task.failureNoteInChat && task.error !== firstFailure &&
-      <p className="task-timeline-error" role="status">{task.error}</p>}
-    {task.result?.saveError && task.result.saveError !== task.error &&
-      <p className="task-timeline-error" role="status">{task.result.saveError}</p>}
     {unresolved.length > 0 && <p className="task-warning" role="status">
       {unresolved.length} 项验收未通过或待核对。请查看验收详情。
     </p>}

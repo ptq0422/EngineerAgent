@@ -19,7 +19,7 @@ from openjiuwen.core.single_agent.rail.base import AgentRail
 
 from agent_models import AGENT_TIMEOUT, DEFAULT_MODEL, REQUEST_MODEL, channel_unavailable_message, model_configs
 from agent_activity import activity
-from context_budget import usage
+from context_budget import CONTEXT_LIMIT, CONTEXT_LIMIT_ERROR, ContextBudget
 
 logger = logging.getLogger(__name__)
 TEXT_STREAM = ContextVar("text_stream", default=None)
@@ -166,9 +166,33 @@ async def run_react(query, instructions, *tools, max_iterations=DEFAULT_REACT_IT
         prompt_template=[{"role": "system", "content": instructions}],
         max_iterations=max_iterations, parallel_tool_calls=False,
     ))
-    CONTEXT_USAGE.set(usage({"instructions": instructions, "query": query,
-                             "tool_schemas": [{"name": item.card.name, "description": item.card.description,
-                                               "parameters": item.card.input_params} for item in tools]}))
+    budget = ContextBudget(request.model_name)
+    context_usage = {}
+    CONTEXT_USAGE.set(context_usage)
+    context_limit_reached = False
+
+    async def check_context(ctx):
+        nonlocal context_limit_reached
+        window = ctx.extra["_final_request_context_window"]
+        messages, measured = budget.fit(ctx.inputs.messages, ctx.inputs.tools)
+        compacted = context_usage.get("compacted", False) or measured.get("compacted", False)
+        context_usage.clear()
+        context_usage.update(measured, limit=CONTEXT_LIMIT, compacted=compacted)
+        if measured.get("compacted"):
+            logger.info("Compacted %s model context: %d -> %d input tokens (estimated)",
+                        request.model_name, measured["tokensBefore"], measured["tokens"])
+        if measured["tokens"] > CONTEXT_LIMIT:
+            context_limit_reached = True
+            logger.warning("Blocked %s model request with an estimated %d input tokens",
+                           request.model_name, measured["tokens"])
+            return {"output": CONTEXT_LIMIT_ERROR}
+        # Project the compacted content onto this provider window. The full
+        # conversation and tool results remain in the request's backing context.
+        ctx.inputs.messages = messages
+        window.context_messages = messages[len(window.system_messages):]
+        return None
+
+    agent.set_final_request_check(check_context)
     registered = []
     argument_rail = RepeatedToolArgumentsRail(completed)
     event = {}
@@ -194,6 +218,8 @@ async def run_react(query, instructions, *tools, max_iterations=DEFAULT_REACT_IT
                             await sink({"delta": chunk.payload["content"]})
                         elif chunk.type == "answer":
                             answer = chunk.payload
+                if context_limit_reached:
+                    raise HTTPException(413, CONTEXT_LIMIT_ERROR)
                 output = answer.get("output")
                 if answer.get("truncated_by_max_iterations") or output == "Max iterations reached without completion":
                     raise ReActIterationLimit(max_iterations)
@@ -202,7 +228,7 @@ async def run_react(query, instructions, *tools, max_iterations=DEFAULT_REACT_IT
         return output.strip()
     except TimeoutError as exc:
         raise PlanningTimeout() from exc
-    except (ReActIterationLimit, ModelTemporarilyUnavailable):
+    except HTTPException:
         raise
     except Exception as exc:
         logger.error("ReAct request failed for %s (%s)", request.model_name, type(exc).__name__)

@@ -6,6 +6,7 @@ import EmptyState from "./ui/empty-state";
 import Button from "./ui/button";
 import IconButton from "./ui/icon-button";
 import SwModelView from "./sw-model-view";
+import { useOpenPreview } from "../lib/chat-context";
 
 function WordPreview({ data }) {
   return <article className="office-preview word-preview" aria-label="Word 文档预览">
@@ -122,6 +123,18 @@ export function RemoteFilePreview({ url, name, onReference, referencePath }) {
       referencePath={referencePath} onReference={onReference} />;
   }
   return <WordPreview data={data} />;
+}
+
+export function WorkbenchPreviewButton({ name, url, path, label = "预览", tutorialTarget }) {
+  const open = useOpenPreview();
+  if (!open) return <FilePreviewDialog name={name} url={url} triggerLabel={label}
+    tutorialTarget={tutorialTarget?.replace(/-open$/, "")} />;
+  return <Button size="sm" variant="ghost" icon="eye" aria-label={`${label} ${name}`}
+    aria-controls="workbench-preview" data-tutorial-target={tutorialTarget}
+    onClick={event => {
+      event.currentTarget.closest("dialog")?.close();
+      open({ name, path, previewUrl: url });
+    }}>{label}</Button>;
 }
 
 export function FilePreviewDialog({ name, url, download, children, className = "", triggerLabel = "预览",

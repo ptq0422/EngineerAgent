@@ -67,6 +67,7 @@ class SolidWorksToolTests(unittest.IsolatedAsyncioTestCase):
 
         for stage, verification in [
             (1, None),
+            (2, {"status": "success", "verdict": "pass"}),
             (2, {"status": "success", "verdict": "fail"}),
             (2, RuntimeError("测量通道中断")),
         ]:
@@ -74,10 +75,13 @@ class SolidWorksToolTests(unittest.IsolatedAsyncioTestCase):
                 output = Path(directory) / "part.sldprt"
                 active = "Part1"
                 verify_calls = []
+                closed = []
                 client = SimpleNamespace(list_tools=AsyncMock(return_value=[
                     SimpleNamespace(name=name, description=name, input_params={})
                     for name in ("create_part", "save_file", "list_open_documents", "verify_model")
-                ]))
+                ] + [SimpleNamespace(name="close_model", description="close_model", input_params={
+                    "properties": {"input_data": {"properties": {"file_path": {"type": "string"}}}},
+                })]))
 
                 @asynccontextmanager
                 async def service(_):
@@ -93,10 +97,16 @@ class SolidWorksToolTests(unittest.IsolatedAsyncioTestCase):
                         return {"status": "success", "file_path": active}
                     if name == "verify_model":
                         self.assertTrue(output.is_file())
+                        self.assertFalse(closed)
                         verify_calls.append(kwargs["input_data"])
                         if isinstance(verification, Exception):
                             raise verification
                         return verification
+                    if name == "close_model":
+                        self.assertTrue(output.is_file())
+                        self.assertEqual({"file_path": str(output)}, kwargs["input_data"])
+                        closed.append(str(output))
+                        return {"status": "success", "window": "closed"}
                     return {"status": "success"}
 
                 plan = {
@@ -121,9 +131,15 @@ class SolidWorksToolTests(unittest.IsolatedAsyncioTestCase):
                 else:
                     self.assertEqual([{"solid_body_count": 1}], verify_calls)
                     phase.assert_awaited_once_with("verifying")
-                    expectation = "inconclusive" if isinstance(verification, Exception) else "fail"
+                    expectation = "inconclusive" if isinstance(verification, Exception) else verification["verdict"]
                     self.assertEqual(expectation, result["modelChecks"][0]["result"]["verdict"])
-                    self.assertIn("未确认" if expectation == "inconclusive" else "未通过", message)
+                    self.assertIn({"inconclusive": "未确认", "fail": "未通过", "pass": "测量已完成"}[expectation], message)
+                if stage == 1 or expectation == "pass":
+                    self.assertEqual([str(output)], closed)
+                    self.assertEqual([{"file_path": str(output), "window": "closed"}], result["closedPartWindows"])
+                else:
+                    self.assertEqual([], closed)
+                    self.assertNotIn("closedPartWindows", result)
 
     def test_default_assembly_delivery(self):
         from solidworks_tools import default_assembly_drawing
@@ -1281,7 +1297,7 @@ class SolidWorksToolTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(2, len(connections))
 
     async def test_interrupted_save_recovers_from_disk_or_retries_once(self):
-        for mode in ("confirmed", "closed", "retry"):
+        for mode in ("confirmed", "closed", "retry", "empty"):
             with self.subTest(mode=mode), TemporaryDirectory() as folder:
                 root = Path(folder)
                 artifact, output = root / "report.json", root / "final.sldprt"
@@ -1312,6 +1328,10 @@ class SolidWorksToolTests(unittest.IsolatedAsyncioTestCase):
                         active = str(output)
                     if name == "save_file":
                         saves.append(name)
+                        if mode == "empty":
+                            output.touch()
+                            active = None
+                            return {"status": "error", "message": "COM error in save_file: (-2147023170, RPC failed)"}
                         if mode in {"confirmed", "closed"}:
                             output.write_bytes(b"model")
                             active = str(output) if mode == "confirmed" else None
@@ -1326,9 +1346,13 @@ class SolidWorksToolTests(unittest.IsolatedAsyncioTestCase):
                               call("save", "save_file", input_data={"file_path": {"$output": output.name}})]
                 plan = {"operations": operations, "outputNames": [output.name], "outputFolder": folder}
                 with patch("solidworks_tools.asyncio.sleep", new_callable=AsyncMock):
-                    await execute_sequence(plan, artifact, service, tool, AsyncMock())
+                    if mode == "empty":
+                        with self.assertRaisesRegex(HTTPException, "已重连，写入结果未确认"):
+                            await execute_sequence(plan, artifact, service, tool, AsyncMock())
+                    else:
+                        await execute_sequence(plan, artifact, service, tool, AsyncMock())
                 self.assertEqual(2 if mode == "retry" else 1, len(saves))
-                self.assertEqual(b"model", output.read_bytes())
+                self.assertEqual(b"" if mode == "empty" else b"model", output.read_bytes())
 
     async def test_lost_checkpoint_source_is_reopened_only_if_no_model_write_followed_open(self):
         for edited in (False, True):

@@ -240,7 +240,7 @@ async def run_acceptance(body: AcceptanceWorkflowRequest, service, tool):
                "reference_documents": [{"path": document.path, "content": document.content}
                                        for document in body.reference_documents],
                "project_description": body.project_description,
-               "knowledge": [{"name": hit["name"], "section": hit["section"], "text": hit["text"][:1500]}
+               "knowledge": [{"kind": hit.get("kind"), "name": hit["name"], "section": hit["section"], "text": hit["text"][:1500]}
                              for hit in knowledge]}
     model_name, expectations = await _expectations(context, inventory)
 
@@ -261,4 +261,4 @@ async def run_acceptance(body: AcceptanceWorkflowRequest, service, tool):
             "componentCount": instance_count, "inspectedComponents": len(measured),
             "componentLimit": COMPONENT_LIMIT, "inventory": inventory, "rows": rows, "counts": counts,
             "referenceDocuments": [document.path for document in body.reference_documents],
-            "knowledge": [{"name": hit["name"], "section": hit["section"]} for hit in knowledge]}
+            "knowledge": [{"kind": hit.get("kind"), "name": hit["name"], "section": hit["section"]} for hit in knowledge]}

@@ -20,7 +20,7 @@ export async function requestUpstream(connection, mode, messages, signal, timeou
       body: JSON.stringify(model ? { model: name, messages, ...(context.onDelta && { stream: true }) } : {
         messages, thread_id: context.threadId || "initial", request_id: context.requestId || "", cad_template: context.cadTemplate || null, model_config_override: context.modelConfig, ...(workspace && { workspace }), ...(context.projectDescription && { project_description: context.projectDescription }),
         ...(localUserId && { user_id: localUserId, model_profile: context.modelProfile, stream: Boolean(context.onActivity || context.onHeartbeat), activity_id: context.activityId, workspace_path: context.workspacePath, project_path: context.projectPath, active_dwg: context.activeDwg,
-          web_search: context.webSearch, compact_context: context.compactContext === true,
+          web_search: context.webSearch, reasoning_effort: context.reasoningEffort,
           attachment_ids: context.attachmentIds, visual_paths: context.visualPaths }),
       }),
     });
@@ -30,7 +30,7 @@ export async function requestUpstream(connection, mode, messages, signal, timeou
         const data = await response.json().catch(() => null);
           if (typeof data?.error === "string") return {
             error: data.error, retryable: data.retryable ?? [408, 429, 502, 503, 504].includes(status),
-            retryReason: data.retryReason,
+            retryReason: data.retryReason, status,
           };
       }
       const hint = statusDetails[status] || (status >= 500 ? "上游服务发生错误。" :
@@ -80,7 +80,7 @@ export async function requestUpstream(connection, mode, messages, signal, timeou
         sources: data.sources, drawingUnit: data.drawingUnit, savedPath: data.savedPath, saveError: data.saveError,
         outputReceipt: data.outputReceipt, webSources: data.webSources,
         workspaceChanged: data.workspaceChanged, webWarning: data.webWarning,
-        contextUsage: data.contextUsage, compactContext: data.compactContext }) };
+        contextUsage: data.contextUsage }) };
   } catch (error) {
     if (deadline.aborted) return { error: `连接超时（${timeout / 1000} 秒）。`, retryable: true };
     const code = error.cause?.code;

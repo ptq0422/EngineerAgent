@@ -33,7 +33,7 @@ export default function useWorkspaceFiles({ restored, bindingId, threadId, hasTh
     setNote("");
     try {
       if (action === "choose") {
-        const selected = await workspaceRequest("choose-workspace", bindingId);
+        const selected = await workspaceRequest({ action: "choose-workspace", binding: bindingId });
         if (id === requestId.current && selected.binding) changeBinding(selected.binding);
         return;
       }
@@ -41,7 +41,7 @@ export default function useWorkspaceFiles({ restored, bindingId, threadId, hasTh
         if (hasThreadBinding) { changeBinding(undefined); return; }
         return;
       }
-      const result = await workspaceRequest(undefined, bindingId, threadId, path);
+      const result = await workspaceRequest({ binding: bindingId, thread: threadId, directory: path });
       if (id !== requestId.current) return;
       const folderChanged = (result.outputFolder ?? null) !== folder;
       setFolder(result.outputFolder ?? null);

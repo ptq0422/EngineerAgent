@@ -3,6 +3,7 @@
 import os
 from contextvars import ContextVar
 from pathlib import Path
+from typing import Literal, get_args
 from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
@@ -12,6 +13,8 @@ from openjiuwen.core.foundation.llm import LLMApiMode, ModelClientConfig, ModelR
 load_dotenv(os.getenv("ENGINEER_AGENT_ENV_FILE") or Path(__file__).with_name(".env.agent.local"))
 
 REQUEST_MODEL = ContextVar("request_model", default=None)
+REQUEST_REASONING_EFFORT = ContextVar("request_reasoning_effort", default=None)
+ReasoningEffort = Literal["low", "medium", "high", "xhigh"]
 
 DEFAULT_MODEL = os.getenv("ENGINEER_AGENT_MODEL", "gpt-6.1-sol")
 MODEL_TIMEOUT = 600
@@ -37,6 +40,10 @@ PROFILES = {
 
 def available_models():
     return [name for name, (_, _, key) in PROFILES.items() if os.getenv(key)]
+
+
+def reasoning_efforts(profile):
+    return get_args(ReasoningEffort) if profile in GPT_GATEWAY_MODELS else ()
 
 
 def channel_unavailable_message(name, base_url):
@@ -68,9 +75,10 @@ def model_configs(name: str):
         if not key:
             raise ValueError(f"{name} 尚未配置服务端密钥（{key_name}）。")
     api_mode = LLMApiMode.Responses if url.rstrip("/") == GPT_GATEWAY_URL and name in GPT_GATEWAY_MODELS else None
+    effort = REQUEST_REASONING_EFFORT.get() if not isinstance(custom, dict) and api_mode == LLMApiMode.Responses else None
     request = ModelRequestConfig(
         model=name,
-        reasoning={"mode": "disabled"} if provider in {"DeepSeek", "DashScope"} else None,
+        reasoning={"effort": effort} if effort else {"mode": "disabled"} if provider in {"DeepSeek", "DashScope"} else None,
     )
     client = ModelClientConfig(client_provider=provider, api_base=url, api_key=key, timeout=MODEL_TIMEOUT,
                                verify_ssl=True, api_mode=api_mode)

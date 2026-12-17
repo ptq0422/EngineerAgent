@@ -35,6 +35,7 @@ crashed SolidWorks 2026 in its idle-time refresh (COM pitfall #26).
 from __future__ import annotations
 
 import glob
+import math
 import ntpath
 import os
 import re
@@ -675,6 +676,8 @@ class SolidWorksDrawingStandardMixin:
         )
         anchor = self._attempt(lambda: t.AnchorType, default=None)
         x, y = float(pos[0]), float(pos[1])
+        if width <= 0 or height <= 0 or not all(map(math.isfinite, (x, y, width, height))):
+            return None
         right_anchored = anchor in (
             _SW_BOM_ANCHOR_TOP_RIGHT,
             _SW_BOM_ANCHOR_BOTTOM_RIGHT,
@@ -767,16 +770,20 @@ class SolidWorksDrawingStandardMixin:
             view = self._attempt(lambda: view.GetNextView(), default=None)
         return [_grow(box, BOM_GAP) for box in boxes]
 
-    def _new_bom_sheet(self, drawing: Any, view: Any, config: str, box: Box, name: str) -> Any:
-        from .drawing_pack import PAPER_SIZES
+    def _move_bom_annotation(self, table: Any, dx: float, dy: float) -> None:
+        table = _sw_type_info.flagged(table, "ITableAnnotation")
+        annotation = self._attempt(
+            lambda: _sw_type_info.flagged(table.GetAnnotation(), "IAnnotation"),
+            default=None,
+        )
+        pos = self._attempt(lambda: annotation.GetPosition(), default=None)
+        if isinstance(pos, (list, tuple)) and len(pos) >= 2:
+            z = float(pos[2]) if len(pos) > 2 else 0.0
+            self._attempt(lambda: annotation.SetPosition(float(pos[0]) + dx, float(pos[1]) + dy, z), default=False)
 
-        required_width = box[2] - box[0] + 2 * BORDER_INSET + 0.080
-        required_height = box[3] - box[1] + 2 * BORDER_INSET
-        size = next(((code, width / 1000, height / 1000)
-                     for code, width, height in PAPER_SIZES.values()
-                     if width / 1000 >= required_width and height / 1000 >= required_height), None)
-        if size is None:
-            raise RuntimeError("The measured BOM does not fit on a dedicated ISO sheet up to A0.")
+    def _new_bom_sheet(
+        self, drawing: Any, view: Any, config: str, size: tuple[int, float, float], name: str,
+    ) -> Any:
         reference = _sw_type_info.flagged(view, "IView")
         path = str(self._attempt(lambda: reference.GetReferencedModelName(), default="") or "")
         if not path:
@@ -809,6 +816,8 @@ class SolidWorksDrawingStandardMixin:
         preferred_area: Box | None = None,
     ) -> tuple[Any, dict[str, Any]]:
         """Insert, measure and if necessary replace a BOM on a clear sheet area."""
+        from .drawing_pack import PAPER_SIZES
+
         drawing = _sw_type_info.flagged(self.currentModel, "IDrawingDoc")
         view = _resolve_drawing_view(self, drawing, view_name)
         if view is None:
@@ -862,9 +871,24 @@ class SolidWorksDrawingStandardMixin:
             if any(str(feature.Name) not in before for feature in self._bom_features(model)):
                 raise RuntimeError("The newly inserted BOM is still present after deletion.")
 
+        def remove_bom_sheet(name: str) -> None:
+            try:
+                if name in self._sheet_names(drawing):
+                    model.ClearSelection2(True)
+                    selected = model.Extension.SelectByID2(name, "SHEET", 0, 0, 0, False, 0, _null_callout(), 0)
+                    if not selected or not model.Extension.DeleteSelection2(0) or name in self._sheet_names(drawing):
+                        raise RuntimeError(f"Could not remove incomplete BOM sheet '{name}'.")
+            finally:
+                if not drawing.ActivateSheet(original_sheet):
+                    raise RuntimeError(f"Could not restore drawing sheet '{original_sheet}'.")
+
         def fits(candidate: Box | None, area: Box, obstacles: list[Box]) -> bool:
             return bool(candidate and _layout.inside(candidate, _grow(area, 1e-6))
                         and not any(_layout.box_overlap(candidate, item, pad=-1e-6) for item in obstacles))
+
+        def measure(table: Any) -> Box | None:
+            self._attempt(lambda: model.EditRebuild3(), default=None)
+            return self._table_box(table)
 
         try:
             table = insert(view, use_anchor, (x_mm or 0.0) / 1000.0, (y_mm or 0.0) / 1000.0)
@@ -889,33 +913,56 @@ class SolidWorksDrawingStandardMixin:
                         target = None
                 if target is None:
                     names = set(self._sheet_names(drawing))
-                    dedicated = next(name for name in ("BOM", *(f"BOM-{i}" for i in range(2, len(names) + 2)))
-                                     if name not in names)
-                    new_view = self._new_bom_sheet(drawing, view, config, box, dedicated)
-                    new_sheet = self._sheet_bounds(drawing)
-                    if new_sheet is None or self._active_sheet(drawing) != dedicated:
-                        raise RuntimeError("Could not verify the dedicated BOM sheet is active.")
-                    area = _grow(new_sheet, -BORDER_INSET)
-                    obstacles = self._bom_obstacles(drawing, new_sheet)
-                    target = free_bom_box(box, area, obstacles)
-                    if target is None:
-                        raise RuntimeError("The measured BOM does not fit on the dedicated sheet.")
-                    table = insert(new_view, False, *target[:2])
-                    box = self._table_box(table)
-                    if not fits(box, area, obstacles):
-                        raise RuntimeError("The BOM placement on the dedicated sheet did not match its measured bounds.")
+                    name = next(name for name in ("BOM", *(f"BOM-{i}" for i in range(2, len(names) + 2)))
+                                if name not in names)
+                    for paper, (code, width_mm, height_mm) in PAPER_SIZES.items():
+                        width, height = width_mm / 1000, height_mm / 1000
+                        if shift_into(box, _grow((0.0, 0.0, width, height), -BORDER_INSET)) is None:
+                            continue
+                        dedicated = name
+                        new_view = self._new_bom_sheet(drawing, view, config, (code, width, height), name)
+                        self._attempt(lambda: model.EditRebuild3(), default=None)
+                        new_sheet = self._sheet_bounds(drawing)
+                        if new_sheet is None or self._active_sheet(drawing) != name:
+                            raise RuntimeError("Could not verify the dedicated BOM sheet is active.")
+                        area = _grow(new_sheet, -BORDER_INSET)
+                        obstacles = self._bom_obstacles(drawing, new_sheet)
+                        x, y = (free_bom_box(box, area, obstacles) or area)[:2]
+                        table = insert(new_view, False, x, y)
+                        inserted = measured = measure(table)
+                        logger.debug("BOM on dedicated {} sheet {!r}: requested=({}, {}), measured={}, area={}, obstacles={}",
+                                     paper.upper(), name, x, y, inserted, area, obstacles)
+
+                        if (inserted is not None and not fits(inserted, area, obstacles)
+                                and (target := free_bom_box(inserted, area, obstacles))):
+                            self._move_bom_annotation(table, target[0] - inserted[0], target[1] - inserted[1])
+                            measured = measure(table)
+                            logger.debug("BOM reposition on {!r}: target={}, measured={}", name, target, measured)
+                            if not fits(measured, area, obstacles) and (target := free_bom_box(measured or inserted, area, obstacles)):
+                                # If SetPosition is ignored, compensate for the observed insertion offset.
+                                remove_new_bom()
+                                table = insert(new_view, False, x + target[0] - inserted[0], y + target[1] - inserted[1])
+                                measured = measure(table)
+                                logger.debug("BOM reinsertion on {!r}: target={}, measured={}", name, target, measured)
+
+                        if measured is not None:
+                            box = measured
+                        elif inserted is not None:
+                            box = inserted
+                        if fits(measured, area, obstacles):
+                            break
+                        remove_new_bom()
+                        remove_bom_sheet(name)
+                        dedicated = None
+                    else:
+                        raise RuntimeError("The BOM could not be verified on a dedicated ISO sheet up to A0.")
             rows = self._attempt(lambda: _sw_type_info.flagged(table, "ITableAnnotation").RowCount)
         except Exception:
             try:
                 remove_new_bom()
-                if dedicated and dedicated in self._sheet_names(drawing):
-                    model.ClearSelection2(True)
-                    selected = model.Extension.SelectByID2(dedicated, "SHEET", 0, 0, 0, False, 0, _null_callout(), 0)
-                    if not selected or not model.Extension.DeleteSelection2(0) or dedicated in self._sheet_names(drawing):
-                        raise RuntimeError(f"Could not remove incomplete BOM sheet '{dedicated}'.")
             finally:
-                if dedicated and not drawing.ActivateSheet(original_sheet):
-                    raise RuntimeError(f"Could not restore drawing sheet '{original_sheet}'.")
+                if dedicated:
+                    remove_bom_sheet(dedicated)
             raise
         if dedicated and not drawing.ActivateSheet(original_sheet):
             raise RuntimeError(f"BOM placed on '{dedicated}', but could not restore sheet '{original_sheet}'.")

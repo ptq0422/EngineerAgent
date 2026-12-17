@@ -16,6 +16,21 @@ def segment(start, end, *, construction=False):
 
 
 class RectangleRecoveryTests(unittest.TestCase):
+    def test_rectangle_does_not_retry_after_native_rpc_failure(self):
+        fault = RuntimeError("COM error in add_rectangle: (-2147023170, RPC failed)")
+        manager = SimpleNamespace(CreateCornerRectangle=MagicMock(side_effect=fault),
+                                  Create3PointCornerRectangle=MagicMock(), CreateLine=MagicMock())
+        adapter = SimpleNamespace(currentSketchManager=manager,
+                                  _register_sketch_entity=MagicMock(),
+                                  _handle_com_operation=lambda _, operation: operation())
+        with self.assertRaises(RuntimeError) as caught:
+            sketch._add_rectangle_impl(adapter, -13, -13, 13, 13)
+        self.assertIs(fault, caught.exception)
+        manager.CreateCornerRectangle.assert_called_once_with(-.013, -.013, 0, .013, .013, 0)
+        manager.Create3PointCornerRectangle.assert_not_called()
+        manager.CreateLine.assert_not_called()
+        adapter._register_sketch_entity.assert_not_called()
+
     def test_native_square_is_deleted_and_replaced_with_requested_rectangle(self):
         for from_center, native_retry in product((False, True), repeat=2):
             with self.subTest(from_center=from_center, native_retry=native_retry):

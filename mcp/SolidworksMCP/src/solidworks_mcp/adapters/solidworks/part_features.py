@@ -25,7 +25,7 @@ from typing import Any, cast
 from .. import sw_type_info
 from ..base import AdapterResult, AdapterResultStatus
 from ..entity_ids import Pick
-from .com_utils import as_list, double_array
+from .com_utils import as_list, double_array, selection_count
 from .features import (
     _PICK_TOLERANCE_M,
     _BodyEntityPicker,
@@ -383,11 +383,38 @@ def _feature_name(adapter: Any, feature: Any) -> str | None:
     return str(name) if name else None
 
 
-def _last_feature_name(adapter: Any) -> str | None:
-    """The newest feature's name, for calls that return nothing (rib, shell)."""
-    model = adapter.currentModel
-    feature = adapter._attempt(lambda: model.FeatureByPositionReverse(0), default=None)
-    return _feature_name(adapter, feature) if feature is not None else None
+def _features_of_type(model: Any, type_name: str) -> dict[int, Any]:
+    """Read the native IDs and dispatches for top-level features of this type."""
+    manager = model.FeatureManager
+    sw_type_info.flag_members(manager, "GetFeatures")
+    features = as_list(manager.GetFeatures(True))
+    if not features:
+        raise RuntimeError("Could not read the SolidWorks feature tree.")
+    identified = {}
+    for feature in features:
+        sw_type_info.flag_members(feature, "GetTypeName2", "GetID", "Select2")
+        if feature.GetTypeName2() == type_name:
+            feature_id = int(feature.GetID())
+            if feature_id in identified:
+                raise RuntimeError(f"SolidWorks returned duplicate {type_name} feature IDs.")
+            identified[feature_id] = feature
+    return identified
+
+
+def _remove_new_feature(adapter: Any, model: Any, type_name: str, feature_id: int) -> bool:
+    """Delete only the confirmed new native feature, without cascading."""
+    before = _features_of_type(model, type_name)
+    feature = before.get(feature_id)
+    if feature is None:
+        return False
+    model.ClearSelection2(True)
+    try:
+        if not feature.Select2(False, 0) or selection_count(adapter, model) != 1:
+            return False
+        model.Extension.DeleteSelection2(0)
+        return _features_of_type(model, type_name).keys() == before.keys() - {feature_id}
+    finally:
+        model.ClearSelection2(True)
 
 
 class _Picks:
@@ -453,6 +480,7 @@ class SolidWorksPartFeaturesMixin:
         must_change: bool = True,
         first_feature: bool = False,
         direction: int = 0,
+        inserted_type: str | None = None,
     ) -> AdapterResult[dict[str, Any]]:
         """Run ``build`` on the COM thread and judge it by the volume.
 
@@ -465,6 +493,8 @@ class SolidWorksPartFeaturesMixin:
                 an unreadable volume before counts as zero.
             direction: 1 when the feature must add material (a boss sweep),
                 -1 when it must remove it (a cut sweep), 0 for either.
+            inserted_type: Native feature type for COM methods that don't
+                return a feature. Identify the insertion by its new feature ID.
 
         Returns:
             The feature's data plus the volume before, after and change; an
@@ -472,10 +502,28 @@ class SolidWorksPartFeaturesMixin:
             solid feature that changed nothing is deleted first).
         """
         adapter: Any = self
-        if not adapter.currentModel:
+        model = adapter.currentModel
+        if not model:
             return AdapterResult(
                 status=AdapterResultStatus.ERROR, error="No active model"
             )
+        inserted_id = None
+
+        def build_and_identify() -> dict[str, Any]:
+            nonlocal inserted_id
+            if inserted_type is None:
+                return build()
+            before = _features_of_type(model, inserted_type)
+            data = build()
+            after = _features_of_type(model, inserted_type)
+            added = after.keys() - before.keys()
+            if not added:
+                raise RuntimeError(f"SolidWorks did not add a {inserted_type} feature.")
+            if not before.keys() <= after.keys() or len(added) != 1:
+                raise RuntimeError(f"Could not identify a single new {inserted_type} feature.")
+            inserted_id = next(iter(added))
+            return {**data, "name": _feature_name(adapter, after[inserted_id])}
+
         if first_feature:
             # The part may have no body: the summary reads 0 where the mass
             # properties fail.
@@ -485,10 +533,33 @@ class SolidWorksPartFeaturesMixin:
             before = await self._volume()
         result = cast(
             AdapterResult[dict[str, Any]],
-            adapter._handle_com_operation(operation, build),
+            adapter._handle_com_operation(operation, build_and_identify),
         )
         if not result.is_success:
             return result
+        name = (result.data or {}).get("name")
+
+        async def reject(error: str) -> AdapterResult[dict[str, Any]]:
+            if adapter.currentModel is model:
+                if inserted_type is not None and inserted_id is not None:
+                    removal = adapter._handle_com_operation(
+                        f"{operation}_rollback",
+                        lambda: _remove_new_feature(adapter, model, inserted_type, inserted_id),
+                    )
+                    deleted = removal.is_success and removal.data is True
+                elif name:
+                    deleted = (await adapter.delete_feature(name)).is_success
+                else:
+                    deleted = False
+                feature = f"feature {name}" if name else "the new feature"
+                error += (
+                    f" Rollback removed {feature}." if deleted
+                    else f" Rollback could not confirm removal of {feature}."
+                )
+            else:
+                error += " The active model changed before rollback."
+            return AdapterResult(status=AdapterResultStatus.ERROR, error=error)
+
         after = await self._volume()
         if before is None or after is None:
             return AdapterResult(
@@ -500,34 +571,18 @@ class SolidWorksPartFeaturesMixin:
             )
         unchanged = abs(after - before) <= before * _NO_CHANGE
         if must_change and unchanged:
-            name = (result.data or {}).get("name")
-            if name:
-                await adapter.delete_feature(name)
-            return AdapterResult(
-                status=AdapterResultStatus.ERROR,
-                error=(
-                    f"{operation} made no change to the part (volume "
-                    f"{before:.1f} mm³ before and after); SolidWorks built "
-                    f"nothing, so the feature{f' {name}' if name else ''} was "
-                    "removed again. Check the picked faces, edges or sketch."
-                ),
+            return await reject(
+                f"{operation} made no change to the part (volume {before:.1f} mm³ before and after). "
+                "Check the picked faces, edges or sketch."
             )
         if must_change and direction and (after - before) * direction < 0:
             # A cut that added material, or a boss that removed it: the
             # profile or path is not what the agent meant (spec
             # tools/swept-features).
-            name = (result.data or {}).get("name")
-            if name:
-                await adapter.delete_feature(name)
             wanted, got = ("add", "removed") if direction > 0 else ("remove", "added")
-            return AdapterResult(
-                status=AdapterResultStatus.ERROR,
-                error=(
-                    f"{operation} should {wanted} material but {got} "
-                    f"{abs(after - before):.1f} mm³ ({before:.1f} -> {after:.1f} "
-                    f"mm³), so the feature{f' {name}' if name else ''} was "
-                    "removed again."
-                ),
+            return await reject(
+                f"{operation} should {wanted} material but {got} "
+                f"{abs(after - before):.1f} mm³ ({before:.1f} -> {after:.1f} mm³)."
             )
         if not must_change and not unchanged:
             return AdapterResult(
@@ -537,19 +592,13 @@ class SolidWorksPartFeaturesMixin:
                     f"{after:.1f} mm³); a cosmetic thread must not."
                 ),
             )
-        name = (result.data or {}).get("name")
         issues = self._rebuild_issues(operation, name)
         errors = [issue for issue in issues if issue["severity"] == "error"]
         if errors:
-            if name:
-                await adapter.delete_feature(name)
-            return AdapterResult(
-                status=AdapterResultStatus.ERROR,
-                error=(
-                    f"{operation}: SolidWorks reports {errors[0]['code_name']} on "
-                    f"{name}: {errors[0]['description']} {errors[0]['hint']} The "
-                    "feature was removed again."
-                ),
+            issue = errors[0]
+            return await reject(
+                f"{operation}: SolidWorks reports {issue['code_name']} on {name}: "
+                f"{issue['description']} {issue['hint']}"
             )
         measured = _with_volume_change(result, before, after)
         if issues:
@@ -714,13 +763,12 @@ class SolidWorksPartFeaturesMixin:
             doc = sw_type_info.flagged(model, "IModelDoc2")
             doc.InsertFeatureShell(_mm(thickness), bool(outward))
             return {
-                "name": _last_feature_name(adapter),
                 "thickness_mm": float(thickness),
                 "faces_removed": len(faces),
                 "outward": bool(outward),
             }
 
-        return await self._measured("create_shell", build)
+        return await self._measured("create_shell", build, inserted_type="Shell")
 
     async def add_draft(
         self,
@@ -812,13 +860,12 @@ class SolidWorksPartFeaturesMixin:
                 False,  # IsDraftedFromWall
             )
             return {
-                "name": _last_feature_name(adapter),
                 "sketch": sketch,
                 "thickness_mm": float(thickness),
                 "both_sides": bool(both_sides),
             }
 
-        return await self._measured("create_rib", build)
+        return await self._measured("create_rib", build, inserted_type="Rib")
 
     async def list_hole_sizes(
         self,

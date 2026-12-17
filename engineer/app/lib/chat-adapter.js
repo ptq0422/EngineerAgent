@@ -21,8 +21,9 @@ function waitForRetry(delay, signal) {
 }
 
 export function createChatAdapter({
-  threadId, selection, settings, references, attachments, folder, picked, resolveFile,
-  bindingId, projectBindingId, projectDescription, cadTemplate, activeDwg, webSearch, compactContext, setContextUsage,
+  threadId, selection, settings, reasoningEffort, references, attachments, folder, picked, resolveFile,
+  onDraftSend,
+  bindingId, projectBindingId, projectDescription, cadTemplate, activeDwg, webSearch, setContextUsage,
   clearAll, setRun, setActive, setLocal,
   setGeneratedCad, setGeneratedName, rememberDwg, loadFolder,
 }) {
@@ -31,7 +32,9 @@ export function createChatAdapter({
       const id = crypto.randomUUID();
       const [mode, profileId] = selection.split(":");
       const model = modelChoices(settings).find(item => item.value === selection)?.name;
-      const userMessageId = messages.findLast(message => message.role === "user")?.id;
+      const userMessage = messages.findLast(message => message.role === "user");
+      const userMessageId = userMessage?.id;
+      if (userMessage) onDraftSend?.(threadId, userMessage);
       const attachmentIds = cadAttachmentIds(messages, attachments);
       let events = [];
       const inputReferences = references.map(({ content, ...reference }) => reference);
@@ -71,7 +74,7 @@ export function createChatAdapter({
         context = usableContext([...context, ...attachmentContext]);
         const request = {
           method: "POST", headers: { "Content-Type": "application/json", Accept: "application/x-ndjson" }, signal: abortSignal,
-          body: { mode, profileId, messages: messages.map((message, index) => ({
+          body: { mode, profileId, reasoningEffort: reasoningEffort || undefined, messages: messages.map((message, index) => ({
             role: message.role,
             content: (() => {
               const text = message.content.filter(part => part.type === "text").map(part => part.text).join("\n");
@@ -89,7 +92,7 @@ export function createChatAdapter({
           activeDwg: activeDwg?.kind === "workspace" ? activeDwg.path : activeDwg?.id,
           threadId, requestId: userMessageId, cadTemplate: cadTemplate || null, workspaceId: bindingId, projectWorkspaceId: projectBindingId,
           projectDescription,
-          webSearch, compactContext: compactContext === true },
+          webSearch },
         };
         if (abortSignal.aborted) return;
         clearAll();
@@ -113,6 +116,7 @@ export function createChatAdapter({
             if (response.headers.get("content-type")?.includes("application/x-ndjson")) {
               let partial = "";
               for await (const line of streamLines(response.body)) {
+                if (abortSignal.aborted) return;
                 const frame = JSON.parse(line);
                 if (frame.delta && !profileId) {
                   partial += frame.delta;
@@ -138,6 +142,7 @@ export function createChatAdapter({
             if (abortSignal.aborted) return;
             data ??= { error: "连接中断，无法读取对话结果。", retryable: error.name !== "SyntaxError" };
           }
+          if (abortSignal.aborted) return;
           if (data.contextUsage) setContextUsage?.(data.contextUsage);
           if (!data.retryable) break;
         }
@@ -161,6 +166,7 @@ export function createChatAdapter({
         if (ok && folder && (data.savedPath || data.workspaceChanged)) {
           await loadFolder();
         }
+        if (abortSignal.aborted) return;
         yield { content: [{ type: "text", text }],
           metadata: { custom: { inputReferences, activity: await finish(ok ? "done" : "failed"), fileId: ok ? data.fileId ?? null : null,
             engineeringTaskIds: planned.map(task => task.id),

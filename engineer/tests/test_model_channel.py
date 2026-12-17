@@ -1,14 +1,19 @@
 import asyncio
 import json
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
-from agent_backend import ChatRequest, http_error, stream_reply
-from agent_models import GPT_GATEWAY_URL, REQUEST_MODEL, available_models, model_configs
+import httpx
+
+from agent_backend import ChatRequest, health, http_error, replan_solidworks_task, stream_reply
+from agent_models import GPT_GATEWAY_URL, REQUEST_MODEL, REQUEST_REASONING_EFFORT, available_models, model_configs
 from agent_react import (PLANNING_DEADLINE, ModelChannelUnavailable, ModelTemporarilyUnavailable, NoInputs, PlanningTimeout,
                          RepeatedToolArgumentsRail, Runner, ability, run_react)
+from openjiuwen.core.foundation.llm import Model
+from openjiuwen.core.foundation.llm.utils.responses_transport import OpenAIAccountResponsesTransport
 from openjiuwen.core.foundation.llm.utils.responses_utils import OpenAIAccountResponsesError
 
 
@@ -107,6 +112,60 @@ class ModelChannelTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(mode, config.api_mode)
             finally:
                 REQUEST_MODEL.reset(token)
+
+    async def test_chat_reasoning_choices_reach_the_responses_gateway(self):
+        sent = []
+
+        async def receive(request):
+            self.assertEqual(GPT_GATEWAY_URL + "/responses", str(request.url))
+            sent.append(json.loads(request.content))
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=(
+                'event: response.output_text.delta\ndata: {"delta":"ok"}\n\n'
+                'event: response.completed\ndata: {"response":{"status":"completed"}}\n\n'
+            ).encode())
+
+        async def answer(body):
+            model = Model(*model_configs(body.model_profile))
+            with patch.object(OpenAIAccountResponsesTransport, "_make_client", return_value=httpx.AsyncClient(
+                transport=httpx.MockTransport(receive),
+            )):
+                return {"text": (await model.invoke("测试")).content}
+
+        with patch.dict("os.environ", {"ENGINEER_GATEWAY_API_KEY": "test", "DASHSCOPE_API_KEY": "test"}):
+            caps = json.loads((await health(None)).body)["reasoningEfforts"]
+            self.assertEqual(["low", "medium", "high", "xhigh"], caps["gpt-6.2-sol"])
+            self.assertNotIn("qwen4-max", caps)
+            for effort in [*caps["gpt-6.2-sol"], None]:
+                body = ChatRequest(user_id=uuid4(), model_profile="gpt-6.2-sol", reasoning_effort=effort,
+                                   messages=[{"role": "user", "content": "测试"}])
+                frames = [json.loads(frame) async for frame in stream_reply(body, answer)]
+                self.assertEqual({"final": {"text": "ok"}}, frames[-1])
+                self.assertEqual({"effort": effort} if effort else None, sent[-1].get("reasoning"))
+            unsupported = body.model_copy(update={"model_profile": "qwen4-max", "reasoning_effort": "high"})
+            frames = [json.loads(frame) async for frame in stream_reply(unsupported, answer)]
+            self.assertEqual("所选模型不支持此推理强度。", frames[-1]["final"]["error"])
+            self.assertEqual(5, len(sent))
+
+    async def test_solidworks_continuation_restores_saved_reasoning_effort(self):
+        task = {"owner": uuid4(), "thread": "initial", "status": "completed", "plan": {
+            "outputTitle": "第一阶段", "outputFolder": "test", "outputNames": [],
+            "operations": [{"id": "last", "tool": "save"}],
+            "deliveryProgress": {"current": 1, "titles": ["第一阶段", "第二阶段"]},
+            "repairProfile": "gpt-6.2-sol", "reasoningEffort": "xhigh",
+        }}
+
+        async def plan(*args, **kwargs):
+            return REQUEST_MODEL.get(), REQUEST_REASONING_EFFORT.get()
+
+        with (patch("agent_backend.task_artifact", return_value=Path("test.sldprt")),
+              patch("agent_backend.SolidWorksTrace") as trace,
+              patch("agent_backend.chat", side_effect=plan),
+              patch("agent_backend.available_models", return_value=["gpt-6.2-sol"]) as configured):
+            trace.return_value.modeling_evidence.return_value = []
+            self.assertEqual(("gpt-6.2-sol", "xhigh"), await replan_solidworks_task(task, []))
+            configured.return_value = ["qwen4-max"]
+            self.assertEqual((None, None), await replan_solidworks_task(task, []))
+        self.assertIsNone(REQUEST_REASONING_EFFORT.get())
 
     async def test_gateway_failure_names_an_independent_profile_and_does_not_retry(self):
         with patch("agent_models.available_models", return_value=["gpt-6.2-sol", "gpt-6.1-sol", "qwen3.8-flash"]):

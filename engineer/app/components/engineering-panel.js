@@ -1,10 +1,10 @@
 "use client";
 
 import { useEffect, useId, useRef, useState } from "react";
-import DwgPreview from "./dwg-preview";
 import CadVisualReview from "./cad-visual-review";
 import SolidWorksToolDirectory from "./solidworks-tool-directory";
-import { FilePreviewDialog } from "./file-preview";
+import { WorkbenchPreviewButton } from "./file-preview";
+import { useOpenPreview } from "../lib/chat-context";
 import Icon from "./ui-icon";
 import OpenOutput from "../lib/open-output";
 import EmptyState from "./ui/empty-state";
@@ -192,13 +192,7 @@ function DrawingCoverage({ checklist }) {
   </div>;
 }
 
-function openTaskDrawing(task, threadId, name) {
-  window.dispatchEvent(new CustomEvent("engineering-artifact-open", {
-    detail: { threadId, cadId: task.result?.cadId || task.id, name },
-  }));
-}
-
-function TaskReviewDialog({ task, threadId, currentVersion, view, setView, refresh, onClose }) {
+function TaskReviewDialog({ task, threadId, currentVersion, view, setView, refresh, onClose, stopButton, stopFeedback }) {
   const dialog = useRef(null);
   const heading = useRef(null);
   const titleId = useId();
@@ -206,6 +200,7 @@ function TaskReviewDialog({ task, threadId, currentVersion, view, setView, refre
   const acceptance = view === "acceptance";
   const canViewAcceptance = hasTaskAcceptance(task);
   const name = task.result?.filename || task.plan.outputTitle || kinds[task.kind];
+  const open = useOpenPreview();
   useEffect(() => {
     const element = dialog.current;
     element.showModal();
@@ -234,17 +229,19 @@ function TaskReviewDialog({ task, threadId, currentVersion, view, setView, refre
             <CadVisualReview task={task} threadId={threadId} refresh={refresh} />}
           <TaskAcceptance task={task} />
         </> : <Plan key={task.revision} task={task} threadId={threadId} currentVersion={currentVersion} refresh={refresh}
-          onConfirmed={() => dialog.current?.close()} />}
+          closeReview={() => dialog.current?.close()} />}
       </div>
-      {(canViewAcceptance || acceptance) && <footer className="task-review-footer">
-        <Button size="sm" data-tutorial-target={!acceptance ? "acceptance-view" : undefined}
+      {(canViewAcceptance || acceptance || stopButton) && <footer className="task-review-footer">
+        {(canViewAcceptance || acceptance) && <Button size="sm" data-tutorial-target={!acceptance ? "acceptance-view" : undefined}
           onClick={() => setView(acceptance ? "plan" : "acceptance")}>
           {acceptance ? "查看任务单" : "查看验收"}
-        </Button>
-        {completed && <Button size="sm" variant="primary" icon="eye" data-tutorial-target="acceptance-drawing" onClick={() => {
+        </Button>}
+        {open && completed && ["create", "modify"].includes(task.kind) && <Button size="sm" variant="primary" icon="eye"
+          aria-controls="workbench-preview" data-tutorial-target="acceptance-drawing" onClick={() => {
           dialog.current.close();
-          openTaskDrawing(task, threadId, name);
+          open("cad", null, task.result?.cadId || task.id, name);
         }}>打开图纸</Button>}
+        {stopFeedback}{stopButton}
       </footer>}
       <div className="workbench-tutorial-slot" data-tutorial-slot />
     </div>
@@ -262,12 +259,12 @@ function PartDimensions({ part }) {
 }
 
 function ResultRow({ task, threadId, currentVersion, onAcceptance }) {
+  const open = useOpenPreview();
   const wps = task.kind === "wps";
   const solidworks = task.kind === "solidworks";
   const name = task.result?.filename || task.result?.savedPath?.split(/[\\/]/).at(-1) ||
     task.plan.outputTitle || (wps ? "Word 文档" : solidworks ? "SolidWorks 零件" : "DWG 图纸");
   const fileUrl = `/api/tasks?${new URLSearchParams({ thread: threadId, file: task.id })}`;
-  const caption = <><Icon name="eye" />预览</>;
   if (task.kind === "cad_component") return <li className="result-row">
     <span className="result-icon"><Icon name="block" /></span>
     <div className="result-description">
@@ -302,7 +299,7 @@ function ResultRow({ task, threadId, currentVersion, onAcceptance }) {
             <Icon name={/\.(sldasm|sldprt)$/i.test(file) ? "block" : /\.slddrw$/i.test(file) ? "drawing" : "file"} />
             <span className="result-file-name" title={path}>{file}</span>
             <div className="result-file-actions">
-              {previewable && <FilePreviewDialog name={file} url={download + "&preview=1"} />}
+              {previewable && <WorkbenchPreviewButton name={file} path={path} url={download + "&preview=1"} />}
               <a className="icon-label" href={download} download aria-label={`下载 ${file}`}>下载</a>
             </div>
           </li>;
@@ -322,17 +319,17 @@ function ResultRow({ task, threadId, currentVersion, onAcceptance }) {
     </div>
     <div className="result-actions" data-tutorial-artifact={task.result?.cadId}>
       {solidworks || wps
-        ? <FilePreviewDialog name={name} url={fileUrl + "&preview=1"} download={solidworks ? fileUrl : undefined}
-            tutorialTarget={wps ? "wps-result" : undefined}>
-          {solidworks && <OpenOutput receipt={task.result?.outputReceipt} />}
-        </FilePreviewDialog>
-        : <Button variant="ghost" size="sm" aria-label={"预览 " + name}
-            onClick={() => openTaskDrawing(task, threadId, name)}>{caption}</Button>}
+        ? <WorkbenchPreviewButton name={name} path={task.result?.savedPath} url={fileUrl + "&preview=1"}
+            tutorialTarget={wps ? "wps-result-open" : undefined} />
+        : open && <Button variant="ghost" size="sm" icon="eye" aria-label={"预览 " + name}
+            aria-controls="workbench-preview" onClick={() => open("cad", null, task.result?.cadId || task.id, name)}>预览</Button>}
       {!wps && !solidworks && <Button size="sm" aria-haspopup="dialog" data-tutorial-target="acceptance-open"
         onClick={() => onAcceptance(task.id)}>查看验收</Button>}
       {wps && <a className="result-preview icon-label" href={fileUrl} aria-label={`下载 ${name}`} data-tutorial-target="wps-download">
         <Icon name="file" />下载 Word
       </a>}
+      {solidworks && <><a className="icon-label" href={fileUrl} download aria-label={`下载 ${name}`}>下载</a>
+        <OpenOutput receipt={task.result?.outputReceipt} /></>}
     </div>
   </li>;
 }
@@ -344,12 +341,11 @@ async function action(threadId, body) {
   return data;
 }
 
-function Plan({ task, threadId, refresh, currentVersion, onConfirmed }) {
+function Plan({ task, threadId, refresh, currentVersion, closeReview }) {
   const [agreed, setAgreed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [preview, setPreview] = useState(null);
-  const [previewOpen, setPreviewOpen] = useState(false);
+  const open = useOpenPreview();
   const plan = task.plan;
   const originalTargets = [...new Set((plan.rows ?? []).map(row => row.handle))];
   const scopeOptions = [...new Set((plan.seedRows ?? []).map(row => row.handle))];
@@ -367,23 +363,17 @@ function Plan({ task, threadId, refresh, currentVersion, onConfirmed }) {
   async function run(body) {
     setBusy(true); setError(""); setAgreed(false);
     try {
-      await action(threadId, { task_id: task.id, revision: task.revision, ...body });
-      if (body.action === "confirm") onConfirmed();
+      const updated = await action(threadId, { task_id: task.id, revision: task.revision, ...body });
+      if (body.action === "confirm" || body.action === "retry") {
+        window.dispatchEvent(new CustomEvent("engineering-task-updated", { detail: { threadId, task: updated } }));
+      }
+      if (body.action === "confirm") closeReview();
     }
     catch (e) {
       setError(e.message);
     }
     finally { await refresh().catch(() => {}); setBusy(false); }
   }
-  useEffect(() => {
-    if (!previewOpen || task.kind !== "modify") return;
-    const controller = new AbortController();
-    fetch(fileUrl + "&preview=1", { signal: controller.signal }).then(async response => {
-      if (!response.ok) throw new Error((await response.json()).error || "无法加载来源图纸。");
-      return new File([await response.blob()], plan.source.split(/[\\/]/).at(-1) + ".dwg");
-    }).then(setPreview).catch(e => { if (!controller.signal.aborted) setError(e.message); });
-    return () => controller.abort();
-  }, [previewOpen, fileUrl, task.kind, plan.source]);
   const confirm = canConfirm && <div className="task-confirm" data-tutorial-target="task-confirm">
     <label><input type="checkbox" checked={agreed} disabled={busy || scopeChanged} onChange={e => setAgreed(e.target.checked)} />我已核对本版本参数、目标及影响范围</label>
     <Button variant="primary" icon="check" disabled={!agreed || busy || scopeChanged}
@@ -581,9 +571,14 @@ function Plan({ task, threadId, refresh, currentVersion, onConfirmed }) {
     {task.kind === "modify" && <>
       {plan.rows.some(row => row.original.type === "AcDbBlockReference") && <p>同名引用数：{Math.max(...plan.rows.map(row => row.original.reference_count || 0))}。此任务修改图块参照的整体属性，不修改共享块定义；其他引用保持原状。</p>}
       <div className="confirmation-scroll"><table><caption>目标与修改前后值</caption><thead><tr><th>句柄 / 图层 / 位置</th><th>原值</th><th>目标值</th></tr></thead><tbody>{plan.rows.map((row, index) => <tr key={index}><th>#{row.handle} · {row.original.layer}<small>{show(row.original.center || row.original.insertion_point || row.original.start)}</small></th><td>{properties(row.before)}{row.operation === "radius" && <small>原直径 {row.before.radius * 2}</small>}</td><td>{properties(row.after)}{row.operation === "radius" && <small>新直径 {row.after.radius * 2}</small>}</td></tr>)}</tbody></table></div>
-      <Button variant="secondary" size="sm" icon="entity" onClick={() => setPreviewOpen(value => !value)}>{previewOpen ? "收起定位预览" : "在原图高亮修改目标"}</Button>
-      {previewOpen && <div className="task-dwg-preview"><DwgPreview file={preview} highlights={plan.rows.map(row => row.original)}
-        componentResources={plan.componentResources} /></div>}
+      {open && <Button variant="secondary" size="sm" icon="entity" aria-controls="workbench-preview" onClick={() => {
+        const source = plan.sourcePath || plan.source;
+        const filename = source.split(/[\\/]/).at(-1);
+        const name = /\.dwg$/i.test(filename) ? filename : filename + ".dwg";
+        closeReview();
+        open({ name, path: source, previewUrl: fileUrl + "&preview=1",
+          highlights: plan.rows.map(row => row.original), componentResources: plan.componentResources });
+      }}>在原图高亮修改目标</Button>}
     </>}
     {task.kind === "wps" && (plan.documentSections
       ? <section aria-label="文档大纲">
@@ -640,8 +635,9 @@ function Plan({ task, threadId, refresh, currentVersion, onConfirmed }) {
       </li>)}</ul>
     </details>}
     {task.verificationFailure?.savedModel && <div className="result-actions">
-      <FilePreviewDialog name={task.verificationFailure.savedModel.path.split(/[\\/]/).at(-1)}
-        label="预览验收副本" url={fileUrl + "&verification=1&preview=1"} download={fileUrl + "&verification=1"} />
+      <WorkbenchPreviewButton name={task.verificationFailure.savedModel.path.split(/[\\/]/).at(-1)}
+        path={task.verificationFailure.savedModel.path} label="预览验收副本" url={fileUrl + "&verification=1&preview=1"} />
+      <a className="icon-label" href={fileUrl + "&verification=1"} download>下载验收副本</a>
     </div>}
     {task.kind === "solidworks_mcp" && task.progressCheckpoint &&
       ["failed", "interrupted", "superseded"].includes(task.status) && <div className="result-actions">
@@ -661,7 +657,8 @@ function Plan({ task, threadId, refresh, currentVersion, onConfirmed }) {
   </div>;
 }
 
-export default function EngineeringPanel({ threadId, kind, refreshKey, onDelivered = null, tasks: provided = null }) {
+export default function EngineeringPanel({ threadId, kind, refreshKey, onDelivered = null, tasks: provided = null,
+  stopButton = null, stopFeedback = null }) {
   const local = useThreadTasks(provided ? null : threadId, { kind, refreshKey, pollInterval: 1000 });
   const [draft, setDraft] = useState(null);
   const lastParameterName = useRef(null);
@@ -827,6 +824,7 @@ export default function EngineeringPanel({ threadId, kind, refreshKey, onDeliver
     </div>
     </details>
     {reviewTask && <TaskReviewDialog key={reviewTask.id} task={reviewTask} threadId={threadId} currentVersion={parameters.version}
-      view={review.view} setView={view => setReview(request => ({ ...request, view }))} refresh={refresh} onClose={() => setReview(null)} />}
+      view={review.view} setView={view => setReview(request => ({ ...request, view }))} refresh={refresh} onClose={() => setReview(null)}
+      stopButton={stopButton} stopFeedback={stopFeedback} />}
   </>;
 }

@@ -14,6 +14,7 @@ import re
 import uuid
 from collections.abc import Callable, Sequence
 from datetime import datetime
+from pathlib import Path
 from typing import Any, cast
 
 from ..exceptions import SolidWorksOperationError
@@ -451,19 +452,25 @@ class MockSolidWorksAdapter(
             execution_time=self._delays["model_operation"],
         )
 
-    async def close_model(self, save: bool = False) -> AdapterResult[None]:
+    async def close_model(self, save: bool = False, *, file_path: str | None = None) -> AdapterResult[dict[str, Any] | None]:
         """Mock closing the current model.
 
         Args:
             save (bool): The save value. Defaults to False.
 
         Returns:
-            AdapterResult[None]: The result produced by the operation.
+            A close result.
         """
         if not self._current_model:
             return AdapterResult(
                 status=AdapterResultStatus.WARNING, error="No active model to close"
             )
+        if file_path is not None:
+            current = self._current_model.path
+            if (save or not current or Path(current).resolve() != Path(file_path).resolve()
+                    or not Path(file_path).is_absolute() or Path(file_path).suffix.lower() != ".sldprt"
+                    or not Path(file_path).is_file()):
+                return AdapterResult(status=AdapterResultStatus.ERROR, error="No matching saved part to close")
 
         await asyncio.sleep(self._delays["model_operation"] / 2)
         self._operation_count += 1
@@ -476,7 +483,7 @@ class MockSolidWorksAdapter(
 
         return AdapterResult(
             status=AdapterResultStatus.SUCCESS,
-            data=None,
+            data={"file_path": file_path, "window": "closed"} if file_path is not None else None,
             execution_time=self._delays["model_operation"],
         )
 

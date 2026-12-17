@@ -59,3 +59,45 @@ class SaveDocumentTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual({"source_document": "零件5", "saved_document_path": str(target)}, saved.data)
             self.assertEqual(b"model", target.read_bytes())
             adapter.swApp.CloseDoc.assert_not_called()
+
+    async def test_close_exact_clean_part_preserves_other_models_and_last_session(self):
+        class Adapter(SolidWorksIOMixin):
+            _get_attr_or_call = staticmethod(getattr)
+            _handle_com_operation = staticmethod(lambda name, callback: SimpleNamespace(data=callback()))
+
+            def _sync_current_model_from_active(self):
+                self.currentModel = self.swApp.ActiveDoc
+
+        with TemporaryDirectory() as directory:
+            part = Path(directory) / "part.sldprt"
+            part.write_bytes(b"saved part")
+            old = SimpleNamespace(GetPathName=str(part.with_name("other.sldprt")), GetType=1, Visible=True)
+            target = SimpleNamespace(GetPathName=str(part), GetType=1, GetSaveFlag=True, Visible=True)
+            docs = [old, target]
+            adapter = Adapter()
+            adapter.swApp = SimpleNamespace(
+                ActiveDoc=old, GetDocuments=lambda: tuple(docs), UserControl=True,
+                CloseDoc=Mock(side_effect=lambda _: docs.remove(target)), ExitApp=Mock(),
+            )
+
+            result = await adapter.close_model(file_path=str(part))
+            self.assertEqual("skipped", result.data["window"])
+            adapter.swApp.CloseDoc.assert_not_called()
+
+            target.GetSaveFlag = False
+            result = await adapter.close_model(file_path=str(part))
+            self.assertEqual("closed", result.data["window"])
+            adapter.swApp.CloseDoc.assert_called_once_with(str(part))
+            self.assertEqual([old], docs)
+            self.assertIs(old, adapter.currentModel)
+
+            docs[:] = [target]
+            adapter.swApp.ActiveDoc = target
+            adapter.swApp.UserControl = False
+            adapter.swApp.CloseDoc.reset_mock()
+            result = await adapter.close_model(file_path=str(part))
+            self.assertEqual("hidden", result.data["window"])
+            self.assertFalse(target.Visible)
+            self.assertEqual([target], docs)
+            adapter.swApp.CloseDoc.assert_not_called()
+            adapter.swApp.ExitApp.assert_not_called()

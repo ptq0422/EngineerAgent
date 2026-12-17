@@ -283,6 +283,15 @@ class TaskStore:
                 WHERE json_extract(document, '$.continuation.status')='planning'""").fetchall()
         return [json.loads(row['document']) for row in rows]
 
+    def stoppable_in_thread(self, owner, thread):
+        with self.connect() as db:
+            rows = db.execute("""SELECT document FROM tasks WHERE owner=? AND thread=? AND (
+                json_extract(document, '$.status') IN ('queued', 'executing', 'verifying')
+                OR json_extract(document, '$.continuation.status')='planning'
+                OR EXISTS (SELECT 1 FROM json_each(document, '$.failureNotes')
+                           WHERE json_extract(value, '$.status')='pending'))""", (str(owner), thread)).fetchall()
+        return [json.loads(row['document']) for row in rows]
+
     def completed_solidworks_stages_to_advance(self):
         with self.connect() as db:
             rows = db.execute("""SELECT document FROM tasks
@@ -298,6 +307,10 @@ class TaskStore:
     def queue_solidworks_continuation(self, source, plan):
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
+            current_source = db.execute('SELECT document FROM tasks WHERE id=? AND owner=?',
+                                        (source['id'], source['owner'])).fetchone()
+            if current_source and json.loads(current_source['document']).get('stopRequestedAt'):
+                return None
             parent = source['plan']
             if delivery_id := parent.get('deliveryId'):
                 delivery = db.execute('SELECT titles FROM solidworks_deliveries WHERE id=? AND owner=? AND thread=?',

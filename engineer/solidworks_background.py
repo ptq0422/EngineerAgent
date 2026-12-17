@@ -1,7 +1,34 @@
 """Keep the private SolidWorks process outside the disposable MCP stdio process tree."""
 import json
+import os
 from pathlib import Path
 import subprocess
+from typing import Literal
+from uuid import uuid4
+
+
+SolidWorksMode = Literal["background", "foreground"]
+
+
+def configured_mode(directory: Path) -> SolidWorksMode:
+    try:
+        mode = (directory / "run-mode").read_text(encoding="ascii").strip()
+    except FileNotFoundError:
+        mode = ""
+    if mode in ("background", "foreground"):
+        return mode
+    legacy = os.getenv("SOLIDWORKS_MCP_HEADLESS", "1").strip().lower()
+    return "foreground" if legacy in {"0", "false", "off", "no"} else "background"
+
+
+def save_mode(directory: Path, mode: SolidWorksMode) -> None:
+    directory.mkdir(parents=True, exist_ok=True)
+    pending = directory / f"run-mode-{uuid4().hex}.pending"
+    try:
+        pending.write_text(mode, encoding="ascii")
+        pending.replace(directory / "run-mode")
+    finally:
+        pending.unlink(missing_ok=True)
 
 
 def _created(pid):

@@ -14,7 +14,7 @@ import { MessageTime } from "../engineering-time";
 function UserMessage() {
   const open = useOpenPreview();
   const live = useLiveActivity();
-  const { id, createdAt } = useAuiState(state => state.message);
+  const id = useAuiState(state => state.message.id);
   const savedReferences = useAuiState(state => state.thread.messages[
     state.thread.messages.findIndex(message => message.id === id) + 1]?.metadata?.custom?.inputReferences);
   const inputReferences = savedReferences ?? (live?.run?.userMessageId === id ? live.run.inputReferences : undefined);
@@ -24,8 +24,12 @@ function UserMessage() {
         onOpen={reference.cadId ? () => open("cad", null, reference.cadId) : reference.path ? () => open(null, reference.path) : undefined} />)}
     </div>}
     <div className="user-text"><MessagePrimitive.Parts components={markdownParts} /></div>
-    <MessageTime value={createdAt} />
   </MessagePrimitive.Root>;
+}
+
+function ConversationTime() {
+  const latest = useAuiState(state => state.thread.messages.at(-1)?.createdAt);
+  return <MessageTime value={latest} />;
 }
 
 function FailureConversationNotes() {
@@ -84,6 +88,7 @@ export default function MessageList({ prompts, selection, folderBusy, onStartTut
     </ThreadPrimitive.Empty>
     <ThreadPrimitive.Messages components={{ UserMessage, AssistantMessage: AgentMessage }} />
     <FailureConversationNotes />
+    <ConversationTime />
     <div className="message-jump">
       <ThreadPrimitive.ScrollToBottom title="回到最新消息" aria-label="回到最新消息"><Icon name="arrowUp" /></ThreadPrimitive.ScrollToBottom>
     </div>

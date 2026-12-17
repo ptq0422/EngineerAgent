@@ -22,7 +22,8 @@ import Button from "./ui/button";
 import IconButton from "./ui/icon-button";
 import { LiveActivity, OpenPreview, markThreadRunning } from "../lib/chat-context";
 import { WorkspaceBrowser, LocalFileContent } from "./workspace-browser";
-import { conversationScope, conversationsKey } from "../lib/local-workspace";
+import { commitConversationDraft, conversationScope, conversationsKey, conversationTitle, restoreConversations,
+  startConversationDraft, updateConversation } from "../lib/conversation-state.mjs";
 import { ProjectSidebar, ScopeEditor } from "./project-sidebar";
 import ThemeToggle from "./theme-toggle";
 import { WorkbenchBrand } from "./workbench-navigation";
@@ -43,7 +44,7 @@ import { drawingSourceTask } from "../lib/drawing-components.mjs";
 const ModelPreview = dynamic(() => import("./model-preview"), { ssr: false });
 
 
-const defaultThreads = { current: "initial", list: [{ id: "initial", name: "对话 1" }], projects: [] };
+const defaultThreads = startConversationDraft({ list: [], projects: [] }, "initial");
 
 
 
@@ -51,8 +52,16 @@ function threadHistory(id) {
   try {
     const value = JSON.parse(localStorage.getItem(`engineering-chat:thread:${id}`) ?? "[]");
     if (!Array.isArray(value)) return [];
-    return value.map(message => ({ ...message, createdAt: new Date(message.createdAt) }));
+    return value.filter(message => {
+      const noteId = message.metadata?.custom?.progressNoteId;
+      return !noteId?.endsWith(":continuation:queued") &&
+        !(noteId?.endsWith(":continuation:planning") && message.content?.[0]?.text?.startsWith("正在自动规划第 "));
+    }).map(message => ({ ...message, createdAt: new Date(message.createdAt) }));
   } catch { return []; }
+}
+
+function savedMessage({ id, role, content, metadata, createdAt }) {
+  return { id, role, content: content.filter(part => part.type === "text"), metadata: { custom: metadata?.custom }, createdAt };
 }
 
 // 跟随会话运行时保存历史，隐藏助手面板时也能保存已经完成的回复。
@@ -62,15 +71,12 @@ function RememberHistory({ id, enabled, onTitle }) {
   useEffect(() => {
     if (!enabled || running || !messages.length) return;
     try {
-      const history = messages.slice(-100).map(({ id, role, content, metadata, createdAt }) =>
-        ({ id, role, content: content.filter(part => part.type === "text"), metadata: { custom: metadata?.custom }, createdAt }));
+      const history = messages.slice(-100).map(savedMessage);
       const serialized = JSON.stringify(history);
       const key = `engineering-chat:thread:${id}`;
       if (localStorage.getItem(key) === serialized) return;
       localStorage.setItem(key, serialized);
-      const title = history.find(message => message.role === "user")?.content
-        .map(part => part.text).join(" ").replace(/\s+/g, " ").trim().slice(0, 60);
-      onTitle(id, title);
+      onTitle(id, conversationTitle(history.find(message => message.role === "user")));
     } catch {}
   }, [id, enabled, running, messages, onTitle]);
   return null;
@@ -86,8 +92,7 @@ function PersistFinishedHistory({ id, enabled }) {
       const key = `engineering-chat:thread:${id}`;
       const stored = JSON.parse(localStorage.getItem(key) ?? "[]");
       if (Array.isArray(stored) && stored.length >= messages.length) return;
-      const history = messages.slice(-100).map(({ id: messageId, role, content, metadata, createdAt }) =>
-        ({ id: messageId, role, content: content.filter(part => part.type === "text"), metadata: { custom: metadata?.custom }, createdAt }));
+      const history = messages.slice(-100).map(savedMessage);
       localStorage.setItem(key, JSON.stringify(history));
     } catch {}
   }, [id, enabled, running, messages]);
@@ -147,10 +152,10 @@ function Preview({ active, setActive, local, generatedCad, generatedName, onRefe
   }, [drawingUrl, remoteName, retry]);
   const remoteFile = remoteDrawing?.url === drawingUrl ? remoteDrawing.file : null;
   const cad = !local && Boolean(drawingUrl || cadFile);
-  const isDrawing = cad || /\.dwg$/i.test(local?.path || "");
+  const isDrawing = cad || /\.dwg$/i.test(local?.name || "");
   const name = local?.name ?? (tutorialSample ? remoteName : generatedCad ? generatedName || remoteFile?.name : cadFile?.name);
   const [, nameStart, nameEnd] = /^(.+?)(.{0,4}\.[a-z0-9]{1,8})$/iu.exec(name ?? "") ?? [];
-  const sourceKey = local?.path || drawingUrl || cadFile?.name;
+  const sourceKey = local?.previewUrl || local?.path || drawingUrl || cadFile?.name;
   const drawingTask = drawingSourceTask(tasks, generatedCad, local?.path);
   const [playback, setPlayback] = useState(null);
   const running = tasks.find(t => t.thread === threadId && t.kind === "create" && ["executing", "verifying"].includes(t.status));
@@ -194,7 +199,7 @@ function Preview({ active, setActive, local, generatedCad, generatedName, onRefe
     icon="open" data-tutorial-target="open-dwg" disabled={importing || busy}
     onClick={() => fileInput.current?.click()}>打开 DWG</Button>;
   const reportUrl = analysis && `/api/cad-analysis/${encodeURIComponent(analysis.reportId)}?${new URLSearchParams({ thread: threadId })}`;
-  return <section id={active ? "workbench-preview" : undefined} className={`preview workspace-panel${isDrawing && inspectorOpen ? " preview-inspector-open" : ""}`} aria-label="成果预览">
+  return <section id={active ? "workbench-preview" : undefined} tabIndex={-1} className={`preview workspace-panel${isDrawing && inspectorOpen ? " preview-inspector-open" : ""}`} aria-label="成果预览">
     <div className="preview-body">
       <div className={`preview-document${empty ? " preview-document--empty" : ""}`}>
         {playing && <CadPlayback key={sequence.key} sequence={sequence} drawing={entityResult} close={() => showSequence(false)} />}
@@ -212,7 +217,7 @@ function Preview({ active, setActive, local, generatedCad, generatedName, onRefe
             {isDrawing && <CadDrawingTools value={cadDisplay} onChange={setCadDisplay}
               entities={entityResult?.allEntities || entityResult?.entities}
               disabled={busy || !entityResult?.allEntities} />}
-            {((local && isDrawing) || generatedCad) && <Button size="sm" className="cad-analysis-trigger" data-tutorial-target="analysis-start"
+            {((local && isDrawing && !local.highlights) || generatedCad) && <Button size="sm" className="cad-analysis-trigger" data-tutorial-target="analysis-start"
               icon={analysisBusy ? <span className="progress-spinner" aria-hidden="true" /> : "task"}
               disabled={busy || analysisBusy} aria-busy={analysisBusy || undefined} onClick={analyzeCurrentDwg}
               title="只读分析当前图纸并生成报告">
@@ -250,8 +255,8 @@ function Preview({ active, setActive, local, generatedCad, generatedName, onRefe
             <a className="ui-button ui-button--sm ui-button--secondary" href={reportUrl} data-tutorial-target="analysis-download"><Icon name="download" />下载 Excel</a>
           </div>
         </section>}
-        <div className="viewer">
-          {local ? <LocalFileContent key={local.path} entry={local} ModelPreview={ModelPreview} inspector={inspector} displayFilters={cadDisplay} onReference={onReference} /> :
+        <div className="viewer" data-tutorial-target={/\.docx$/i.test(local?.name || "") ? "wps-result-preview" : undefined}>
+          {local ? <LocalFileContent key={sourceKey} entry={local} ModelPreview={ModelPreview} inspector={inspector} displayFilters={cadDisplay} onReference={onReference} /> :
             cad ? (drawingUrl && !remoteFile ? failedUrl === drawingUrl
               ? <EmptyState icon="alert" title={tutorialSample ? "无法加载示例图纸。" : "无法加载生成的图纸。"}
                 action={<Button size="sm" icon="refresh" onClick={() => setRetry(count => count + 1)}>重新加载</Button>} />
@@ -267,7 +272,7 @@ function Preview({ active, setActive, local, generatedCad, generatedName, onRefe
           setInspectorOpen(false);
           inspectorTrigger.current?.focus();
         }}
-        openInChat={!busy && (local || generatedCad) ? entity => {
+        openInChat={!busy && ((local && !local.highlights) || generatedCad) ? entity => {
           onReference({
             kind: "entity", path: local?.path, cadId: local ? undefined : generatedCad,
             layer: entity.layer, handle: entity.handle, entityType: entity.type,
@@ -305,7 +310,7 @@ function TutorialEntry({ onStart }) {
 }
 
 export default function Workspace({ initialSettings, loadPresets, startTutorial }) {
-  const { settings, selection, selectConnection, connectionSaved } = useWorkbenchConnection(initialSettings, loadPresets);
+  const { settings, selection, selectConnection, connectionSaved, reasoningEffort, selectReasoning } = useWorkbenchConnection(initialSettings, loadPresets);
   const layout = useLayout();
   const [threads, setThreads] = useState(defaultThreads);
   const [restored, setRestored] = useState(false);
@@ -314,8 +319,14 @@ export default function Workspace({ initialSettings, loadPresets, startTutorial 
   const [mounted, setMounted] = useState([]);
   useEffect(() => {
     if (!restored) return;
-    setMounted(previous => previous.includes(threads.current) ? previous : [...previous, threads.current]);
-  }, [restored, threads.current]);
+    const available = new Set(threads.list.map(item => item.id));
+    available.add(threads.current);
+    setMounted(previous => {
+      const next = previous.filter(id => available.has(id));
+      if (!next.includes(threads.current)) next.push(threads.current);
+      return next.length === previous.length && next.every((id, index) => id === previous[index]) ? previous : next;
+    });
+  }, [restored, threads.current, threads.list]);
   const [mobileView, setMobileView] = useState("preview");
   const [drawer, setDrawer] = useState(null);
   const tutorialState = useWorkbenchTutorial(threads.current);
@@ -331,13 +342,21 @@ export default function Workspace({ initialSettings, loadPresets, startTutorial 
     setDrawer(null);
   }, []);
   const { thread, project } = conversationScope(threads);
-  useEffect(() => {
+  const onDraftSend = useCallback((id, message) => {
+    const title = conversationTitle(message);
+    const updatedAt = Date.now();
     try {
-      const stored = JSON.parse(localStorage.getItem(conversationsKey) ?? "null");
-      if (Array.isArray(stored?.list) && stored.list.some(thread => thread.id === stored.current)) {
-        setThreads({ ...stored, projects: Array.isArray(stored.projects) ? stored.projects : [] });
-      }
+      const key = `engineering-chat:thread:${id}`;
+      if (!localStorage.getItem(key)) localStorage.setItem(key, JSON.stringify([savedMessage(message)]));
     } catch {}
+    setThreads(previous => commitConversationDraft(previous, id, title, updatedAt));
+  }, []);
+  useEffect(() => {
+    let stored;
+    try {
+      stored = JSON.parse(localStorage.getItem(conversationsKey) ?? "null");
+    } catch {}
+    setThreads(restoreConversations(Array.isArray(stored?.list) ? stored : null, crypto.randomUUID(), threadHistory));
     setRestored(true);
   }, []);
 
@@ -350,16 +369,19 @@ export default function Workspace({ initialSettings, loadPresets, startTutorial 
         const stored = JSON.parse(localStorage.getItem(conversationsKey) ?? "null");
         if (!Array.isArray(stored?.list)) return;
         const byId = new Map(stored.list.map(thread => [thread.id, thread]));
+        if (stored.draft) byId.set(stored.draft.id, stored.draft);
         setThreads(current => {
           let changed = false;
-          const list = current.list.map(thread => {
+          const sync = thread => {
             const saved = byId.get(thread.id);
             if (!saved || ((saved.cadTemplate || "") === (thread.cadTemplate || "") &&
                 (saved.wpsTemplate || "") === (thread.wpsTemplate || ""))) return thread;
             changed = true;
             return { ...thread, cadTemplate: saved.cadTemplate, wpsTemplate: saved.wpsTemplate };
-          });
-          return changed ? { ...current, list } : current;
+          };
+          const list = current.list.map(sync);
+          const draft = current.draft && sync(current.draft);
+          return changed ? { ...current, list, draft } : current;
         });
       } catch {}
     }
@@ -377,6 +399,7 @@ export default function Workspace({ initialSettings, loadPresets, startTutorial 
   }, [drawer, layout.navDrawer, layout.compact, closeDrawer]);
 
   const editedThread = editor?.thread && conversationScope(threads, editor.thread.id).thread;
+  const instances = restored ? [...new Set([...mounted, threads.current])] : [];
 
   return <div className="workbench-shell" ref={workspaceRoot}>
     {startTutorial && restored && tutorialReady && <TutorialEntry onStart={beginTutorial} />}
@@ -409,14 +432,16 @@ export default function Workspace({ initialSettings, loadPresets, startTutorial 
         </div>
       </div>
     </header>
-    {mounted.filter(id => threads.list.some(item => item.id === id)).map(id => {
+    {instances.map(id => {
       const scope = conversationScope(threads, id);
+      if (!scope.thread) return null;
       const active = id === threads.current;
       return <div key={id} className="conversation-instance" hidden={!active}>
-        <Conversation threadId={id} state={threads} active={active}
+        <Conversation threadId={id} currentThread={scope.thread} state={threads} active={active}
+          onDraftSend={threads.draft?.id === id ? onDraftSend : undefined}
           project={scope.project} binding={scope.binding} edit={setEditor}
           changeBinding={value => {
-            setThreads(previous => ({ ...previous, list: previous.list.map(item => item.id === id ? { ...item, binding: value } : item) }));
+            setThreads(previous => updateConversation(previous, id, item => ({ ...item, binding: value })));
             if (value && active && tutorial?.threadId === id && tutorial.chapter === "intro" && tutorial.step === 0) {
               closeDrawer();
               moveTutorial(id, 0, 1);
@@ -425,7 +450,7 @@ export default function Workspace({ initialSettings, loadPresets, startTutorial 
           restored={restored} selection={selection} setSelection={value => {
             selectConnection(value);
             if (active && value) moveTutorial(id, 1, 2);
-          }} settings={settings}
+          }} settings={settings} reasoningEffort={reasoningEffort} setReasoningEffort={selectReasoning}
           tutorialState={tutorialState} workspaceRoot={workspaceRoot} revealChat={revealChat}
           openFiles={layout.files ? undefined : () => layout.compact ? setDrawer("files") : layout.toggle("files")}
           layout={layout} mobileView={mobileView} setMobileView={setMobileView} drawer={drawer} closeDrawer={closeDrawer} drawerDialog={active ? drawerDialog : { current: null }}
@@ -438,20 +463,21 @@ export default function Workspace({ initialSettings, loadPresets, startTutorial 
             return { ...previous, list: previous.list.map(thread => thread.id === threadId
               ? { ...thread, ...(nextTitle ? { title: nextTitle } : {}), updatedAt } : thread) };
           })}
-          switchThread={threadId => setThreads(previous => ({ ...previous, current: threadId }))}
+          switchThread={threadId => setThreads(previous => ({ ...previous, current: threadId, draft: null }))}
           newThread={projectId => {
             const newId = crypto.randomUUID();
-            setThreads(previous => ({ ...previous, current: newId,
-              list: [...previous.list, { id: newId, name: `对话 ${previous.list.length + 1}`, projectId, updatedAt: Date.now() }] }));
+            setThreads(previous => startConversationDraft(previous, newId, projectId));
+            revealChat();
           }} remove={item => {
             if (!window.confirm(`删除本地对话「${item.title || item.name}」？`)) return;
             localStorage.removeItem(`engineering-chat:thread:${item.id}`);
             setMounted(previous => previous.filter(threadId => threadId !== item.id));
-            const replacement = { id: crypto.randomUUID(), name: "新对话" };
+            const replacementId = crypto.randomUUID();
             setThreads(previous => {
               const list = previous.list.filter(thread => thread.id !== item.id);
-              return { ...previous, list: list.length ? list : [replacement],
-                current: previous.current === item.id ? (list[0]?.id ?? replacement.id) : previous.current };
+              const remaining = { ...previous, list };
+              if (previous.current !== item.id) return remaining;
+              return list.length ? { ...remaining, current: list[0].id } : startConversationDraft(remaining, replacementId);
             });
           }} />
       </div>;
@@ -459,12 +485,12 @@ export default function Workspace({ initialSettings, loadPresets, startTutorial 
     {(editor?.project || editedThread) && <ScopeEditor editor={editedThread ? { thread: editedThread } : editor}
       projects={threads.projects} close={() => setEditor(null)} save={item => {
       if (editor.project) {
-        const first = { id: crypto.randomUUID(), name: "新对话", projectId: item.id };
+        const draftId = crypto.randomUUID();
         setThreads(previous => editor.project.id
           ? { ...previous, projects: previous.projects.map(value => value.id === item.id ? item : value) }
-          : { ...previous, projects: [...previous.projects, item], current: first.id, list: [...previous.list, first] });
-        if (!editor.project.id) setMobileView("chat");
-      } else setThreads(previous => ({ ...previous, list: previous.list.map(value => value.id === item.id ? item : value) }));
+          : startConversationDraft({ ...previous, projects: [...previous.projects, item] }, draftId, item.id));
+        if (!editor.project.id) revealChat();
+      } else setThreads(previous => updateConversation(previous, item.id, () => item));
       setEditor(null);
     }} />}
   </div>;
@@ -475,15 +501,13 @@ function FilePanel(props) {
   return <WorkspaceBrowser {...props} busy={busy} />;
 }
 
-function Conversation({ threadId, restored, selection, setSelection, settings, state, switchThread, newThread, remove, edit, onTitle,
-  project, binding, changeBinding, layout, mobileView, setMobileView, drawer, closeDrawer, drawerDialog,
+function Conversation({ threadId, currentThread, restored, selection, setSelection, settings, state, switchThread, newThread, remove, edit, onTitle, onDraftSend,
+  project, binding, changeBinding, layout, mobileView, setMobileView, drawer, closeDrawer, drawerDialog, reasoningEffort, setReasoningEffort,
   tutorialState, workspaceRoot, revealChat, active, openFiles }) {
-  const currentThread = state.list.find(item => item.id === threadId);
   const threadTasks = useThreadTasks(threadId);
   const [run, setRun] = useState(null);
   const [webSearch, setWebSearch] = useState(true);
   const [contextUsage, setContextUsage] = useState(null);
-  const [compactContext, setCompactContext] = useState(false);
   const [cadDisplay, setCadDisplay] = useState(defaultCadDisplay);
   const [history] = useState(() => restored ? threadHistory(threadId) : []);
   const [sampleOpen, setSampleOpen] = useState(false);
@@ -495,7 +519,7 @@ function Conversation({ threadId, restored, selection, setSelection, settings, s
     setMobileView("preview");
   }, [setMobileView]);
   const { setActive, generatedCad, generatedName, setGeneratedCad, setGeneratedName,
-    activeDwg, local, setLocal, rememberDwg, importDwg } = useCadDocument({ threadId, onOpenArtifact: showPreview });
+    activeDwg, local, setLocal, rememberDwg, importDwg } = useCadDocument({ threadId });
   const { folder, defaultFolder, files, directory, resolveFile, picked, setPicked, folderBusy, note, setNote,
     loadFolder, folderChange, archiveAttachment } = useWorkspaceFiles({
     restored, bindingId: binding?.id, threadId, hasThreadBinding: Boolean(currentThread.binding), changeBinding,
@@ -531,34 +555,40 @@ function Conversation({ threadId, restored, selection, setSelection, settings, s
   }, [restored, folder, resolveFile, activeDwg?.kind, activeDwg?.id, activeDwg?.path, activeDwg?.root]);
 
   const adapter = useMemo(() => createChatAdapter({
-    threadId, selection, settings, references, attachments, folder, picked, resolveFile,
+    threadId, selection, settings, reasoningEffort, references, attachments, folder, picked, resolveFile, onDraftSend,
     bindingId: binding?.id, projectBindingId: project?.binding?.id, projectDescription: project?.description, cadTemplate: currentThread.cadTemplate,
-    activeDwg, webSearch, compactContext, setContextUsage,
+    activeDwg, webSearch, setContextUsage,
     clearAll, setRun, setActive, setLocal,
     setGeneratedCad, setGeneratedName, rememberDwg, loadFolder,
-  }), [selection, folder, picked, resolveFile, attachments, binding?.id, project?.binding?.id, project?.description, local, generatedCad, activeDwg, currentThread.cadTemplate, settings, references, webSearch, compactContext, threadId, clearAll]);
+  }), [selection, reasoningEffort, folder, picked, resolveFile, attachments, binding?.id, project?.binding?.id, project?.description, local, generatedCad, activeDwg, currentThread.cadTemplate, settings, references, webSearch, threadId, onDraftSend, clearAll]);
   const runtime = useLocalRuntime(adapter, { initialMessages: history });
 
-  function openPreview(sample, localPath, drawingId = null, drawingName = null) {
-    if (sample) {
+  function openPreview(sample, localPath, drawingId = null, drawingName = null, moveFocus = true) {
+    if (sample?.previewUrl) {
+      setLocal({ ...sample, path: sample.path || sample.previewUrl });
+      setGeneratedCad(null);
+      setGeneratedName(null);
+      rememberDwg(null);
+    } else if (sample) {
       setActive(sample);
       setLocal(null);
       setGeneratedCad(drawingId);
       setGeneratedName(drawingName);
       rememberDwg(drawingId ? { kind: "artifact", id: drawingId } : null);
-      showPreview();
-      return;
-    }
-    const entry = resolveFile(localPath);
-    if (entry) {
+    } else {
+      const entry = resolveFile(localPath);
+      if (!entry) {
+        setNote("当前工作区找不到该文件。请选择原工作区，再刷新文件列表。");
+        return;
+      }
       setLocal(entry);
       setGeneratedCad(null);
       setGeneratedName(null);
       rememberDwg(/\.dwg$/i.test(entry.path) ? { kind: "workspace", path: entry.path, root: folder } : null);
-      showPreview();
-      closeDrawer();
     }
-    else setNote("当前工作区找不到该文件。请选择原工作区，再刷新文件列表。");
+    showPreview();
+    closeDrawer();
+    if (moveFocus) requestAnimationFrame(() => document.getElementById("workbench-preview")?.focus({ preventScroll: true }));
   }
 
   function referenceInChat(reference) {
@@ -571,7 +601,7 @@ function Conversation({ threadId, restored, selection, setSelection, settings, s
     if (!active) return false;
     const result = task.result || {};
     if (["create", "modify"].includes(task.kind) && result.cadId) {
-      openPreview("cad", null, result.cadId, result.filename);
+      openPreview("cad", null, result.cadId, result.filename, false);
       return true;
     }
     if (!["solidworks", "solidworks_mcp", "wps"].includes(task.kind)) return false;
@@ -579,12 +609,7 @@ function Conversation({ threadId, restored, selection, setSelection, settings, s
     const name = result.filename || path?.split(/[\\/]/).at(-1);
     if (!name || !/\.(sldprt|sldasm|slddrw|step|stp|pdf|docx|xlsx)$/i.test(name)) return false;
     const query = new URLSearchParams({ thread: threadId, file: task.id, preview: "1" });
-    setLocal({ name, path: path || task.id, previewUrl: "/api/tasks?" + query });
-    setGeneratedCad(null);
-    setGeneratedName(null);
-    rememberDwg(null);
-    showPreview();
-    closeDrawer();
+    openPreview({ name, path, previewUrl: "/api/tasks?" + query }, null, null, null, false);
     return true;
   }
 
@@ -695,13 +720,14 @@ function Conversation({ threadId, restored, selection, setSelection, settings, s
           componentBinding={project?.binding?.id ?? binding?.id} />
         {layout.agent && <WorkbenchPanel id={active ? "workbench-conversation" : undefined} panel="agent" width={layout.agentWidth} resize={layout.resize} resizable={!layout.mobile}>
           <AgentPanel threadId={threadId} threadTasks={threadTasks} selection={selection} setSelection={setSelection} settings={settings}
+            reasoningEffort={reasoningEffort} setReasoningEffort={setReasoningEffort}
             mobileView={layout.mobile ? mobileView : null} setMobileView={setMobileView} openFiles={openFiles}
             references={references} attachments={attachments}
             attachmentBusy={attachmentBusy} attachmentError={attachmentError} onAttach={attachFiles} removeReference={removeReference}
             onDelivered={loadFolder} webSearch={webSearch} setWebSearch={setWebSearch}
             folderBusy={folderBusy} project={project}
             folder={folder} files={files} acceptanceFile={acceptanceFile} resolveFile={resolveFile}
-            contextUsage={contextUsage} setCompactContext={setCompactContext}
+            contextUsage={contextUsage}
             onStartTutorial={tutorialEnabled && !tutorial ? tutorialState.openEntry : undefined}
             onTutorial={tutorialEnabled ? () => selectTutorialChapter("chapters") : undefined}
             openSettings={() => edit({ thread: currentThread })} />

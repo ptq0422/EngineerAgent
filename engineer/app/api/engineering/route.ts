@@ -6,7 +6,7 @@ import { callLocalAgent, localRequest, localUser, requestFilePreview } from "../
 import { listWorkspaceDirectory, readWorkspaceFile, resolveWorkspaceFile } from "../../lib/workspace-catalog";
 import { resolveWorkspace } from "../../lib/workspace-binding";
 import { ACTIONS, handleUpload } from "./actions";
-import { accepted, directory, listCadResources, maxBytes, respond } from "./shared";
+import { accepted, directory, libraryDirectories, libraryFile, libraryKind, listCadResources, maxBytes, respond } from "./shared";
 
 export async function GET(request: NextRequest) {
   if (!localRequest(request)) return respond({ error: "请从本机工程工作台访问。" }, 403);
@@ -93,9 +93,9 @@ export async function GET(request: NextRequest) {
   try {
     if (name !== null) {
       if (!accepted(kind, name)) return respond({ error: "找不到资料。" }, 404);
-      const path = resolve(root, name);
-      const entry = await lstat(path);
-      if (!entry.isFile() || entry.size > maxBytes) return respond({ error: "找不到可下载的资料。" }, 404);
+      const path = libraryKind(kind) ? (await libraryFile(kind!, name))?.path : resolve(root, name);
+      const entry = path && await lstat(path);
+      if (!entry || !entry.isFile() || entry.size > maxBytes) return respond({ error: "找不到可下载的资料。" }, 404);
       const bytes = await readFile(path);
       return new Response(new Uint8Array(bytes), { headers: {
         "Content-Type": "application/octet-stream", "X-Content-Type-Options": "nosniff",
@@ -104,12 +104,18 @@ export async function GET(request: NextRequest) {
         "Cache-Control": "no-store",
       } });
     }
-    const files = await readdir(root, { withFileTypes: true }).catch(error => {
+    const folders = libraryKind(kind) ? libraryDirectories(kind) : [root];
+    const groups = await Promise.all(folders.map(folder => readdir(folder, { withFileTypes: true }).catch(error => {
       if (error.code === "ENOENT") return [];
       throw error;
-    });
-    return respond({ files: files.filter(entry => entry.isFile() && accepted(kind, entry.name))
-      .map(entry => entry.name).sort((a, b) => a.localeCompare(b, "zh-CN")) });
+    })));
+    const names = new Map<string, string>();
+    for (const entry of groups.flat()) {
+      if (entry.isFile() && accepted(kind, entry.name) && !names.has(entry.name.toLowerCase())) {
+        names.set(entry.name.toLowerCase(), entry.name);
+      }
+    }
+    return respond({ files: [...names.values()].sort((a, b) => a.localeCompare(b, "zh-CN")) });
   } catch (error) {
     return respond({ error: "无法读取本机资料。" }, (error as NodeJS.ErrnoException).code === "ENOENT" ? 404 : 500);
   }

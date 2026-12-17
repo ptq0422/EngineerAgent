@@ -510,7 +510,10 @@ class _ComSessionCoordinator:
                 if app.Visible:
                     raise SolidWorksMCPError("SolidWorks did not enter background mode")
             else:
+                app.UserControl = True
                 app.Visible = True
+                for kind in (1, 2, 3):
+                    app.DocumentVisible(True, kind)
             self.set_automation_preferences(app, interactive=False)
         except Exception as exc:
             self._adapter.swApp = None

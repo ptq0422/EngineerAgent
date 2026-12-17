@@ -1766,7 +1766,7 @@ class SolidWorksIOMixin:
                 is_active=True,
                 configuration=config,
                 properties={
-                    **({"was_open": already_open is not None} if read_only else {}),
+                    "was_open": already_open is not None,
                     "last_modified": (
                         model.GetSaveTime()
                         if callable(getattr(model, "GetSaveTime", None))
@@ -1804,16 +1804,21 @@ class SolidWorksIOMixin:
 
         return cast(AdapterResult[dict[str, Any]], adapter._handle_com_operation("open_models", _open_many))
 
-    async def close_model(self, save: bool = False) -> AdapterResult[None]:
+    async def close_model(self, save: bool = False, *, file_path: str | None = None) -> AdapterResult[dict[str, Any] | None]:
         """Close the current SolidWorks model and optionally save first.
 
         Args:
             save: When ``True``, calls ``Save`` before closing.
+            file_path: Close the window of this exact saved, unmodified part.
 
         Returns:
-            AdapterResult[None]: Result of the close operation.
+            The result, including whether the specified window was closed or hidden.
         """
         adapter = self._adapter(self)
+        if file_path is not None:
+            if save:
+                return AdapterResult(status=AdapterResultStatus.ERROR, error="A targeted close requires a part already saved on disk")
+            return adapter._handle_com_operation("close_clean_part", lambda: self._close_clean_part(file_path))
         # After a close, SolidWorks activates another open document; close that
         # one, as the tool promises, rather than the document already closed.
         active = getattr(adapter.swApp, "ActiveDoc", None) if adapter.swApp else None
@@ -1850,9 +1855,52 @@ class SolidWorksIOMixin:
             adapter.currentModel = None
 
         return cast(
-            AdapterResult[None],
+            AdapterResult[dict[str, Any] | None],
             adapter._handle_com_operation("close_model", _close),
         )
+
+    def _close_clean_part(self, file_path: str) -> dict[str, Any]:
+        adapter = self._adapter(self)
+        app = adapter.swApp
+        if app is None:
+            raise RuntimeError("SolidWorks application is not connected")
+        path = Path(file_path)
+        if not path.is_absolute() or path.suffix.casefold() != ".sldprt":
+            raise ValueError("An absolute SolidWorks part path is required")
+
+        def matching(docs):
+            return [doc for doc in docs if _same_document_path(
+                adapter._get_attr_or_call(doc, "GetPathName"), file_path
+            )]
+
+        docs = _coerce_dispatch_sequence(app.GetDocuments())
+        targets = matching(docs)
+        if not targets:
+            return {"file_path": file_path, "window": "already_closed"}
+        if len(targets) != 1:
+            raise RuntimeError("The part path matches more than one open document")
+        target, = targets
+        if (adapter._get_attr_or_call(target, "GetType") != 1 or not path.is_file()
+                or path.is_symlink() or not path.stat().st_size):
+            raise ValueError("The target is not a saved SolidWorks part")
+        dirty = adapter._get_attr_or_call(target, "GetSaveFlag")
+        if dirty is None or bool(dirty):
+            return {"file_path": file_path, "window": "skipped", "reason": "unsaved_changes_or_unknown"}
+
+        if len(docs) == 1 and not app.UserControl:
+            # CloseDoc on the last document of an automation-owned session can exit SolidWorks.
+            if target.Visible:
+                target.Visible = False
+            if target.Visible:
+                raise RuntimeError("SolidWorks did not hide the last part window")
+            return {"file_path": file_path, "window": "hidden"}
+
+        app.CloseDoc(file_path)
+        remaining = matching(_coerce_dispatch_sequence(app.GetDocuments()))
+        if remaining and (len(remaining) != 1 or remaining[0].Visible):
+            raise RuntimeError("SolidWorks did not close the requested part window")
+        self._sync_current_model_from_active()
+        return {"file_path": file_path, "window": "hidden" if remaining else "closed"}
 
     async def create_part(
         self,

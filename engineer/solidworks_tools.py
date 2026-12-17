@@ -29,6 +29,11 @@ _catalog = {}
 _catalog_at = 0.0
 _catalog_lock = asyncio.Lock()
 MAX_TOOL_QUERY = 50
+DEFAULT_PLANNING_TOOLS = (
+    "create_part", "open_model", "save_file", "create_extruded_profile",
+    "create_cut_profile", "create_sketch", "add_sketch_entities", "exit_sketch",
+    "create_reference_plane", "list_bodies", "rebuild_model", "verify_model",
+)
 BATCH_TOOLS = ("add_sketch_entities", "create_extruded_profile", "create_cut_profile",
                "create_hole_group", "create_section_profiles", "apply_fillets",
                "inspect_geometry", "inspect_model_state", "list_ray_hits_batch")
@@ -2197,12 +2202,39 @@ async def execute_sequence(plan, artifact, service, tool, phase, propose_repair=
     )
 
 
+def stage_checks_passed(results):
+    return all(result.get("status") not in {"error", "failed"}
+               and result.get("verdict") not in {"fail", "failed", "inconclusive"}
+               and result.get("passed") is not False
+               and not ((result.get("data") or {}).get("overlap_check") or {}).get("overlaps_after", 0)
+               for result in results)
+
+
+async def close_stage_parts(client, tool, initial_paths, stage_paths):
+    cleanup = []
+    for document, path in stage_paths.items():
+        if document in initial_paths:
+            continue
+        try:
+            result = check_result(await tool(client, "close_model", wait_seconds=15, input_data={"file_path": path}))
+            cleanup.append({"file_path": path, "window": result["window"],
+                            **({"reason": result["reason"]} if result.get("reason") else {})})
+        except Exception as error:
+            detail = str(getattr(error, "detail", error))
+            cleanup.append({"file_path": path, "window": "unconfirmed", "reason": detail})
+            logger.warning("Could not close stage part %s: %s", path, detail)
+            if is_transport_error(error):
+                break
+    return cleanup
+
+
 async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_node=None, ask_repair=None):
     operations = plan["operations"]
     results = {}
     repairs = []
     created_planes = {}
     final_check = None
+    cleanup = []
     artifact.parent.mkdir(parents=True, exist_ok=True)
     output_root = Path(plan["outputFolder"])
     output_paths = solidworks_output_paths(plan)
@@ -2231,6 +2263,19 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
 
         client = catalog = None
         await connect()
+        initial_paths = None
+        stage_paths = {}
+        if "file_path" in tool_input_properties(catalog, "close_model") and "list_open_documents" in catalog:
+            try:
+                initial = check_result(await tool(client, "list_open_documents", wait_seconds=15))["documents"]
+                initial_paths = {PureWindowsPath(doc["path"]) for doc in initial if doc.get("path")}
+            except Exception:
+                logger.warning("Could not read SolidWorks stage's initial document inventory", exc_info=True)
+
+        def record_part_path(path):
+            if path and (document := PureWindowsPath(path)).is_absolute() and document.suffix.casefold() == ".sldprt":
+                stage_paths[document] = path
+
         pristine_working_parts = {}
 
         async def open_working_copy(source, opened=None):
@@ -2691,6 +2736,11 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
                         raise HTTPException(409, f"保存后输出文件已变化：「{target_file.name}」。")
                     if verified_save and target_file.suffix.casefold() in {".sldprt", ".sldasm", ".slddrw"}:
                         saved_model = {"savedModel": str(target_file), "digest": verified_digest}
+                    if name in SAVE_TOOLS and (verified_save or save_digest is not None):
+                        saved_path = target if verified_save else save_path
+                        owned_part = document_key in part_documents or PureWindowsPath(previous_document or "") in stage_paths
+                        if owned_part and same_document(active_after, saved_path):
+                            record_part_path(saved_path)
                     if save_digest is not None:
                         written_outputs[save_path.casefold()] = (document_key, save_digest)
                     expected = active_after
@@ -2699,6 +2749,10 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
                         if name == "create_part":
                             part_documents.add(step)
                     elif name == "open_model" and save_path is None:
+                        opened_model = result.get("model") or {}
+                        opened_path = opened_model.get("path") or ""
+                        if opened_model.get("was_open") is False and opened_path.casefold() not in pristine_working_parts:
+                            record_part_path(opened_path)
                         if expected and expected.casefold() in written_outputs:
                             document_key = written_outputs[expected.casefold()][0]
                         elif not (geometry_guard and document_key == step):
@@ -2714,6 +2768,16 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
                     private_document = document_key in part_documents
                     if name not in SAVE_TOOLS:
                         created_planes.clear()
+                if name == "open_models":
+                    for model in result.get("models", []):
+                        if model.get("status") == "success" and model.get("reused") is False:
+                            record_part_path(model.get("file_path"))
+                if name == "insert_component":
+                    record_part_path((result.get("component") or {}).get("file_path"))
+                elif name == "insert_components":
+                    for component in result.get("components", []):
+                        if component.get("status") == "success":
+                            record_part_path(component.get("file_path"))
                 results[step] = result
                 if (can_save_progress and document_key in part_documents
                         and (name in CHECKPOINT_FEATURES or geometry_guard and name in GUARDED_BODY_TOOLS
@@ -2889,7 +2953,9 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
                         if any(same_document(doc.get("path"), target) for doc in docs):
                             await invoke("activate_document", {"input_data": {"title_or_path": target}}, document_expected=active)
                         else:
-                            await invoke("open_model", {"input_data": {"file_path": target}}, document_expected=active)
+                            opened = await invoke("open_model", {"input_data": {"file_path": target}}, document_expected=active)
+                            if (opened.get("model") or {}).get("was_open") is False:
+                                record_part_path(target)
                         active = await inspect_document()
                     if not active or not same_document(active, target):
                         raise HTTPException(409, "未能确认要做最终测量的文档。")
@@ -2898,6 +2964,15 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
                     detail = str(getattr(error, "detail", error))
                     event.update(status="failed", detail=detail)
                     final_check = {"status": "error", "verdict": "inconclusive", "message": detail}
+        checks = [results[row["id"]] for row in operations if row["tool"] in {
+            "verify_model", "check_drawing", "generate_drawing_package",
+        }]
+        if final_check is not None:
+            checks.append(final_check)
+        if initial_paths is not None and stage_paths and stage_checks_passed(checks):
+            with activity("step", "_close_stage_parts") as event:
+                cleanup = await close_stage_parts(client, tool, initial_paths, stage_paths)
+                event["detail"] = f"已收起 {sum(row['window'] in {'closed', 'hidden'} for row in cleanup)} 个零件窗口。"
     model_checks = [{"step": "最终验收", "tool": "verify_model", "result": final_check}] if final_check is not None else []
     drawing_checks = []
     for row in operations:
@@ -2917,7 +2992,8 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
                 drawing_checks.append({"step": row["id"], "overlap": overlap})
     report = {"workflow": "solidworks_mcp", "steps": [
         {"id": row["id"], "tool": row["tool"], "result": results[row["id"]]} for row in operations
-    ], "files": files, "repairs": repairs, "modelChecks": model_checks, "drawingChecks": drawing_checks}
+    ], "files": files, "repairs": repairs, "modelChecks": model_checks, "drawingChecks": drawing_checks,
+        **({"closedPartWindows": cleanup} if cleanup else {})}
     pending = artifact.with_suffix(".pending")
     pending.write_text(json.dumps(report, ensure_ascii=False), encoding="utf-8")
     pending.replace(artifact)
@@ -2929,4 +3005,5 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
             "repairs": repairs, **({"checkpoint": checkpoint} if checkpoint else {}),
             **({"modelChecks": model_checks} if model_checks else {}),
             **({"drawingChecks": drawing_checks} if drawing_checks else {}),
+            **({"closedPartWindows": cleanup} if cleanup else {}),
             **({"bodyVerifications": verifications} if verifications else {})}

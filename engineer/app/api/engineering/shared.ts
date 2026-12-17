@@ -1,10 +1,10 @@
 // engineering 接口的共享常量与工具，供 route.ts 与 actions.ts 复用。
-import { readFile, readdir } from "node:fs/promises";
+import { lstat, readFile, readdir } from "node:fs/promises";
 import { extname, resolve } from "node:path";
 import { templateTechnicalMetadata, validateCadTemplateProfile } from "../../lib/cad-library";
 
 export const maxBytes = 20_000_000;
-export const formats = new Set([".md", ".txt", ".docx", ".pdf", ".xlsx"]);
+export const formats = new Set([".md", ".txt", ".docx", ".pdf", ".xlsx", ".csv", ".tsv", ".json", ".xml", ".log", ".rst"]);
 export const units = new Set(["mm", "cm", "m", "in", "ft"]);
 export const componentMetadataSuffix = ".components.json";
 export const templateProfileSuffix = ".cad-template.json";
@@ -13,12 +13,33 @@ export const respond = (data: unknown, status = 200) => Response.json(data, {
   status, headers: { "Cache-Control": "no-store" },
 });
 
+const libraryFolders = { standards: ["standards", "cad"], design: ["design", "wps"] } as const;
+
+export function libraryKind(kind: unknown) {
+  if (kind === "standards" || kind === "cad") return "standards";
+  if (kind === "design" || kind === "wps") return "design";
+  return null;
+}
+
+export function libraryDirectories(kind: unknown) {
+  const library = libraryKind(kind);
+  return library ? libraryFolders[library].map(folder => resolve(process.env.ENGINEER_STANDARDS_ROOT || ".data/standards", folder)) : [];
+}
+
+export async function libraryFile(kind: string, name: string) {
+  if (!accepted(kind, name)) return null;
+  for (const folder of libraryDirectories(kind)) {
+    const path = resolve(folder, name);
+    const entry = await lstat(path).catch(error => error.code === "ENOENT" ? null : Promise.reject(error));
+    if (entry?.isFile()) return { path, size: entry.size };
+  }
+  return null;
+}
+
 export function directory(kind: string | null) {
   if (kind === "components") return resolve(process.env.CAD_COMPONENT_ROOT || ".data/cad-components");
   if (kind === "cad-templates") return resolve(process.env.CAD_TEMPLATE_ROOT || ".data/cad-templates");
-  if (kind === "cad" || kind === "wps") {
-    return resolve(process.env.ENGINEER_STANDARDS_ROOT || ".data/standards", kind);
-  }
+  return libraryDirectories(kind)[0];
 }
 
 export function accepted(kind: string | null, name: string) {
@@ -26,7 +47,7 @@ export function accepted(kind: string | null, name: string) {
   return name.length > 0 && name.length <= 120 && !/^[ .]|[ .]$|[<>:"/\\|?*\x00-\x1f]/u.test(name) &&
     !/^(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|$)/iu.test(name) &&
     (kind === "components" ? extension === ".dwg" :
-      kind === "cad-templates" ? [".dwt", ".dwg"].includes(extension) : kind === "cad" || formats.has(extension));
+      kind === "cad-templates" ? [".dwt", ".dwg"].includes(extension) : formats.has(extension));
 }
 
 export function sidecarName(name: string) {

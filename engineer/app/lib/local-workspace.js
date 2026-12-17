@@ -1,18 +1,10 @@
 import { contextCount, inputLimit, isTextFile } from "./workspace-files";
 
-export const conversationsKey = "engineering-chat:conversations";
-
-export function conversationScope(state, threadId = state?.current) {
-  const thread = state?.list?.find(item => item.id === threadId);
-  const project = state?.projects?.find(item => item.id === thread?.projectId);
-  return { thread, project, binding: thread?.binding ?? project?.binding };
-}
-
-export async function workspaceRequest(action, binding, thread, directory) {
+export async function workspaceRequest({ action, binding, thread, directory, name } = {}) {
   const query = new URLSearchParams({ action: "workspace", ...(binding && { binding }), ...(thread && { thread }), ...(directory && { directory }) });
   const response = await fetch(action ? "/api/engineering" : `/api/engineering?${query}`, action ? {
     method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ action, binding, ...(action === "output-folder" && { folder: "" }) }),
+    body: JSON.stringify({ action, binding, name, ...(action === "output-folder" && { folder: "" }) }),
   } : undefined);
   const data = await response.json().catch(() => null);
   if (response.status === 404 && (!data?.error || /^not\s*found$/i.test(data.error))) {

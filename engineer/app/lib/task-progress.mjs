@@ -22,10 +22,18 @@ export function taskState(task) {
   if (reviewed(task)) return { label: task.result.requirements?.some(item => item.passed === false)
     ? "已知悉问题" : "已人工复核", tone: "neutral", icon: "check" };
   if (unresolvedRequirements(task).length) return { label: "验收待处理", tone: "warning", icon: "alert" };
+  if (task.stopRequestedAt && status === "interrupted") return { label: "已停止", tone: "neutral", icon: "stop" };
+  if (task.stopRequestedAt && ["queued", "executing", "verifying"].includes(status))
+    return { label: "正在停止", tone: "neutral", icon: "spinner" };
   const label = taskLabels[status] || status;
   if (status === "completed") return { label, tone: "success", icon: "check" };
   if (["awaiting_confirmation", "awaiting_input"].includes(status)) return { label, tone: "warning", icon: "clock" };
-  if (["failed", "interrupted"].includes(status)) return { label, tone: "danger", icon: "alert" };
+  if (["failed", "interrupted"].includes(status)) {
+    // 失败后已生成续建（或正在规划）时，本任务实际会被续建重试；自动续建失败则仍显示失败。
+    if (["planning", "queued"].includes(task.continuation?.status))
+      return { label: "重试", tone: "warning", icon: "refresh" };
+    return { label, tone: "danger", icon: "alert" };
+  }
   if (["executing", "verifying", "queued"].includes(status)) return { label, tone: "brand", icon: "spinner" };
   return { label, tone: "neutral" };
 }

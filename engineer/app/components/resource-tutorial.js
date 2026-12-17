@@ -6,14 +6,19 @@ import TutorialWalkthrough from "./tutorial-walkthrough";
 
 const tutorials = {
   library: {
-    label: "知识库教程",
-    chapters: [{ id: "search", title: "规范检索", icon: "search", lesson: [
-      { title: "按文件名查找规范", targets: ["knowledge-query"],
-        description: "在搜索框输入规范名称或编号，下方文件列表会随输入更新。试试输入一份已有规范的名称。" },
-      { title: "检索规范正文", targets: ["knowledge-submit", "knowledge-query"],
-        description: "也可以输入「图层」「线型」等关键词，然后点击「检索正文」。" },
+    label: "资料库教程",
+    chapters: [{ id: "search", title: "资料检索", icon: "search", lesson: [
+      { title: "选择资料库并按文件名查找", targets: ["knowledge-libraries", "knowledge-query"],
+        description: "规范库用于查标准和条款，设计知识库用于查选型手册和设计方法。输入文件名或编号可筛选当前库。" },
+      { title: "检索资料正文", targets: ["knowledge-submit", "knowledge-query"],
+        description: "输入要查的条款、选型条件或设计问题，然后点击「检索正文」。" },
       { title: "阅读命中片段", targets: ["knowledge-hit", "knowledge-results", "knowledge-files"],
         description: "正文检索结果会显示命中片段，部分结果还会显示章节。可从结果或文件列表下载原文核对。" },
+    ] }, { id: "files", title: "上传和删除", icon: "upload", lesson: [
+      { title: "上传到当前资料库", targets: ["knowledge-libraries", "knowledge-upload"],
+        description: "先选规范库或设计知识库，把文件拖进右侧上传区，也可点「选择文件」。可一次选多份，每份最多 20 MB。" },
+      { title: "在文件行删除资料", targets: ["knowledge-file-row", "knowledge-files"],
+        description: "将鼠标移到左侧文件行，或用 Tab 聚焦该行，即可显示右侧垃圾桶。触屏上可直接点按，系统会先确认文件名。" },
     ] }],
   },
   templates: {

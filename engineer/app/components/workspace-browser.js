@@ -150,7 +150,18 @@ function BrowserFileContent({ entry, ModelPreview, inspector, displayFilters }) 
     const controller = new AbortController();
     let objectUrl;
     (async () => {
-      const file = await entry.getFile(controller.signal);
+      const signal = controller.signal;
+      let file;
+      if (entry.getFile) {
+        file = await entry.getFile(signal);
+      } else {
+        const response = await fetch(entry.previewUrl, { signal });
+        if (!response.ok) {
+          const result = await response.json().catch(() => null);
+          throw new Error(result?.error || result?.detail || "无法读取预览文件。");
+        }
+        file = new File([await response.blob()], entry.name);
+      }
       if (controller.signal.aborted) return;
       const ext = entry.name.split(".").at(-1).toLowerCase();
       if (ext === "dwg") { setPreview({ type: "dwg", file }); return; }
@@ -169,20 +180,21 @@ function BrowserFileContent({ entry, ModelPreview, inspector, displayFilters }) 
       } else {
         setPreview({ type: "unsupported" });
       }
-    })().catch(() => { if (!controller.signal.aborted) setPreview({ type: "error" }); });
+    })().catch(error => { if (!controller.signal.aborted) setPreview({ type: "error", detail: error.message }); });
     return () => {
       controller.abort();
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
   }, [entry, retry]);
 
-  if (preview.type === "dwg") return <DwgPreview file={preview.file} inspector={inspector} displayFilters={displayFilters} />;
+  if (preview.type === "dwg") return <DwgPreview file={preview.file} inspector={inspector} displayFilters={displayFilters}
+    highlights={entry.highlights} componentResources={entry.componentResources} />;
   if (preview.type === "glb") return <ModelPreview url={preview.url} format="glb" />;
   if (preview.type === "image") return <img className="local-image" src={preview.url} alt={entry.name} />;
   if (preview.type === "text") return <pre className="local-text">{preview.content}{preview.shortened && "\n\n[仅显示前 160 KB]"}</pre>;
   if (preview.type === "loading") return <p className="preview-message" role="status">正在读取文件…</p>;
   if (preview.type === "error") return <EmptyState icon="alert" title="无法读取文件"
-    description="请确认文件仍在工作区，并检查目录授权。"
+    description={preview.detail || "请确认文件仍在工作区，并检查目录授权。"}
     action={<Button size="sm" icon="refresh" onClick={() => {
       setPreview({ type: "loading" });
       setRetry(count => count + 1);

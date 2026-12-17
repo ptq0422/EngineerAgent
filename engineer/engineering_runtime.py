@@ -5,6 +5,7 @@ import logging
 import re
 import os
 from contextlib import contextmanager
+from functools import partial
 from uuid import UUID, uuid4
 from typing import Annotated
 from pathlib import Path
@@ -34,8 +35,10 @@ STORE = TaskStore(ROOT)
 JOBS = {}
 FAILURE_NOTE_JOBS = {}
 CONTINUATION_JOBS = {}
+CHAT_JOBS = {}
 MAX_SOLIDWORKS_CONTINUATIONS = 3
 QUEUES = {name: asyncio.Lock() for name in ('cad', 'wps', 'solidworks')}
+STOPPED_BY_USER = '已停止。已校验的成果保留，当前写入结果以保存记录为准。'
 
 
 def task_artifact(task, data):
@@ -94,7 +97,7 @@ def edit_rows(edits, originals):
 
 def spawn(task):
     key = task['id']
-    if task['status'] == 'queued' and (key not in JOBS or JOBS[key].done()):
+    if task['status'] == 'queued' and not task.get('stopRequestedAt') and (key not in JOBS or JOBS[key].done()):
         if dependency := task['plan'].get('dependsOn'):
             preceding = STORE.get(task['owner'], dependency)
             if preceding['status'] != 'completed' and (preceding.get('continuation') or {}).get('status') == 'planning':
@@ -142,7 +145,9 @@ async def run(task):
             with task_activity(task, labels.get(task.get('nextAttempt'), "自动执行" if task.get('autoExecute') else "确认执行")) as events:
                 await execute_task(task)
         except asyncio.CancelledError:
-            remember_failure_note(STORE.get(task['owner'], task['id']), events)
+            stopped = STORE.get(task['owner'], task['id'])
+            if not stopped.get('stopRequestedAt'):
+                remember_failure_note(stopped, events)
             raise
         task = STORE.get(task['owner'], task['id'])
         if task['status'] == 'completed' and task['kind'] == 'solidworks_mcp':
@@ -234,20 +239,20 @@ async def _plan_solidworks_continuation(task):
         child = None
         reason = "重新规划时发生内部错误，请检查后台日志。"
 
-    def report(row):
-        if child:
-            record_continuation_note(row, "queued", f"已生成续建任务单「{child['plan']['outputTitle']}」，正在自动执行。")
-        else:
-            row["continuation"] = {"status": "failed", "reason": reason}
-            if not quiet_model_failure:
-                record_continuation_note(row, "stopped", f"自动续建已停止。{reason}")
-
-    updated = STORE.change(task["owner"], task["id"], report)
     if child:
         spawn(child)
-    else:
-        for dependent in STORE.queued_dependents(updated):
-            spawn(dependent)
+        return
+
+    def report_failure(row):
+        if row.get('stopRequestedAt'):
+            return
+        row["continuation"] = {"status": "failed", "reason": reason}
+        if not quiet_model_failure:
+            record_continuation_note(row, "stopped", f"自动续建已停止。{reason}")
+
+    updated = STORE.change(task["owner"], task["id"], report_failure)
+    for dependent in STORE.queued_dependents(updated):
+        spawn(dependent)
 
 
 def delivery_progress_text(plan, outcome):
@@ -434,16 +439,15 @@ def record_solidworks_completion(task):
         plan = row["plan"]
         progress = plan.get("deliveryProgress") or {}
         current, titles = progress.get("current"), progress.get("titles") or []
-        if (plan.get("autoAdvance") and not row.get("error") and isinstance(current, int) and 1 <= current < len(titles)
+        if (plan.get("autoAdvance") and not row.get("error") and not row.get('stopRequestedAt') and isinstance(current, int) and 1 <= current < len(titles)
                 and not row.get("continuation")):
             row["continuation"] = {"status": "planning"}
-            record_continuation_note(row, "planning", f"正在自动规划第 {current + 1}/{len(titles)} 阶段「{titles[current]}」。")
 
     STORE.change(task["owner"], task["id"], update)
 
 
 def remember_failure_note(task, events=()):
-    if (task['kind'] not in {'solidworks', 'solidworks_mcp'}
+    if (task.get('stopRequestedAt') or task['kind'] not in {'solidworks', 'solidworks_mcp'}
             or task['status'] not in {'failed', 'interrupted'} or not task.get('error')):
         return None
     note_id = current_failure_note_id(task)
@@ -512,7 +516,12 @@ async def generate_failure_note(task, note):
     public_note = {key: note[key] for key in ("id", "taskId", "attempt", "createdAt")}
     public_note.update(status="ready", hasPartialModel=facts["hasPartialModel"],
                        partialFilename=facts["partialFilename"], **explanation)
-    STORE.change(task["owner"], task["id"], lambda row: row["failureNotes"].update({note["id"]: public_note}))
+    def complete(row):
+        notes = row["failureNotes"]
+        if notes[note["id"]]["status"] == "pending":
+            notes[note["id"]] = public_note
+
+    STORE.change(task["owner"], task["id"], complete)
 
 
 async def execute_task(task):
@@ -636,7 +645,9 @@ async def execute_task(task):
 
                 trace_token = CURRENT_TRACE.set(trace)
                 try:
-                    result = await execute_sequence(plan, artifact_path, app.service, app.tool, phase, on_node=on_node)
+                    mode = app.configured_mode(app.DATA / "solidworks")
+                    task_service = partial(app.service, solidworks_mode=mode)
+                    result = await execute_sequence(plan, artifact_path, task_service, app.tool, phase, on_node=on_node)
                 finally:
                     CURRENT_TRACE.reset(trace_token)
             elif task['kind'] == 'solidworks':
@@ -661,18 +672,19 @@ async def execute_task(task):
             with activity("step", "deliver"):
                 await deliver(task, result)
         except asyncio.CancelledError:
+            task = STORE.get(task['owner'], task['id'])
+            manual_stop = task.get('stopRequestedAt')
             try:
                 result = STORE.recovered_result(task)
             except Exception:
                 result = None
             if result:
-                STORE.state(task, "completed", result=result, error="服务停止前成果已完成，可下载。")
+                STORE.state(task, "completed", result=result, error="停止前成果已完成，可下载。")
                 raise
-            task = STORE.get(task['owner'], task['id'])
             if snapshot := partial_solidworks_snapshot(task, artifact_path):
-                await finish_partial_solidworks(task, snapshot, "执行中断。")
+                await finish_partial_solidworks(task, snapshot, STOPPED_BY_USER if manual_stop else "执行中断。")
                 raise
-            STORE.state(task, 'interrupted', error='服务停止，执行结果待核对；不会自动重复执行。')
+            STORE.state(task, 'interrupted', error=STOPPED_BY_USER if manual_stop else '服务停止，执行结果待核对；不会自动重复执行。')
             raise
         except Exception as exc:
             await handle_failure(STORE.get(task["owner"], task["id"]), exc, artifact_path, started)
@@ -704,8 +716,9 @@ def partial_solidworks_name(task, snapshot):
 
 def record_solidworks_failure(task, error, *, auto_continue=False, **values):
     def update(row):
-        row.update(status="failed", error=error, retryable=False, **values)
-        if auto_continue:
+        manual_stop = bool(row.get('stopRequestedAt'))
+        row.update(status="interrupted" if manual_stop else "failed", error=error, retryable=False, **values)
+        if auto_continue and not manual_stop:
             row["continuation"] = {"status": "planning"}
             record_continuation_note(row, "planning", f"{error}\n\n正在修复。对话模型会根据执行记录和已保存的模型重新生成续建任务单。")
     STORE.change(task["owner"], task["id"], update)
@@ -819,7 +832,7 @@ async def deliver(task, result):
                                      ('修改图纸-' if task['kind'] == 'modify' else '图纸-') + task['id'], '.dwg')
     delivery = await app.publish_output(path, delivery_directory(plan.get('outputFolder'), filename), filename)
     saved_path = delivery.get('savedPath')
-    if task["kind"] in ("create", "modify", "solidworks") and saved_path and Path(saved_path).is_file():
+    if task["kind"] in ("create", "modify") and saved_path and Path(saved_path).is_file():
         try:
             with activity("step", "open_output"):
                 await open_published_geometry(task["kind"], saved_path, app.service, app.tool)
@@ -876,7 +889,38 @@ def present_solidworks_delivery(task):
         result.update(primaryFile=str(primary), filename=primary.name, savedPath=str(primary))
 
 
+def stop_thread(owner, thread):
+    now_stopping = []
+    jobs = set(CHAT_JOBS.get((str(owner), thread), ()))
+    for task in STORE.stoppable_in_thread(owner, thread):
+        key = task['id']
+        worker = JOBS.get(key)
+
+        def mark(row):
+            row.setdefault('stopRequestedAt', now())
+            if row['status'] == 'queued' or (row['status'] in {'executing', 'verifying'} and (not worker or worker.done())):
+                row.update(status='interrupted', error=STOPPED_BY_USER, retryable=False)
+            if (row.get('continuation') or {}).get('status') == 'planning':
+                row['continuation'] = {'status': 'stopped'}
+            for note in row.get('failureNotes', {}).values():
+                if note['status'] == 'pending':
+                    note['status'] = 'stopped'
+
+        STORE.change(owner, key, mark)
+        now_stopping.append(key)
+        jobs.update(job for job in (worker, CONTINUATION_JOBS.get(key)) if job)
+        for note_id, note in task.get('failureNotes', {}).items():
+            if note['status'] == 'pending' and (job := FAILURE_NOTE_JOBS.get(note_id)):
+                jobs.add(job)
+    for job in jobs:
+        if not job.done() and not job.cancelling():
+            job.cancel()
+    return {'stopped': now_stopping}
+
+
 async def request(body: TaskRequest):
+    if body.action == 'stop_thread':
+        return stop_thread(body.user_id, body.thread_id)
     if body.action == 'parameters':
         return STORE.parameters(body.user_id, body.thread_id)
     if body.action == 'save_parameters':
@@ -891,14 +935,21 @@ async def request(body: TaskRequest):
             present_solidworks_delivery(task)
             task['dependencyPending'] = STORE.is_dependency_pending(task)
             failure_notes = task.pop("failureNotes", {})
-            task["failureNoteInChat"] = bool(task.get("continuation")) or current_failure_note_id(task) in failure_notes
+            task["failureNoteInChat"] = not task.get('stopRequestedAt') and (
+                bool(task.get("continuation")) or current_failure_note_id(task) in failure_notes)
             for note in failure_notes.values():
+                if note['status'] == 'stopped':
+                    continue
                 public = {key: value for key, value in note.items() if key not in {"facts", "profile"}}
                 if (note["id"] == current_failure_note_id(task) and note["status"] == "ready"
                         and (progress := delivery_progress_text(task["plan"], "failed"))):
                     public["text"] = "\n\n".join(filter(None, [public.get("text"), progress]))
                 notes.append(public)
             for note in task.pop("progressNotes", {}).values():
+                if (note["id"].endswith(":continuation:queued")
+                        or (note["id"].endswith(":continuation:planning")
+                            and note["text"].startswith("正在自动规划第 "))):
+                    continue
                 if (task["kind"] == "solidworks_mcp" and task["status"] == "completed"
                         and note["id"] == f"{task['id']}:{task['revision']}:complete"):
                     note = {**note, "text": solidworks_completion_text(task)}

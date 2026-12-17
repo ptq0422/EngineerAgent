@@ -70,7 +70,7 @@ export function ProjectSidebar({ state, switchThread, newThread, edit, remove, r
             disabled={disabled} onClick={() => newThread(project.id)}><Icon name="plus" /></button></div>
         {threads}
       </section>)}
-      {standalone && <section className="project-group"><h3>{query ? "匹配的对话" : projects.length ? "独立对话" : "最近对话"}</h3>{standalone}</section>}
+      {standalone && <section className="project-group"><h3>{query ? "匹配的对话" : "最近对话"}</h3>{standalone}</section>}
       {query && !standalone && !projects.length && <p className="thread-no-matches" role="status">未找到匹配的对话或项目</p>}
     </nav>
     <WorkspaceLinks />
@@ -100,31 +100,49 @@ export function ScopeEditor({ editor, projects, save, close }) {
       .then(data => { if (active) setCadTemplates(data.files ?? []); }).catch(() => {});
     return () => { active = false; };
   }, [project, item.wpsTemplate, item.cadTemplate]);
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState(null);
   const [error, setError] = useState("");
   useEffect(() => { dialog.current.showModal(); }, []);
   const inherited = projects.find(value => value.id === projectId)?.binding;
   async function choose() {
-    setBusy(true); setError("");
+    setBusy("choose"); setError("");
     try {
-      const result = await workspaceRequest("choose-workspace", binding?.id ?? inherited?.id);
+      const result = await workspaceRequest({ action: "choose-workspace", binding: binding?.id ?? inherited?.id });
       if (result.binding) setBinding(result.binding);
     } catch (error) { setError(error.message); }
-    finally { setBusy(false); }
+    finally { setBusy(null); }
+  }
+  async function submit(event) {
+    event.preventDefault();
+    if (busy) return;
+    if (!project) {
+      save({ ...item, projectId: projectId || null, binding, cadTemplate, wpsTemplate });
+      return;
+    }
+    const projectName = name.trim();
+    if (!projectName) return;
+    let folder = binding;
+    if (!folder) {
+      setBusy("save"); setError("");
+      try {
+        const result = await workspaceRequest({ action: "create-project-workspace", name: projectName });
+        folder = result.binding;
+        if (!folder) throw new Error("没有收到创建的项目文件夹，请重试。");
+      } catch (error) {
+        setError(error.message);
+        return;
+      } finally { setBusy(null); }
+    }
+    save({ id: item.id ?? crypto.randomUUID(), name: projectName, description: description.trim(), binding: folder });
   }
   return <dialog ref={dialog} aria-labelledby="scope-dialog-title" className="settings-dialog scope-dialog" onCancel={event => {
     event.preventDefault(); if (!busy) close();
   }}>
-    <form className="connection-form" onSubmit={event => {
-      event.preventDefault();
-      if (project && (!name.trim() || !binding)) return;
-      save(project ? { id: item.id ?? crypto.randomUUID(), name: name.trim(), description: description.trim(), binding }
-        : { ...item, projectId: projectId || null, binding, cadTemplate, wpsTemplate });
-    }}>
+    <form className="connection-form" onSubmit={submit}>
       <h2 id="scope-dialog-title">{project ? (item.id ? "项目设置" : "新建项目") : "对话设置"}</h2>
       {project ? <>
-        <label>项目名称<input value={name} maxLength={80} required onChange={event => setName(event.target.value)} /></label>
-        <label>项目介绍<textarea value={description} rows={5} maxLength={4000} onChange={event => setDescription(event.target.value)} /></label>
+        <label>项目名称<input value={name} maxLength={80} required disabled={busy === "save"} onChange={event => setName(event.target.value)} /></label>
+        <label>项目介绍<textarea value={description} rows={5} maxLength={4000} disabled={busy === "save"} onChange={event => setDescription(event.target.value)} /></label>
         <p>项目介绍会随项目内的对话发给所选模型。</p>
       </> : <label>所属项目<select value={projectId} onChange={event => setProjectId(event.target.value)}>
         <option value="">独立对话</option>{projects.map(value => <option key={value.id} value={value.id}>{value.name}</option>)}
@@ -145,13 +163,14 @@ export function ScopeEditor({ editor, projects, save, close }) {
         <a href={`/templates?${new URLSearchParams({ thread: item.id })}`}>管理 AutoCAD 和 WPS 模板 →</a>
       </>}
       <div className="scope-folder"><strong>{project ? "项目文件夹" : "对话工作区"}</strong>
-        <p>{binding?.path ?? inherited?.path ?? (project ? "请选择项目文件夹" : "在保存位置下创建对话文件夹")}</p>
-        <button type="button" disabled={busy} onClick={choose}>{busy ? "等待 Windows 选择…" : "选择文件夹"}</button>
-        {!project && binding && <button type="button" disabled={busy} onClick={() => setBinding(undefined)}>恢复继承</button>}
+        <p>{binding?.path ?? inherited?.path ?? (project ? "默认在成果总文件夹下创建同名文件夹" : "在保存位置下创建对话文件夹")}</p>
+        <button type="button" disabled={Boolean(busy)} onClick={choose}>{busy === "choose" ? "等待 Windows 选择…" : "选择文件夹"}</button>
+        {!project && binding && <button type="button" disabled={Boolean(busy)} onClick={() => setBinding(undefined)}>恢复继承</button>}
       </div>
       {error && <p role="alert">{error}</p>}
-      <div className="settings-actions"><button type="button" disabled={busy} onClick={close}>取消</button>
-        <Button type="submit" variant="primary" disabled={busy || Boolean(project && (!name.trim() || !binding))}>保存</Button></div>
+      <div className="settings-actions"><button type="button" disabled={Boolean(busy)} onClick={close}>取消</button>
+        <Button type="submit" variant="primary" disabled={Boolean(busy || (project && !name.trim()))}>
+          {busy === "save" ? "正在创建文件夹…" : "保存"}</Button></div>
     </form>
   </dialog>;
 }

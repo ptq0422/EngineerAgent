@@ -510,19 +510,19 @@ class CircuitBreakerAdapter(SolidWorksAdapter):
     async def open_models(self, file_paths: list[str]) -> AdapterResult[dict[str, Any]]:
         return await self._execute_with_circuit_breaker("open_models", lambda: self.adapter.open_models(file_paths))
 
-    async def close_model(self, save: bool = False) -> AdapterResult[None]:
+    async def close_model(self, save: bool = False, *, file_path: str | None = None) -> AdapterResult[dict[str, Any] | None]:
         """Close model through circuit breaker.
 
         Args:
             save (bool): The save value. Defaults to False.
 
         Returns:
-            AdapterResult[None]: The result produced by the operation.
+            A close result.
         """
         return await self._execute_with_circuit_breaker(
             "close_model",
-            lambda: self.adapter.close_model(save),
-            input_dict={"save": save},
+            lambda: self.adapter.close_model(save) if file_path is None else self.adapter.close_model(save, file_path=file_path),
+            input_dict={"save": save, "file_path": file_path},
         )
 
     async def save_file(self, file_path: str | None = None, *, expected_document: str | None = None) -> AdapterResult[dict[str, Any]]:

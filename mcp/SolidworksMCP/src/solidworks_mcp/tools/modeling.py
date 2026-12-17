@@ -642,6 +642,7 @@ class CloseModelInput(BaseModel):
     """
 
     save: bool = Field(default=False, description="Save the model before closing")
+    file_path: str | None = Field(default=None, description="Absolute path of a saved, unmodified part whose window to close")
 
 
 class CreateCutExtrudeInput(CompatInput):
@@ -1825,7 +1826,7 @@ async def register_modeling_tools(
                 "type": model_type,
                 "path": path,
                 "configuration": configuration,
-                **({"was_open": properties.get("was_open", False)} if input_data.read_only else {}),
+                "was_open": properties.get("was_open"),
             },
             "execution_time": result.execution_time,
         }
@@ -1969,11 +1970,11 @@ async def register_modeling_tools(
 
     @mcp.tool()
     async def close_model(input_data: CloseModelInput) -> dict[str, Any]:
-        """Close the active document, saving it first only if asked.
+        """Close the active document or the window of an exact saved part path.
 
         Use it when you are done with a document. Unsaved changes are lost unless `save`
-        is on. Needs: an open, active document. Changes: closes the document, and with
-        `save` writes it first. Returns: `saved`, whether a save was asked for.
+        is on. With `file_path`, the part must already be saved and unmodified.
+        Returns `saved` and, for an exact path, the window disposition.
 
         Args:
             input_data: The close. Nothing is required: `save` is off.
@@ -1982,13 +1983,19 @@ async def register_modeling_tools(
             dict[str, Any]: The close result.
         """
         input_data = normalize_input(input_data, CloseModelInput)
-        result = await adapter.close_model(input_data.save)
+        if input_data.file_path is not None:
+            if input_data.save:
+                return {"status": "error", "message": "A targeted close requires a part already saved on disk."}
+            result = await adapter.close_model(file_path=input_data.file_path)
+        else:
+            result = await adapter.close_model(input_data.save)
 
         require_success(result, context="Failed to close model")
         return {
             "status": "success",
             "message": "Model closed successfully",
             "saved": input_data.save,
+            **(result.data or {}),
             "execution_time": result.execution_time,
         }
 

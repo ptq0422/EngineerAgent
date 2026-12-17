@@ -9,8 +9,10 @@ import { engineering } from "../lib/engineering-client";
 import CadResourceSettings from "./cad-resources";
 
 const units = { mm: "毫米", cm: "厘米", m: "米", in: "英寸", ft: "英尺" };
+const solidworksModes = { background: "后台运行（隐藏窗口）", foreground: "前台运行（显示窗口）" };
 type Unit = keyof typeof units;
-type Preferences = { unit?: Unit; outputFolder?: string; defaultOutputFolder?: string };
+type SolidWorksMode = keyof typeof solidworksModes;
+type Preferences = { unit?: Unit; outputFolder?: string; defaultOutputFolder?: string; solidworksMode: SolidWorksMode };
 type Feedback = { message: string; error?: boolean };
 
 function Status({ feedback }: { feedback: Feedback | null }) {
@@ -27,6 +29,9 @@ function PreferenceSettings() {
   const [unitFeedback, setUnitFeedback] = useState<Feedback | null>(null);
   const [folderWorking, setFolderWorking] = useState(false);
   const [folderFeedback, setFolderFeedback] = useState<Feedback | null>(null);
+  const [solidworksMode, setSolidworksMode] = useState<SolidWorksMode | "">("");
+  const [solidworksWorking, setSolidworksWorking] = useState(false);
+  const [solidworksFeedback, setSolidworksFeedback] = useState<Feedback | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -34,6 +39,7 @@ function PreferenceSettings() {
       if (!active) return;
       setPreferences(data);
       setUnit(data.unit ?? "");
+      setSolidworksMode(data.solidworksMode ?? "");
     }).catch(error => { if (active) setLoadError(error.message); });
     return () => { active = false; };
   }, [reload]);
@@ -47,7 +53,7 @@ function PreferenceSettings() {
       const data = await engineering("", { action: "preferences", unit });
       const saved = data.unit || unit;
       setUnit(saved);
-      setPreferences(previous => ({ ...previous, unit: saved }));
+      setPreferences(previous => previous && ({ ...previous, unit: saved }));
       setUnitFeedback({ message: `已保存默认图纸单位 ${units[saved]}` });
     } catch (error) { setUnitFeedback({ message: (error as Error).message, error: true }); }
     finally { setUnitWorking(false); }
@@ -59,7 +65,7 @@ function PreferenceSettings() {
     try {
       const data = await engineering("", action === "choose-output" ? { action } : { action, folder: "" });
       if (data.cancelled) return;
-      setPreferences(previous => ({
+      setPreferences(previous => previous && ({
         ...previous, outputFolder: data.outputFolder || "", defaultOutputFolder: data.defaultOutputFolder || previous.defaultOutputFolder,
       }));
       setFolderFeedback({ message: action === "choose-output" ? "已更新保存位置" : "已恢复默认保存位置" });
@@ -67,6 +73,18 @@ function PreferenceSettings() {
     finally { setFolderWorking(false); }
   }
 
+  async function saveSolidWorksMode() {
+    if (!solidworksMode) return;
+    setSolidworksWorking(true);
+    setSolidworksFeedback(null);
+    try {
+      const data: Preferences = await engineering("", { action: "preferences", solidworksMode });
+      setSolidworksMode(data.solidworksMode);
+      setPreferences(previous => previous && ({ ...previous, solidworksMode: data.solidworksMode }));
+      setSolidworksFeedback({ message: `已保存${solidworksModes[data.solidworksMode]}` });
+    } catch (error) { setSolidworksFeedback({ message: (error as Error).message, error: true }); }
+    finally { setSolidworksWorking(false); }
+  }
 
   return <>
     <div className="settings-grid">
@@ -103,7 +121,22 @@ function PreferenceSettings() {
         </form>
         <Status feedback={unitFeedback} />
       </section>
-      <section className="resource-surface settings-wide" id="web-search">
+      <section className="resource-surface preference-card" id="solidworks-runtime">
+        <h2><Icon name="monitor" />SolidWorks</h2>
+        <p className="resource-muted">后台模式使用独立隐藏实例，前台模式显示 SolidWorks 窗口。保存后，新任务使用所选模式。</p>
+        <form className="resource-form resource-actions preference-unit-form" onSubmit={event => { event.preventDefault(); void saveSolidWorksMode(); }}>
+          <label>运行模式 <select value={solidworksMode} disabled={!preferences || solidworksWorking}
+            onChange={event => { setSolidworksMode(event.target.value as SolidWorksMode); setSolidworksFeedback(null); }}>
+            {!solidworksMode && <option value="" disabled>{loadError ? "暂不可用" : "正在读取…"}</option>}
+            {Object.entries(solidworksModes).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+          </select></label>
+          <Button type="submit" disabled={!solidworksMode || solidworksMode === preferences?.solidworksMode || solidworksWorking}>
+            {solidworksWorking ? "保存中…" : "保存运行模式"}
+          </Button>
+        </form>
+        <Status feedback={solidworksFeedback} />
+      </section>
+      <section className="resource-surface" id="web-search">
         <h2><Icon name="web" />联网搜索</h2>
         <p className="resource-muted">对话开启联网后，搜索摘要和查阅的正文会保存到当前工作区的「联网资料」文件夹。</p>
       </section>
@@ -117,7 +150,8 @@ export default function Settings() {
   }>
     <nav className="resource-jump-nav" aria-label="设置分组">
       <ResourceLink href="#output-location">保存位置</ResourceLink><ResourceLink href="#drawing-preferences">长期记忆</ResourceLink>
-      <ResourceLink href="#web-search">联网搜索</ResourceLink><ResourceLink href="#cad-resources">CAD 资源</ResourceLink>
+      <ResourceLink href="#solidworks-runtime">SolidWorks</ResourceLink><ResourceLink href="#web-search">联网搜索</ResourceLink>
+      <ResourceLink href="#cad-resources">CAD 资源</ResourceLink>
     </nav>
     <div className="resource-stack">
       <PreferenceSettings />
