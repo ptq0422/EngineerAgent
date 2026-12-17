@@ -7,6 +7,7 @@ import Button from "../components/ui/button";
 import Icon from "../components/ui-icon";
 import { engineering } from "../lib/engineering-client";
 import CadResourceSettings from "./cad-resources";
+import SolidWorksInstances from "./solidworks-instances";
 
 const units = { mm: "毫米", cm: "厘米", m: "米", in: "英寸", ft: "英尺" };
 const solidworksModes = { background: "后台运行（隐藏窗口）", foreground: "前台运行（显示窗口）" };
@@ -136,6 +137,7 @@ function PreferenceSettings() {
         </form>
         <Status feedback={solidworksFeedback} />
       </section>
+      <SolidWorksInstances />
       <section className="resource-surface" id="web-search">
         <h2><Icon name="web" />联网搜索</h2>
         <p className="resource-muted">对话开启联网后，搜索摘要和查阅的正文会保存到当前工作区的「联网资料」文件夹。</p>
@@ -151,6 +153,7 @@ export default function Settings() {
     <nav className="resource-jump-nav" aria-label="设置分组">
       <ResourceLink href="#output-location">保存位置</ResourceLink><ResourceLink href="#drawing-preferences">长期记忆</ResourceLink>
       <ResourceLink href="#solidworks-runtime">SolidWorks</ResourceLink><ResourceLink href="#web-search">联网搜索</ResourceLink>
+      <ResourceLink href="#solidworks-instances">实例管理</ResourceLink>
       <ResourceLink href="#cad-resources">CAD 资源</ResourceLink>
     </nav>
     <div className="resource-stack">

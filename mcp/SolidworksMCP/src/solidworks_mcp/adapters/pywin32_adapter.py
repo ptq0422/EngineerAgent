@@ -520,6 +520,13 @@ class _ComSessionCoordinator:
                 for kind in (1, 2, 3):
                     app.DocumentVisible(True, kind)
             self.set_automation_preferences(app, interactive=False)
+            if receipt := os.getenv("ENGINEER_SW_CONNECTION_RECEIPT"):
+                try:
+                    app._FlagAsMethod("GetProcessID")
+                    with open(receipt, "w", encoding="ascii") as output:
+                        output.write(str(app.GetProcessID()))
+                except (OSError, pywintypes.com_error):
+                    logger.warning("Could not record the SolidWorks foreground process")
         except Exception as exc:
             self._adapter.swApp = None
             self.uninitialize_com_apartment()

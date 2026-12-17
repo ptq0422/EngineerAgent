@@ -13,7 +13,7 @@ from dataclasses import asdict
 from hashlib import sha256
 from pathlib import Path
 from typing import Any, Literal
-from uuid import UUID
+from uuid import UUID, uuid4
 
 logger = logging.getLogger(__name__)
 
@@ -91,8 +91,10 @@ from document_sources import load_parameter_sources
 from wps_document_workflow import (DocumentPlan, ReportPlan, plan_new_document, plan_source_report,
                                    plan_template_document, requests_document)
 from solidworks_workflow import RadialPart, part_template, server_config
-from solidworks_background import SolidWorksMode, background_pid, configured_mode, managed_pids, save_mode, worker_state
-from solidworks_parallel import SolidWorksParallelPlan, parallel_plan_manifest
+from solidworks_background import (SolidWorksMode, background_pid, configured_mode, instance_limit, managed_pids, managed_workers,
+                                  save_mode, watch_session, worker_state)
+from solidworks_instances import SolidWorksInstanceRequest, SolidWorksInstances
+from solidworks_parallel import WORKERS, SolidWorksParallelPlan, parallel_plan_manifest
 from solidworks_tools import (DEFAULT_PLANNING_TOOLS, EXPLICIT_DOCUMENT_START, GUARDED_BODY_TOOLS, MAX_TOOL_QUERY, SolidWorksOperation, SolidWorksSequence, SolidWorksToolQuery, active_document, capability_index, catalog_for, is_transport_error,
                               SolidWorksPlanError, inspect_saved_model, planning_tool_names,
                               search_catalog, stage_body_evidence,
@@ -126,6 +128,8 @@ TEMPLATE_ROOT = Path(os.environ.get("CAD_TEMPLATE_ROOT", DATA / "cad-templates")
 SERVERS = {"autocad": ("AutoCADMCP", "autocad_mcp.server"), "wps": ("WpsMCP", "wps_mcp")}
 LOCKS = {name: asyncio.Lock() for name in SERVERS}
 SOLIDWORKS_CONNECTIONS = {instance: asyncio.Lock() for instance in range(5)}
+SOLIDWORKS_INSTANCES = SolidWorksInstances()
+SOLIDWORKS_START_LOCK = asyncio.Lock()
 CHAT_HEARTBEAT_SECONDS = 15
 AUTOCAD_ENV = ("APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "ALLUSERSPROFILE", "PUBLIC",
                "USERPROFILE", "TEMP", "TMP", "SYSTEMROOT", "WINDIR", "PATH", "COMSPEC",
@@ -665,21 +669,37 @@ async def service(name: str, *, component_library=None, component_root=None,
         lock = SOLIDWORKS_CONNECTIONS[instance]
     else:
         lock = LOCKS[name]
-    async with lock:
+        instance = None
+    async with watch_session(lock, instance) as runtime_session:
+        receipt = None
         if name == "solidworks":
             env["SOLIDWORKS_MCP_HEADLESS"] = "1" if instance else "0"
             if instance:
                 try:
-                    pid = await asyncio.to_thread(background_pid, worker_state(DATA / "solidworks", instance),
-                                                  desktop_executable("solidworks"))
+                    async with SOLIDWORKS_START_LOCK:
+                        workers = await asyncio.to_thread(managed_workers, DATA / "solidworks")
+                        if instance not in workers and len(workers) >= WORKERS.limit:
+                            raise HTTPException(409, "SolidWorks 后台实例已达到上限。请等待空闲实例回收，或在设置中释放空闲实例。")
+                        launch = asyncio.create_task(asyncio.to_thread(
+                            background_pid, worker_state(DATA / "solidworks", instance), desktop_executable("solidworks"),
+                        ))
+                        try:
+                            pid = await asyncio.shield(launch)
+                        except asyncio.CancelledError:
+                            await asyncio.gather(launch, return_exceptions=True)
+                            raise
                 except (OSError, RuntimeError) as exc:
                     raise HTTPException(503, f"无法启动独立 SolidWorks 后台实例。{exc}") from exc
                 env["ENGINEER_SW_INSTANCE"] = str(pid)
+                runtime_session["pid"] = pid
             else:
                 executable = desktop_executable("solidworks")
                 env["ENGINEER_SW_FOREGROUND_EXE"] = str(executable) if executable else ""
                 pids = await asyncio.to_thread(managed_pids, DATA / "solidworks")
                 env["ENGINEER_SW_EXCLUDED_PIDS"] = ",".join(map(str, pids))
+                receipt = DATA / "solidworks" / f"session-{uuid4().hex}.pid"
+                receipt.parent.mkdir(parents=True, exist_ok=True)
+                env["ENGINEER_SW_CONNECTION_RECEIPT"] = str(receipt)
             logger.info("SolidWorks MCP connection mode=%s worker=%s managed_pid=%s",
                         mode, instance, env.get("ENGINEER_SW_INSTANCE"))
         client = StdioClient(McpServerConfig(
@@ -688,14 +708,28 @@ async def service(name: str, *, component_library=None, component_root=None,
         ))
         if session_log:
             client.engineering_trace_session = session_log
-        if not await client.connect(timeout=120 if name == "solidworks" else 20):
-            if name == "solidworks" and env.get("ENGINEER_SW_INSTANCE"):
-                raise HTTPException(503, f"SolidWorks stdio 连接失败。后台 PID {env['ENGINEER_SW_INSTANCE']} 未就绪，建模指令尚未发出。")
-            raise HTTPException(502, f"{folder} stdio 连接失败。")
         try:
-            yield client
+            try:
+                connected = await client.connect(timeout=120 if name == "solidworks" else 20)
+            except asyncio.CancelledError:
+                await client.disconnect()
+                raise
+            if not connected:
+                if name == "solidworks" and env.get("ENGINEER_SW_INSTANCE"):
+                    raise HTTPException(503, f"SolidWorks stdio 连接失败。后台 PID {env['ENGINEER_SW_INSTANCE']} 未就绪，建模指令尚未发出。")
+                raise HTTPException(502, f"{folder} stdio 连接失败。")
+            if receipt:
+                try:
+                    runtime_session["pid"] = int(receipt.read_text(encoding="ascii"))
+                except (OSError, ValueError):
+                    pass
+            try:
+                yield client
+            finally:
+                await client.disconnect()
         finally:
-            await client.disconnect()
+            if receipt:
+                receipt.unlink(missing_ok=True)
 
 
 async def tool(client: StdioClient, tool_name: str, *, wait_seconds=75, **arguments) -> dict:
@@ -3723,6 +3757,10 @@ async def solidworks_acceptance_workflow(body: AcceptanceWorkflowRequest):
     return await run_acceptance(body, service, tool)
 
 
+async def solidworks_instances(body: SolidWorksInstanceRequest):
+    return await SOLIDWORKS_INSTANCES.request(body, DATA / "solidworks", WORKERS, SOLIDWORKS_CONNECTIONS)
+
+
 async def preview_file(request):
     authorize(request.headers.get("authorization"))
     return await uploaded_preview(request, service, tool)
@@ -3746,10 +3784,14 @@ async def http_error(request, error):
 
 @asynccontextmanager
 async def lifespan(app):
+    await WORKERS.set_limit(instance_limit(DATA / "solidworks"))
     await recover()
+    maintenance = asyncio.create_task(SOLIDWORKS_INSTANCES.maintain(DATA / "solidworks", WORKERS, SOLIDWORKS_CONNECTIONS))
     try:
         yield
     finally:
+        maintenance.cancel()
+        await asyncio.gather(maintenance, return_exceptions=True)
         from engineering_runtime import CONTINUATION_JOBS, FAILURE_NOTE_JOBS, JOBS
         pending = [job for job in JOBS.values() if not job.done()]
         for job in pending:
@@ -3771,6 +3813,7 @@ app = Starlette(
         Route("/solidworks-tools", solidworks_tool_directory, methods=["POST"]),
         Route("/solidworks-op", endpoint(SolidWorksAcceptanceRequest, solidworks_acceptance), methods=["POST"]),
         Route("/solidworks-acceptance", endpoint(AcceptanceWorkflowRequest, solidworks_acceptance_workflow), methods=["POST"]),
+        Route("/solidworks-instances", endpoint(SolidWorksInstanceRequest, solidworks_instances), methods=["POST"]),
         Route("/chat", endpoint(ChatRequest, chat), methods=["POST"]),
         Route("/chat-attachment", endpoint(ChatAttachment, extract_chat_attachment), methods=["POST"]),
         Route("/cad-analysis", endpoint(CadAnalysisRequest, cad_analysis), methods=["POST"]),

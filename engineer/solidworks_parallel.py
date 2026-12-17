@@ -17,6 +17,7 @@ from agent_react import CONTEXT_USAGE, PLANNING_DEADLINE, TEXT_STREAM, ability, 
 from engineering_tasks import digest
 from solidworks_background import SolidWorksWorkers, parallel_worker_count
 from solidworks_graph import compile_graph, group_native_calls
+from solidworks_live_preview import LivePartPreview, live_mesh_path
 from solidworks_tools import (
     COMMON_PART_TOOLS, GUARDED_BODY_TOOLS, SAVE_TOOLS, SolidWorksOperation, SolidWorksToolQuery,
     catalog_for, capability_index, execute_sequence, output_name, same_document, search_catalog,
@@ -258,7 +259,7 @@ async def execute_parallel_build(task, artifact, service, tool, phase, update):
         (REQUEST_MODEL, REQUEST_MODEL.set(task["plan"].get("repairProfile"))),
         (REQUEST_REASONING_EFFORT, REQUEST_REASONING_EFFORT.set(task["plan"].get("reasoningEffort"))),
     )
-    preparation = asyncio.Semaphore(max(2, WORKER_COUNT))
+    preparation = asyncio.Semaphore(max(2, WORKERS.limit))
 
     async def ignore_phase(_status):
         pass
@@ -283,7 +284,7 @@ async def execute_parallel_build(task, artifact, service, tool, phase, update):
                     done.add(node)
                 update(key, operation=node, operationStatus=status, done=len(done))
 
-            async with WORKERS.lease() as worker:
+            async with WORKERS.lease(f"{manifest['output_title']} · {job['filename']}") as worker:
                 update(key, status="modeling", worker=worker)
                 worker_service = partial(service, solidworks_worker=worker)
 
@@ -294,8 +295,12 @@ async def execute_parallel_build(task, artifact, service, tool, phase, update):
                 if components:
                     await asyncio.to_thread(verify_saved_files, components)
                 report_file = report_folder / f"{key}.json"
-                result = await execute_sequence(plan, report_file, worker_service, tool,
-                                                verification_phase if components else ignore_phase, on_node=on_node)
+                preview = None if components else LivePartPreview(live_mesh_path(artifact, key), tool,
+                                                                  lambda mesh: update(key, preview=mesh))
+                result = await execute_sequence(
+                    plan, report_file, worker_service, tool, verification_phase if components else ignore_phase,
+                    on_node=on_node, **({"on_part_preview": preview.snapshot} if preview else {}),
+                )
                 output = await asyncio.to_thread(saved_output, plan, job["filename"], result)
                 if components:
                     require_verified(result)
@@ -319,7 +324,7 @@ async def execute_parallel_build(task, artifact, service, tool, phase, update):
         trace = SolidWorksTrace(report_folder / "_drawing.trace")
         token = CURRENT_TRACE.set(trace)
         try:
-            async with WORKERS.lease() as worker:
+            async with WORKERS.lease(f"{manifest['output_title']} · 装配出图") as worker:
                 update(key, status="modeling", worker=worker)
                 await asyncio.to_thread(verify_saved_files, [output])
                 drawing_inputs = {"model_path": output["path"], "write_model_properties": False,

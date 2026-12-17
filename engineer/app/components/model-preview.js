@@ -30,11 +30,12 @@ function componentName(object, components) {
   return chain[0];
 }
 
-export default function ModelPreview({ url, format = "sample", components, selected, onSelect }) {
+export default function ModelPreview({ url, format = "sample", components, selected, onSelect, rememberView = false }) {
   const host = useRef(null);
   const highlight = useRef(null);
   const select = useRef(onSelect);
   const current = useRef(selected);
+  const savedView = useRef(null);
   const [status, setStatus] = useState("正在加载三维模型…");
   const [pickable, setPickable] = useState(false);
   select.current = onSelect;
@@ -62,6 +63,11 @@ export default function ModelPreview({ url, format = "sample", components, selec
     camera.position.set(5, 4, 6);
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.target.y = 0.55;
+    const view = rememberView ? savedView.current : null;
+    if (view) {
+      camera.position.copy(view.position);
+      controls.target.copy(view.target);
+    }
     controls.minDistance = 2.5;
     controls.maxDistance = 18;
     const draw = () => renderer.render(scene, camera);
@@ -110,7 +116,7 @@ export default function ModelPreview({ url, format = "sample", components, selec
       frame.scale.setScalar(scale);
       frame.position.set(-center.x * scale, -bounds.min.y * scale + 0.03, -center.z * scale);
       scene.add(frame);
-      controls.target.y = size.y * scale / 2;
+      if (!view) controls.target.y = size.y * scale / 2;
       controls.update();
       if (format !== "stl" && select.current) enablePicking(model, frame);
       draw();
@@ -199,6 +205,7 @@ export default function ModelPreview({ url, format = "sample", components, selec
     }
 
     return () => {
+      if (rememberView) savedView.current = { position: camera.position.clone(), target: controls.target.clone() };
       controller.abort();
       highlight.current = null;
       resize.disconnect();
@@ -207,7 +214,7 @@ export default function ModelPreview({ url, format = "sample", components, selec
       renderer.dispose();
       renderer.domElement.remove();
     };
-  }, [url, format, components]);
+  }, [url, format, components, rememberView]);
 
   return <div className="model">
     <div ref={host} className="model-surface" />

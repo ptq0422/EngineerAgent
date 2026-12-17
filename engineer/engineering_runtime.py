@@ -23,6 +23,8 @@ from solidworks_workflow import RadialPart, build_radial_part
 from solidworks_tools import execute_sequence, is_final_delivery_stage, primary_solidworks_file, read_resume, resume_manifest, verified_feature_reference
 from solidworks_trace import CURRENT_TRACE, SolidWorksTrace
 from solidworks_parallel import execute_parallel_build
+from solidworks_background import solidworks_task
+from solidworks_live_preview import MAX_LIVE_MESH_BYTES, live_mesh_path
 from cad_request_evidence import assess_request
 from cad_resources import verify_resources
 from cad_plan_revision import verify_revision_base
@@ -73,6 +75,7 @@ class TaskRequest(BaseModel):
     model_profile: str | None = Field(default=None, max_length=100)
     preview_page: int | None = Field(default=None, ge=0)
     preview_model: int | None = Field(default=None, ge=0)
+    preview_part: str | None = Field(default=None, pattern=r"^[a-zA-Z][a-zA-Z0-9_-]{0,31}$")
     user_id: str
     thread_id: str = Field(default='initial', min_length=1, max_length=100)
     action: str = 'list'
@@ -121,7 +124,7 @@ def task_activity(task, label, *, continuation=False):
     def update(status="running"):
         STORE.record_activity(task, run_id, label, status, events)
 
-    with capture(events, update):
+    with capture(events, update), solidworks_task(task["plan"].get("outputTitle") or "工程任务"):
         try:
             yield events
         except asyncio.CancelledError:
@@ -1070,6 +1073,15 @@ async def file_request(request):
     task = STORE.get(body.user_id, body.task_id)
     if task['thread'] != body.thread_id:
         raise HTTPException(404, '任务不属于当前对话。')
+    if body.action == "live_model":
+        parts = (task["plan"].get("parallelBuild") or {}).get("parts", ())
+        if not body.preview_part or not any(part["id"] == body.preview_part for part in parts):
+            raise HTTPException(404, "找不到该任务中的零件。")
+        path = live_mesh_path(task_artifact(task, app.DATA), body.preview_part)
+        if (path.is_symlink() or path.parent.is_symlink() or not path.is_file()
+                or not 84 < path.stat().st_size <= MAX_LIVE_MESH_BYTES):
+            raise HTTPException(404, "该零件还没有可查看的建模快照。")
+        return FileResponse(path, media_type="model/stl", headers={"Cache-Control": "no-store"})
     result = task.get('result') or {}
     preview = body.action == 'preview'
     if body.action in {"verification", "verification_preview"}:

@@ -1,4 +1,8 @@
+import dynamic from "next/dynamic";
+import { FilePreviewDialog } from "./file-preview";
 import Icon from "./ui-icon";
+
+const ModelPreview = dynamic(() => import("./model-preview"), { ssr: false });
 
 const statuses = {
   pending: "待规划", waiting: "等待前置成果", planning: "准备参数和建模方案", queued: "等待执行器",
@@ -23,6 +27,11 @@ function ParallelUnit({ job, state, task, showPlan }) {
       value={Math.min(state.done || 0, state.total)} />}
     {state.total > 0 && <small>{state.done || 0} / {state.total} 步{active && current ? ` · ${current.description || current.tool}` : ""}</small>}
     {state.error && <p className="task-warning">{state.error}</p>}
+    {state.preview && <FilePreviewDialog className="sw-live-preview-button" name={job.filename} triggerLabel="建模预览"
+      description={`最近快照 · ${state.operations?.find(part => part.id === state.preview.step)?.description || state.preview.tool}`}
+      renderPreview={() => <ModelPreview format="stl" rememberView url={`/api/tasks?${new URLSearchParams({
+        thread: task.thread, file: task.id, livePart: job.id, v: state.preview.version,
+      })}`} />} />}
     {showPlan && (job.requirements || state.operations?.length > 0) && <details>
       <summary>查看要求和操作</summary>
       {job.requirements && <p>{job.requirements}</p>}

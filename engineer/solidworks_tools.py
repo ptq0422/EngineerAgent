@@ -2174,7 +2174,7 @@ def stage_body_evidence(report_path, operations, bodies):
 
 
 async def execute_sequence(plan, artifact, service, tool, phase, propose_repair=None, *, on_node=None,
-                           agent_attempts=0):
+                           agent_attempts=0, on_part_preview=None):
     if plan.get("resumeCheckpoint"):
         raise HTTPException(409, "已取消保存点回放，可用已保存的模型文件创建新任务。")
     if plan.get("taskGraph"):
@@ -2198,7 +2198,7 @@ async def execute_sequence(plan, artifact, service, tool, phase, propose_repair=
 
     return await execute_sequence_attempt(
         plan, artifact, service, tool, phase, on_node=on_node,
-        ask_repair=ask_repair if propose_repair else None,
+        ask_repair=ask_repair if propose_repair else None, on_part_preview=on_part_preview,
     )
 
 
@@ -2228,7 +2228,8 @@ async def close_stage_parts(client, tool, initial_paths, stage_paths):
     return cleanup
 
 
-async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_node=None, ask_repair=None):
+async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_node=None, ask_repair=None,
+                                   on_part_preview=None):
     operations = plan["operations"]
     results = {}
     repairs = []
@@ -2789,6 +2790,8 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
                             saved_count = index + 1
                 if on_node:
                     on_node(step, "completed", saved_model)
+                if on_part_preview and document_key in part_documents:
+                    await on_part_preview(client, catalog, name, step, expected)
                 index += 1
             except Exception as exc:
                 status = exc.status_code if isinstance(exc, HTTPException) else 502

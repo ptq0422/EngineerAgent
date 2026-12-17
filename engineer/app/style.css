@@ -787,6 +787,13 @@ body { background: var(--surface-page); color: var(--text-primary); }
 .sw-parallel-unit progress { width: 100%; height: 6px; accent-color: var(--brand); }
 .sw-parallel-progress summary { cursor: pointer; color: var(--text-secondary); }
 .sw-parallel-progress p { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.sw-live-preview-button { justify-self: start; }
+.sw-instance-table { overflow-x: auto; }
+.sw-instance-table table { width: 100%; border-collapse: collapse; text-align: left; }
+.sw-instance-table :is(th, td) { padding: 8px; border-bottom: 1px solid var(--border-default); }
+.sw-instance-table th { color: var(--text-secondary); font-weight: 550; }
+.sw-instance-table td:first-child { font-variant-numeric: tabular-nums; }
+.sw-instance-message { white-space: pre-line; }
 .task-steps, .engineering-plan .workflow-steps { display: grid; list-style: none; margin: 0; padding: 8px 0; }
 .task-step, .workflow-step {
   position: relative; display: grid; grid-template-columns: 20px minmax(0, 1fr);

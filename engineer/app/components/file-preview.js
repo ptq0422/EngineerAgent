@@ -137,7 +137,7 @@ export function WorkbenchPreviewButton({ name, url, path, label = "预览", tuto
     }}>{label}</Button>;
 }
 
-export function FilePreviewDialog({ name, url, download, children, className = "", triggerLabel = "预览",
+export function FilePreviewDialog({ name, url, download, children, renderPreview, className = "", triggerLabel = "预览",
   downloadLabel = "下载原文件", description, dialogClassName = "", tutorialTarget }) {
   const dialog = useRef(null);
   const heading = useRef(null);
@@ -163,7 +163,7 @@ export function FilePreviewDialog({ name, url, download, children, className = "
           <IconButton icon="close" label="关闭预览" onClick={() => dialog.current.close()} />
         </header>
         <div className="file-preview-dialog-view" data-tutorial-target={tutorialTarget && `${tutorialTarget}-preview`}>
-          {open && <RemoteFilePreview key={url} name={name} url={url} />}
+          {open && (renderPreview ? renderPreview() : <RemoteFilePreview key={url} name={name} url={url} />)}
         </div>
         {(download || children) && <footer className="task-review-footer">
           {children}

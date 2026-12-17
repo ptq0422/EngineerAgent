@@ -138,10 +138,11 @@ async def check_parallel_delivery(tmp_path, failure):
     async def service(_name, *, solidworks_worker):
         return solidworks_worker
 
-    async def execute(plan, report_file, service, _tool, phase, on_node):
+    async def execute(plan, report_file, service, _tool, phase, on_node, on_part_preview=None):
         bound[report_file.stem] = await service("solidworks")
         if report_file.stem in {"base", "pin"}:
             assert plan["verifyFinalModel"] is False
+            assert on_part_preview is not None
             started.add(report_file.stem)
             if len(started) == 2:
                 started_both.set()
