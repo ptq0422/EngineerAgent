@@ -48,6 +48,8 @@ class ModelChannelTests(unittest.IsolatedAsyncioTestCase):
         pending.clear()
         await rail.after_tool_call(ctx)
         self.assertEqual(1,len(outputs))
+        await RepeatedToolArgumentsRail(lambda: "批量检查完成。").after_tool_call(ctx)
+        self.assertEqual({"output": "批量检查完成。"}, outputs[-1])
 
     async def test_expired_planning_budget_is_not_a_transport_retry(self):
         async def late(_):

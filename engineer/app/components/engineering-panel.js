@@ -4,6 +4,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import CadVisualReview from "./cad-visual-review";
 import SolidWorksToolDirectory from "./solidworks-tool-directory";
 import SolidWorksParallelProgress from "./solidworks-parallel-progress";
+import WorkflowStepList from "./workflow-step-list";
 import { WorkbenchPreviewButton } from "./file-preview";
 import { useOpenPreview } from "../lib/chat-context";
 import Icon from "./ui-icon";
@@ -79,7 +80,6 @@ function WorkflowSteps({ task }) {
   const events = new Map((latest?.events ?? []).filter(event => event.kind === "step").map(event => [event.name, event.status]));
   const savedCount = task.progressCheckpoint?.completed ?? task.plan.resumeCheckpoint?.completed ?? 0;
   const savedSteps = new Set((task.plan.operations ?? []).slice(0, savedCount).map(step => step.id));
-  const statusLabel = { done: "完成", running: "进行中", repairing: "修复中", failed: "失败", stopped: "中断", waiting: "待执行" };
   const statusFor = id => {
     if (task.status === "completed") return id === "deliver" && (task.result?.saveError || task.error) ? "failed" : "done";
     const node = task.nodeStates?.[id]?.status;
@@ -92,23 +92,10 @@ function WorkflowSteps({ task }) {
   return <section aria-label="工作流步骤">
     <h4>{task.plan.taskGraph ? "建模任务图" : stagedModel ? "建模步骤" : "工作流步骤"}</h4>
     {stagedModel && !operation.length ? <p>这张旧任务单只包含核对操作。可在对话中继续规划实际建模步骤。</p> :
-    <ol className="workflow-steps">
-      {[...planned, ...execution].map(([id, label, detail], index) => {
-        const status = planned.some(([key]) => key === id) ? "done" : statusFor(id);
-        const dependencies = task.plan.taskGraph?.[id];
-        const repair = task.nodeStates?.[id]?.repair;
-        return <li key={id} className={`workflow-step ${status}`}>
-          <span className="workflow-marker" aria-hidden="true">
-            {status === "done" ? <Icon name="check" /> : ["failed", "stopped"].includes(status) ? <Icon name="alert" />
-              : ["running", "repairing"].includes(status) ? <span className="progress-spinner" /> : index + 1}
-          </span>
-          <span>{label}{detail && <small>{detail}</small>}
-            {repair && <small>{repair}</small>}
-            {dependencies?.length > 0 && <small>依赖 {dependencies.join("、")}</small>}</span>
-          <span>{statusLabel[status] || status}</span>
-        </li>;
-      })}
-    </ol>}
+    <WorkflowStepList steps={[...planned, ...execution].map(([id, label, detail]) => ({
+      id, label, detail, status: planned.some(([key]) => key === id) ? "done" : statusFor(id),
+      dependencies: task.plan.taskGraph?.[id], repair: task.nodeStates?.[id]?.repair,
+    }))} />}
   </section>;
 }
 
@@ -212,7 +199,8 @@ function TaskReviewDialog({ task, threadId, currentVersion, view, setView, refre
     dialog.current?.querySelector(".task-review-content")?.scrollTo(0, 0);
   }, [view]);
 
-  return <dialog className="task-review-dialog engineering-review-dialog" ref={dialog} aria-labelledby={titleId} data-tutorial-task={task.id}
+  return <dialog className={`task-review-dialog engineering-review-dialog${task.plan.parallelBuild ? " engineering-review-dialog--parallel" : ""}`}
+    ref={dialog} aria-labelledby={titleId} data-tutorial-task={task.id}
     onClose={event => { if (!event.currentTarget.open) onClose(); }}>
     <div className="task-review-frame">
       <header className="task-review-header">
@@ -427,7 +415,7 @@ function Plan({ task, threadId, refresh, currentVersion, closeReview }) {
       <h4>建议默认参数</h4>
       <ul>{plan.geometry.assumptions.map((value, index) => <li key={index}>{value}</li>)}</ul>
     </section>}
-    {plan.parallelBuild ? <SolidWorksParallelProgress task={task} showPlan /> : !plan.reportRows && <WorkflowSteps task={task} />}
+    {plan.parallelBuild ? <SolidWorksParallelProgress task={task} showPlan beforePreview={closeReview} /> : !plan.reportRows && <WorkflowSteps task={task} />}
     <WebReferences sources={plan.webSources} />
     {plan.projectComponents?.length > 0 && <section className="task-resources" aria-label="待创建的项目组件">
       <h4>待创建的项目组件</h4>
@@ -682,9 +670,13 @@ export default function EngineeringPanel({ threadId, kind, refreshKey, onDeliver
 
   useEffect(() => {
     if (!onDelivered) return;
-    const newFiles = tasks.filter(task => task.status === "completed" && task.result?.savedPath && !delivered.current.has(task.id));
+    const savedPaths = tasks.flatMap(task => [
+      task.status === "completed" && task.result?.savedPath,
+      ...Object.values(task.parallelProgress || {}).map(unit => unit.savedPath),
+    ]).filter(Boolean);
+    const newFiles = savedPaths.filter(path => !delivered.current.has(path));
     if (newFiles.length) {
-      newFiles.forEach(task => delivered.current.add(task.id));
+      newFiles.forEach(path => delivered.current.add(path));
       void onDelivered();
     }
   }, [tasks, onDelivered]);

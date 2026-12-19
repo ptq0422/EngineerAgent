@@ -2205,7 +2205,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(["verify_model"], found["already_provided"])
                 return "planning"
             self.assertEqual(set(catalog), schemas)
-            self.assertEqual(12, _["max_iterations"])
+            self.assertIsNone(_["max_iterations"])
             self.assertTrue({"search_workspace_files", "manage_workspace_files", "inspect_workspace_images"} <= tools.keys())
             operations = [
                 {"id": "part", "tool": "create_part", "arguments": {}},
@@ -2273,7 +2273,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
 
         async def run(compact):
             seen.clear()
-            history = [{"role": "assistant", "content": " measurement" * 110_000}] if compact else []
+            history = [{"role": "assistant", "content": " measurement" * 155_000}] if compact else []
             body = self.app.ChatRequest(user_id=self.owner, thread_id="compact", request_id=f"compact-{compact}",
                 workspace_path=str(self.root), messages=[*history, {"role": "user", "content": "请用 SolidWorks 创建矩形安装板"}])
             with patch.object(self.app, "catalog_for", AsyncMock(return_value=catalog)), \
@@ -2288,7 +2288,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("schema", seen[0][0])
         self.assertEqual("find_solidworks_tools", seen[0][0]["full_schema_via"])
         self.assertEqual({"value": "number"}, seen[0][0]["required_inputs"])
-        self.assertLess(compact["contextUsage"]["tokens"], 100_000)
+        self.assertLessEqual(compact["contextUsage"]["tokens"], 130_000)
         self.assertTrue(compact["contextUsage"]["compacted"])
         self.assertFalse(full["contextUsage"].get("compacted"))
 
@@ -2350,6 +2350,9 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(["base", "pin"], [unit["id"] for unit in manifest["parts"]])
         self.assertTrue(manifest["assembly"]["drawing"])
         self.assertTrue(manifest["assembly"]["include_bom"])
+        self.assertEqual(task["plan"]["planningConversation"], [
+            {"role": "user", "content": body.messages[0].content},
+        ])
         self.assertNotIn("autoAdvance", task["plan"])
 
     async def test_solidworks_rejects_output_path_escape_without_stage_validation(self):
@@ -2473,6 +2476,58 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
               patch.object(self.app, "ability", lambda fn, *_: fn), patch.object(self.app, "run_react", model)):
             response = await self.app.chat(body)
         self.assertIn("已检查", response["text"])
+
+    async def test_read_only_solidworks_batch_reads_a_saved_task_once_and_reports_partial_results(self):
+        front, back, missing = (self.root / name for name in ("front.sldprt", "back.sldprt", "missing.sldprt"))
+        for path in (front, back):
+            path.write_bytes(path.name.encode())
+        task = self.store.create(self.owner, "A", "sw-saved", "solidworks_mcp", {
+            "outputTitle": "手柄", "outputFolder": str(self.root), "operations": [],
+        })
+        self.store.state(task, "completed", result={"files": [str(front), str(back), str(missing)]})
+        read_batch = AsyncMock(return_value=[
+            {"model_path": str(front), "geometry": {"bounding_box_mm": [20, 30, 5]}},
+            {"model_path": str(back), "errors": [{"section": "geometry", "error": "模型几何读取失败"}]},
+        ])
+
+        async def model(query, instructions, *tools, **kwargs):
+            self.assertEqual(task["id"], json.loads(query)["solidworks_saved_tasks"][0]["task_id"])
+            self.assertIn("只提交一次 inspect_solidworks_stages", instructions)
+            self.assertEqual(["search_workspace_files", "inspect_solidworks_stages"], [tool.__name__ for tool in tools])
+            batch = tools[1]
+            await batch(task_id=task["id"], sections=["geometry"])
+            receipt = kwargs["completed"]()
+            self.assertIn("包围盒 20 × 30 × 5 mm", receipt)
+            duplicate = await batch(task_id=task["id"], sections=["features"])
+            self.assertEqual("skipped", duplicate["status"])
+            return receipt
+
+        body = self.app.ChatRequest(user_id=self.owner, thread_id="A", request_id="sw-inventory",
+            workspace_path=str(self.root), messages=[{"role": "user", "content": "请批量读取已保存模型的包围盒"}])
+        with (patch.object(self.app, "inspect_saved_models", read_batch),
+              patch.object(self.app, "ability", lambda fn, *_: fn), patch.object(self.app, "run_react", model)):
+            response = await self.app.chat(body)
+        read_batch.assert_awaited_once()
+        targets = list(read_batch.await_args.args[0])
+        self.assertEqual([str(front), str(back)], [target["reference"]["path"] for target in targets])
+        self.assertEqual([["geometry"], ["geometry"]], [target["sections"] for target in targets])
+        self.assertIn("back.sldprt：几何未取得（模型几何读取失败）", response["text"])
+        self.assertIn("missing.sldprt：找不到该 SolidWorks 零件或装配体", response["text"])
+
+    async def test_solidworks_batch_with_explicit_assembly_keeps_planning_tools(self):
+        body = self.app.ChatRequest(user_id=self.owner, thread_id="A", request_id="sw-with-assembly",
+            workspace_path=str(self.root), messages=[{"role": "user", "content": "批量读取现有模型，然后继续总装"}])
+
+        async def model(_query, _instructions, *tools, **_kwargs):
+            names = {tool.__name__ for tool in tools}
+            self.assertIn("inspect_solidworks_stages", names)
+            self.assertIn("plan_solidworks_operations", names)
+            return "需要装配基准。"
+
+        with (patch.object(self.app, "ability", lambda fn, *_: fn), patch.object(self.app, "run_react", model),
+              patch.object(self.app, "catalog_for", AsyncMock(return_value={}))):
+            response = await self.app.chat(body)
+        self.assertIn("需要装配基准", response["text"])
 
     async def test_chat_can_find_unselected_native_model_in_project(self):
         models = self.root / "models"

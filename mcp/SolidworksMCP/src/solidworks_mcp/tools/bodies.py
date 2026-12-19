@@ -200,7 +200,8 @@ async def register_body_tools(
         assembly coordinates, and entries also carry `component` and `body_name`.
         Only part results supply names for body editing tools. Returns: `bodies`, each with `name`,
         `volume_mm3` and `bounding_box_mm` (`min`, `max`, `size`), `count` and
-        `total_volume_mm3`.
+        `total_volume_mm3`. Part results also supply `body_names_by_volume`
+        (largest first). The order of `bodies` can change when a part reopens.
         """
         require_capability(adapter, "list_bodies", "Active adapter can't read bodies")
         result = await adapter.list_bodies()

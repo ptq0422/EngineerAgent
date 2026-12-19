@@ -2,7 +2,7 @@
 
 import logging
 from pathlib import Path
-from time import monotonic
+from time import monotonic, time_ns
 from uuid import uuid4
 
 from solidworks_tools import CHECKPOINT_FEATURES, SAVE_TOOLS, active_document, check_result, same_document
@@ -66,7 +66,7 @@ class LivePartPreview:
                 return
             pending.replace(self.path)
             self.changed = False
-            self.publish({"version": version, "step": step, "tool": operation})
+            self.publish({"version": version, "step": step, "tool": operation, "publishedAt": time_ns() // 1_000_000})
         except Exception:
             # The next feature may still succeed. Preserve the last published mesh.
             logger.debug("Could not refresh SolidWorks part preview", exc_info=True)

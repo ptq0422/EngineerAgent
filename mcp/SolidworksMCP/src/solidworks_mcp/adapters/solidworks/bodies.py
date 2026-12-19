@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
+from itertools import combinations
 from typing import Any, cast
 
 from ...exceptions import InputRefused
@@ -37,7 +38,7 @@ from ..base import (
     SplitBodyParameters,
 )
 from ..body_rules import BodyState
-from .com_utils import as_list, dispatch_array, string_array
+from .com_utils import as_list, dispatch_array, string_array, temporary_bodies_interfere
 from .features import _delete_feature_impl
 from .io import _byref_variant, _extreme_point_box
 
@@ -271,6 +272,42 @@ class SolidWorksBodiesMixin:
         by_name = {state.name: body for state, body in measured}
         return [by_name[name] for name in names]
 
+    def _union_seam_diagnosis(self, names: list[str], bodies: list[Any]) -> str:
+        """Describe the connectivity of the solids after a refused union."""
+        adapter: Any = self
+        selected = ", ".join(names)
+        prefix = f"Selected bodies: {selected}. "
+        if len(names) > 8:
+            return prefix + "Check the seams between smaller groups of bodies."
+
+        app = sw_type_info.flagged(adapter.swApp, "ISldWorks")
+        modeler = sw_type_info.flagged(app.GetModeler(), "IModeler")
+        groups = [{i} for i in range(len(names))]
+        unavailable = False
+        for left, right in combinations(range(len(names)), 2):
+            a, b = groups[left], groups[right]
+            if a == b:
+                continue
+            left_copy = sw_type_info.flagged(bodies[left], "IBody2").Copy()
+            right_copy = sw_type_info.flagged(bodies[right], "IBody2").Copy()
+            overlap = temporary_bodies_interfere(modeler, [left_copy], [right_copy])
+            if overlap is None:
+                unavailable = True
+            elif overlap:
+                joined = a | b
+                if len(joined) == len(names):
+                    return (prefix + "Volume overlap connects the selected bodies, but the kernel rejected the union. "
+                            "Check the seam geometry before retrying.")
+                for member in joined:
+                    groups[member] = joined
+
+        if unavailable:
+            return prefix + "SolidWorks could not measure all required seam contacts."
+        labels = [", ".join(names[i] for i in sorted(group)) for index, group in enumerate(groups)
+                  if index == min(group)]
+        return (prefix + "No volume overlap connects these groups: " + " | ".join(labels)
+                + ". Revise the joining profiles or confirm a shared face suitable for a single solid.")
+
     async def combine_bodies(
         self, params: CombineBodiesParameters
     ) -> AdapterResult[dict[str, Any]]:
@@ -295,11 +332,18 @@ class SolidWorksBodiesMixin:
             manager = sw_type_info.flagged(
                 adapter.currentModel.FeatureManager, "IFeatureManager"
             )
+            bodies = self._dispatches(measured, listed)
             feature = manager.InsertCombineFeature(
                 _COMBINE_CODES[params.operation],
                 main_body,
-                dispatch_array(self._dispatches(measured, listed)),
+                dispatch_array(bodies),
             )
+            if feature is None and params.operation == "add":
+                adapter._attempt(lambda: adapter.currentModel.ClearSelection2(True))
+                diagnosis = adapter._attempt(lambda: self._union_seam_diagnosis(names, bodies))
+                if diagnosis is None:
+                    diagnosis = f"Could not measure the seam between {', '.join(names)}."
+                raise RuntimeError(f"SolidWorks combined (add) nothing; the bodies are unchanged. {diagnosis}")
             return feature, f"combined ({params.operation})"
 
         return self._body_operation(

@@ -192,7 +192,8 @@ async def register_topology_tools(
         Read-only. Returns: `faces`, each with `id`, `body`, `feature`,
         `type`, `area_mm2`, `point_mm` (on the face), `box_mm`, and its
         `normal` (flat), `axis`, `radius_mm` and `role` (`hole`, `boss` or
-        `fillet`; round), or `curvature` (freeform).
+        `fillet`; round), or `curvature` (freeform, when samples are available).
+        `sampling_incomplete` marks a freeform face whose evaluation missed points.
 
         Args:
             input_data: Optional filters and `limit`.

@@ -20,7 +20,7 @@ import DrawingStart from "./drawing-start";
 import EmptyState from "./ui/empty-state";
 import Button from "./ui/button";
 import IconButton from "./ui/icon-button";
-import { LiveActivity, OpenPreview, markThreadRunning } from "../lib/chat-context";
+import { LiveActivity, OpenPartPreview, OpenPreview, markThreadRunning } from "../lib/chat-context";
 import { WorkspaceBrowser, LocalFileContent } from "./workspace-browser";
 import { commitConversationDraft, conversationScope, conversationsKey, conversationTitle, restoreConversations,
   startConversationDraft, updateConversation } from "../lib/conversation-state.mjs";
@@ -109,7 +109,7 @@ function TrackRunning({ id }) {
   return null;
 }
 
-function Preview({ active, setActive, local, generatedCad, generatedName, onReference, onImport,
+function Preview({ active, setActive, local, generatedCad, generatedName, partSnapshot, onReference, onImport,
   analysis, analysisBusy, analysisError, analyzeCurrentDwg, threadId, cadDisplay, setCadDisplay, tasks, componentBinding,
   tutorialSample, openSample, closeSample }) {
   const [entityResult, setEntityResult] = useState(null);
@@ -151,15 +151,15 @@ function Preview({ active, setActive, local, generatedCad, generatedName, onRefe
     return () => controller.abort();
   }, [drawingUrl, remoteName, retry]);
   const remoteFile = remoteDrawing?.url === drawingUrl ? remoteDrawing.file : null;
-  const cad = !local && Boolean(drawingUrl || cadFile);
+  const cad = !partSnapshot && !local && Boolean(drawingUrl || cadFile);
   const isDrawing = cad || /\.dwg$/i.test(local?.name || "");
-  const name = local?.name ?? (tutorialSample ? remoteName : generatedCad ? generatedName || remoteFile?.name : cadFile?.name);
+  const name = partSnapshot?.name ?? local?.name ?? (tutorialSample ? remoteName : generatedCad ? generatedName || remoteFile?.name : cadFile?.name);
   const [, nameStart, nameEnd] = /^(.+?)(.{0,4}\.[a-z0-9]{1,8})$/iu.exec(name ?? "") ?? [];
-  const sourceKey = local?.previewUrl || local?.path || drawingUrl || cadFile?.name;
+  const sourceKey = partSnapshot?.key || local?.previewUrl || local?.path || drawingUrl || cadFile?.name;
   const drawingTask = drawingSourceTask(tasks, generatedCad, local?.path);
   const [playback, setPlayback] = useState(null);
   const running = tasks.find(t => t.thread === threadId && t.kind === "create" && ["executing", "verifying"].includes(t.status));
-  const sequence = !tutorialSample && cadSequence(running || (isDrawing && drawingTask));
+  const sequence = !tutorialSample && !partSnapshot && cadSequence(running || (isDrawing && drawingTask));
   const playing = sequence && (playback?.key === sequence.key ? playback.open && playback.source === sourceKey : sequence.live);
   function showSequence(open) {
     setPlayback({ key: sequence.key, open, source: sourceKey });
@@ -194,7 +194,7 @@ function Preview({ active, setActive, local, generatedCad, generatedName, onRefe
     finally { setImporting(false); }
   }
 
-  const empty = !local && !cad;
+  const empty = !local && !cad && !partSnapshot;
   const openDrawing = <Button size={empty ? "md" : "sm"} variant={empty ? "primary" : "secondary"}
     icon="open" data-tutorial-target="open-dwg" disabled={importing || busy}
     onClick={() => fileInput.current?.click()}>打开 DWG</Button>;
@@ -205,8 +205,8 @@ function Preview({ active, setActive, local, generatedCad, generatedName, onRefe
         {playing && <CadPlayback key={sequence.key} sequence={sequence} drawing={entityResult} close={() => showSequence(false)} />}
         <div className="asset-title" data-tutorial-target="preview-header">
           <div className="asset-heading">
-            <Icon name={empty ? "layers" : isDrawing ? "drawing" : "file"} />
-            {name && <small className="asset-context">{tutorialSample ? "内置教学示例" : isDrawing ? "当前图纸" : "当前文件"}</small>}
+            <Icon name={partSnapshot ? "block" : empty ? "layers" : isDrawing ? "drawing" : "file"} />
+            {name && <small className="asset-context">{partSnapshot ? "建模快照" : tutorialSample ? "内置教学示例" : isDrawing ? "当前图纸" : "当前文件"}</small>}
             <h2 title={local?.path || name} aria-label={name}>
               <span className="asset-name-start">{nameStart || name || (generatedCad ? "正在加载图纸…" : "成果预览")}</span>
               {nameEnd && <span className="asset-name-end">{nameEnd}</span>}
@@ -256,7 +256,8 @@ function Preview({ active, setActive, local, generatedCad, generatedName, onRefe
           </div>
         </section>}
         <div className="viewer" data-tutorial-target={/\.docx$/i.test(local?.name || "") ? "wps-result-preview" : undefined}>
-          {local ? <LocalFileContent key={sourceKey} entry={local} ModelPreview={ModelPreview} inspector={inspector} displayFilters={cadDisplay} onReference={onReference} /> :
+          {partSnapshot ? <ModelPreview key={sourceKey} url={partSnapshot.url} format="stl" rememberView /> :
+            local ? <LocalFileContent key={sourceKey} entry={local} ModelPreview={ModelPreview} inspector={inspector} displayFilters={cadDisplay} onReference={onReference} /> :
             cad ? (drawingUrl && !remoteFile ? failedUrl === drawingUrl
               ? <EmptyState icon="alert" title={tutorialSample ? "无法加载示例图纸。" : "无法加载生成的图纸。"}
                 action={<Button size="sm" icon="refresh" onClick={() => setRetry(count => count + 1)}>重新加载</Button>} />
@@ -511,6 +512,28 @@ function Conversation({ threadId, currentThread, restored, selection, setSelecti
   const [cadDisplay, setCadDisplay] = useState(defaultCadDisplay);
   const [history] = useState(() => restored ? threadHistory(threadId) : []);
   const [sampleOpen, setSampleOpen] = useState(false);
+  const [previewChoice, setPreviewChoice] = useState(null);
+  const partSnapshot = useMemo(() => {
+    if (previewChoice?.kind === "file") return null;
+    let latest = null;
+    for (const task of threadTasks.tasks) {
+      if (task.thread !== threadId) continue;
+      for (const part of task.plan?.parallelBuild?.parts || []) {
+        const preview = task.parallelProgress?.[part.id]?.preview;
+        if (!preview?.version) continue;
+        const selected = previewChoice?.taskId === task.id && previewChoice.partId === part.id;
+        const publishedAt = preview.publishedAt ?? 0;
+        if (!selected && latest && latest.publishedAt >= publishedAt) continue;
+        const snapshot = {
+          key: `${task.id}:${part.id}`, name: part.filename, publishedAt,
+          url: `/api/tasks?${new URLSearchParams({ thread: threadId, file: task.id, livePart: part.id, v: preview.version })}`,
+        };
+        if (selected) return snapshot;
+        latest = snapshot;
+      }
+    }
+    return latest;
+  }, [previewChoice, threadTasks.tasks, threadId]);
   const tutorial = tutorialState.active?.threadId === threadId ? tutorialState.active : null;
   const tutorialChapter = tutorial?.chapter;
   const tutorialEnabled = restored && tutorialState.ready;
@@ -519,7 +542,12 @@ function Conversation({ threadId, currentThread, restored, selection, setSelecti
     setMobileView("preview");
   }, [setMobileView]);
   const { setActive, generatedCad, generatedName, setGeneratedCad, setGeneratedName,
-    activeDwg, local, setLocal, rememberDwg, importDwg } = useCadDocument({ threadId });
+    activeDwg, local, setLocal, rememberDwg, importDwg: importCadDocument } = useCadDocument({ threadId });
+  function importDwg(file) {
+    setPreviewChoice({ kind: "file" });
+    setSampleOpen(false);
+    return importCadDocument(file);
+  }
   const { folder, defaultFolder, files, directory, resolveFile, picked, setPicked, folderBusy, note, setNote,
     loadFolder, folderChange, archiveAttachment } = useWorkspaceFiles({
     restored, bindingId: binding?.id, threadId, hasThreadBinding: Boolean(currentThread.binding), changeBinding,
@@ -559,7 +587,10 @@ function Conversation({ threadId, currentThread, restored, selection, setSelecti
     bindingId: binding?.id, projectBindingId: project?.binding?.id, projectDescription: project?.description, cadTemplate: currentThread.cadTemplate,
     activeDwg, webSearch, setContextUsage,
     clearAll, setRun, setActive, setLocal,
-    setGeneratedCad, setGeneratedName, rememberDwg, loadFolder,
+    setGeneratedCad: id => {
+      if (id) setPreviewChoice({ kind: "file" });
+      setGeneratedCad(id);
+    }, setGeneratedName, rememberDwg, loadFolder,
   }), [selection, reasoningEffort, folder, picked, resolveFile, attachments, binding?.id, project?.binding?.id, project?.description, local, generatedCad, activeDwg, currentThread.cadTemplate, settings, references, webSearch, threadId, onDraftSend, clearAll]);
   const runtime = useLocalRuntime(adapter, { initialMessages: history });
 
@@ -586,9 +617,17 @@ function Conversation({ threadId, currentThread, restored, selection, setSelecti
       setGeneratedName(null);
       rememberDwg(/\.dwg$/i.test(entry.path) ? { kind: "workspace", path: entry.path, root: folder } : null);
     }
+    setPreviewChoice({ kind: "file" });
     showPreview();
     closeDrawer();
     if (moveFocus) requestAnimationFrame(() => document.getElementById("workbench-preview")?.focus({ preventScroll: true }));
+  }
+
+  function openPartPreview(taskId, partId) {
+    setPreviewChoice({ taskId, partId });
+    showPreview();
+    closeDrawer();
+    requestAnimationFrame(() => document.getElementById("workbench-preview")?.focus({ preventScroll: true }));
   }
 
   function referenceInChat(reference) {
@@ -605,6 +644,7 @@ function Conversation({ threadId, currentThread, restored, selection, setSelecti
       return true;
     }
     if (!["solidworks", "solidworks_mcp", "wps"].includes(task.kind)) return false;
+    if (task.plan?.parallelBuild?.parts.some(part => task.parallelProgress?.[part.id]?.preview?.version)) return false;
     const path = result.primaryFile || result.savedPath;
     const name = result.filename || path?.split(/[\\/]/).at(-1);
     if (!name || !/\.(sldprt|sldasm|slddrw|step|stp|pdf|docx|xlsx)$/i.test(name)) return false;
@@ -704,6 +744,7 @@ function Conversation({ threadId, currentThread, restored, selection, setSelecti
       : <PersistFinishedHistory id={threadId} enabled={restored} />}
     <LiveActivity.Provider value={{ run, setRun }}>
     <OpenPreview.Provider value={openPreview}>
+    <OpenPartPreview.Provider value={openPartPreview}>
       <main className="cad-workspace" data-view={mobileView} hidden={!active}>
         {layout.nav && <WorkbenchPanel panel="nav" width={layout.navWidth} resize={layout.resize}>
           {projectSidebar}
@@ -711,10 +752,11 @@ function Conversation({ threadId, currentThread, restored, selection, setSelecti
         {layout.files && <WorkbenchPanel panel="files" width={layout.filesWidth} resize={layout.resize}>
           {filePanel}
         </WorkbenchPanel>}
-        <Preview active={active} setActive={openPreview} local={sampleOpen ? null : local} generatedCad={sampleOpen ? null : generatedCad}
+        <Preview active={active} setActive={openPreview} local={sampleOpen || partSnapshot ? null : local}
+          generatedCad={sampleOpen || partSnapshot ? null : generatedCad} partSnapshot={sampleOpen ? null : partSnapshot}
           generatedName={generatedName} onReference={referenceInChat} onImport={importDwg} tutorialSample={sampleOpen}
           openSample={openTutorialSample} closeSample={() => setSampleOpen(false)}
-          analysis={sampleOpen ? null : cadAnalysis} analysisBusy={analysisBusy} analysisError={sampleOpen ? "" : analysisError}
+          analysis={sampleOpen || partSnapshot ? null : cadAnalysis} analysisBusy={analysisBusy} analysisError={sampleOpen || partSnapshot ? "" : analysisError}
           analyzeCurrentDwg={analyzeCurrentDwg} threadId={threadId}
           cadDisplay={cadDisplay} setCadDisplay={setCadDisplay} tasks={threadTasks.tasks}
           componentBinding={project?.binding?.id ?? binding?.id} />
@@ -755,6 +797,7 @@ function Conversation({ threadId, currentThread, restored, selection, setSelecti
       {active && drawerOpen && <WorkspaceDrawer key={drawer} dialog={drawerDialog} title={drawer === "nav" ? "项目导航" : "工程文件"} onClose={closeDrawer}>
         {drawer === "nav" ? projectSidebar : filePanel}
       </WorkspaceDrawer>}
+    </OpenPartPreview.Provider>
     </OpenPreview.Provider>
     </LiveActivity.Provider>
   </AssistantRuntimeProvider>;

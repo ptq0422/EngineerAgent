@@ -1,4 +1,4 @@
-import { localRequest, localUser, callLocalAgent } from "../../lib/local-agent";
+import { localRequest, localUser, callLocalAgent, LOCAL_MODEL_RESPONSE_TIMEOUT_MS } from "../../lib/local-agent";
 import { cookieName, getConnections, presetModel, resolveConnection } from "../../lib/connections";
 
 export const runtime = "nodejs";
@@ -30,6 +30,6 @@ async function acceptance(request, user, body) {
     reference_documents: Array.isArray(body.referenceDocuments) ? body.referenceDocuments.slice(0, 12) : [],
     project_description: typeof body.projectDescription === "string" ? body.projectDescription.slice(0, 4000) : "",
     ...(preset ? { model_profile: preset } : { model_config_override: connection }),
-  }, request.signal, 600_000);
+  }, request.signal, LOCAL_MODEL_RESPONSE_TIMEOUT_MS);
   return user.reply(result.data, result.status);
 }

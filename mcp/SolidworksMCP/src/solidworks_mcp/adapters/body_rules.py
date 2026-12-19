@@ -10,7 +10,7 @@ the same inputs with the same words and judge a result the same way:
   kind can produce (a subtract removes volume, a split adds bodies...).
 - :func:`measured_reply` gives the reply's before-and-after fields.
 
-Volumes are mm³; a volume counts as unchanged within :data:`SAME`.
+Volumes are mm³. Conservation checks use :data:`SAME`, cuts use a finer threshold.
 """
 
 from __future__ import annotations
@@ -29,6 +29,10 @@ from .base import (
 
 #: Relative tolerance for "the volume is unchanged".
 SAME = 1e-3
+# A small local cut can remove far less than 0.1% of a housing. Use the
+# precision of the volume report plus a relative floor for very large parts.
+CUT_ABS_MM3 = 0.001
+CUT_REL = 1e-8
 #: Relative tolerance for a scaled volume (SolidWorks's tessellation).
 SCALED = 5e-3
 #: The most copies one move/copy makes.
@@ -81,10 +85,13 @@ def listing(bodies: Sequence[BodyState]) -> dict[str, Any]:
         bodies: The part's solid bodies, in tree order.
 
     Returns:
-        dict[str, Any]: ``bodies``, ``count`` and ``total_volume_mm3``.
+        dict[str, Any]: Tree-order bodies, volume-ranked names, count and total.
     """
     return {
         "bodies": [body.entry() for body in bodies],
+        "body_names_by_volume": [
+            body.name for body in sorted(bodies, key=lambda b: (-b.volume, b.name))
+        ],
         "count": len(bodies),
         "total_volume_mm3": round(sum(body.volume for body in bodies), 3),
     }
@@ -330,6 +337,14 @@ def combine_ok(
         combined = _volume_of(before, list(involved))
         return "join the bodies into one, with no more volume than they had", (
             len(after) < len(before) and result <= combined * (1 + SAME)
+        )
+    if operation == "subtract":
+        removed = main_volume - result
+        tolerance = max(CUT_ABS_MM3, main_volume * CUT_REL)
+        return (
+            f"leave the main body smaller (main {main_volume:.6f} mm³, "
+            f"result {result:.6f} mm³, minimum cut {tolerance:.6f} mm³)",
+            result > 0 and removed > tolerance,
         )
     return "leave the main body smaller", result < main_volume * (1 - SAME)
 

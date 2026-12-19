@@ -76,7 +76,7 @@ from cad_plan import MAX_STAGE_ENTITIES, CadPlanV2, normalize_plan
 from engineering_runtime import CHAT_JOBS, STORE, TaskRequest, request as task_request, file_request, recover, edit_rows, spawn, task_artifact, delivery_progress_text
 from engineering_tasks import digest as saved_file_digest
 from solidworks_trace import CURRENT_TRACE, SolidWorksTrace
-from solidworks_tools import SOLIDWORKS_REQUEST, default_assembly_drawing
+from solidworks_tools import LOFT_TERMINAL_GUIDANCE, SOLIDWORKS_REQUEST, default_assembly_drawing
 from document_sources import (VISUAL_LIMIT, ChatAttachment, load_visuals, prepare_attachment, read_visual_sources,
                               source_catalog, workspace_visuals)
 from web_visuals import web_visuals
@@ -95,7 +95,7 @@ from solidworks_background import (SolidWorksMode, background_pid, configured_mo
                                   save_mode, watch_session, worker_state)
 from solidworks_instances import SolidWorksInstanceRequest, SolidWorksInstances
 from solidworks_parallel import WORKERS, SolidWorksParallelPlan, parallel_plan_manifest
-from solidworks_tools import (DEFAULT_PLANNING_TOOLS, EXPLICIT_DOCUMENT_START, GUARDED_BODY_TOOLS, MAX_TOOL_QUERY, SolidWorksOperation, SolidWorksSequence, SolidWorksToolQuery, active_document, capability_index, catalog_for, is_transport_error,
+from solidworks_tools import (DEFAULT_PLANNING_TOOLS, EXPLICIT_DOCUMENT_START, GUARDED_BODY_TOOLS, MAX_TOOL_QUERY, PLANE_REFERENCE_GUIDANCE, SolidWorksOperation, SolidWorksSequence, SolidWorksToolQuery, active_document, capability_index, catalog_for, is_transport_error,
                               SolidWorksPlanError, inspect_saved_model, inspect_saved_models, planning_tool_names,
                               search_catalog, stage_body_evidence,
                               revise_pending_operations, solidworks_output_paths, tool_definition, validate_guarded_sequence, validate_sequence)
@@ -833,6 +833,69 @@ def saved_solidworks_paths(task):
                              if path and Path(path).suffix.casefold() in {".sldprt", ".sldasm"}))
 
 
+def solidworks_batch_read_requested(text, has_saved_models):
+    batch = re.search(r"(?:批量|成批|一次(?:性)?)\s*(?:只读)?(?:读入|读取|检查|核对|查看|盘点|扫描)"
+                      r"|\bbatch\s+(?:read|inspect)\b", text, re.I)
+    if not batch or not (SOLIDWORKS_REQUEST.search(text) or re.search(r"零件|装配体|(?:已有|现有|已保存)模型", text)
+                         or (has_saved_models and re.search(r"模型|models?", text, re.I))):
+        return False
+    actions = r"新建|创建|建模|重建|修改|编辑|修复|续建|生成|绘制|出图|导出|另存|交付|总装(?![图体文件模型])|组装"
+    positive = re.sub(rf"(?:无需|不用|不要|不必|不需要|禁止|不)\s*(?:{actions}|保存)", "", text)
+    return not re.search(rf"为什么|怎么|如何|下一阶段|对比|比较|定位失败|(?:{actions})|"
+                         r"(?:请|并|再|继续|完成|执行|然后)\s*(?:装配(?!体)|保存|对齐|移动|平移)|"
+                         r"\b(?:why|how|create|build|edit|modify|repair|assemble|generate|export)\b",
+                         positive, re.I)
+
+
+def solidworks_batch_report(result):
+    labels = {"bodies": "实体", "features": "特征", "geometry": "几何", "dimensions": "尺寸"}
+    rows = result["models"]
+    notices = result["notices"]
+    lines = [f"本轮批量检查返回 {len(rows)} 个模型的结果。"] if rows else ["本轮没有读到模型。"]
+    for row in rows:
+        details = []
+        for section, label in labels.items():
+            if section in row and section != "geometry":
+                values = row[section]
+                count = row.get("counts", {}).get(section, len(values))
+                samples = []
+                for item in values[:6]:
+                    name = item.get("full_name") or item.get("name")
+                    if section == "dimensions":
+                        if isinstance(item.get("value_mm"), (int, float)):
+                            name = f"{name or item.get('feature') or '尺寸'} {item['value_mm']:g} mm"
+                        elif isinstance(item.get("value_deg"), (int, float)):
+                            name = f"{name or item.get('feature') or '尺寸'} {item['value_deg']:g}°"
+                    if name:
+                        samples.append(name)
+                detail = f"{label} {count} 项"
+                if samples:
+                    suffix = "等" if count > len(samples) else ""
+                    detail += f"（{'、'.join(samples)}{suffix}）"
+                details.append(detail)
+        if "geometry" in row:
+            size = row["geometry"].get("bounding_box_mm")
+            if isinstance(size, (list, tuple)) and len(size) == 3 and all(isinstance(value, (int, float)) for value in size):
+                details.append("包围盒 " + " × ".join(f"{value:g}" for value in size) + " mm")
+            else:
+                details.append("几何已读取，未返回包围盒尺寸")
+        if row.get("error"):
+            details.append(f"读取失败（{row['error']}）")
+        if missing := row.get("dimension_features_without_values"):
+            details.append(f"无原生标注尺寸（{'、'.join(missing)}）")
+        for failure in row.get("errors", []):
+            label = labels.get(failure["section"], failure["section"])
+            feature = f" · {failure['feature']}" if failure.get("feature") else ""
+            details.append(f"{label}{feature}未取得（{failure['error']}）")
+        lines.append(f"- {Path(row['model_path']).name}：{'；'.join(details) or '未返回检查数据'}")
+    for notice in notices:
+        name = Path(notice["model_path"]).name if notice.get("model_path") else "检查范围"
+        lines.append(f"- {name}：{notice.get('error') or notice.get('message')}")
+    if len(lines) > 1:
+        lines.insert(1, "")
+    return "\n".join(lines)
+
+
 def solidworks_task_node_page(task, query="", offset=0, limit=25):
     terms = query.casefold().split()
     matches = []
@@ -959,6 +1022,12 @@ async def propose_solidworks_repair(context, profile, *, inspect_model=None, rea
             "用 read_repair_context 获取任务节点、工具定义和调用结果；需要核实当前模型时调用 inspect_model。"
             "优先用 submit_node_repair 一次提交失败节点和必要的后续节点，可修改参数、换工具，"
             "也可用 insert_before 新建草图、添加轮廓并退出，再用原失败节点建立特征。"
+            "凸多边形圆弧偏置截面放样被拒绝时，核对相邻轮廓的拓扑对应和线弧相切精度。"
+            "若工具 schema 支持 rounded_polygon，可用相同的原顶点顺序和各站半径重建精确轮廓，再引用新草图。"
+            "精确重画后仍被拒绝时，检查末端小偏置在近共线顶点生成的短圆弧。设计允许近似收口时，"
+            "优先在允许误差内试用较稳定的有限半径。保留规定端面高程与后续布尔操作，记录任何近似。"
+            "实体并集失败时按工具返回的实体组与接缝检查定位问题。若现有两组无法形成有效接缝，"
+            "修订生成接缝的草图或实体，再核对结果；单换合并顺序不能修复该接缝。"
             "不能重写已完成的节点，保存文件和目标文档不变。"
             "例如多重嵌套的环形拉伸可把每个环用独立草图及拉伸表示，在原拉伸和保存节点前分别插入所需操作。"
             "保持原模型的尺寸、形状和操作意图，引用现有模型数据，不能编造特征名称。"
@@ -967,7 +1036,7 @@ async def propose_solidworks_repair(context, profile, *, inspect_model=None, rea
             "若给出了 verifiedResultReference，在完整节点参数中使用已核实的结果路径。"
             "recoveryMode 为 diagnosis 仍应在证据支持时提交草案，并用 blocked_on 说明执行前需要核对的状态。"
             "证据不足以制定修复或无法保留设计意图时才调用 cannot_repair。",
-            *actions, max_iterations=8,
+            *actions, max_iterations=None, completed=lambda: candidate is not None,
         )
     except HTTPException:
         if not candidate:
@@ -1295,7 +1364,8 @@ async def ensure_delivery_plan(plan, request):
         return
     progress = plan.pop("deliveryProgress", None) or {}
     plan.pop("autoAdvance", None)
-    if re.search(r"(?:不要|无需|不必|取消|不再|不需要)分(?:阶段|多步|任务单)|只做(?:第?一阶段|阶段1)", request):
+    if (any(row["tool"] == "create_part" for row in plan.get("operations", ()))
+            or re.search(r"(?:不要|无需|不必|取消|不再|不需要)分(?:阶段|多步|任务单)|只做(?:第?一阶段|阶段1)", request)):
         return
     titles = progress.get("titles", [])
     if len(titles) >= 2 and all(title.strip() for title in titles) and 1 <= progress["current"] <= len(titles):
@@ -1967,45 +2037,63 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
         solidworks_definitions.update((row["name"], row) for row in result["tools"])
         return result
 
+    InspectionSection = Literal["bodies", "features", "geometry", "dimensions"]
+
     class StageInspection(BaseModel):
         task_id: str | None = Field(default=None, min_length=1, max_length=36)
         model_path: str | None = Field(default=None, max_length=1500,
             description="已保存的工作区零件或装配体完整路径。有多个任务成果时必填，可先用 task_id 获取路径清单。")
-        sections: list[Literal["bodies", "features", "geometry", "dimensions"]] | None = Field(
+        sections: list[InspectionSection] | None = Field(
             default=None, min_length=1, max_length=4,
             description="按需读取。对齐或移动实体时选 bodies；需要尺寸时才选 dimensions。",
         )
         dimension_features: list[str] = Field(
             default_factory=list, max_length=8,
-            description="dimensions 要查询的真实特征名。仅需特定特征时填写，留空扫描全模型。",
+            description="按原生标注所属特征（如 D1@Sketch1 的 Sketch1）筛选。留空读取全模型的原生标注。几何实体的实际尺寸需测量。",
         )
 
     class StageInspectionBatch(BaseModel):
-        models: list[StageInspection] = Field(min_length=1, max_length=20,
-            description="每个文件列出本次需要的所有查询项，多个文件共享一个 SolidWorks 会话。")
+        models: list[StageInspection] | None = Field(default=None, min_length=1, max_length=20,
+            description="按文件检查时使用。一次列齐全部目标，每个文件附齐所需字段。")
+        task_id: str | None = Field(default=None, min_length=1, max_length=36,
+            description="检查当前对话一项任务的全部已登记模型时使用，与 models 二选一。")
+        sections: list[InspectionSection] | None = Field(default=None, min_length=1, max_length=4,
+            description="使用顶层 task_id 时适用于全部模型。省略时只读实体概况。")
+
+        @model_validator(mode="after")
+        def validate_scope(self):
+            if bool(self.models) == bool(self.task_id) or (self.models and self.sections):
+                raise ValueError("请传入 models，或传入顶层 task_id 和可选的 sections。")
+            return self
 
     saved_model_inspections = {}
     body_alignment = bool(re.search(r"对齐|偏移|平移|居中|\balign\b|\btranslate\b", latest_request, re.I))
 
-    async def inspection_target(task_id, model_path, sections, dimension_features):
-        task = STORE.get(body.user_id, task_id) if task_id else None
+    async def inspection_scope(task_id):
         root = Path(await workspace_source_root()).resolve()
-        candidates = []
-        if task:
-            if task["thread"] != body.thread_id or task["kind"] not in {"solidworks", "solidworks_mcp"}:
-                raise HTTPException(404, "当前对话没有这项 SolidWorks 任务。")
-            if output_folder := task["plan"].get("outputFolder"):
-                root = Path(output_folder).resolve()
-            candidates = [Path(item).resolve() for item in saved_solidworks_paths(task) if Path(item).is_absolute()]
-            if continuation and task["id"] == continuation["task"]["id"]:
-                candidates.extend(Path(model["path"]) for model in continuation["progress"]["models"])
-            candidates = [p for p in dict.fromkeys(candidates) if p.is_relative_to(root) and p.is_file()]
+        if not task_id:
+            return root, None, []
+        task = STORE.get(body.user_id, task_id)
+        if task["thread"] != body.thread_id or task["kind"] not in {"solidworks", "solidworks_mcp"}:
+            raise HTTPException(404, "当前对话没有这项 SolidWorks 任务。")
+        if output_folder := task["plan"].get("outputFolder"):
+            root = Path(output_folder).resolve()
+        paths = saved_solidworks_paths(task)
+        if continuation and task["id"] == continuation["task"]["id"]:
+            paths.extend(model["path"] for model in continuation["progress"]["models"])
+        candidates = (Path(item).resolve() for item in paths if Path(item).is_absolute())
+        return root, task, [p for p in dict.fromkeys(candidates) if p.is_relative_to(root)]
+
+    async def inspection_target(task_id, model_path, sections, dimension_features, *, scope=None):
+        root, task, candidates = scope if scope is not None else await inspection_scope(task_id)
+        if task and not model_path:
+            candidates = [p for p in candidates if p.is_file()]
             if not candidates:
                 raise HTTPException(404, "该任务没有可用的已保存零件或装配体。可先查找工作区文件，再直接指定完整路径。")
-            if not model_path and len(candidates) != 1:
+            if len(candidates) != 1:
                 return {"status": "select_model", "model_paths": [str(path) for path in candidates],
                         "message": "选择相关成果的完整路径作为 model_path 再检查。"}
-            model_path = model_path or str(candidates[0])
+            model_path = str(candidates[0])
         if not model_path or not Path(model_path).is_absolute():
             raise HTTPException(422, "请提供已保存成果的完整路径，或提供任务 ID 以列出成果。")
         source = Path(model_path).resolve()
@@ -2053,12 +2141,33 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
         except (HTTPException, OSError, ValueError, KeyError) as exc:
             return {"error": exc.detail if isinstance(exc, HTTPException) else "无法读取上一阶段模型。"}
 
-    async def inspect_solidworks_stages(models):
+    inspection_reply = None
+    batch_read_only = (not continuation and not requested_families and not document_requested and not fresh_drawing
+                       and solidworks_batch_read_requested(latest_request, bool(solidworks_saved_tasks)))
+
+    async def inspect_solidworks_stages(models=None, task_id=None, sections=None):
+        nonlocal inspection_reply
+        if inspection_reply is not None:
+            return {"status": "skipped", "message": "本轮批量检查已完成，请使用首批结果。"}
+        request = StageInspectionBatch.model_validate({"models": models, "task_id": task_id, "sections": sections})
         targets, notices = {}, []
-        for item in models:
-            spec = StageInspection.model_validate(item)
+        specs = request.models or []
+        scope = None
+        if request.task_id:
             try:
-                target = await inspection_target(spec.task_id, spec.model_path, spec.sections, spec.dimension_features)
+                scope = await inspection_scope(request.task_id)
+            except (HTTPException, OSError, ValueError, KeyError) as exc:
+                notices.append({"error": getattr(exc, "detail", "无法定位这项任务的已保存模型。")})
+            if scope is not None:
+                specs = [StageInspection(task_id=request.task_id, model_path=str(path),
+                                         sections=request.sections or ["bodies"]) for path in scope[2]]
+                if not specs:
+                    notices.append({"error": "该任务没有可检查的已登记模型。"})
+        for spec in specs:
+            try:
+                target = await inspection_target(spec.task_id, spec.model_path,
+                                                 spec.sections or (["bodies"] if batch_read_only else None),
+                                                 spec.dimension_features, scope=scope)
             except (HTTPException, OSError, ValueError) as exc:
                 notices.append({"model_path": spec.model_path, "error": getattr(exc, "detail", "无法读取保存的模型。")})
                 continue
@@ -2079,9 +2188,45 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
             prior.update(sections=list(dict.fromkeys((*prior["sections"], *target["sections"]))), dimension_features=features)
             if target["persist"] and not prior["persist"]:
                 prior.update(reference=target["reference"], persist=True, task=target["task"])
-        with activity("step", "inspect_solidworks_stages"):
-            results = await inspect_saved_models(targets.values(), service, tool, inventory_folder=DATA / "solidworks")
-        return {"models": [with_body_evidence(result, targets[result["model_path"]]) for result in results], "notices": notices}
+        results = []
+        if targets:
+            with activity("step", "inspect_solidworks_stages"):
+                results = await inspect_saved_models(targets.values(), service, tool, inventory_folder=DATA / "solidworks")
+        result = {"models": [with_body_evidence(row, targets[row["model_path"]]) for row in results], "notices": notices}
+        if batch_read_only:
+            inspection_reply = solidworks_batch_report(result)
+        return result
+
+    batch_inspection_tool = ability(inspect_solidworks_stages,
+        "一次只读检查已保存的 SolidWorks 模型。扫描整项任务时传顶层 task_id 和公共 sections；"
+        "检查指定文件时传 models，在同一批里为每个文件一次列齐所需字段。"
+        "同一保存版本的已有结果优先复用。dimension_features_without_values 表示原生标注清单中没有对应归属，errors 表示读取失败。",
+        StageInspectionBatch)
+
+    if batch_read_only:
+        inspection_context = {
+            "messages": history[-8:],
+            "workspace_root": str(Path(await workspace_source_root()).resolve()),
+            "solidworks_saved_tasks": solidworks_saved_tasks,
+        }
+        stream = TEXT_STREAM.set(None)
+        try:
+            reply = await run_react(
+                json.dumps(inspection_context, ensure_ascii=False),
+                "本轮只读批量检查 SolidWorks 已保存模型。先根据用户要求确定全部目标和各文件的检查字段。"
+                "目标是一整项已登记任务时，提交顶层 task_id；指定若干文件时，一次提交完整路径和每件所需字段。"
+                "已有路径或任务 ID 就直接使用；路径未知时先在工作区搜索 .sldprt 或 .sldasm。"
+                "只要求读入或盘点时用 bodies。要求特征树时用 features，外形或包围盒用 geometry，原生标注尺寸用 dimensions；"
+                "只读指定特征的原生标注时，models[].dimension_features 填已知的标注归属特征名。"
+                "dimension_features_without_values 表示清单没有该特征的标注，不从特征名称中的数字推断尺寸。"
+                "只提交一次 inspect_solidworks_stages；该接口完成后工作台直接汇总，包括缺项和错误。"
+                "目标确实无法确定时，只说明需要哪项信息。没有工具实测结果时禁止声称已检查。",
+                workspace_tool, batch_inspection_tool, max_iterations=5,
+                completed=lambda: inspection_reply,
+            )
+        finally:
+            TEXT_STREAM.reset(stream)
+        return {"text": inspection_reply or reply, "contextUsage": CONTEXT_USAGE.get()}
 
     def scoped_solidworks_task(task_id):
         task = STORE.get(body.user_id, task_id)
@@ -2115,7 +2260,6 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
 
     solidworks_draft = None
     rejected_solidworks_node = None
-    solidworks_revision_count = 0
 
     async def plan_solidworks_parallel(output_title, parts, shared_requirements, assembly=None):
         if guard := plan_guard("solidworks"):
@@ -2131,6 +2275,8 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
         profile, effort = REQUEST_MODEL.get(), REQUEST_REASONING_EFFORT.get()
         return save_task("solidworks", "solidworks_mcp", {
             "outputTitle": manifest["output_title"], "parallelBuild": manifest,
+            "planningConversation": [{"role": message.role, "content": message.content}
+                                     for message in body.messages if message.role in {"user", "assistant"}],
             "operations": [], "outputFolder": folder, "organizeOutputs": True,
             **({"repairProfile": profile} if isinstance(profile, str) else {}),
             **({"reasoningEffort": effort} if effort else {}),
@@ -2152,6 +2298,8 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
             operations = [operation.model_dump(exclude_none=True) for operation in sequence.operations]
             catalog = await solidworks_catalog_for_turn()
             progress = sequence.delivery_progress.model_dump() if sequence.delivery_progress else None
+            if not continuation and any(row["tool"] == "create_part" for row in operations):
+                progress = None
             if continuation and (previous_stage := continuation["task"]["plan"].get("deliveryProgress")):
                 progress = {**previous_stage, "current": previous_stage["current"] +
                             int(continuation["task"]["status"] == "completed")}
@@ -2245,13 +2393,10 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
         })
 
     async def revise_solidworks_operations(edits):
-        nonlocal solidworks_revision_count
         if guard := plan_guard("solidworks"):
             return {**guard, "message": "任务单已通过检查。请结束 SolidWorks 规划，后台将自动执行。"} if guard["status"] == "planned" else guard
         if not solidworks_draft:
             return {"error": "请先提交一份 SolidWorks 任务单。"}
-        if solidworks_revision_count >= 3:
-            return {"error": "本轮已用完三次任务单修订。", "status": "stopped"}
         revision = SolidWorksPlanRevision.model_validate({"edits": edits})
         patches = {edit.node: [row.model_dump(exclude_none=True, exclude_unset=True) for row in edit.operations]
                    for edit in revision.edits}
@@ -2270,7 +2415,6 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
         updated = [item for row in draft_rows for item in patches.get(row["id"], [row])]
         if updated == draft_rows:
             return {"error": "本次批量修订没有改变任何节点。"}
-        solidworks_revision_count += 1
         return await plan_solidworks_operations(**{**solidworks_draft, "operations": updated})
 
     async def clarify_workflows(groups):
@@ -2919,7 +3063,7 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
         ability(plan_solidworks_operations, "提交 SolidWorks 设计任务图。用 depends_on 或 $result 表示依赖。已明确的最终验收指标放入 final_verification，由后台自动核对并回报。", SolidWorksSequence),
         ability(revise_solidworks_operations, "修订本轮已提交的任务单，只替换指定节点并重新校验。需在节点前插入操作时，可提交新节点和原节点。", SolidWorksPlanRevision),
         ability(inspect_solidworks_stage, "按完整路径只读打开工作区已保存的 SolidWorks 成果，读取实体、特征、几何或尺寸。只传 task_id 时，若有多份成果会返回完整路径供选择。", StageInspection),
-        ability(inspect_solidworks_stages, "一次核对多个已保存的零件或装配体。每个文件列齐尚缺的实体、特征、几何或尺寸项目；优先复用相同保存版本的结果，缺项共享一个 MCP 会话。", StageInspectionBatch),
+        batch_inspection_tool,
         ability(find_solidworks_task_nodes, "从任务保存的原始任务图查找真实节点 ID，支持按 ID、工具、说明和参数值搜索。读节点日志前先查这里。", SolidWorksTaskNodeQuery),
         ability(read_solidworks_task_logs, "分页读取当前对话的 MCP 或 COM 日志。节点必须用 find_solidworks_task_nodes 返回的原任务图 ID；续读用 next_offset。", SolidWorksTaskLogQuery),
     )
@@ -2960,7 +3104,7 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
         async def request_plan():
             return await run_react(
                 json.dumps(context, ensure_ascii=False),
-                BATCH_GUIDANCE + "你是当前对话的 SolidWorks 工程助手。"
+                BATCH_GUIDANCE + PLANE_REFERENCE_GUIDANCE + "你是当前对话的 SolidWorks 工程助手。"
                 + ("前一阶段已经完成。按 continuation.next_stage_title 只规划下一阶段，结合已交付成果和实测信息。"
                    if next_stage else "执行已停止。按 continuation.repair_history 顺序核对历次实参、测量和错误。"
                    "repeats_*_of 标记重复输入。若前提和实参未变，不重复失败方案，改查上游几何和坐标。"
@@ -2983,12 +3127,15 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
                 "装配图上的介绍文字、技术要求与标题栏填写一律用简体中文，来源为英文时译成中文，代号与单位保留原文。"
                 "提交前根据本阶段的目标或实际失败定位需要核对的几何，用读取原任务图工具查缺失信息。"
                 "用户要求依据本地标准或设计资料时，先用 search_standards 查对应库并在设计依据中写明实际采用的文件和章节。"
-                "先阅读已提供的证据和工具定义。确有缺项时，用 inspect_solidworks_stages 一次列齐相关文件及各自缺项；尽早提交整份续建任务单。"
+                "先从已登记成果和本阶段所需操作确定检查范围。确有缺项时，一次调用 inspect_solidworks_stages，"
+                "为每个文件同时列齐需要的 sections。dimensions 只读取原生标注；无对应标注时，"
+                "如当前操作需要局部实际尺寸，使用目标几何的面或边测量，禁止猜特征名反复检查。"
+                "依据已读证据尽早提交整份续建任务单。工具定义只批查缺少的名称，already_provided 表示本轮已提供定义。"
                 "如果提交校验失败，修正后重新提交整份任务单。只使用目录中现有的工具；缺少必要能力时，说明具体阻塞。",
                 *solidworks_tools[1:3], *solidworks_tools[4:], workspace_tool, standards_tool,
                 ability(read_workspace_file, "只读工作区材料。输入工作区内相对路径。", ContinuationFileRead),
                 ability(read_previous_plan, "分页读取原任务图的完整操作和参数。offset 是从零开始的节点下标。", PreviousPlanPage),
-                max_iterations=EXTENDED_REACT_ITERATIONS,
+                max_iterations=None,
             )
 
         reply = await request_continuation_plan(request_plan, planned_tasks, previous["id"])
@@ -3119,15 +3266,14 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
         "SolidWorks 优先生成可稳定构建的模型。外观允许近似，优先使用简单闭合草图和已验证的基础特征。"
         "可省略非必要的圆角、导引线和装饰细节；尺寸缺省时可采用合理默认值，节点说明可以留空。"
         "定义已提供后不重复检索；不要编造工具。"
-        "create_reference_plane 返回 plane.name。草图、镜像或下一基准面引用本任务新建的基准面时，"
-        "在对应参数里写 {\"$result\":\"创建基准面步骤ID#/plane/name\"}。不要猜测 Plane1、Plane2 或本地化编号。"
-        "现有自定义基准面用 list_features 核对真实名称，标准基准面可用 Front、Top、Right。"
+        + PLANE_REFERENCE_GUIDANCE +
         "实体放样先确定各截面在三维空间的平面和顺序。每个截面创建一个唯一命名的闭合草图并 exit_sketch。"
         "平行截面用非零偏移基准面，create_sketch.plane 引用对应步骤的 plane.name。"
         "在同一个 Front 草图平面改 XY 只会移动轮廓，不能用于生成上下两个放样截面。"
         'create_loft.input_data.profiles 按截面顺序写 [{"$result":"exit_bottom#/sketch/name"},{"$result":"exit_middle#/sketch/name"}]，'
         "其中步骤 ID 替换为计划里的实际 ID。已有模型的草图用已核对的真实名称。"
         "对应轮廓起点和走向应一致，导引线须穿过每一截面，不能确认导引线条件时先省略可选导引线。"
+        + LOFT_TERMINAL_GUIDANCE +
         "拉伸或切除的 sketch_name 同样优先引用退出草图步骤的 sketch.name。"
         "镜像引用此前创建的特征时使用工具各自的返回路径。放样用 步骤ID#/loft/name，拉伸用 步骤ID#/extrusion/name，"
         "切除拉伸用 步骤ID#/cut_extrude/name。"
@@ -3144,12 +3290,14 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
         "放样主体先用 list_edges 识别顶底轮廓的锐边，排除光顺接缝；选面会处理整圈边，应先核对整个边界。"
         "FeatureFillet3 返回成功但没有新增特征，按几何构建失败处理；先核对边组和局部曲率，保留已确认的半径。"
         "一次提交本阶段完整 SolidWorks 任务图。按实际依赖用 depends_on 和 $result 串联节点，按需要保存零件、装配体和工程图。"
-        "若本轮需从零创建两个或更多独立零件，优先调用 plan_solidworks_parallel。先从用户、附件和资料核实规格，把跨件接口、尺寸、原点、装配位置和公差写入共享要求，再为每个零件填写规格和用量。若要求总装则填 assembly，出图默认启用。并行任务只需提交一份清单，后台负责各件规划、执行和最后的总装及出图。修改已有模型或依赖前件未保存几何时，使用原任务图。"
+        "若本轮需从零创建两个或更多独立零件，优先调用 plan_solidworks_parallel。先从用户、附件和资料核实规格，把跨件接口、共同坐标系和公差写入共享要求。"
+        "共用一个曲面母型的零件，在共享要求固定来源可追溯的截面分组、平面、闭合轮廓的点序和收口规则，供各执行器直接复用。"
+        "逐件记录规格、用量及建模原点。若要求总装，在 assembly 中明确装配坐标系和放置依据：哪些零件使用共同原点，局部坐标件每个实例原点的 XYZ 毫米坐标及朝向。"
+        "用 parts 列表里的零件 ID 关联放置说明。区分实例原点与模型包围盒极值。后台分别执行各零件，在最后一项任务内保存总装并生成装配工程图和 PDF。"
+        "使用 plan_solidworks_parallel 时，每个零件只登记一次，并由后台一次提交该零件的完整建模和保存操作。"
+        "模型验收结果随成果报告。修改已有模型或依赖前件未保存几何时，使用原任务图。"
         "工具 verification 说明实机已验证的范围。未登记表示缺少验证记录。已暂停的工具应改用满足同一要求的可用方法或明确报告阻塞。"
-        "新建任务先估算操作节点数：单个任务单预计超过约 50 个节点时，按每阶段约 50 节点拆成多个阶段（阶段数约为总节点数除以 50 向上取整）。"
-        "本轮只提交第一阶段这一个任务单，其余阶段只把标题填入 delivery_progress；禁止继续为后续阶段调用 plan_solidworks_operations，后续阶段由后台自动续建。"
-        "如果本次需求实际拆成多个任务单，在提交第一项前确定各项标题和顺序，用 delivery_progress 的 titles 填完整标题列表，"
-        "current 填本轮项号，从 1 开始。用户要求分阶段时必须填写。后台据此通知用户并自动规划执行下一阶段，失败修复沿用当前项号。"
+        "新建零件一次提交完整任务单，包含从新建到最终保存的全部操作。其他交付流程只有用户明确要求分阶段时才填写 delivery_progress。"
         "装配多个零件优先使用 insert_components，一次传入各零件路径及零件原点在装配坐标系中的 XYZ 毫米位置。"
         "后续配合或固定用该节点的 components 数组索引和 component 实例名。需要查询或统一固定、浮动或设置子装配求解模式时，"
         "依赖 insert_components，使用一次 set_component_states 提交各实例的状态并逐项回读，无需先 list_components。"
@@ -3175,10 +3323,14 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
         "仅在要修改来源模型或用户明确要求交付副本时另存。后台在最后一个阶段保存成果后执行最终验收。"
         "仅在最后一个阶段用 final_verification 填写明确的验收指标，格式与 verify_model 的 input_data 一致。"
         "验收结果只反馈到前端，请勿添加单独的交付验收节点。"
-        "已保存成果优先使用已有实测结果。缺项用 inspect_solidworks_stages 一次列齐所有相关文件及各文件所需项目，尺寸优先指定 dimension_features。仅需单件时也可用 inspect_solidworks_stage。有多份成果且路径未知时先获取路径清单。"
+        "批量读入或盘点是一个只读步骤。先确定用户需要的全部文件和每件所需字段，一次调用 inspect_solidworks_stages。"
+        "仅盘点用 bodies。dimensions 读取归属特征的原生标注。整项任务可传顶层 task_id。只读请求在首批返回后汇总已读、无标注和读取失败项，立即答复。"
+        "有 dimension_features_without_values 时复用无标注的结论，实际几何尺寸需测量目标面或边。"
+        "建模、续建或修复先复用已有读数，首批只取当前阶段已知的证据缺口。只在具体后续操作缺少必要输入时补查，"
+        "同一文件版本的同一字段或特征已有读数、空结果或明确错误时使用现有结论。工具定义只查当前操作缺少的项，已有定义不重复查。"
         "核对节点日志时先用 find_solidworks_task_nodes 读原任务图，再使用返回的 id 调用 read_solidworks_task_logs。"
         "工作区文件名、草图名和任务图 ID 分别查找，不用文件名或草图名推测节点 ID。"
-        "某项失败时使用其他已读数据，可另行补查必要项；不重复执行同样的全量查询。不得把只读核对做成建模里程碑或添加包围盒特征。"
+        "某项失败时用其他已读数据；关键数据仍缺失时指出对应操作和缺项。不得把只读核对做成建模里程碑或添加包围盒特征。"
         "对齐车身和底盘或移动实体时，先检查源零件每个相关实体的真实名称和 XYZ 包络，"
         "按 body_evidence、建模特征和对称关系区分车身和底盘；需要时再读取已完成的前一阶段 bodies 作基线。"
         "以基线实体为保护目标；有切除变化时，未匹配的实体可能是已被切过的底盘，不能当作新增车身批量移动。"
@@ -3307,7 +3459,7 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
                 json.dumps(context, ensure_ascii=False), solidworks_prompt,
                 *solidworks_tools, workspace_tool, workspace_file_tool, workspace_visual_tool,
                 clarification_tool, standards_tool, *web_tools,
-                max_iterations=EXTENDED_REACT_ITERATIONS if web_tools else DEFAULT_REACT_ITERATIONS,
+                max_iterations=None,
             )
         else:
             reply = await run_react(
@@ -3315,7 +3467,8 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
                 *cad_tools, *solidworks_tools, *document_tools, workspace_tool, workspace_file_tool, workspace_visual_tool,
                 clarification_tool, standards_tool, *web_tools,
                 ability(save_drawing_unit, "记住用户指定的默认图纸单位。", DrawingUnit),
-                max_iterations=EXTENDED_REACT_ITERATIONS if web_tools or requested_families else DEFAULT_REACT_ITERATIONS,
+                max_iterations=(None if "solidworks" in required_plans else
+                                EXTENDED_REACT_ITERATIONS if web_tools or requested_families else DEFAULT_REACT_ITERATIONS),
             )
     except HTTPException as exc:
         if plan_error and not required_plans:
@@ -3404,7 +3557,7 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
             followup_iterations = 8 if family == "cad" and drawing_draft.payload is not None else 4
             if family == "solidworks":
                 instructions = solidworks_prompt
-                followup_iterations = 12
+                followup_iterations = None
                 tools = (*tools, workspace_tool, workspace_file_tool, workspace_visual_tool)
                 if rejected_solidworks_node:
                     followup_prompt += "用一次 revise_solidworks_operations 提交 rejected_solidworks_node、其他已知错误节点及必须调整的依赖。"

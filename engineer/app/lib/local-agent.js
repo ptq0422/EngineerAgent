@@ -4,7 +4,7 @@ import { isId } from "./wps-library";
 const userCookie = "engineering-local-user";
 
 // Allow the agent's 10-minute deadline to return its result through the proxy.
-export const LOCAL_MODEL_RESPONSE_TIMEOUT_MS = 630_000;
+export const LOCAL_MODEL_RESPONSE_TIMEOUT_MS = 930_000;
 
 export function localRequest(request) {
   const host = request.headers.get("host") ?? "";

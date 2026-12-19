@@ -17,7 +17,7 @@ REQUEST_REASONING_EFFORT = ContextVar("request_reasoning_effort", default=None)
 ReasoningEffort = Literal["low", "medium", "high", "xhigh"]
 
 DEFAULT_MODEL = os.getenv("ENGINEER_AGENT_MODEL", "gpt-6.1-sol")
-MODEL_TIMEOUT = 600
+MODEL_TIMEOUT = 15 * 60
 AGENT_TIMEOUT = MODEL_TIMEOUT
 GPT_GATEWAY_URL = "https://synai996.space/v1"
 GPT_GATEWAY_MODELS = {"gpt-6.1-sol", "gpt-6.2-sol"}

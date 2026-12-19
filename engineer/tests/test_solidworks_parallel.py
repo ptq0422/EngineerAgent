@@ -7,6 +7,7 @@ import pytest
 from starlette.exceptions import HTTPException
 
 import solidworks_parallel as parallel
+from agent_activity import activity, capture
 from engineering_tasks import digest
 from solidworks_background import SolidWorksWorkers
 from solidworks_tools import prefix_digest, solidworks_output_paths
@@ -55,28 +56,188 @@ def test_part_plan_does_not_require_the_model_verification_tool():
     assert "finalVerification" not in plan
 
 
-def test_parallel_recovery_only_offers_a_checkpoint_with_a_matching_saved_prefix(tmp_path):
+def planning_catalog():
+    catalog = {name: {"name": name, "description": name, "schema": {"type": "object"}}
+               for name in ("create_part", "list_bodies", "save_file", "create_loft", "create_sketch",
+                            "create_extrusion", "create_cut_profile", "create_reference_plane", "add_spline")}
+    catalog["save_file"]["schema"].update(required=["input_data"], properties={
+        "input_data": {"type": "object", "required": ["file_path"], "properties": {"file_path": {"type": "string"}}}
+    })
+    return catalog
+
+
+@pytest.mark.parametrize("args", [{}, {"input_data": {"file_path": {"$output": "lower-stage-1.sldprt"}}},
+                                  {"file_path": "C:/elsewhere.sldprt"}])
+def test_unit_validates_and_submits_one_complete_plan_without_iteration_cap(args):
+    data = manifest()
+    job = {**data["parts"][0], "filename": "GP-002_下壳.sldprt"}
+
+    async def plan(query, instructions, *abilities, completed, max_iterations):
+        assert max_iterations is None
+        assert "submit_solidworks_phase" not in {tool.name for tool in abilities}
+        submit = next(t for t in abilities if t.name == "submit_solidworks_unit")
+        assert "maxItems" not in submit.card.input_params["properties"]["operations"]
+        submit = submit.func
+        start = {"id": "start", "tool": "create_part"}
+        save = {"id": "save", "tool": "save_file", "arguments": args}
+        assert "error" in await submit(operations=[start, save, {**save, "id": "other"}])
+        assert not completed()
+        assert await submit(operations=[start, save]) == {"status": "planned"}
+
+    with patch.object(parallel, "run_react", plan):
+        draft = asyncio.run(parallel.plan_unit(job, data, planning_catalog()))
+    assert draft["outputNames"] == [job["filename"]]
+    assert draft["operations"][-1]["arguments"] == {"input_data": {"file_path": {"$output": job["filename"]}}}
+
+
+def test_schema_loading_is_scoped_deduplicated_and_recoverable_after_compaction():
+    data = manifest()
+    catalog = planning_catalog()
+
+    async def plan(query, instructions, *abilities, completed, max_iterations):
+        assert [s["name"] for s in json.loads(query)["schemas"]] == ["create_part"]
+        tools = {t.name: t.func for t in abilities}
+        find = tools["find_solidworks_tools"]
+        first = await find(names=["create_part", "create_loft", "CREATE_LOFT"])
+        assert [s["name"] for s in first["tools"]] == ["create_loft"]
+        assert first["already_provided"] == ["create_part"]
+        assert not (await find(query="CREATE_LOFT"))["tools"]
+        assert len((await find(query="create"))["tools"]) <= 4
+        token = parallel.CONTEXT_USAGE.set({"compacted": True})
+        try:
+            assert [s["name"] for s in (await find(names=["CREATE_LOFT"]))["tools"]] == ["create_loft"]
+        finally:
+            parallel.CONTEXT_USAGE.reset(token)
+        await tools["submit_solidworks_unit"](operations=[
+            {"id": "start", "tool": "create_part"}, {"id": "save", "tool": "save_file"}])
+        assert completed()
+
+    with patch.object(parallel, "run_react", plan):
+        for job in data["parts"]:
+            asyncio.run(parallel.plan_unit(job, data, catalog))
+
+
+def test_part_planner_reads_global_tasks_and_conversation_on_demand():
+    data = manifest()
+    data["parts"][0]["requirements"] = "孔中心与配合件一致"
+    data["parts"][1]["requirements"] = "配合件中心 (33,-10.5) mm"
+    data["planning_conversation"] = [
+        {"role": "user", "content": "接口尺寸以本轮澄清为准。" * 500},
+        {"role": "assistant", "content": "请确认孔深。"},
+    ]
+
+    async def reply_without_submission(query, instructions, *abilities, completed, max_iterations):
+        context = json.loads(query)
+        assert context["task_list"] == [
+            {"id": "base", "filename": "base.sldprt", "quantity": 1},
+            {"id": "pin", "filename": "pin.sldprt", "quantity": 2},
+        ]
+        assert context["job"]["requirements"] == "孔中心与配合件一致"
+        assert context["shared_requirements"] == data["shared_requirements"]
+        assert context["conversation_message_count"] == 2
+        assert "配合件中心" not in query and "本轮澄清" not in query
+        assert "只规划、提交并保存 job 指定的当前零件" in instructions
+        tools = {tool.name: tool.func for tool in abilities}
+        full = await tools["read_global_solidworks_plan"](ids=["pin"], include_assembly=True)
+        assert full["parts"] == [data["parts"][1]]
+        assert full["assembly"] == data["assembly"]
+        read = tools["read_solidworks_conversation"]
+        assert [row["role"] for row in (await read())["messages"]] == ["user", "assistant"]
+        start = await read(message=1)
+        tail = await read(message=1, offset=start["next_offset"])
+        assert start["content"] + tail["content"] == data["planning_conversation"][0]["content"]
+        assert "error" in await read(message=3)
+        assert not completed()
+        return "请补充孔深。"
+
+    with patch.object(parallel, "run_react", reply_without_submission):
+        with pytest.raises(HTTPException, match="模型未调用工作单提交工具。请补充孔深。"):
+            asyncio.run(parallel.plan_unit(data["parts"][0], data, planning_catalog()))
+
+
+def test_assembly_planner_can_resolve_saved_parts_with_local_origins():
+    data = manifest()
+    data["parts"][1]["requirements"] = "局部原点在底面中心，两实例放置于 (6,0,2) 和 (-6,0,2)。"
+    components = [{"part_id": "base", "path": r"C:\test\base.sldprt", "quantity": 1},
+                  {"part_id": "pin", "path": r"C:\test\pin.sldprt", "quantity": 2}]
+    catalog = {name: {"name": name, "description": name, "schema": {"type": "object"}}
+               for name in ("create_assembly", "insert_components", "save_file")}
+
+    async def react(query, prompt, *abilities, completed, max_iterations):
+        saved = json.loads(query)["saved_components"]
+        tools = {item.name: item.func for item in abilities}
+        read = await tools["read_global_solidworks_plan"](ids=[saved[1]["part_id"]])
+        assert "(6,0,2) 和 (-6,0,2)" in read["parts"][0]["requirements"]
+        assert "总装保存后由后台生成选定的工程图和 PDF" in prompt
+        inserts = [{"file_path": saved[index]["file_path"], "x": x, "y": 0, "z": z}
+                   for index, x, z in ((0, 0, 0), (1, 6, 2), (1, -6, 2))]
+        assert await tools["submit_solidworks_unit"]([
+            {"id": "start", "tool": "create_assembly"},
+            {"id": "insert", "tool": "insert_components", "arguments": {"input_data": {"components": inserts}}},
+            {"id": "save", "tool": "save_file"},
+        ]) == {"status": "planned"}
+        assert completed()
+
+    with patch.object(parallel, "run_react", react):
+        result = asyncio.run(parallel.plan_unit(data["assembly"], data, catalog, components=components))
+    assert result["finalVerification"]["component_count"] == 3
+
+
+def test_initial_planning_timeout_retries_with_a_complete_plan():
+    data = manifest()
+    attempts = []
+
+    async def react(query, prompt, *abilities, completed, max_iterations):
+        tools = {item.name: item.func for item in abilities}
+        attempts.append(parallel.REQUEST_REASONING_EFFORT.get())
+        if len(attempts) == 1:
+            raise parallel.PlanningTimeout()
+        assert "buffered_operations" not in json.loads(query)
+        assert await tools["submit_solidworks_unit"]([{"id": "start", "tool": "create_part"},
+                                                      {"id": "save", "tool": "save_file"}]) == {"status": "planned"}
+        assert completed()
+
+    with patch.object(parallel, "run_react", react):
+        token = parallel.REQUEST_REASONING_EFFORT.set("high")
+        try:
+            result = asyncio.run(parallel.plan_unit(data["parts"][0], data, planning_catalog()))
+            assert parallel.REQUEST_REASONING_EFFORT.get() == "high"
+        finally:
+            parallel.REQUEST_REASONING_EFFORT.reset(token)
+    assert attempts == ["high", "medium"]
+    assert [row["id"] for row in result["operations"]] == ["start", "save"]
+
+
+@pytest.mark.parametrize("anchor_tool,failed_tool,can_resume", [
+    ("create_extruded_profile", "create_cut_profile", True),
+    ("exit_sketch", "create_loft", True),
+    ("transform_points", "create_loft", True),
+    ("exit_sketch", "create_cut_profile", False),
+])
+def test_parallel_recovery_only_offers_eligible_checkpoints(tmp_path, anchor_tool, failed_tool, can_resume):
     report = tmp_path / "part.json"
     directory = report.with_suffix(".resume")
     directory.mkdir()
     model = directory / "saved.sldprt"
     model.write_bytes(b"saved native model")
-    steps = [{"id": "extrude", "tool": "create_extruded_profile"}, {"id": "bore", "tool": "create_cut_profile"}]
+    steps = [{"id": "saved", "tool": anchor_tool}, {"id": "failed", "tool": failed_tool}]
     record = directory / "receipt.json"
     reference = {"path": str(model), "digest": digest(model)}
-    record.write_text(json.dumps({"completed": 1, "prefix": prefix_digest(steps[:1]), "results": {"extrude": {}},
+    record.write_text(json.dumps({"completed": 1, "prefix": prefix_digest(steps[:1]), "results": {"saved": {}},
                                   "model": reference}), encoding="utf-8")
     (directory / "latest.json").write_text(json.dumps({"record": str(record), "digest": digest(record)}), encoding="utf-8")
     trace = SolidWorksTrace(tmp_path / "part.trace")
-    failure = {"node": "bore", "error": "failed cut"}
+    failure = {"node": "failed", "error": "failed operation"}
     result = parallel.unit_recovery({"operations": steps}, report, trace, failure, use_checkpoint=True)
-    assert result["model"] == reference
-    assert result["saved_through"] == "extrude"
+    assert ("model" in result) == can_resume
+    if can_resume:
+        assert result["model"] == reference
+        assert result["saved_through"] == "saved"
     model.write_bytes(b"changed checkpoint")
     assert "model" not in parallel.unit_recovery({"operations": steps}, report, trace, failure, use_checkpoint=True)
 
 
-def test_assembly_reference_receipt_must_match_files_and_quantities(tmp_path):
+def test_assembly_reference_receipt_reports_files_and_quantity_mismatches(tmp_path):
     assembly = str(tmp_path / "fixture.SLDASM")
     a, b = (str(tmp_path / filename) for filename in ("a.sldprt", "b.sldprt"))
     file = tmp_path / "report.json"
@@ -88,10 +249,10 @@ def test_assembly_reference_receipt_must_match_files_and_quantities(tmp_path):
         }}]}), encoding="utf-8")
 
     write([a.upper(), b, b])
-    parallel.verify_assembly_references(file, "inventory", assembly, components)
+    assert parallel.verify_assembly_references(file, "inventory", assembly, components)["verdict"] == "pass"
     write([a, a, b])
-    with pytest.raises(HTTPException, match="总装引用"):
-        parallel.verify_assembly_references(file, "inventory", assembly, components)
+    assert parallel.verify_assembly_references(file, "inventory", assembly, components)["verdict"] == "fail"
+    assert parallel.verify_assembly_references(file, "missing", assembly, components)["verdict"] == "inconclusive"
 
 
 def test_service_serializes_only_the_requested_worker(tmp_path):
@@ -131,28 +292,38 @@ def test_service_serializes_only_the_requested_worker(tmp_path):
     asyncio.run(check())
 
 
-@pytest.mark.parametrize("failure", [None, "part_save", "part_node", "assembly_verification"])
+@pytest.mark.parametrize("failure", [None, "part_save", "part_node", "assembly_verification", "missing_verification",
+                                     "assembly_references", "drawing_save", "assembly_only"])
 def test_parallel_instances_and_delivery_dependencies(tmp_path, failure):
     asyncio.run(check_parallel_delivery(tmp_path, failure))
 
 
 async def check_parallel_delivery(tmp_path, failure):
     task = {"id": "parallel-test", "plan": {"parallelBuild": manifest(), "outputFolder": str(tmp_path)}}
+    if failure == "assembly_only":
+        task["plan"]["parallelBuild"]["assembly"]["drawing"] = False
     planning = set()
     started = set()
     planned_both, started_both = asyncio.Event(), asyncio.Event()
     updates = {}
     bound = {}
     recovery_requests = []
+    events = []
     phase = AsyncMock()
+    batch = "Fixture-parallel"
 
     async def plan_unit(unit, _manifest, _catalog, *, components=(), recovery=None):
+        with activity("model", "test-planner"):
+            pass
         if recovery:
             recovery_requests.append((unit["id"], recovery["failed_node"]["id"], recovery["error"]))
         if components:
             assert failure != "part_save"
             assert all(updates[key]["status"] == "completed" for key in ("base", "pin"))
             assert [item["quantity"] for item in components] == [1, 2]
+            assert [Path(item["path"]) for item in components] == [
+                tmp_path / "02_零件" / batch / unit["filename"] for unit in manifest()["parts"]
+            ]
         else:
             planning.add(unit["id"])
             if len(planning) == 2:
@@ -179,21 +350,29 @@ async def check_parallel_delivery(tmp_path, failure):
             raise HTTPException(422, "草图轮廓需要修复")
         files = list(solidworks_output_paths(plan).values())
         if report_file.stem == "_drawing":
-            assert updates["_assembly"]["status"] == "completed"
-            files = [tmp_path / "Fixture-parallel" / filename for filename in ("fixture.SLDDRW", "fixture.pdf")]
+            assert updates["_assembly"]["status"] == "drawing"
+            assert plan["operations"][0]["arguments"]["input_data"]["file_path"] == updates["_assembly"]["savedPath"]
+            files = [tmp_path / "04_工程图" / batch / filename for filename in ("fixture.SLDDRW", "fixture.pdf")]
+            if failure == "drawing_save":
+                files.pop()
         for path in files:
             path.parent.mkdir(parents=True, exist_ok=True)
             if failure != "part_save" or report_file.stem != "pin":
                 path.write_bytes(b"native file")
         report_file.write_text('{"steps": []}', encoding="utf-8")
-        on_node("nativeStep", "completed", {})
+        for row in plan["operations"]:
+            on_node(row["id"], "running", None)
+            with activity("mcp", row["tool"]):
+                pass
+            on_node(row["id"], "completed", {})
         result = {"files": [str(file) for file in files]}
         if report_file.stem == "_assembly":
             assert plan["verifyFinalModel"] is True
             await phase("verifying")
-            result["modelChecks"] = [{"step": "final", "result": {
-                "verdict": "fail" if failure == "assembly_verification" else "pass",
-            }}]
+            if failure != "missing_verification":
+                result["modelChecks"] = [{"step": "final", "tool": "verify_model", "result": {
+                    "verdict": "fail" if failure == "assembly_verification" else "pass",
+                }}]
         return result
 
     def update(key, **values):
@@ -201,27 +380,44 @@ async def check_parallel_delivery(tmp_path, failure):
 
     with (patch.object(parallel, "plan_unit", plan_unit), patch.object(parallel, "execute_sequence", execute),
           patch.object(parallel, "catalog_for", AsyncMock(return_value={"open_model": {}, "generate_drawing_package": {}})),
-          patch.object(parallel, "validate_sequence"), patch.object(parallel, "verify_assembly_references"),
-          patch.object(parallel, "WORKERS", SolidWorksWorkers(2))):
+          patch.object(parallel, "validate_sequence"), patch.object(parallel, "verify_assembly_references", return_value={
+              "verdict": "fail" if failure == "assembly_references" else "pass", "message": "reference check",
+          }),
+          patch.object(parallel, "WORKERS", SolidWorksWorkers(2)), capture(events)):
         pending = parallel.execute_parallel_build(task, tmp_path / "report.json", service, None, phase, update)
         if failure == "part_save":
             with pytest.raises(HTTPException, match="部分零件"):
                 await pending
             assert updates["base"]["status"] == "completed"
+            assert Path(updates["base"]["savedPath"]).parent == tmp_path / "02_零件" / batch
             assert updates["pin"]["status"] == "failed"
-            assert updates["_assembly"]["status"] == updates["_drawing"]["status"] == "waiting"
-        elif failure == "assembly_verification":
-            with pytest.raises(HTTPException, match="总装未通过"):
+            assert updates["_assembly"]["status"] == "waiting"
+        elif failure == "drawing_save":
+            with pytest.raises(HTTPException, match="总装任务未能完成"):
                 await pending
-            assert updates["base"]["status"] == updates["pin"]["status"] == "completed"
             assert updates["_assembly"]["status"] == "failed"
-            assert updates["_drawing"]["status"] == "waiting"
+            assert Path(updates["_assembly"]["savedPath"]).is_file()
+            assert "工程图和 PDF" in updates["_assembly"]["error"]
         else:
             result = await pending
-            assert len(result["files"]) == 5
-            assert [check["document"] for check in result["modelChecks"]] == ["fixture.sldasm"]
-            assert updates["_assembly"]["status"] == updates["_drawing"]["status"] == "completed"
+            assert len(result["files"]) == (3 if failure == "assembly_only" else 5)
+            assert ("_drawing" in bound) == (failure != "assembly_only")
+            assert Path(updates["_assembly"]["savedPath"]).parent == tmp_path / "03_装配" / batch
+            assert updates["_assembly"]["status"] == "completed"
+            assert updates["_assembly"]["done"] == updates["_assembly"]["total"]
+            assert ("assemblyReference" in result) == (failure != "assembly_references")
+            if failure == "assembly_verification":
+                assert result["modelChecks"][0]["result"]["verdict"] == "fail"
+                assert result["modelChecks"][0]["document"] == "fixture.sldasm"
+            if failure == "assembly_references":
+                assert result["modelChecks"][-1]["result"]["verdict"] == "fail"
             if failure == "part_node":
                 assert recovery_requests == [("pin", "nativeStep", "草图轮廓需要修复")]
                 assert "pin.retry" in bound and "base.retry" not in bound
         assert bound["base"] != bound["pin"]
+        assert "_drawing" not in updates
+        for part in ("base", "pin"):
+            assert updates[part]["nodeStates"]["nativeStep"] == {"status": "completed", "attempts": 1}
+            assert [event["kind"] for event in events if event.get("unit") == part] == (
+                ["model", "model", "mcp"] if part == "pin" and failure == "part_node" else ["model", "mcp"]
+            )

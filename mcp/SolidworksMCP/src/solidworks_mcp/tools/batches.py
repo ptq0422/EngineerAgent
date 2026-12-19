@@ -1,8 +1,8 @@
 """Ordered, typed batches. Reuse the same bound tools and sketch naming session."""
 from typing import Literal
-from math import isfinite
+from math import hypot, isfinite
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from .tool_boundary import ToolOperationError
 from .modeling import (AddFilletInput, CreateCutExtrudeInput, CreateExtrusionInput,
@@ -24,6 +24,69 @@ class Entity(Input):
 
 class Entities(Input):
     entities: list[Entity] = Field(min_length=1)
+
+
+class RoundedPolygon(Input):
+    vertices: list[tuple[float, float]] = Field(
+        min_length=3, max_length=64,
+        description="Strictly convex polygon vertices in counterclockwise order, in sketch mm. "
+                    "Use the same first vertex and order at every loft section.",
+    )
+    radius: float = Field(gt=0, description="Outward circular offset in mm. Produces tangent lines and vertex-centered arcs.")
+
+    @field_validator("vertices")
+    @classmethod
+    def strictly_convex(cls, vertices):
+        following = vertices[1:] + vertices[:1]
+        for index, ((x, y), (u, v)) in enumerate(zip(vertices, following)):
+            dx, dy = u - x, v - y
+            next_index = (index + 1) % len(vertices)
+            if hypot(dx, dy) < 1e-8:
+                raise ValueError(f"Edge {index + 1} is degenerate. Use distinct vertices.")
+            for j, (a, b) in enumerate(vertices):
+                if j not in (index, next_index) and dx * (b - y) - dy * (a - x) <= 1e-8:
+                    raise ValueError(f"Vertex {j + 1} must be strictly left of edge {index + 1} "
+                                     "in a convex counterclockwise contour. Use explicit entities for concave profiles.")
+        return vertices
+
+    def entities(self):
+        vertices = self.vertices
+        following = vertices[1:] + vertices[:1]
+        normals = []
+        for ((x, y), (u, v)) in zip(vertices, following):
+            dx, dy = u - x, v - y
+            length = hypot(dx, dy)
+            normals.append((dy / length, -dx / length))
+
+        def offset(point, normal):
+            return tuple(coordinate + self.radius * direction for coordinate, direction in zip(point, normal))
+
+        rows = []
+        for index, (vertex, end) in enumerate(zip(vertices, following)):
+            x, y = offset(vertex, normals[index])
+            u, v = offset(end, normals[index])
+            next_x, next_y = offset(end, normals[(index + 1) % len(normals)])
+            rows.extend((
+                Entity(tool="add_line", params=dict(x1=x, y1=y, x2=u, y2=v)),
+                Entity(tool="add_arc", params=dict(center_x=end[0], center_y=end[1], start_x=u, start_y=v,
+                                                   end_x=next_x, end_y=next_y)),
+            ))
+        return rows
+
+
+class SketchGeometry(Input):
+    entities: list[Entity] | None = Field(default=None, min_length=1)
+    rounded_polygon: RoundedPolygon | None = Field(default=None, description="Exact outward offset of a convex polygon.")
+
+    @model_validator(mode="after")
+    def one_geometry(self):
+        if (self.entities is None) == (self.rounded_polygon is None):
+            raise ValueError("Provide exactly one of entities and rounded_polygon.")
+        return self
+
+    def prepared(self):
+        rows = self.rounded_polygon.entities() if self.rounded_polygon is not None else self.entities
+        return prepare(rows)
 
 
 class Extruded(Entities):
@@ -48,8 +111,10 @@ class Holes(Input):
         return self
 
 
-class Section(Entities):
-    plane: CreateReferencePlaneInput
+class Section(SketchGeometry):
+    plane: CreateReferencePlaneInput = Field(
+        description="Section plane. A named reference with zero offset and zero angle is reused directly."
+    )
     sketch_name: str = Field(min_length=1)
 
 
@@ -149,10 +214,10 @@ def register_batch_tools(mcp):
     calls = mcp.native_calls
 
     @mcp.tool()
-    async def add_sketch_entities(input_data: Entities) -> dict:
-        """Draw ordered mixed entities in an open sketch. Each item uses tool and params. Returns steps in order."""
+    async def add_sketch_entities(input_data: SketchGeometry) -> dict:
+        """Draw mixed entities or an exact convex polygon offset in an open sketch. Returns ordered steps."""
         batch = Batch(calls)
-        await batch.draw(prepare(input_data.entities))
+        await batch.draw(input_data.prepared())
         return batch.result()
 
     async def build(data, tool, rows):
@@ -187,12 +252,21 @@ def register_batch_tools(mcp):
 
     @mcp.tool()
     async def create_section_profiles(input_data: Sections) -> dict:
-        """Create ordered reference planes and editable section sketches. Returns sections and sketch_names for loft."""
+        """Create ordered editable sections from entities or exact rounded polygons.
+
+        A named plane with zero offset and zero angle is reused for its sketch.
+        Other sections create a reference plane. Returns sections and sketch_names.
+        """
         batch = Batch(calls)
         sections = []
-        prepared = [prepare(s.entities) for s in input_data.sections]
+        prepared = [s.prepared() for s in input_data.sections]
         for section, rows in zip(input_data.sections, prepared):
-            plane = (await batch.call("create_reference_plane", section.plane))["plane"]
+            definition = section.plane
+            reference = definition.reference.strip()
+            if reference and definition.offset == 0 and definition.angle == 0:
+                plane = {"name": reference, "reference": reference, "reused": True}
+            else:
+                plane = (await batch.call("create_reference_plane", definition))["plane"]
             sketch = await batch.profile(CreateSketchInput(plane=plane["name"], sketch_name=section.sketch_name), rows)
             sections.append({"plane": plane, "sketch": sketch})
         return batch.result(sections=sections, sketch_names=[s["sketch"]["name"] for s in sections])

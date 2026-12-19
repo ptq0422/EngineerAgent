@@ -127,6 +127,19 @@ def dispatch_array(values: list[Any]) -> Any:
         return tuple(values)
 
 
+def temporary_bodies_interfere(modeler: Any, first: list[Any], second: list[Any]) -> bool | None:
+    """Check volume overlap between two groups of disposable bodies."""
+    import pythoncom
+    from win32com.client import VARIANT
+
+    if not all(first) or not all(second):
+        return None
+    outputs = [VARIANT(pythoncom.VT_BYREF | pythoncom.VT_VARIANT, None) for _ in range(3)]
+    # swBodyInterference_OptionDefault checks overlap without returning bodies.
+    intersects = modeler.CheckInterference3(dispatch_array(first), dispatch_array(second), 1, *outputs)
+    return intersects if isinstance(intersects, bool) else None
+
+
 def long_ref(value: int = 0) -> Any:
     """``VARIANT(VT_BYREF | VT_I4)`` for a ``Long`` out-parameter (int when pywin32 is absent).
 

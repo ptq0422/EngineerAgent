@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from .. import sw_type_info
-from .com_utils import as_list, dispatch_array, double_array
+from .com_utils import as_list, double_array, temporary_bodies_interfere
 from .io import _solid_bodies
 
 
@@ -61,16 +61,8 @@ def rectangular_cut_misses(
         (left + right) / 2, (bottom + top) / 2, -half_span - pad,
         0.0, 0.0, 1.0, right - left + 2 * pad, top - bottom + 2 * pad, 2 * (half_span + pad),
     ])
-    import pythoncom
-    from win32com.client import VARIANT
-
     prism = sw_type_info.flagged(modeler.CreateBodyFromBox3(box_dimensions), "IBody2")
     if not prism.ApplyTransform(transform):
         return False
     copies = [sw_type_info.flagged(body, "IBody2").Copy() for body in bodies]
-    if not all(copies):
-        return False
-    outputs = [VARIANT(pythoncom.VT_BYREF | pythoncom.VT_VARIANT, None) for _ in range(3)]
-    # swBodyInterference_OptionDefault checks overlap without returning bodies.
-    intersects = modeler.CheckInterference3(dispatch_array(copies), dispatch_array([prism]), 1, *outputs)
-    return intersects is False
+    return temporary_bodies_interfere(modeler, copies, [prism]) is False

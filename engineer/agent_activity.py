@@ -8,6 +8,7 @@ from time import monotonic, time
 from uuid import uuid4
 
 CURRENT = ContextVar("chat_activity", default=None)
+UNIT = ContextVar("activity_unit", default=None)
 RUNS = OrderedDict()
 
 
@@ -47,6 +48,15 @@ def read(user_id, run_id):
 
 
 @contextmanager
+def activity_unit(unit):
+    token = UNIT.set(unit)
+    try:
+        yield
+    finally:
+        UNIT.reset(token)
+
+
+@contextmanager
 def activity(kind, name):
     context = CURRENT.get()
     if context is None:
@@ -54,6 +64,8 @@ def activity(kind, name):
         return
     events, on_change = context
     entry = {"id": uuid4().hex, "kind": kind, "name": name, "status": "running", "startedAt": int(time() * 1000)}
+    if (unit := UNIT.get()) is not None:
+        entry["unit"] = unit
     events.append(entry)
     if on_change:
         on_change()

@@ -56,6 +56,10 @@ class _Row:
     reply: dict[str, Any] = field(default_factory=dict)
 
 
+class _IncompleteSurfaceSample(ValueError):
+    """SolidWorks could not evaluate a particular point on a surface."""
+
+
 class TopologyReader:
     """Reads the active part's faces and edges for one call.
 
@@ -115,8 +119,8 @@ class TopologyReader:
         """The face's outward normal and curvatures at a point (metres)."""
         surface = self.refs.support("face", face)
         values = as_list(surface.EvaluateAtPoint(*point))
-        if len(values) < 11:
-            raise ValueError("SolidWorks did not return a complete surface sample.")
+        if len(values) < 11 or not all(math.isfinite(value) for value in values[:11]):
+            raise _IncompleteSurfaceSample("SolidWorks did not return a complete surface sample.")
         return rules.surface_sample(point, values, bool(face.FaceInSurfaceSense()))
 
     # ---- faces ------------------------------------------------------------
@@ -137,7 +141,12 @@ class TopologyReader:
         if wanted and type_ not in (wanted, "freeform"):
             return None
         point = self.refs.inner_point("face", face)
-        sample = self._sample(face, point)
+        try:
+            sample = self._sample(face, point)
+        except _IncompleteSurfaceSample:
+            if type_ != "freeform":
+                raise
+            sample = None
         feature = self.refs.feature(face)
         if type_ == "plane":
             shape = {"normal": [round(c, 6) + 0.0 for c in sample.normal]}
@@ -153,7 +162,7 @@ class TopologyReader:
             "feature": str(feature.Name),
             "type": type_,
             "area_mm2": round(face.GetArea() * 1e6, 4),
-            "point_mm": [round(c, 4) + 0.0 for c in sample.point],
+            "point_mm": [round(c * 1000, 4) + 0.0 for c in point],
             "box_mm": [round(c * 1000, 4) + 0.0 for c in face.GetBox()],
             **shape,
         }
@@ -186,27 +195,43 @@ class TopologyReader:
         role = {"role": rules.face_role(shape, sample, fillet)}
         return role if angle is None else {**role, "angle_deg": angle}
 
-    def _freeform(self, face: Any, first: rules.SurfaceSample) -> dict[str, Any]:
+    def _freeform(self, face: Any, first: rules.SurfaceSample | None) -> dict[str, Any]:
         """A freeform face's curvature, or the simple surface it really is."""
+        incomplete = first is None
 
         def sampled(points: list[Any]) -> list[rules.SurfaceSample]:
-            return [
-                self._sample(face, [float(c) for c in face.GetClosestPointOn(*p)[:3]])
-                for p in points
-            ]
+            nonlocal incomplete
+            valid = []
+            for p in points:
+                point = as_list(face.GetClosestPointOn(*p))[:3]
+                if len(point) != 3:
+                    incomplete = True
+                    continue
+                try:
+                    valid.append(self._sample(face, point))
+                except _IncompleteSurfaceSample:
+                    incomplete = True
+            return valid
 
         centres = rules.triangle_centres(as_list(face.GetTessTriangles(True)))
         samples = sampled(rules.spread(centres, _SAMPLES))
         fitted = rules.fit_analytic(samples)
         if fitted is None:
-            # Look again around the tightest bend found, for its true radius.
-            bend = [c / 1000 for c in rules.tightest(samples).point]
-            centres.sort(key=lambda c: math.dist(c, bend))
-            samples += sampled(centres[:_SAMPLES])
-            return {"curvature": rules.curvature_summary(samples)}
-        if fitted["type"] != "plane":
-            fitted["role"] = rules.face_role(fitted, first, False)
-        return {**fitted, "fitted": True}
+            if samples:
+                # Look again around the tightest bend found, for its true radius.
+                bend = [c / 1000 for c in rules.tightest(samples).point]
+                centres.sort(key=lambda c: math.dist(c, bend))
+                samples += sampled(centres[:_SAMPLES])
+            elif first is not None:
+                samples = [first]
+            shape = {"curvature": rules.curvature_summary(samples)} if samples else {}
+        else:
+            if fitted["type"] != "plane":
+                fitted["role"] = rules.face_role(fitted, first or samples[0], False)
+            shape = {**fitted, "fitted": True}
+        if incomplete:
+            shape["sampling_incomplete"] = True
+        return shape
 
     # ---- edges ------------------------------------------------------------
 

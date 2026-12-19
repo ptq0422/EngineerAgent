@@ -9,7 +9,7 @@ from functools import wraps
 from contextvars import ContextVar
 from uuid import uuid4
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 from starlette.exceptions import HTTPException
 
 from openjiuwen.core.foundation.tool import LocalFunction, ToolCard
@@ -101,9 +101,10 @@ class RepeatedToolArgumentsRail(AgentRail):
         self.completed = completed
 
     async def after_tool_call(self, ctx):
-        # Only the owner of the request can attest that its draft is complete.
-        if self.completed is not None and self.completed():
-            ctx.request_force_finish({"output": "任务草稿已提交，等待确认。"})
+        completion = self.completed() if self.completed is not None else None
+        if completion:
+            output = completion if isinstance(completion, str) else "任务草稿已提交，等待确认。"
+            ctx.request_force_finish({"output": output})
 
     async def after_model_call(self, ctx):
         # Some providers repeat the complete argument object at the tail of a stream.
@@ -119,14 +120,38 @@ class RepeatedToolArgumentsRail(AgentRail):
                 call.arguments = arguments[:end]
 
 
-def ability(function, description, parameters):
+class StrictInputFunction(LocalFunction):
+    def __init__(self, *, card, func, input_model):
+        super().__init__(card=card, func=func)
+        self.input_model = input_model
+
+    async def invoke(self, inputs, **kwargs):
+        try:
+            # Validate raw arguments before the SDK's coercive schema formatter.
+            json.dumps(inputs, allow_nan=False)
+            self.input_model.model_validate(inputs)
+        except ValidationError as exc:
+            field = exc.errors(include_input=False, include_url=False)[0]
+            location = ".".join(map(str, field["loc"]))
+            message = f"工作单 JSON 校验未通过（{location or '根对象'}）。{field['msg']}"
+        except (TypeError, ValueError):
+            message = "工作单参数必须是合法 JSON，数值必须有限。"
+        else:
+            return await super().invoke(inputs, **kwargs)
+        with activity("tool", self.name) as event:
+            event.update(status="failed", detail=message[:600])
+        return {"error": message}
+
+
+def ability(function, description, parameters, *, strict_input=False):
     @wraps(function)
     async def observed(*args, **kwargs):
         with activity("tool", function.__name__) as event:
             result = await function(*args, **kwargs)
             if isinstance(result, dict) and result.get("error"):
                 event["status"] = "failed"
-                if function.__name__ in {"plan_solidworks_operations", "revise_solidworks_operations"}:
+                if function.__name__ in {"plan_solidworks_operations", "revise_solidworks_operations",
+                                         "submit_solidworks_unit"}:
                     event["detail"] = str(result["error"])[:600]
                 if function.__name__ in {"create_drawing", "revise_drawing_plan", "patch_drawing_draft",
                                          "revise_obround_slots", "resize_hosted_opening", "revise_linked_holes"}:
@@ -139,13 +164,13 @@ def ability(function, description, parameters):
                 event["detail"] = result.get("message")
             return result
 
-    return LocalFunction(
-        card=ToolCard(
-            id=uuid4().hex, name=function.__name__, description=description,
-            input_params=parameters.model_json_schema(), parallel_safe=False,
-        ),
-        func=observed,
+    card = ToolCard(
+        id=uuid4().hex, name=function.__name__, description=description,
+        input_params=parameters.model_json_schema(), parallel_safe=False,
     )
+    if strict_input:
+        return StrictInputFunction(card=card, func=observed, input_model=parameters)
+    return LocalFunction(card=card, func=observed)
 
 
 async def run_react(query, instructions, *tools, max_iterations=DEFAULT_REACT_ITERATIONS, completed=None):

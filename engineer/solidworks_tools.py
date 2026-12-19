@@ -84,7 +84,30 @@ SOLIDWORKS_REQUEST = re.compile(r"Solid\s*Works|\bSLD(?:PRT|ASM|DRW)\b|(?:三维
 RADIAL_REQUEST = re.compile(r"轮毂|法兰|圆盘|圆环|\b(?:hub|flange|disk|disc|ring)\b", re.I)
 
 EXPLICIT_DOCUMENT_START = {"open_model", "open_models", "create_part", "create_assembly", "create_drawing", "activate_document"}
-PLANE_ARGUMENTS = {"create_sketch": "plane", "create_reference_plane": "reference", "mirror_feature": "mirror_plane"}
+PROFILE_SKETCH_TOOLS = {"create_extruded_profile", "create_cut_profile", "create_hole_group"}
+PLANE_ARGUMENTS = {
+    "create_sketch": "plane",
+    "create_reference_plane": "reference",
+    "mirror_feature": "mirror_plane",
+    **dict.fromkeys(PROFILE_SKETCH_TOOLS, "sketch.plane"),
+}
+PLANE_REFERENCE_GUIDANCE = (
+    "create_reference_plane 返回 plane.name。本任务新建的基准面通过 "
+    '{"$result":"创建基准面步骤ID#/plane/name"} 引用。'
+    "create_sketch 填 plane；create_reference_plane 填 reference；mirror_feature 填 mirror_plane；"
+    "create_extruded_profile、create_cut_profile、create_hole_group 填 input_data.sketch.plane。"
+    '例如 {"input_data":{"sketch":{"plane":{"$result":"top_plane#/plane/name"}}}}，'
+    "将 top_plane 换成实际对应的创建步骤 ID，继续填写其余必需参数。"
+    "已有自定义基准面使用经核对的真实名称，标准基准面可用 Front、Top、Right。"
+    "截面与已有基准面共面时，单个草图直接用 create_sketch 引用该面。"
+    '批量截面可用 create_section_profiles 的 plane={"reference":"Front","offset":0} 在基准面上直接绘制。'
+)
+LOFT_TERMINAL_GUIDANCE = (
+    "圆弧偏置轮廓直接收至全直线端截面时，SolidWorks 有时会拒绝实体放样。"
+    "优先保持相邻截面的边段对应并平缓收口。设计允许时保留公差内的有限圆角并注明近似量。"
+    "设计要求平端或精确尖角时，保留端面高度和原设计形状，可分段放样并单独完成收口。"
+    "按当前设计提交完整任务单，在建模阶段验证实体和端面。"
+)
 PRINCIPAL_PLANE_ALIASES = {
     "front plane": "front", "xy": "front",
     "top plane": "top", "xz": "top",
@@ -149,7 +172,7 @@ COMMON_RESULT_FIELDS = {
     "export_zebra_stripes": "/file_path /width /height",
     "check_surface_g2": "/passed /max_gap_mm /max_angle_deg /max_curvature_per_mm /samples",
     "render_photorealistic": "/file_path /renderer /material",
-    "list_bodies": "/bodies/*/name /bodies/*/component /bodies/*/body_name /bodies/*/volume_mm3 /bodies/*/bounding_box_mm /count /total_volume_mm3 /coordinate_system",
+    "list_bodies": "/bodies/*/name /bodies/*/component /bodies/*/body_name /bodies/*/volume_mm3 /bodies/*/bounding_box_mm /body_names_by_volume/* /count /total_volume_mm3 /coordinate_system",
     "rebuild_model": "/data/rebuilt /data/errors /data/error_count /data/warning_count",
     "verify_model": "/verdict /checks /measured",
     "save_file": "/file_path /data/source_document /data/saved_document_path",
@@ -360,7 +383,7 @@ def tool_definition(row):
     }
 
 
-def search_catalog(catalog, query="", names=None, queries=None, *, delivered=None):
+def search_catalog(catalog, query="", names=None, queries=None, *, delivered=None, keyword_limit=MAX_TOOL_QUERY):
     """Return usable schemas in one call, interleaving results across search terms."""
     delivered = delivered if delivered is not None else set()
     known = {name.casefold(): name for name in catalog}
@@ -370,6 +393,9 @@ def search_catalog(catalog, query="", names=None, queries=None, *, delivered=Non
     terms = dict.fromkeys(term.strip().casefold() for term in (query, *(queries or ())) if term.strip())
     rankings = []
     for term in terms:
+        if term in known:
+            exact.append(known[term])
+            continue
         tokens = set(re.findall(r"[^\W_]+", term))
         aliases = {name for pattern, group in PLANNING_GROUPS if re.search(pattern, term, re.I) for name in group}
         matches = []
@@ -381,15 +407,16 @@ def search_catalog(catalog, query="", names=None, queries=None, *, delivered=Non
             if score:
                 matches.append((-score, name))
         rankings.append([name for _, name in sorted(matches)[:MAX_TOOL_QUERY]])
-    candidates = dict.fromkeys([*exact, *(name for depth in range(MAX_TOOL_QUERY)
-                                        for ranking in rankings for name in ranking[depth:depth + 1])])
+    ranked = dict.fromkeys(name for depth in range(MAX_TOOL_QUERY)
+                           for ranking in rankings for name in ranking[depth:depth + 1])
+    candidates = dict.fromkeys([*exact, *list(ranked)[:keyword_limit]])
     fresh = [name for name in candidates if name not in delivered][:MAX_TOOL_QUERY]
     delivered.update(fresh)
     return {
         "tools": [tool_definition(catalog[name]) for name in fresh],
         "unknown": unknown,
         "already_provided": [name for name in candidates if name not in fresh and name in delivered],
-        "next_step": "使用本轮已提供的 schema 提交 plan_solidworks_operations；只补查仍缺少的工具。"
+        "next_step": "使用本轮已提供的 schema 整理操作，只按名称补查仍缺少的工具。"
                      if candidates else "未匹配工具。请一次给出所缺的操作关键词或明确工具名。",
     }
 
@@ -432,6 +459,38 @@ def validate_arguments(tool, arguments, *, allow_unresolved=False):
     if error := next(errors, None):
         field = "/".join(str(part) for part in error.absolute_path)
         raise HTTPException(422, f"{tool['name']} {field}：{error.message[:600]}")
+    inputs = arguments.get("input_data", arguments)
+    if not isinstance(inputs, dict):
+        return
+    if tool["name"] == "add_sketch_entities":
+        validate_rounded_polygon(inputs, "rounded_polygon.vertices")
+    elif tool["name"] == "create_section_profiles" and isinstance(inputs.get("sections"), list):
+        for index, section in enumerate(inputs["sections"], start=1):
+            if isinstance(section, dict):
+                label = f"第 {index} 个截面"
+                if isinstance(section.get("sketch_name"), str):
+                    label += f"「{section['sketch_name']}」"
+                validate_rounded_polygon(section, f"{label}的 rounded_polygon.vertices")
+
+
+def validate_rounded_polygon(profile, field):
+    polygon = profile.get("rounded_polygon")
+    vertices = polygon.get("vertices") if isinstance(polygon, dict) else None
+    if not isinstance(vertices, list) or not 3 <= len(vertices) <= 64 or not all(
+        isinstance(point, (list, tuple)) and len(point) == 2
+        and all(isinstance(c, (int, float)) for c in point) for point in vertices
+    ):
+        return  # Shape is checked by the tool schema, including after result references resolve.
+    # Match the SolidWorks MCP RoundedPolygon validator before any model writes.
+    for index, ((x, y), (u, v)) in enumerate(zip(vertices, vertices[1:] + vertices[:1])):
+        dx, dy = u - x, v - y
+        next_index = (index + 1) % len(vertices)
+        if math.hypot(dx, dy) < 1e-8:
+            raise HTTPException(422, f"{field} 的第 {index + 1} 条边退化，请检查重复或过近的顶点。")
+        for j, (a, b) in enumerate(vertices):
+            if j not in (index, next_index) and dx * (b - y) - dy * (a - x) <= 1e-8:
+                raise HTTPException(422, f"{field} 的第 {j + 1} 个顶点须严格位于第 {index + 1} 条边左侧。"
+                                    "请保留设计尺寸和放样对应关系，提供严格凸的逆时针轮廓。凹轮廓请用 entities 明确定义。")
 
 
 def output_name(value):
@@ -458,6 +517,11 @@ def is_intermediate_output(path):
     ))
 
 
+def solidworks_output_folder(plan, category):
+    folder = Path(plan["outputFolder"]) / category
+    return folder / plan["outputBatch"] if plan.get("outputBatch") else folder
+
+
 def solidworks_output_paths(plan):
     root = Path(plan["outputFolder"])
     paths = {name: root / name for name in plan["outputNames"]}
@@ -465,7 +529,7 @@ def solidworks_output_paths(plan):
         for name, path in paths.items():
             folder = INTERMEDIATE_FOLDER if is_intermediate_output(path) else output_subfolder(name)
             if folder:
-                paths[name] = root / folder / name
+                paths[name] = solidworks_output_folder(plan, folder) / name
     return paths
 
 
@@ -573,7 +637,9 @@ def validate_plane_reference(name, arguments, created_planes):
     if not field:
         return
     inputs = arguments.get("input_data", arguments)
-    plane = inputs.get(field) if isinstance(inputs, dict) else None
+    if field == "sketch.plane":
+        inputs = inputs.get("sketch") if isinstance(inputs, dict) else None
+    plane = inputs.get(field.rsplit(".", 1)[-1]) if isinstance(inputs, dict) else None
     if isinstance(plane, str) and created_planes and NUMBERED_PLANE.fullmatch(plane.strip()):
         example = created_planes[-1] + "#/plane/name"
         raise HTTPException(422, f"{field} 引用了可能随语言或特征顺序变化的名称「{plane}」。"
@@ -644,7 +710,7 @@ def loft_spline_line_contact(geometry):
     return None
 
 
-def validate_loft_profiles(inputs, closed_sections, active_sketch, spline_defaults=()):
+def validate_loft_profiles(inputs, closed_sections, active_sketch, spline_defaults=(), *, batch_section_counts=None):
     if active_sketch is not None:
         raise HTTPException(422, "执行实体放样前须用 exit_sketch 退出当前草图。")
     profiles = inputs.get("profiles")
@@ -668,6 +734,15 @@ def validate_loft_profiles(inputs, closed_sections, active_sketch, spline_defaul
                 if not closed_sections[producer][0]:
                     raise HTTPException(422, f"{producer} 对应的 create_sketch 须填写 sketch_name，退出后才可引用真实名称。")
             identity = ("step", producer) if producer in closed_sections else ("result", profile["$result"])
+            if batch_section_counts and producer in batch_section_counts:
+                match = re.fullmatch(r"/(?:sketch_names/(\d+)|sections/(\d+)/sketch/name)", pointer)
+                if not match:
+                    raise HTTPException(422, f"放样截面应引用 {producer}#/sketch_names/索引或 sections/索引/sketch/name。")
+                index = int(match.group(1) or match.group(2))
+                count = batch_section_counts[producer]
+                if index >= count:
+                    raise HTTPException(422, f"{producer} 只创建 {count} 个截面，索引 {index} 超出范围。")
+                identity = ("batch", producer, index)
         else:
             selected.append(None)
             continue
@@ -774,7 +849,7 @@ def validate_modeling_conditions(name, inputs, active_step):
     """Check known fields even when other fields are unresolved DAG references."""
     if set(inputs) == {"$result"}:
         return
-    if name in {"create_extruded_profile", "create_cut_profile", "create_hole_group"}:
+    if name in PROFILE_SKETCH_TOOLS:
         feature = inputs.get("feature")
         if not isinstance(feature, dict) or feature.get("sketch_name"):
             raise HTTPException(422, "复合特征须提供 feature，草图名仅写入 sketch.sketch_name。")
@@ -850,6 +925,7 @@ def validate_sequence(operations, catalog, *, allow_legacy_planes=False, legacy_
     edge_queries = {}
     created_planes = []
     closed_sections = {}
+    batch_section_counts = {}
     separate_revolves = set()
     active_sketch = None
     active_step = None
@@ -890,7 +966,8 @@ def validate_sequence(operations, catalog, *, allow_legacy_planes=False, legacy_
                 if name in ROUNDING_REPAIR_TOOLS:
                     rounding_edge_reference(args, edge_queries)
                 elif name == "create_loft":
-                    validate_loft_profiles(inputs, closed_sections, active_sketch, spline_defaults)
+                    validate_loft_profiles(inputs, closed_sections, active_sketch, spline_defaults,
+                                           batch_section_counts=batch_section_counts)
                 elif name == "list_edges":
                     face = inputs.get("face")
                     if isinstance(face, str) and face_point is None and not re.fullmatch(r"F[1-9]\d*", face):
@@ -913,6 +990,7 @@ def validate_sequence(operations, catalog, *, allow_legacy_planes=False, legacy_
         elif name in EXPLICIT_DOCUMENT_START or name in {"close_model", "execute_macro"}:
             created_planes.clear()
             closed_sections.clear()
+            batch_section_counts.clear()
             separate_revolves.clear()
             active_sketch = None
             active_step = None
@@ -933,6 +1011,8 @@ def validate_sequence(operations, catalog, *, allow_legacy_planes=False, legacy_
             active_step = None
         elif active_sketch is not None:
             active_sketch[2].append(operation)
+        if name == "create_section_profiles" and isinstance(inputs.get("sections"), list):
+            batch_section_counts[step] = len(inputs["sections"])
         seen[step] = name
         if name == "create_revolve" and inputs.get("merge_result") is False:
             separate_revolves.add(step)
@@ -997,7 +1077,8 @@ def body_reference_arguments(arguments, previous_operations, results):
         if report:
             pointer = pointer.removeprefix("/body_report")
         ordinal = re.fullmatch(r"/bodies/(\d+)/name", pointer)
-        if step not in queries or (pointer != "/body_names" and not ordinal):
+        ranked = re.fullmatch(r"/body_names_by_volume/(\d+)", pointer)
+        if step not in queries or (pointer != "/body_names" and not ordinal and not ranked):
             normalized.append(entry)
             continue
         if any(row["tool"] in DOCUMENT_SWITCHES - SAVE_TOOLS for row in previous_operations[queries[step] + 1:]):
@@ -1006,6 +1087,16 @@ def body_reference_arguments(arguments, previous_operations, results):
         if report:
             previous = previous.get("body_report") or {}
         measured = measured_bodies(previous)
+        if ranked:
+            names = previous.get("body_names_by_volume", [])
+            index = int(ranked[1])
+            if (not isinstance(names, list) or index >= len(names) or not isinstance(names[index], str)
+                    or names[index].casefold() not in measured):
+                raise HTTPException(422, f"实体引用 {spec} 无法按实测体积定位，请核对实体名称。")
+            name = names[index]
+            verified[name.casefold()] = measured[name.casefold()]
+            normalized.append(name)
+            continue
         if pointer == "/body_names":
             if len(entries) != 1 or len(measured) != 1:
                 raise HTTPException(422, f"旧引用 {spec} 无法唯一确定目标；查询返回 {len(measured)} 个实体。"
@@ -1191,7 +1282,7 @@ CHECKPOINT_FEATURES = {
     "mirror_feature", "pattern_circular", "pattern_linear", "combine_bodies", "rebuild_model",
 }
 REPLAYABLE_PART_TOOLS = READ_ONLY | CHECKPOINT_FEATURES | GUARDED_BODY_TOOLS | {
-    "create_reference_plane", "create_sketch", "exit_sketch", "add_line", "add_arc",
+    "create_reference_plane", "create_sketch", "exit_sketch", "add_sketch_entities", "add_line", "add_arc",
     "add_circle", "add_circles", "add_rectangle", "add_centerline", "add_ellipse",
     "add_spline", "add_equation_curve", "add_sketch_constraint", "add_sketch_dimension",
     "select_feature", "select_face_edges", "set_selection", "clear_selection", "rename_feature", "set_dimension",
@@ -1214,9 +1305,6 @@ EMPTY_ROUNDING_TARGET = re.compile(r"No edges selected|reported success but no f
 PICK_DISTANCE_ERROR = re.compile(
     r"No (face|edge) passes through \(([^)]+)\) mm; the nearest is ([\d.eE+-]+) mm away", re.I,
 )
-MAX_AGENT_REPAIRS = 3
-
-
 def revise_pending_operations(operations, index, edits, catalog, output_names, *, graph=None, geometry_guard=False):
     """Validate a replacement batch while preserving completed nodes and promised outputs."""
     pending = {row["id"]: row for row in operations[index:]}
@@ -1236,7 +1324,7 @@ def revise_pending_operations(operations, index, edits, catalog, output_names, *
             if new["id"] in inserted_ids:
                 raise HTTPException(422, f"新增修复节点的 ID 已存在：{new['id']}。")
             if new["tool"] not in REPLAYABLE_PART_TOOLS or new["tool"] in DOCUMENT_SWITCHES:
-                raise HTTPException(422, "新增修复节点只接受当前模型内的建模或只读操作。")
+                raise HTTPException(422, f"新增修复节点 {new['id']} 的工具 {new['tool']} 不在允许的模型内操作范围。")
             if new["tool"] in GUARDED_BODY_TOOLS and not geometry_guard:
                 raise HTTPException(422, "当前任务未启用实体范围校验，不能新增此操作。")
             inserted_ids.add(new["id"])
@@ -1944,7 +2032,7 @@ def inspection_queries(sections, dimension_features):
         for feature in dimension_features or (None,):
             params = {"feature_name": feature} if feature else {}
             queries["dimensions", feature] = (
-                "list_model_dimensions", {"input_data": params}, ("data", "dimensions"), 100,
+                "list_model_dimensions", {"input_data": params}, ("data", "dimensions"), None,
             )
     return {key: query for key, query in queries.items() if key[0] in sections}
 
@@ -1956,42 +2044,56 @@ def check_inventory_version(reference):
     return source
 
 
+def dimensions_owned_by(rows, feature):
+    matches = [row for row in rows if str(row.get("feature", "")).casefold() == feature.casefold()]
+    return matches, len(matches)
+
+
 async def _inspect_model_inventory(checkpoint, folder, service, tool, open_model, *, sections,
                                    dimension_features, cache, cache_only, disk_cache, session=None):
     readings = cache if cache is not None else {}
     queries = inspection_queries(sections, dimension_features)
     requested = list(queries)
+    full_dimensions = ("dimensions", None)
     await asyncio.to_thread(check_inventory_version, checkpoint)
     if disk_cache:
         for key in requested:
             if key not in readings:
                 if reading := await asyncio.to_thread(load_inventory, checkpoint, folder, key):
                     readings[key] = reading
-        if any(section == "dimensions" and feature and (section, feature) not in readings for section, feature in requested):
-            full = readings.get(("dimensions", None)) or await asyncio.to_thread(
-                load_inventory, checkpoint, folder, ("dimensions", None),
-            )
-            if full and full[1] == len(full[0]):
-                for key in requested:
-                    section, feature = key
-                    if section == "dimensions" and feature and key not in readings:
-                        rows = [row for row in full[0] if str(row.get("feature", "")).casefold() == feature.casefold()]
-                        if rows:
-                            readings[key] = (rows, len(rows))
+    missing_dimensions = [key for key in requested if key[0] == "dimensions" and key[1] and key not in readings]
+    if missing_dimensions:
+        full = readings.get(full_dimensions)
+        if full is None and disk_cache:
+            full = await asyncio.to_thread(load_inventory, checkpoint, folder, full_dimensions)
+        if full and full[1] == len(full[0]):
+            for key in missing_dimensions:
+                readings[key] = dimensions_owned_by(full[0], key[1])
     pending = [key for key in requested if key not in readings]
     errors = {}
     guard_options = {"wait_seconds": 8}
     if pending and not cache_only:
         fresh = {}
+        live_queries = {key: [key] for key in pending}
+        pending_dimensions = [key for key in missing_dimensions if key not in readings]
+        if len(pending_dimensions) > 1:
+            for key in pending_dimensions:
+                del live_queries[key]
+            live_queries[full_dimensions] = pending_dimensions
+            queries.update(inspection_queries(("dimensions",), ()))
         try:
             async with AsyncExitStack() as stack:
                 client = await session() if session else await stack.enter_async_context(service("solidworks"))
                 async with open_model(checkpoint, folder, client, tool, cleanup_options=guard_options) as copy:
-                    for key in pending:
+                    for key, targets in live_queries.items():
                         try:
                             fresh[key] = await read_checkpoint_section(client, tool, copy, key[0], queries[key])
+                            if key == full_dimensions and full_dimensions not in targets:
+                                for target in targets:
+                                    fresh[target] = dimensions_owned_by(fresh[key][0], target[1])
                         except (HTTPException, TimeoutError, ConnectionError, EOFError) as exc:
-                            errors[key] = exc.detail if isinstance(exc, HTTPException) else f"{queries[key][0]} 读取中断。"
+                            message = exc.detail if isinstance(exc, HTTPException) else f"{queries[key][0]} 读取中断。"
+                            errors.update(dict.fromkeys(targets, message))
                             if (isinstance(exc, HTTPException) and exc.status_code == 409) or is_transport_error(exc):
                                 raise
         except (HTTPException, OSError, EOFError, ValueError, KeyError) as exc:
@@ -2009,6 +2111,7 @@ async def _inspect_model_inventory(checkpoint, folder, service, tool, open_model
 
     result = {}
     counts = {}
+    dimensions_without_values = []
     for key in requested:
         if key not in readings:
             continue
@@ -2016,10 +2119,14 @@ async def _inspect_model_inventory(checkpoint, folder, service, tool, open_model
         value, count = readings[key]
         counts[section] = counts.get(section, 0) + count
         if section == "dimensions":
-            result.setdefault(section, []).extend(value)
+            result.setdefault(section, []).extend(value[:100])
+            if feature and count == 0:
+                dimensions_without_values.append(feature)
         else:
             result[section] = value
     result["counts"] = counts
+    if dimensions_without_values:
+        result["dimension_features_without_values"] = dimensions_without_values
     if errors:
         result["errors"] = [
             {"section": section, **({"feature": feature} if feature else {}), "error": message}
@@ -2244,28 +2351,30 @@ def stage_body_evidence(report_path, operations, bodies):
         return None
 
 
-async def execute_sequence(plan, artifact, service, tool, phase, propose_repair=None, *, on_node=None,
-                           agent_attempts=0, on_part_preview=None):
-    if plan.get("resumeCheckpoint"):
-        raise HTTPException(409, "已取消保存点回放，可用已保存的模型文件创建新任务。")
-    if plan.get("taskGraph"):
+def validate_execution_graph(operations, graph):
+    if graph:
         seen = set()
-        for row in plan["operations"]:
-            parents = plan["taskGraph"].get(row["id"])
+        for row in operations:
+            parents = graph.get(row["id"])
             if (not isinstance(parents, list) or row["id"] in seen or not set(parents) <= seen
                     or not set(result_dependencies(row["arguments"])) <= set(parents)):
                 raise HTTPException(422, "已确认的 SolidWorks 任务图与节点顺序不一致。")
             seen.add(row["id"])
-        if seen != plan["taskGraph"].keys():
+        if seen != graph.keys():
             raise HTTPException(422, "已确认的 SolidWorks 任务图包含未知节点。")
+
+
+async def execute_sequence(plan, artifact, service, tool, phase, propose_repair=None, *, on_node=None,
+                           agent_attempts=0, on_part_preview=None):
+    if plan.get("resumeCheckpoint"):
+        raise HTTPException(409, "已取消保存点回放，可用已保存的模型文件创建新任务。")
+    validate_execution_graph(plan["operations"], plan.get("taskGraph"))
     plan = {**plan, "operations": [dict(operation) for operation in plan["operations"]],
             "taskGraph": dict(plan.get("taskGraph") or {})}
     async def ask_repair(context):
         nonlocal agent_attempts
-        if agent_attempts < MAX_AGENT_REPAIRS:
-            agent_attempts += 1
-            return await propose_repair({**context, "repairAttempt": agent_attempts})
-        return {"unable": "本任务已调用修复智能体三次，已达到自动修订上限。"}
+        agent_attempts += 1
+        return await propose_repair({**context, "repairAttempt": agent_attempts})
 
     return await execute_sequence_attempt(
         plan, artifact, service, tool, phase, on_node=on_node,
@@ -2369,7 +2478,7 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
                               any(row["tool"] in GUARDED_BODY_TOOLS for row in operations))
         if geometry_guard:
             validate_guarded_sequence(operations)
-            if any(name not in catalog for name in ("list_bodies", "save_as", "close_model")):
+            if not {"list_bodies", "save_as", "close_model"} <= catalog.keys():
                 raise HTTPException(422, "当前 SolidWorks MCP 缺少实体校验或工作副本工具。")
         if ("list_open_documents" in catalog and output_paths
                 and any(row["tool"] == "save_as" and saves_to_declared_output(row, output_paths) for row in operations)):
@@ -2628,7 +2737,9 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
                     stem = Path(inputs["model_path"]).stem
                     revision = (inputs.get("revision") or "A").strip()
                     number = inputs.get("drawing_number") or f"{stem.upper().replace(' ', '-')}-Rev{revision}-01"
-                    package_folder = output_root / OUTPUT_FOLDERS[".slddrw"]
+                    package_folder = solidworks_output_folder(plan, OUTPUT_FOLDERS[".slddrw"])
+                    if package_folder.resolve() != output_root.resolve() / package_folder.relative_to(output_root):
+                        raise HTTPException(409, f"输出目录被重定向：{package_folder.name}。")
                     package_paths = {key: package_folder / output_name(number + ext) for key, ext in (
                         ("drawing_path", ".SLDDRW"), ("pdf_path", ".pdf")
                     )}
@@ -2867,7 +2978,8 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
             except Exception as exc:
                 status = exc.status_code if isinstance(exc, HTTPException) else 502
                 detail = exc.detail if isinstance(exc, HTTPException) else str(exc)
-                if name in MODEL_CHECK_TOOLS | {"check_drawing"}:
+                if (name in MODEL_CHECK_TOOLS | {"check_drawing"}
+                        or (name == "list_components" and step == plan.get("assemblyInventory"))):
                     results[step] = {"status": "error", "verdict": "inconclusive", "message": str(detail)}
                     if on_node:
                         on_node(step, "completed", str(detail))

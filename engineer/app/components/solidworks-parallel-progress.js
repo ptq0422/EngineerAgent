@@ -1,21 +1,50 @@
-import dynamic from "next/dynamic";
-import { FilePreviewDialog } from "./file-preview";
+import { useOpenPartPreview } from "../lib/chat-context";
 import Icon from "./ui-icon";
-
-const ModelPreview = dynamic(() => import("./model-preview"), { ssr: false });
+import Button from "./ui/button";
+import ToolCallList, { toolLabel } from "./tool-call-card";
+import WorkflowStepList from "./workflow-step-list";
 
 const statuses = {
   pending: "待规划", waiting: "等待前置成果", planning: "准备参数和建模方案", queued: "等待执行器",
-  modeling: "执行中", repairing: "修复中", verifying: "验收中", completed: "已保存", failed: "失败", interrupted: "已停止", blocked: "未执行",
+  modeling: "执行中", repairing: "修复中", verifying: "检查中", drawing: "装配出图中",
+  completed: "已保存", failed: "失败", interrupted: "已停止", blocked: "未执行",
 };
 
-function ParallelUnit({ job, state, task, showPlan }) {
+function operationSteps(state, status) {
+  const operations = state.operations || [];
+  const currentIndex = operations.findIndex(operation => operation.id === state.operation);
+  return operations.map((operation, index) => {
+    const node = state.nodeStates?.[operation.id];
+    const native = node?.status || (currentIndex === index ? state.operationStatus : undefined);
+    const done = native === "completed" || status === "completed" ||
+      (!state.nodeStates && index < (state.done || 0) && (currentIndex === -1 || index < currentIndex));
+    let stepStatus = "waiting";
+    if (done) stepStatus = "done";
+    else if (native === "failed") stepStatus = "failed";
+    else if (native === "running" || native === "repairing") {
+      stepStatus = status === "interrupted" ? "stopped" : status === "failed" ? "failed" : native;
+    }
+    const label = toolLabel({ name: operation.tool });
+    return {
+      id: operation.id, label, detail: operation.description !== label ? operation.description : null,
+      status: stepStatus, repair: node?.detail, attempts: node?.attempts,
+      dependencies: state.taskGraph?.[operation.id],
+    };
+  });
+}
+
+function ParallelUnit({ job, state, task, showPlan, onPreview, events = [] }) {
   let status = state.status || (job.dependent ? "waiting" : "pending");
   if (["failed", "interrupted", "superseded"].includes(task.status) && !["completed", "failed"].includes(status)) {
-    status = ["modeling", "planning", "repairing", "verifying", "interrupted"].includes(status) ? "interrupted" : "blocked";
+    status = ["modeling", "planning", "repairing", "verifying", "drawing", "interrupted"].includes(status) ? "interrupted" : "blocked";
   }
-  const active = ["planning", "modeling", "repairing", "verifying"].includes(status);
+  const active = ["planning", "modeling", "repairing", "verifying", "drawing"].includes(status);
   const current = state.operations?.find(operation => operation.id === state.operation);
+  const calls = events.filter(event => event.kind === "tool" || event.kind === "mcp");
+  const model = events.findLast(event => event.kind === "model");
+  const activeCall = calls.findLast(event => event.status === "running");
+  const activeModel = events.findLast(event => event.kind === "model" && event.status === "running");
+  const steps = showPlan ? operationSteps(state, status) : [];
   const label = status === "completed" ? job.completedLabel || statuses.completed : statuses[status];
   return <li className="sw-parallel-unit" data-status={status}>
     <div className="sw-parallel-unit-head">
@@ -23,35 +52,58 @@ function ParallelUnit({ job, state, task, showPlan }) {
       <strong title={job.filename}>{job.label || job.filename}</strong>
       <span>{state.worker && active ? `执行器 ${state.worker} · ` : ""}{label}</span>
     </div>
-    {state.total > 0 && <progress aria-label={`${job.label || job.filename}建模进度`} max={state.total}
-      value={Math.min(state.done || 0, state.total)} />}
+    {(state.total > 0 || (state.preview && onPreview)) && <div className="sw-parallel-unit-progress">
+      {state.total > 0 && <progress aria-label={`${job.label || job.filename}建模进度`} max={state.total}
+        value={Math.min(state.done || 0, state.total)} />}
+      {state.preview && onPreview && <Button size="sm" className="sw-live-preview-button" aria-controls="workbench-preview"
+        aria-label={`${job.label || job.filename}建模预览`} onClick={onPreview}>建模预览</Button>}
+    </div>}
     {state.total > 0 && <small>{state.done || 0} / {state.total} 步{active && current ? ` · ${current.description || current.tool}` : ""}</small>}
     {state.attempt > 1 && <small>自动续建 · 第 {state.attempt} 次执行</small>}
+    {events.length > 0 && <small className="sw-unit-call-summary">
+      {[model?.name, calls.length > 0 ? `工具调用 ${calls.length} 次` : null,
+        active && (activeCall ? toolLabel(activeCall) : activeModel ? "模型正在处理" : null)]
+        .filter(Boolean).join(" · ")}
+    </small>}
     {state.error && <p className="task-warning">{state.error}</p>}
-    {state.preview && <FilePreviewDialog className="sw-live-preview-button" name={job.filename} triggerLabel="建模预览"
-      description={`最近快照 · ${state.operations?.find(part => part.id === state.preview.step)?.description || state.preview.tool}`}
-      renderPreview={() => <ModelPreview format="stl" rememberView url={`/api/tasks?${new URLSearchParams({
-        thread: task.thread, file: task.id, livePart: job.id, v: state.preview.version,
-      })}`} />} />}
-    {showPlan && (job.requirements || state.operations?.length > 0) && <details>
+    {showPlan && (job.requirements || job.quantity > 1 || state.verification || steps.length > 0 || events.length > 0) &&
+      <details className="task-plan-details sw-unit-plan">
       <summary>查看要求和操作</summary>
-      {job.requirements && <p>{job.requirements}</p>}
-      {job.quantity > 1 && <p>总装用量 {job.quantity}</p>}
-      {state.verification && <p>验收参数 <code>{JSON.stringify(state.verification)}</code></p>}
-      {state.operations?.length > 0 && <ol>{state.operations.map(operation =>
-        <li key={operation.id}>{operation.description || operation.tool}</li>)}</ol>}
+      {(job.requirements || job.quantity > 1 || state.verification) && <section className="sw-unit-requirements">
+        <h4>建模要求</h4>
+        {job.requirements && <p>{job.requirements}</p>}
+        {job.quantity > 1 && <p>总装用量 {job.quantity}</p>}
+        {state.verification && <p>检查参数 <code>{JSON.stringify(state.verification)}</code></p>}
+      </section>}
+      {steps.length > 0 && <section aria-label="工作流步骤">
+        <h4>建模任务图</h4>
+        <WorkflowStepList steps={steps} />
+      </section>}
+      {events.length > 0 && <ToolCallList label="模型和工具调用" run={{
+        id: `${task.id}:${job.id || job.label}`, events,
+        status: active ? "running" : status === "failed" ? "failed" : status === "interrupted" ? "stopped" : "done",
+      }} />}
     </details>}
   </li>;
 }
 
-export default function SolidWorksParallelProgress({ task, showPlan = false }) {
+export default function SolidWorksParallelProgress({ task, showPlan = false, beforePreview }) {
+  const openPartPreview = useOpenPartPreview();
   const build = task.plan.parallelBuild;
   const progress = task.parallelProgress || {};
+  const unitEvents = new Map();
+  for (const run of Object.values(task.activityRuns || {})) {
+    for (const event of run.events || []) {
+      if (!event.unit || !["model", "tool", "mcp"].includes(event.kind)) continue;
+      if (!unitEvents.has(event.unit)) unitEvents.set(event.unit, []);
+      unitEvents.get(event.unit).push(event);
+    }
+  }
   const finished = build.parts.filter(part => progress[part.id]?.status === "completed").length;
   const modeling = build.parts.filter(part => progress[part.id]?.status === "modeling").length;
   const planning = build.parts.filter(part => progress[part.id]?.status === "planning").length;
   const repairing = build.parts.filter(part => progress[part.id]?.status === "repairing").length;
-  return <section className="sw-parallel-progress" aria-label="SolidWorks 并行建模进度">
+  return <section className={`sw-parallel-progress${showPlan ? " sw-parallel-progress--detail" : ""}`} aria-label="SolidWorks 并行建模进度">
     <div className="sw-parallel-summary" role="status">
       <strong>零件 {finished} / {build.parts.length} 已保存</strong>
       {(planning > 0 || modeling > 0 || repairing > 0) && <span>{[
@@ -61,11 +113,16 @@ export default function SolidWorksParallelProgress({ task, showPlan = false }) {
     {showPlan && <details><summary>共享设计要求</summary><p>{build.shared_requirements}</p></details>}
     <ul className="sw-parallel-units">
       {build.parts.map(part => <ParallelUnit key={part.id} job={{ ...part, icon: "block" }}
-        state={progress[part.id] || {}} task={task} showPlan={showPlan} />)}
-      {build.assembly && <ParallelUnit job={{ ...build.assembly, label: "总装", completedLabel: "已验收", dependent: true, icon: "block" }}
-        state={progress._assembly || {}} task={task} showPlan={showPlan} />}
-      {build.assembly?.drawing && <ParallelUnit job={{ label: "装配工程图和 PDF", completedLabel: "已出图", dependent: true, icon: "drawing" }}
-        state={progress._drawing || {}} task={task} showPlan={showPlan} />}
+        state={progress[part.id] || {}} events={unitEvents.get(part.id)} task={task} showPlan={showPlan} onPreview={openPartPreview && (() => {
+          beforePreview?.();
+          openPartPreview(task.id, part.id);
+        })} />)}
+      {build.assembly && <ParallelUnit job={{ ...build.assembly,
+        label: build.assembly.drawing && !progress._drawing ? "总装、装配工程图和 PDF" : "总装",
+        dependent: true, icon: "block" }}
+        state={progress._assembly || {}} events={unitEvents.get("_assembly")} task={task} showPlan={showPlan} />}
+      {progress._drawing && <ParallelUnit job={{ label: "装配工程图和 PDF", completedLabel: "已出图", dependent: true, icon: "drawing" }}
+        state={progress._drawing} events={unitEvents.get("_drawing")} task={task} showPlan={showPlan} />}
     </ul>
   </section>;
 }

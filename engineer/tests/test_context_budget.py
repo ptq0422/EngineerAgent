@@ -6,14 +6,14 @@ from starlette.exceptions import HTTPException
 
 from agent_models import REQUEST_MODEL
 from agent_react import CONTEXT_USAGE, TEXT_STREAM, NoInputs, ability, run_react
-from context_budget import COMPACTION_THRESHOLD, CONTEXT_LIMIT, ContextBudget
+from context_budget import COMPACTION_TARGET, COMPACTION_THRESHOLD, CONTEXT_LIMIT, ContextBudget
 from openjiuwen.core.foundation.llm import AssistantMessage, Model, ToolCall, UserMessage
 
 
 class ContextBudgetTests(unittest.IsolatedAsyncioTestCase):
     async def test_large_tool_result_is_compacted_before_next_model_call(self):
         async def read_saved_model():
-            return {"result": " measurement" * 110_000, "diagnostic": "孔径实测 8 mm"}
+            return {"result": " measurement" * 155_000, "diagnostic": "孔径实测 8 mm"}
 
         first = AssistantMessage(content="", tool_calls=[ToolCall(id="read-1", type="function",
                                                                   name="read_saved_model", arguments="{}")])
@@ -31,7 +31,7 @@ class ContextBudgetTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("孔径实测 8 mm", sent[-1].content)
             self.assertIn("上下文已压缩", sent[-1].content)
             self.assertGreater(CONTEXT_USAGE.get()["tokensBefore"], COMPACTION_THRESHOLD)
-            self.assertLess(CONTEXT_USAGE.get()["tokens"], COMPACTION_THRESHOLD)
+            self.assertLessEqual(CONTEXT_USAGE.get()["tokens"], COMPACTION_TARGET)
         finally:
             REQUEST_MODEL.reset(token)
 
@@ -63,20 +63,22 @@ class ContextBudgetTests(unittest.IsolatedAsyncioTestCase):
         continuation = {"next_stage_title": "装配", "saved_progress": {"lastStep": "motor"},
                         "models": ["drive.sldasm"], "previous_stage_verification": {"passing": True},
                         "nearby_operations": [{"id": "motor", "tool": "open_model",
-                                               "arguments": {"details": " measurement" * 110_000}}]}
+                                               "arguments": {"details": " measurement" * 155_000}}]}
         source = {"messages": [{"role": "user", "content": "保留原装配基准"}],
                   "engineering_parameters": {"rows": [{"id": "diameter", "value": 8}]},
                   "continuation": continuation}
         messages, measured = budget.fit([UserMessage(content=json.dumps(source, ensure_ascii=False))], [])
         compacted = json.loads(messages[0].content)
-        self.assertLess(measured["tokens"], COMPACTION_THRESHOLD)
+        self.assertLessEqual(measured["tokens"], COMPACTION_TARGET)
         self.assertEqual(source["messages"], compacted["messages"])
         self.assertEqual(source["engineering_parameters"], compacted["engineering_parameters"])
         for key in ("next_stage_title", "saved_progress", "models", "previous_stage_verification"):
             self.assertEqual(continuation[key], compacted["continuation"][key])
         self.assertIn("上下文已压缩", compacted["continuation"]["nearby_operations"][0]["arguments_excerpt"])
 
-    def test_threshold_excludes_exactly_100k(self):
+    def test_threshold_excludes_exactly_150k(self):
+        self.assertEqual(COMPACTION_THRESHOLD, 150_000)
+        self.assertEqual(COMPACTION_TARGET, 130_000)
         budget = ContextBudget("gpt-4o")
         empty = UserMessage(content="")
         overhead = budget.measure([empty], [])["tokens"]

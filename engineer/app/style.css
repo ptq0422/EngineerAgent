@@ -784,10 +784,17 @@ body { background: var(--surface-page); color: var(--text-primary); }
 .sw-parallel-unit-head strong { overflow-wrap: anywhere; }
 .sw-parallel-unit[data-status="completed"] .ui-icon { color: var(--success); }
 .sw-parallel-unit[data-status="failed"] .ui-icon { color: var(--danger); }
-.sw-parallel-unit progress { width: 100%; height: 6px; accent-color: var(--brand); }
+.sw-parallel-unit-progress { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 6px; }
+.sw-parallel-unit-progress progress { width: 100%; height: 6px; accent-color: var(--brand); }
+.sw-parallel-unit-progress .sw-live-preview-button { grid-column: 2; white-space: nowrap; }
 .sw-parallel-progress summary { cursor: pointer; color: var(--text-secondary); }
 .sw-parallel-progress p { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
-.sw-live-preview-button { justify-self: start; }
+.sw-parallel-progress--detail .sw-parallel-units { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+.sw-parallel-progress--detail .sw-parallel-unit { padding: 12px 14px; gap: 8px; }
+.sw-unit-plan > :is(section, details) { margin-top: 12px; }
+.sw-unit-plan h4 { margin: 0 0 6px; }
+.sw-unit-plan .tool-call-list { max-height: 280px; overflow: auto; }
+.sw-unit-call-summary { overflow-wrap: anywhere; }
 .sw-instance-table { overflow-x: auto; }
 .sw-instance-table table { width: 100%; border-collapse: collapse; text-align: left; }
 .sw-instance-table :is(th, td) { padding: 8px; border-bottom: 1px solid var(--border-default); }
@@ -1781,6 +1788,7 @@ body { background: var(--surface-page); color: var(--text-primary); }
 }
 .task-review-dialog::backdrop { background: rgb(10 25 32 / 48%); backdrop-filter: blur(3px); }
 .engineering-review-dialog { width: min(760px, calc(100vw - 32px)); border-radius: 18px; }
+.engineering-review-dialog--parallel { width: min(1100px, calc(100vw - 32px)); }
 .workflow-confirmation-trigger {
   display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto; gap: 10px;
   align-items: center; padding: 14px; width: 100%; text-align: left; font-size: var(--font-size-base);

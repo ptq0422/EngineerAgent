@@ -56,6 +56,18 @@ def task_artifact(task, data):
     return data / 'cad' / (task['id'] + '.dwg')
 
 
+def present_live_preview_times(task, data):
+    progress = task.get("parallelProgress", {})
+    for part in (task["plan"].get("parallelBuild") or {}).get("parts", ()):
+        preview = progress.get(part["id"], {}).get("preview")
+        if preview and "publishedAt" not in preview:
+            path = live_mesh_path(task_artifact(task, data), part["id"])
+            try:
+                preview["publishedAt"] = path.stat().st_mtime_ns // 1_000_000
+            except OSError:
+                continue
+
+
 class Parameter(BaseModel):
     name: str = Field(min_length=1, max_length=100)
     value: str = Field(max_length=1000)
@@ -350,6 +362,8 @@ def solidworks_completion_text(task):
             messages.append(f"**{label} · 未确认**。{result.get('message', '')}")
         elif result.get("verdict") in {"fail", "failed"}:
             messages.append(f"**{label} · 未通过**。{result.get('message', '')}")
+        elif entry["tool"] == "list_components":
+            messages.append(f"**{label} · 通过**。{result['message']}")
         else:
             messages.append(f"**{label}** · 测量已完成。")
             if box := (measured.get("bounding_box_mm") or {}).get("size"):
@@ -949,10 +963,13 @@ async def request(body: TaskRequest):
             raise HTTPException(422, '参数名称不能重复。')
         return STORE.save_parameters(body.user_id, body.thread_id, body.version, [row.model_dump() for row in body.rows])
     if body.action == 'list':
+        import agent_backend as app
+
         tasks = STORE.list(body.user_id, body.thread_id)
         notes = []
         for task in tasks:
             present_solidworks_delivery(task)
+            present_live_preview_times(task, app.DATA)
             task['dependencyPending'] = STORE.is_dependency_pending(task)
             failure_notes = task.pop("failureNotes", {})
             task["failureNoteInChat"] = not task.get('stopRequestedAt') and (

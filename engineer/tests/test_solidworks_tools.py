@@ -479,9 +479,14 @@ class SolidWorksToolTests(unittest.IsolatedAsyncioTestCase):
                                    call("check", "get_model_info")],
                     "taskGraph": {"part": [], "b1x": ["part"], "check": ["b1x"]},
                     "outputFolder": folder, "outputNames": []}
+            batch_sketch = card("add_sketch_entities", "input_data")
+            batch_sketch.input_params["properties"]["input_data"] = {
+                "type": "object", "properties": {"entities": {"type": "array"}}, "required": ["entities"],
+            }
             client = SimpleNamespace(list_tools=AsyncMock(return_value=[
                 card("create_part"), card("create_extrusion", "sketch_name"),
-                card("create_sketch", "plane"), card("exit_sketch"), card("get_model_info"),
+                card("create_sketch", "plane"), batch_sketch,
+                card("exit_sketch"), card("get_model_info"),
             ]))
 
             @asynccontextmanager
@@ -505,6 +510,10 @@ class SolidWorksToolTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual("live", context["recoveryMode"])
                 return {"reason": "将复杂轮廓分开", "edits": [
                     {"node": "b1x", "insert_before": [call("ring", "create_sketch", plane="Front Plane"),
+                                                      call("profile", "add_sketch_entities", input_data={"entities": [
+                                                          {"tool": "add_circle", "params": {
+                                                              "center_x": 0, "center_y": 0, "radius": 5}},
+                                                      ]}),
                                                       call("closed", "exit_sketch")],
                      "operation": {"arguments": {"sketch_name": {"$result": "closed#/name"}}}},
                 ]}
@@ -512,10 +521,11 @@ class SolidWorksToolTests(unittest.IsolatedAsyncioTestCase):
             events = []
             await execute_sequence(plan, Path(folder) / "report.json", service, tool, AsyncMock(), repair,
                                    on_node=lambda *event: events.append(event))
-            self.assertEqual(["create_part", "create_extrusion", "create_sketch", "exit_sketch", "create_extrusion",
-                              "get_model_info"], executed)
+            self.assertEqual(["create_part", "create_extrusion", "create_sketch", "add_sketch_entities", "exit_sketch",
+                              "create_extrusion", "get_model_info"], executed)
             detail = next(detail for _, status, detail in events if status == "replanned")
-            self.assertEqual(["part", "ring", "closed", "b1x", "check"], [row["id"] for row in detail["operations"]])
+            self.assertEqual(["part", "ring", "profile", "closed", "b1x", "check"],
+                             [row["id"] for row in detail["operations"]])
             self.assertEqual(["part", "closed"], detail["taskGraph"]["b1x"])
 
     def test_task_trace_pages_mcp_replies_and_native_logs(self):
@@ -1230,6 +1240,56 @@ class SolidWorksToolTests(unittest.IsolatedAsyncioTestCase):
             operations[-1]["arguments"]["plane"] = {"$result": "left_plane#/plane/name"}
             await execute_sequence(plan, report, service, tool, AsyncMock())
             self.assertEqual("基准面4", calls[-1][1]["plane"])
+
+    async def test_profile_sketch_uses_created_plane_result(self):
+        with TemporaryDirectory() as folder:
+            profiles = ("create_extruded_profile", "create_cut_profile", "create_hole_group")
+            plane_tool = card("create_reference_plane", "reference")
+            plane_tool.input_params["properties"]["offset"] = {"type": "number"}
+            tools = [card("create_part"), plane_tool]
+            tools.extend(SimpleNamespace(name=name, description=name, input_params={
+                "type": "object", "required": ["input_data"],
+                "properties": {"input_data": {"type": "object", "required": ["sketch"], "properties": {
+                    "sketch": {"type": "object", "required": ["plane"], "properties": {"plane": {"type": "string"}}},
+                }}},
+            }) for name in profiles)
+            client = SimpleNamespace(list_tools=AsyncMock(return_value=tools))
+            catalog = await fetch_catalog(client)
+            calls = []
+
+            @asynccontextmanager
+            async def service(_):
+                yield client
+
+            async def tool(_, name, **arguments):
+                if name == "list_open_documents":
+                    return {"documents": [{"title": "Part", "is_active": True}]}
+                calls.append((name, arguments))
+                if name == "create_reference_plane":
+                    return {"plane": {"name": "基准面4"}}
+                return {"status": "success"}
+
+            for name in profiles:
+                with self.subTest(tool=name):
+                    sketch = {"plane": "Top"}
+                    operations = [
+                        call("part", "create_part"),
+                        call("top_plane", "create_reference_plane", reference="Top", offset=2),
+                        call("profile", name, input_data={"sketch": sketch, "feature": {"depth": 2}}),
+                    ]
+                    validate_sequence(operations, catalog)
+                    for invalid in ("Plane1", "基准面1", {"$result": "top_plane#/name"}):
+                        sketch["plane"] = invalid
+                        with self.assertRaisesRegex(HTTPException, r"sketch\.plane.*top_plane#/plane/name"):
+                            validate_sequence(operations, catalog)
+                    sketch["plane"] = {"$result": "top_plane#/plane/name"}
+                    validate_sequence(operations, catalog)
+            self.assertEqual([], calls)
+            operations[-1]["tool"] = "create_extruded_profile"
+            await execute_sequence({"operations": operations, "outputFolder": folder, "outputNames": []},
+                                   Path(folder) / "result.json", service, tool, AsyncMock())
+            self.assertEqual("create_extruded_profile", calls[-1][0])
+            self.assertEqual("基准面4", calls[-1][1]["input_data"]["sketch"]["plane"])
 
     async def test_legacy_left_wheel_sketch_repairs_once_using_live_feature_tree(self):
         with TemporaryDirectory() as folder:

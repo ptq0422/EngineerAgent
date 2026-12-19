@@ -1,9 +1,8 @@
 import { Tiktoken } from "js-tiktoken/lite";
 import ranks from "js-tiktoken/ranks/cl100k_base";
-import { COMPACTION_THRESHOLD, CONTEXT_LIMIT } from "./context-budget.mjs";
+import { COMPACTION_TARGET, COMPACTION_THRESHOLD, CONTEXT_LIMIT } from "./context-budget.mjs";
 
 const marker = "\n[上下文已压缩，省略部分原文]\n";
-const target = 90_000;
 let tokenizer;
 
 export function fitUpstreamContext(messages, extra) {
@@ -40,7 +39,7 @@ export function fitUpstreamContext(messages, extra) {
       return [{ message: { ...message, content }, tokens: encode(content) }];
     });
     after = measure(result);
-    if (after.tokens <= target) break;
+    if (after.tokens <= COMPACTION_TARGET) break;
   }
   return { messages: result.map(entry => entry.message),
     usage: { ...after, compacted: after.tokens < before.tokens, tokensBefore: before.tokens } };
