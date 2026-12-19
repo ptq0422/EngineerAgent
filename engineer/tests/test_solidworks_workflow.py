@@ -3,13 +3,14 @@ import tempfile
 import unittest
 from contextlib import asynccontextmanager
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
+from uuid import uuid4
 
 from pydantic import ValidationError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from solidworks_workflow import RadialPart, build_radial_part
-from solidworks_evidence import pin_acceptance
+import solidworks_acceptance_workflow as acceptance
 
 
 class SolidWorksTests(unittest.IsolatedAsyncioTestCase):
@@ -20,6 +21,35 @@ class SolidWorksTests(unittest.IsolatedAsyncioTestCase):
     def test_rejects_holes_crossing_part_profile(self):
         with self.assertRaises(ValidationError):
             self.part(hole=40)
+
+    async def test_independent_acceptance_can_compare_whole_model_extents(self):
+        @asynccontextmanager
+        async def document(path, _service, _tool):
+            async def call(name):
+                return {
+                    "get_mass_properties": {"mass_properties": {}},
+                    "get_custom_properties": {},
+                    "list_model_dimensions": {},
+                    "verify_model": {"measured": {"bounding_box_mm": {"size": [20, 30, 40]}}},
+                }[name]
+            yield call, path, path.parent
+
+        async def expectations(_context, inventory):
+            self.assertTrue({"bbox_x", "bbox_y", "bbox_z"} <= set(inventory[0]["parameters"]))
+            return "test-model", [acceptance.Expectation(parameter="bbox_x", expected="2", unit="cm")]
+
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / "part.sldprt"
+            target.touch()
+            body = acceptance.AcceptanceWorkflowRequest(user_id=uuid4(), path=str(target),
+                messages=[{"role": "user", "content": "X 方向总长 2 cm"}])
+            with (patch.object(acceptance, "solidworks_document", document),
+                  patch.object(acceptance, "search_knowledge", AsyncMock(return_value={"hits": []})),
+                  patch.object(acceptance, "_expectations", expectations)):
+                result = await acceptance.run_acceptance(body, None, None)
+        row, = result["rows"]
+        self.assertEqual(("2", "cm", 20, "mm", "pass"),
+                         (row["expected"], row["unit"], row["actual"], row["actual_unit"], row["verdict"]))
 
     async def test_saves_reopens_and_checks_single_solid(self):
         part = self.part()
@@ -65,14 +95,9 @@ class SolidWorksTests(unittest.IsolatedAsyncioTestCase):
             return {"status": "success"}
 
         phase = AsyncMock()
-        acceptance = pin_acceptance([{"rule": "spec:1", "measure": "bbox_x"}], {
-            "spec:1": {"id": "spec:1", "expected": 15.01, "unit": "cm", "tolerance": 0.005,
-                       "source": "外径 15.01 cm"},
-        })
         with tempfile.TemporaryDirectory() as folder:
             target = Path(folder) / "part.sldprt"
-            result = await build_radial_part(service, tool, target, part, Path("test.prtdot"), phase,
-                                             acceptance_rules=acceptance)
+            result = await build_radial_part(service, tool, target, part, Path("test.prtdot"), phase)
             self.assertEqual(target.read_bytes(), b"solidworks-test")
         self.assertEqual([name for name in calls if name != "get_model_info"], [
             "create_part", "create_sketch", "add_circles", "exit_sketch", "create_extrusion",
@@ -81,8 +106,4 @@ class SolidWorksTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(calls), 18)
         self.assertEqual(result["bodies"], 1)
         self.assertEqual(len(result["measuredProfile"]), 7)
-        acceptance, = result["modelChecks"]
-        check, = [row for row in acceptance["result"]["checks"] if row.get("name") == "spec:1"]
-        self.assertEqual((150.1, 150, 0.05), (check["expected"], check["actual"], check["tolerance"]))
-        self.assertEqual("fail", acceptance["result"]["verdict"])
         phase.assert_awaited_once_with("verifying")

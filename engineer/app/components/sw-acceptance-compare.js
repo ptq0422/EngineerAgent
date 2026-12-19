@@ -53,7 +53,7 @@ export default function SwAcceptanceCompare({ result }) {
       资料库依据：{knowledge.map(hit => [({ standards: "规范库", design: "设计知识库" })[hit.kind], hit.name, hit.section].filter(Boolean).join(" · ")).join("；")}
     </p>}
     {rows.length === 0
-      ? <p className="sw-note">对话、引用和知识库中没有找到明确指定的参数，因此没有可对照的条目。请先在对话中说明目标参数。</p>
+      ? <p className="sw-note">这次没有匹配到可对照的条目。期望值需要有明确来源，并与模型能读取的参数对应。</p>
       : <div className="sw-tables"><table className="sw-table sw-compare-table">
         <caption>参数对照 <small>共 {rows.length} 项</small></caption>
         <thead><tr>

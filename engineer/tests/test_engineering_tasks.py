@@ -2915,32 +2915,45 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(((), False), workflow_intent("请给我对比 AutoCAD 二维图纸和 SolidWorks 三维模型", False))
         self.assertEqual(((), False), workflow_intent("根据已有 SolidWorks 三维模型生成二维图纸", False))
+        self.assertEqual(((), False), workflow_intent("参考已有DWG图纸，用SolidWorks建模", False))
         self.assertEqual((("solidworks", "cad"), True), workflow_intent(
             "需要 AutoCAD 二维图纸和 SolidWorks 三维模型，先做 3D 再做 2D。", False))
         template = self.root / "part.prtdot"
         template.write_bytes(b"part template")
         invocations = []
+        started = set()
+        both_started = asyncio.Event()
 
         async def model(query, instructions, *tools, **_):
             context = json.loads(query)
-            invocations.append(context.get("plan_only_workflow"))
-            if "plan_solidworks_operations" in {tool.__name__ for tool in tools}:
-                self.assertNotIn("create_drawing", {tool.__name__ for tool in tools})
-                tools_by_name = {tool.__name__: tool for tool in tools}
-                rejected = await tools_by_name["plan_solidworks_operations"](
+            family = context["plan_only_workflow"]
+            invocations.append(family)
+            tools = {tool.__name__: tool for tool in tools}
+            if family not in started:
+                self.assertEqual([], context["already_planned"])
+                started.add(family)
+                if len(started) == 2:
+                    both_started.set()
+                await asyncio.wait_for(both_started.wait(), 2)
+                if family == "AutoCAD 二维图纸":
+                    self.assertNotIn("create_solidworks_part", tools)
+                    return "first pass did not submit a drawing"
+            if family == "SolidWorks 三维模型":
+                self.assertNotIn("create_drawing", tools)
+                rejected = await tools["plan_solidworks_operations"](
                     "普通工程图", [{"id": "drawing", "tool": "create_drawing", "arguments": {}}])
                 self.assertIn("AutoCAD", rejected["error"])
-                await next(tool for tool in tools if tool.__name__ == "create_solidworks_part")(
-                    output_title="法兰模型", outer_diameter=150, thickness=20)
+                await tools["create_solidworks_part"](output_title="法兰模型", outer_diameter=150, thickness=20)
             else:
-                self.assertNotIn("create_solidworks_part", {tool.__name__ for tool in tools})
-                await next(tool for tool in tools if tool.__name__ == "create_drawing")(
+                self.assertEqual("法兰模型", context["already_planned"][0]["title"])
+                self.assertNotIn("create_solidworks_part", tools)
+                await tools["create_drawing"](
                     entities=[{"kind": "circle", "points": [[0, 0]], "radius": 75}], output_title="法兰正视图")
             return "planned"
 
         body = self.app.ChatRequest(user_id=self.owner, thread_id="A", request_id="multi-independent",
             workspace_path=str(self.root),
-            messages=[{"role": "user", "content": "帮我实现如下参数的二维图纸和三维模型"}])
+            messages=[{"role": "user", "content": "请同时生成二维DWG图纸和三维模型"}])
         with patch.object(self.app, "server_config", return_value=(template, [])), \
              patch.object(self.app, "part_template", return_value=template), \
              patch.object(self.app, "catalog_for", AsyncMock(return_value={})), \
@@ -2948,7 +2961,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             response = await self.app.chat(body)
         drawing, part = response["engineeringTasks"]
         self.assertEqual(["create", "solidworks"], [drawing["kind"], part["kind"]])
-        self.assertCountEqual(["AutoCAD 二维图纸", "SolidWorks 三维模型"], invocations)
+        self.assertCountEqual(["AutoCAD 二维图纸", "SolidWorks 三维模型"], invocations[:2])
+        self.assertEqual(["AutoCAD 二维图纸"], invocations[2:])
         self.assertNotIn("dependsOn", drawing["plan"])
         self.assertNotIn("dependsOn", part["plan"])
         self.assertEqual("queued", self.store.confirm(self.owner, drawing["id"], drawing["revision"])["status"])
@@ -2959,8 +2973,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         template.write_bytes(b"part template")
         async def model(query, instructions, *tools, **_):
             tools = {tool.__name__: tool for tool in tools}
-            kwargs = {"entities": [{"kind": "circle", "points": [[0, 0]], "radius": 75}], "output_title": "法兰二维图"}
             if "create_drawing" in tools:
+                kwargs = {"entities": [{"kind": "circle", "points": [[0, 0]], "radius": 75}], "output_title": "法兰二维图"}
                 self.assertEqual("planned", (await tools["create_drawing"](**kwargs))["status"])
             else:
                 await tools["create_solidworks_part"](output_title="三维法兰", outer_diameter=150, thickness=20)
@@ -2993,8 +3007,6 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
 
         async def model(query, instructions, *tools, **_):
             context = json.loads(query)
-            if not tools:
-                return json.dumps({"specifications": []})
             self.assertEqual(["AutoCAD 二维图纸", "SolidWorks 三维模型", "WPS 文档"], context["requested_workflows"])
             self.assertEqual("sequential", context["workflow_order"])
             tools = {tool.__name__: tool for tool in tools}
@@ -3002,13 +3014,12 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             if "create_solidworks_part" in tools:
                 await tools["create_solidworks_part"](output_title="三维法兰", outer_diameter=150, thickness=20)
             elif "create_wps_document" in tools:
-                await tools["create_wps_document"](
-                    output_title="法兰说明书", sections=[{"heading": "范围", "paragraphs": ["核对外径和板厚。"]}],
-                )
-                if "项目甲" not in last:
-                    await tools["clarify_workflows"](groups=[
-                        {"family": "wps", "questions": [wps_question, wps_question]},
-                    ])
+                if "项目甲" in last:
+                    await tools["create_wps_document"](
+                        output_title="法兰说明书", sections=[{"heading": "范围", "paragraphs": ["核对外径和板厚。"]}],
+                    )
+                else:
+                    await tools["clarify_workflows"](groups=[{"family": "wps", "questions": [wps_question, wps_question]}])
             elif "150 毫米" in last or "项目甲" in last:
                 await tools["create_drawing"](
                     entities=[{"kind": "circle", "points": [[0, 0]], "radius": 75}], output_title="法兰正视图",
@@ -3052,64 +3063,6 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(tasks[0]["id"], tasks[1]["plan"]["dependsOn"])
         self.assertEqual(tasks[1]["id"], tasks[2]["plan"]["dependsOn"])
         self.assertEqual({"awaiting_confirmation"}, {task["status"] for task in tasks})
-
-    async def test_joint_planners_share_one_grounded_dimension_and_tolerance(self):
-        template = self.root / "part.prtdot"
-        template.write_bytes(b"template")
-        order = []
-        started = set()
-        both_started = asyncio.Event()
-
-        async def model(query, _instructions, *tools, **_):
-            context = json.loads(query)
-            if not tools:
-                order.append("specifications")
-                return json.dumps({"specifications": [{
-                    "label": "外径", "value": 2, "unit": "cm", "source": "request",
-                    "source_id": 1, "locator": "外径 2 cm", "tolerance": 0.05, "tolerance_locator": "公差 ±0.05 mm",
-                }]}, ensure_ascii=False)
-            tools = {fn.__name__: fn for fn in tools}
-            spec, = context["shared_specifications"]
-            self.assertEqual("spec:1", spec["id"])
-            family = context["plan_only_workflow"]
-            order.append(family)
-            started.add(family)
-            if len(started) == 2:
-                both_started.set()
-            await asyncio.wait_for(both_started.wait(), 2)
-            if family == "AutoCAD 二维图纸":
-                self.assertNotIn("create_solidworks_part", tools)
-                status = await tools["create_drawing"](plan={
-                    "unit": "mm", "views": [{"id": "front", "kind": "front"}],
-                    "features": [{"id": "rim", "kind": "circle", "view": "front",
-                                  "geometry": {"center": [0, 0], "radius": 10}}],
-                }, acceptance_bindings=[{"rule": spec["id"], "kind": "feature_diameter",
-                                         "target": "rim", "view": "front"}])
-            else:
-                self.assertNotIn("create_drawing", tools)
-                status = await tools["create_solidworks_part"]("圆盘", 20, 5, acceptance_bindings=[
-                    {"rule": spec["id"], "measure": "bbox_x"},
-                ])
-            self.assertEqual("planned", status["status"], status)
-            return "完成规划"
-
-        body = self.app.ChatRequest(user_id=self.owner, thread_id="A", request_id="shared-specification",
-            workspace_path=str(self.root),
-            messages=[{"role": "user", "content": "生成二维图纸和三维模型，外径 2 cm，公差 ±0.05 mm。"}])
-        with (patch.object(self.app, "server_config", return_value=(template, [])),
-              patch.object(self.app, "part_template", return_value=template),
-              patch.object(self.app, "catalog_for", AsyncMock(return_value={})),
-              patch.object(self.app, "ability", lambda fn, *_: fn), patch.object(self.app, "run_react", model)):
-            response = await self.app.chat(body)
-        self.assertEqual("specifications", order[0])
-        self.assertCountEqual(["AutoCAD 二维图纸", "SolidWorks 三维模型"], order[1:])
-        drawing, solidworks = [row["plan"] for row in response["engineeringTasks"]]
-        self.assertEqual(drawing["sharedSpecifications"], solidworks["sharedSpecifications"])
-        cad_rule, = [row for row in drawing["requirements"] if row.get("specification") == "spec:1"]
-        sw_rule, = solidworks["acceptanceRules"]
-        self.assertEqual((20, 0.05), (cad_rule["expected"]["value"], cad_rule["expected"]["tolerance"]))
-        self.assertEqual((20, 0.05), (sw_rule["expected"], sw_rule["tolerance"]))
-        self.assertEqual("spec:1", sw_rule["basis"]["id"])
 
     async def test_component_drafts_and_assembly_publish_one_reviewable_task(self):
         async def model(query, instructions, *tools, **_):

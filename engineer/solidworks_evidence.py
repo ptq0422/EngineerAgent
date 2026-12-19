@@ -11,7 +11,7 @@ from engineering_parameters import FACTORS, source_unit
 class SolidWorksAcceptanceBinding(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    rule: str = Field(min_length=1, max_length=180, description="验收依据 ID，例如 spec:1 或 parameter:板厚。")
+    rule: str = Field(min_length=1, max_length=180, description="验收依据 ID，例如 parameter:板厚 或 cad:overall_width。")
     output: str | None = Field(default=None, max_length=150, description="目标原生文件名。多件任务须指定。")
     measure: Literal["bbox_x", "bbox_y", "bbox_z", "dimension", "solid_body_count", "component_count"]
     dimension: str | None = Field(default=None, min_length=3, max_length=250, description="测量方式为 dimension 时填写尺寸全名，例如 D1@Sketch1。")

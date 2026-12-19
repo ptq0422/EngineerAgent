@@ -4,8 +4,11 @@ import re
 
 
 WORKFLOW_NAMES = {"cad": "AutoCAD 二维图纸", "solidworks": "SolidWorks 三维模型", "wps": "WPS 文档"}
+# CAD extensions are often written next to Chinese text, as in “二维DWG图纸”.
+_DWG = r"(?<![a-z0-9_])DWG(?![a-z0-9_])"
+_CAD_FORMAT = rf"AutoCAD|{_DWG}"
 _OUTPUTS = {
-    "cad": r"AutoCAD|\bDWG\b|(?:二维|2\s*[D维])\s*(?:工程)?(?:图纸|图样|图)|工程图|零件图|平面图|装配图|总装图",
+    "cad": _CAD_FORMAT + r"|(?:二维|2\s*[D维])\s*(?:工程)?(?:图纸|图样|图)|工程图|零件图|平面图|装配图|总装图",
     "solidworks": r"Solid\s*Works|\bSLD(?:PRT|ASM|DRW)\b|(?:三维|3\s*[D维])\s*(?:零件|模型|建模)",
     "wps": r"WPS|Word|DOCX|说明书|报告|纪要|文档",
 }
@@ -52,8 +55,7 @@ _EXPLICIT_CAD_EDIT = re.compile(
 )
 _ASSEMBLY_DRAWING = r"(?:装配图|装配示意(?:图)?|安装示意(?:图)?)"
 _ASSEMBLY_OUTPUT = re.compile(rf"(?:给(?:我)?|出|画|绘制|生成|新建|另做)\s*(?:一张|一份|一版|一幅)?[^。！？；\r\n]{{0,50}}{_ASSEMBLY_DRAWING}")
-_NATIVE_DRAWING = r"装配工程图|总装工程图|工程图|零件图|装配图|总装图|(?:二维|2\s*[D维])\s*图(?:纸)?|出图|绘图|\b(?:SLDDRW|DWG)\b"
-_CAD_FORMAT = r"AutoCAD|\bDWG\b"
+_NATIVE_DRAWING = rf"装配工程图|总装工程图|工程图|零件图|装配图|总装图|(?:二维|2\s*[D维])\s*图(?:纸)?|出图|绘图|\bSLDDRW\b|{_DWG}"
 _REQUESTS_OUTPUT = re.compile(r"实现|生成|创建|新建|建模|建一个|建个|绘制|画|出(?:图|一[张份套]|装配图|总装图)|制作|编写|编制|导出|"
                               r"修改|需要|想要|给我|交付|\b(?:create|generate|draw|want|need)\b", re.I)
 _DRAWING_OMITTED = re.compile(r"(?:不要|不需要|不用|无需|不必|不做|取消|跳过|不|暂不)"

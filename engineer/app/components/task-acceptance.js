@@ -89,14 +89,12 @@ function reportRows(task) {
     const criterion = rule.kind === "request_coverage" ? coverage.get(rule.id) : undefined;
     if (criterion) coverage.delete(rule.id);
     const { deferred_check: deferredCheck, ...expected } = rule.source_expected ?? rule.expected ?? {};
-    const specification = task.plan.sharedSpecifications?.[rule.specification];
     return {
-      title: specification?.label || criterion?.source || rule.source || labels[deferredCheck] ||
+      title: criterion?.source || rule.source || labels[deferredCheck] ||
         (rule.kind === "generated_geometry" && rule.id?.startsWith("pattern:") ? "阵列成员位置与形状" :
           rule.kind === "generated_geometry" && rule.id?.startsWith("design:") ? "设计图元位置与形状" :
           rule.kind === "generated_geometry" && rule.id?.startsWith("projection:") ? "板件投影轮廓与边线" : labels[rule.kind] || rule.kind),
-      subject: specification ? [specification.id, rule.view, rule.target, labels[rule.kind]].filter(Boolean).join(" · ") :
-        rule.kind === "deferred" && rule.request_quote ? rule.request_quote :
+      subject: rule.kind === "deferred" && rule.request_quote ? rule.request_quote :
         criterion || rule.source ? "" : [rule.view, rule.target || expected.name, rule.id].filter(Boolean).join(" · "),
       expected: criterion ? `${criterion.minimum ? "至少 " : ""}${criterion.expected}`
         : rule.kind === "deferred" && typeof expected.description === "string" && Object.keys(expected).length === 1 ? expected.description
@@ -120,12 +118,6 @@ function reportRows(task) {
     rows.push({ title: labels[result.kind] || result.kind, subject: result.id,
       expected: taskValue(result.expected), actual: result.actual,
       status: checkStatus(result.kind, result) });
-  }
-  const boundSpecifications = new Set(taskRequirements(task.plan).map(rule => rule.specification));
-  for (const spec of Object.values(task.plan.sharedSpecifications ?? {})) {
-    if (boundSpecifications.has(spec.id)) continue;
-    rows.push({ title: spec.label, subject: `${spec.id} · ${spec.source}`, status: "pending",
-      expected: `${spec.expected} ${spec.unit}（±${spec.tolerance}）` });
   }
   return rows;
 }
@@ -310,7 +302,6 @@ function ReviewAction({ task, rows }) {
 
 const modelLabels = {
   bounding_box_mm: "包围盒", mass_kg: "质量", volume_mm3: "体积", surface_area_mm2: "表面积",
-  bbox_x: "包围盒 X 向", bbox_y: "包围盒 Y 向", bbox_z: "包围盒 Z 向", dimension: "模型尺寸",
   feature_count: "特征数量", solid_body_count: "实体数量", component_count: "组件实例数",
   mate_count: "配合数量", no_interference: "无装配干涉",
 };
@@ -329,7 +320,7 @@ function modelCheckRows(task) {
       bounding_box_mm: { size: result.boundingBoxMm },
     }} : {}),
   }}];
-  const rows = entries.flatMap(({ document, step, result: reading = {} }) => {
+  return entries.flatMap(({ document, step, result: reading = {} }) => {
     const checks = reading.checks || [];
     const measured = reading.measured || {};
     const requested = Object.entries(reading.requested || {}).flatMap(([name, expected]) =>
@@ -363,14 +354,6 @@ function modelCheckRows(task) {
       });
     });
   });
-  const boundSpecifications = new Set(rows.map(row => row.basis?.id ?? row.name));
-  for (const spec of Object.values(task.plan.sharedSpecifications ?? {})) {
-    if (boundSpecifications.has(spec.id)) continue;
-    rows.push({ title: spec.label, document: task.result?.filename || "模型成果",
-      expected: spec.expected, tolerance: spec.tolerance, unit: modelUnits[spec.unit] || spec.unit,
-      basis: spec, status: "pending", detail: "任务单尚未指定测量对象。" });
-  }
-  return rows;
 }
 
 function SolidWorksTaskAcceptance({ task }) {
@@ -390,11 +373,7 @@ function SolidWorksTaskAcceptance({ task }) {
           <tbody>{rows.map((row, index) => {
             const [label, tone] = labels[row.status];
             return <tr key={index}>
-              <td>{row.document}</td><th scope="row">{row.title}
-                {(row.basis?.id || row.measure || row.dimension) && <small>
-                  {[row.basis?.id, modelLabels[row.measure], row.dimension].filter(Boolean).join(" · ")}
-                </small>}
-              </th>
+              <td>{row.document}</td><th scope="row">{row.title}{row.dimension && <small>{row.dimension}</small>}</th>
               <td>{value(row.expected, row.unit)}</td><td>{value(row.actual, row.unit)}</td>
               <td>{row.tolerance == null ? "—" : `±${value(row.tolerance, row.unit)}`}</td>
               <td><Badge tone={tone}>{label}</Badge></td>

@@ -294,7 +294,6 @@ async def plan_unit(job, manifest, catalog, *, components=(), recovery=None):
 
     context = {"job": job, "shared_requirements": manifest["shared_requirements"],
                "engineering_parameters": manifest.get("engineering_parameters", []),
-                "shared_specifications": manifest.get("shared_specifications", []),
                "task_list": task_list, "conversation_message_count": len(conversation),
                 **({"dwg_references": [{"index": index, "source": row["source"], "filters": row.get("filters"),
                                        "unit_code": row["unitCode"], "truncated": row["truncated"]}
@@ -309,7 +308,6 @@ async def plan_unit(job, manifest, catalog, *, components=(), recovery=None):
                "schemas": [tool_definition(scope[name]) for name in sorted(delivered)]}
     instructions = (
         "只完成当前 SolidWorks 工作单。保留已确认的尺寸、材料、基准、接口和单位，长度用毫米。"
-        "涉及 shared_specifications 的尺寸沿用其值并按需要换算，不重复申报验收期望值。"
         "先确定完整模型需要完成的特征，用一次 find_solidworks_tools(names=[...]) 补齐必需工具 schema。"
         "如已提供的定义仍在上下文中，直接使用。只补读会影响当前模型的设计依据。"
         '工具参数提交一个完整 JSON 对象，operations 是有序数组。每个节点填写唯一 id、tool 和符合该工具 schema 的 arguments。'
@@ -440,7 +438,6 @@ def unit_recovery(plan, report_file, trace, failure, *, use_checkpoint):
 async def execute_parallel_build(task, artifact, service, tool, phase, update, *, repair_callback=None):
     manifest = {**task["plan"]["parallelBuild"], "engineering_parameters": task.get("parameters", []),
                 "planning_conversation": task["plan"].get("planningConversation", []),
-                "shared_specifications": list(task["plan"].get("sharedSpecifications", {}).values()),
                 "dwg_references": task["plan"].get("dwgReferences", [])}
     acceptance = task["plan"].get("acceptanceRules", [])
     root = Path(task["plan"]["outputFolder"]).resolve()

@@ -22,6 +22,7 @@ from starlette.exceptions import HTTPException
 from agent_activity import activity
 from agent_knowledge import search as search_knowledge
 from agent_models import DEFAULT_MODEL, REQUEST_MODEL, model_configs
+from engineering_parameters import FACTORS, source_unit
 from file_preview import solidworks_document
 
 logger = logging.getLogger(__name__)
@@ -131,6 +132,13 @@ def _compare(expectation, data):
         return {**row, "verdict": "unreadable"}
     wanted = _number(expectation.expected)
     if isinstance(actual, (int, float)) and wanted is not None:
+        if expectation.unit:
+            expected_unit = source_unit(expectation.unit) or expectation.unit.strip().casefold()
+            actual_unit = source_unit(unit) or unit.strip().casefold()
+            if expected_unit in FACTORS and actual_unit in FACTORS:
+                wanted *= FACTORS[expected_unit] / FACTORS[actual_unit]
+            elif expected_unit != actual_unit:
+                return {**row, "verdict": "unclear"}
         limit = expectation.tolerance if expectation.tolerance is not None else abs(wanted) * DEFAULT_RELATIVE_TOLERANCE
         return {**row, "verdict": "pass" if abs(actual - wanted) <= limit else "fail", "applied_tolerance": limit}
     if isinstance(actual, str):
@@ -147,6 +155,11 @@ async def _measure(path, service, tool):
         whole["mass"] = _flat_mass((await call("get_mass_properties"))["mass_properties"])
         whole["properties"] = ((await call("get_custom_properties")).get("data") or {}).get("properties")
         whole["dimensions"] = (await call("list_model_dimensions")).get("data") or []
+        try:
+            geometry = (await call("verify_model")).get("measured") or {}
+            whole["bounding_box_mm"] = geometry.get("bounding_box_mm")
+        except HTTPException as exc:
+            logger.info("Could not read the SolidWorks model bounding box: %s", exc.detail)
         measured = {}
         instances = []
         if assembly:
