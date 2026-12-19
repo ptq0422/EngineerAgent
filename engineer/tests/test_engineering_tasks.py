@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from engineering_tasks import TaskStore
+from engineering_tasks import TaskStore, digest
 from engineering_parameters import bind_geometry, bind_text
 from starlette.exceptions import HTTPException
 
@@ -606,7 +606,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             "operations": operations, "outputFolder": str(self.root), "outputNames": [output.name, export.name],
             "finalVerification": {"component_count": 3},
         }, status="queued")
-        names = ("create_assembly", "insert_component", "verify_model", "save_file", "export_step", "rebuild_model")
+        names = ("create_assembly", "insert_component", "verify_model", "save_file", "export_step", "rebuild_model",
+                 "open_model", "close_model", "list_open_documents")
         cards = [SimpleNamespace(name=name, description="", input_params={"type": "object"}) for name in names]
         client = SimpleNamespace(list_tools=AsyncMock(return_value=cards))
         active = None
@@ -630,11 +631,21 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             elif name == "save_file":
                 active = inputs["file_path"]
                 Path(active).write_bytes(b"assembly")
+            elif name == "open_model":
+                active = inputs["file_path"]
+                self.assertTrue(inputs["read_only"])
+                self.assertEqual(output.parent, Path(active).parent)
+                self.assertNotEqual(output, Path(active))
+                self.assertEqual(output.read_bytes(), Path(active).read_bytes())
             elif name == "verify_model":
                 self.assertEqual({"component_count": 3, "no_interference": True}, inputs)
+                self.assertNotEqual(output, Path(active))
                 return {"status": "success", "verdict": "fail", "checks": [
                     {"name": "component_count", "passed": False, "expected": 3, "actual": 1},
                 ]}
+            elif name == "close_model":
+                self.assertEqual({"save": False}, inputs)
+                active = str(output)
             elif name == "export_step":
                 Path(inputs["file_path"]).write_bytes(b"exported")
             return {"status": "success"}
@@ -645,7 +656,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             repair.assert_not_called()
         finished = self.store.get(self.owner, task["id"])
         self.assertEqual("completed", finished["status"])
-        self.assertEqual(["create_assembly", "insert_component", "save_file", "export_step", "verify_model"], recorded)
+        self.assertEqual(["create_assembly", "insert_component", "save_file", "export_step", "open_model",
+                          "verify_model", "close_model"], recorded)
         self.assertEqual("fail", finished["result"]["modelChecks"][0]["result"]["verdict"])
         report = next(iter(finished["progressNotes"].values()))["text"]
         self.assertIn("组件实例数 · 未通过", report)
@@ -2177,6 +2189,61 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual('固定模板', plan['template']['name'])
         self.assertEqual(plan['template']['digest'], json.loads(metadata.read_text(encoding='utf-8'))['templateDigest'])
         self.assertEqual(b'original-template', document.read_bytes())
+
+    async def test_solidworks_dwg_reference_reuses_read_only_analysis_and_pins_shared_rule(self):
+        source = self.root / "mounting-plate.dwg"
+        source.write_bytes(b"AC1032 sample")
+        self.store.save_parameters(self.owner, "A", 0, [
+            {"name": "板厚", "value": "0.5", "unit": "cm", "source": "设计输入"},
+        ])
+        calls = []
+
+        @asynccontextmanager
+        async def service(name):
+            self.assertEqual("autocad", name)
+            yield object()
+
+        async def tool(_client, name, /, **kwargs):
+            calls.append(name)
+            if name == "drawing_open":
+                self.assertTrue(kwargs["read_only"])
+                self.assertNotEqual(source, Path(kwargs["path"]))
+                return {"path": kwargs["path"]}
+            if name == "system_variable":
+                return {"value": 4}
+            if name == "drawing_entity_catalog":
+                return {"entities": [{"type": "AcDbCircle", "handle": "AB", "radius": 5}]}
+            return {}
+
+        async def model(_query, _instructions, *tools, **_):
+            exposed = {fn.__name__: fn for fn in tools}
+            self.assertNotIn("create_drawing", exposed)
+            self.assertNotIn("modify_drawing", exposed)
+            result = await exposed["inspect_solidworks_dwg"]()
+            self.assertEqual(5, result["entities"][0]["radius"])
+            rule, = (await exposed["read_solidworks_acceptance_rules"]())["rules"]
+            result = await exposed["plan_solidworks_operations"](
+                "安装板", [{"id": "start", "tool": "create_part", "arguments": {}}],
+                acceptance_bindings=[{"rule": rule["id"], "measure": "bbox_z"}],
+            )
+            self.assertEqual("planned", result["status"])
+            return "已规划"
+
+        catalog = {"create_part": {"name": "create_part", "description": "", "schema": {"type": "object"}}}
+        body = self.app.ChatRequest(user_id=self.owner, thread_id="A", request_id="sw-dwg-read",
+            workspace_path=str(self.root), active_dwg=source.name,
+            messages=[{"role": "user", "content": "读取当前 DWG，使用 SolidWorks 建模，提交待确认任务单"}])
+        with (patch.object(self.app, "catalog_for", AsyncMock(return_value=catalog)),
+              patch.object(self.app, "ability", lambda fn, *_: fn),
+              patch.object(self.app, "run_react", model),
+              patch.object(self.app, "service", service), patch.object(self.app, "tool", tool)):
+            response = await self.app.chat(body)
+        plan = response["engineeringTask"]["plan"]
+        self.assertEqual(["acad_start", "drawing_open", "system_variable", "layer_list",
+                          "drawing_entity_catalog", "system_variable", "drawing_close"], calls)
+        self.assertEqual(5, plan["acceptanceRules"][0]["expected"])
+        self.assertEqual(digest(source), plan["dwgReferences"][0]["sourceDigest"])
+        self.assertEqual(b"AC1032 sample", source.read_bytes())
 
     async def test_solidworks_focused_retry_reuses_tool_schemas_and_repairs_plan(self):
         default_tools = set(self.app.DEFAULT_PLANNING_TOOLS)

@@ -301,13 +301,13 @@ def solidworks_completion_text(task):
         delivery_progress_text(task["plan"], "completed"),
         f"「{title}」已执行 {delivery.get('stepCount', 0)} 个步骤{name}。",
     ])) + "\n```"
-    if not is_final_delivery_stage(task["plan"]) or (delivery.get("parallel") and not delivery.get("modelChecks")):
+    if ((not is_final_delivery_stage(task["plan"]) or delivery.get("parallel")) and not delivery.get("modelChecks")):
         return summary
     messages = [summary, "### 验收结果"]
     names = {"bounding_box_mm": "包围盒尺寸（X × Y × Z）", "component_count": "组件实例数",
              "no_interference": "装配干涉", "solid_body_count": "实体数量", "volume_mm3": "体积",
              "feature_count": "特征数量", "mass_kg": "质量", "mate_count": "配合数量"}
-    units = {"components": "个", "bodies": "个", "features": "个", "mm^3": "mm³"}
+    units = {"components": "个", "bodies": "个", "features": "个", "count": "个", "mm^3": "mm³", "deg": "°"}
     model_checks = delivery.get("modelChecks", [])
     if not model_checks:
         messages.append("本次没有可用的验收记录。")
@@ -347,7 +347,11 @@ def solidworks_completion_text(task):
                     detail = f"实测 {display(check.get('actual'))}{suffix}，预期 {display(check.get('expected'))}{suffix}"
                     if check.get("tolerance") is not None:
                         detail += f"，允许偏差 ±{check['tolerance']:g}{suffix}"
-                rows.append(f"- **{names.get(key, key)} · {status}**  \n  {detail}。")
+                basis = check.get("basis") or {}
+                label = basis.get("label") or names.get(key, key)
+                source = f" · 依据 {basis['source']}" if basis.get("source") else ""
+                reason = f" · {check['detail']}" if check.get("detail") else ""
+                rows.append(f"- **{label} · {status}**  \n  {detail}{source}{reason}。")
                 if key == "no_interference":
                     # 明细嵌在该检查项下，前端才能把它折叠进这一条。
                     pairs = interference.get("interferences") or []

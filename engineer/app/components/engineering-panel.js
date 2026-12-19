@@ -266,12 +266,17 @@ function ResultRow({ task, threadId, currentVersion, onAcceptance }) {
     const primary = task.result?.primaryFile;
     const files = (task.result?.files || []).map((path, index) => ({ path, index }))
       .sort((a, b) => Number(b.path === primary) - Number(a.path === primary));
+    const verdicts = (task.result?.modelChecks ?? []).map(check => check.result?.verdict);
+    const acceptanceStatus = verdicts.includes("fail") ? "模型验收未通过"
+      : verdicts.includes("inconclusive") ? "模型验收待核对"
+      : verdicts.includes("pass") ? "已记录的模型验收通过" : null;
     return <li className="result-row result-file-group">
       <header className="result-file-group-header">
         <span className="result-icon"><Icon name="block" /></span>
         <div className="result-description">
           <strong>{task.plan.outputTitle}</strong>
           <small>{files.length} 个文件 · {task.result?.stepCount || 0} 个步骤完成</small>
+          {acceptanceStatus && <small>{acceptanceStatus}</small>}
           <TaskExecutionTime task={task} />
         </div>
         <div className="result-actions">
@@ -437,6 +442,14 @@ function Plan({ task, threadId, refresh, currentVersion, closeReview }) {
       </>}
       {plan.expectedDocument && <p>目标文档 <code>{plan.expectedDocument}</code></p>}
       {plan.outputNames?.length > 0 && <p>工作区输出 {plan.outputNames.join("、")}</p>}
+      {plan.acceptanceRules?.length > 0 && <>
+        <h4>保存副本验收</h4>
+        <ul>{plan.acceptanceRules.map((rule, index) =>
+          <li key={index}>{rule.basis?.label || rule.rule} · {rule.output || "模型成果"} ·{" "}
+            {rule.unresolved || `${rule.expected} ${rule.unit}（允许偏差 ±${rule.tolerance}）`}
+            {rule.basis?.source && <small>{rule.basis.source}</small>}
+          </li>)}</ul>
+      </>}
       {plan.resumeCheckpoint && <p>沿用已保存的前 {plan.resumeCheckpoint.completed} 步。</p>}
       {task.progressCheckpoint && task.status === "failed" &&
         <p>已保存前 {task.progressCheckpoint.completed} 步，最后一步为 <code>{task.progressCheckpoint.lastStep}</code>。</p>}

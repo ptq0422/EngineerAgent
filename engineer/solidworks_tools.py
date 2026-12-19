@@ -7,9 +7,9 @@ import logging
 import math
 import re
 import shutil
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, ExitStack, asynccontextmanager
 from pathlib import Path, PureWindowsPath
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from time import monotonic
 from typing import Any
 from uuid import uuid4
@@ -21,6 +21,7 @@ from starlette.exceptions import HTTPException
 from agent_activity import activity
 from agent_outputs import INTERMEDIATE_FOLDER, OUTPUT_FOLDERS, output_subfolder
 from engineering_tasks import digest
+from solidworks_evidence import SolidWorksAcceptanceBinding, acceptance_verdict, expectation_result, read_bound_expectations
 from solidworks_graph import result_dependencies
 
 logger = logging.getLogger(__name__)
@@ -245,6 +246,7 @@ class SolidWorksSequence(BaseModel):
     operations: list[SolidWorksOperation] = Field(min_length=1)
     expected_document: str | None = Field(default=None, max_length=1500)
     final_verification: dict[str, Any] = Field(default_factory=dict, description="已明确的最终验收预期值，使用 verify_model 的 input_data 格式。")
+    acceptance_bindings: list[SolidWorksAcceptanceBinding] = Field(default_factory=list, max_length=80, description="将已有规格规则绑定到保存副本的测量项。共享规格只填规则 ID。")
     delivery_progress: SolidWorksDeliveryProgress | None = Field(default=None, description="分阶段时填写完整任务标题及当前序号。用于通知、自动规划和执行下一阶段。")
 
 
@@ -1859,19 +1861,29 @@ def verified_checkpoint_path(checkpoint):
 
 @asynccontextmanager
 async def checkpoint_copy(checkpoint, folder, client, tool, *, cleanup_options=None, opened=None,
-                          current_client=None, close_detached=False):
+                          current_client=None, close_detached=False, read_only=False):
     source = verified_checkpoint_path(checkpoint)
     folder.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(prefix="solidworks-stage-", dir=folder, ignore_cleanup_errors=True) as directory:
-        # OpenDoc6 rejects another open part with the same document name, even at a different path.
-        copy = Path(directory) / f"checkpoint-{uuid4().hex[:16]}{source.suffix.lower()}"
+    with ExitStack() as copies:
+        # Keep the assembly's relative component search root and use a distinct document title.
+        if read_only and source.suffix.casefold() == ".sldasm":
+            with NamedTemporaryFile(dir=source.parent, prefix="~acceptance-", suffix=".sldasm", delete=False) as file:
+                copy = Path(file.name)
+            copies.callback(copy.unlink, missing_ok=True)
+        else:
+            directory = copies.enter_context(TemporaryDirectory(
+                prefix="solidworks-stage-", dir=folder, ignore_cleanup_errors=True))
+            copy = Path(directory) / f"checkpoint-{uuid4().hex[:16]}{source.suffix.lower()}"
         shutil.copyfile(source, copy)
         if digest(copy) != checkpoint["digest"]:
             raise HTTPException(409, "阶段模型在复制时发生变化。")
         options = cleanup_options or {}
         try:
             try:
-                result = check_result(await tool(client, "open_model", wait_seconds=180, input_data={"file_path": str(copy)}))
+                inputs = {"file_path": str(copy)}
+                if read_only:
+                    inputs["read_only"] = True
+                result = check_result(await tool(client, "open_model", wait_seconds=180, input_data=inputs))
                 if not same_document(await active_document(client, tool, **options), str(copy)):
                     raise HTTPException(409, "SolidWorks 没有激活阶段模型副本。")
                 if opened is not None:
@@ -2414,7 +2426,7 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
     results = {}
     repairs = []
     created_planes = {}
-    final_check = None
+    final_checks = []
     cleanup = []
     artifact.parent.mkdir(parents=True, exist_ok=True)
     output_root = Path(plan["outputFolder"])
@@ -2507,6 +2519,7 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
         owned_documents = {expected.casefold(): document_key} if previous_copy else {}
         part_documents = {document_key} if previous_copy else set()
         written_outputs = {}
+        saved_native_paths = {}
         saved_count = 0
         async def read_active_document(**options):
             parameters = catalog.get("list_open_documents", {}).get("schema", {}).get("properties", {})
@@ -2919,6 +2932,9 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
                         raise HTTPException(409, f"保存后输出文件已变化：「{target_file.name}」。")
                     if verified_save and target_file.suffix.casefold() in {".sldprt", ".sldasm", ".slddrw"}:
                         saved_model = {"savedModel": str(target_file), "digest": verified_digest}
+                        saved_native_paths[str(target_file).casefold()] = (str(target_file), verified_digest)
+                    elif save_path and save_digest and Path(save_path).suffix.casefold() in {".sldprt", ".sldasm"}:
+                        saved_native_paths[save_path.casefold()] = (save_path, save_digest)
                     if name in SAVE_TOOLS and (verified_save or save_digest is not None):
                         saved_path = target if verified_save else save_path
                         owned_part = document_key in part_documents or PureWindowsPath(previous_document or "") in stage_paths
@@ -3113,66 +3129,94 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
                                 break
                             continue
                         await asyncio.to_thread(save_inventory, checkpoint, artifact.parent, section, reading)
-        if plan.get("verifyFinalModel", True) and is_final_delivery_stage(plan):
+        verify_final = plan.get("verifyFinalModel", True) and is_final_delivery_stage(plan)
+        bindings = plan.get("acceptanceRules") or []
+        models = {path: checksum for path, checksum in saved_native_paths.values()
+                  if Path(path).suffix.casefold() in {".sldprt", ".sldasm"}}
+        assemblies = [path for path in models if Path(path).suffix.casefold() == ".sldasm"]
+        primary = next(reversed(assemblies or list(models)), None)
+        aliases = {name.casefold(): str(path) for name, path in output_paths.items() if str(path) in models}
+        aliases.update((Path(path).name.casefold(), path) for path in models)
+        targets = {primary: []} if verify_final else {}
+        for rule in bindings:
+            output = rule.get("output")
+            target = aliases.get(output.casefold()) if output else (primary if len(models) == 1 else None)
+            targets.setdefault(target, []).append(rule)
+
+        if targets:
             await phase("verifying")
+        for target, rules in targets.items():
+            native_inputs = dict(plan.get("finalVerification") or {}) if verify_final and target == primary else {}
+            if verify_final and target == primary and target in assemblies:
+                native_inputs.setdefault("no_interference", True)
+            label = Path(target).name if target else (rules[0].get("output") if len(rules) == 1 else None)
+            evidence = {"path": target, "digest": models[target], "method": "saved_copy"} if target else None
+            reading = {"status": "error", "verdict": "inconclusive"}
+            native_rows = []
             with activity("step", "_final_model_check") as event:
                 try:
-                    if "verify_model" not in catalog:
-                        raise HTTPException(503, "当前 SolidWorks 连接未提供最终模型验收工具。")
-                    saved_order = {path: index for index, path in enumerate(written_outputs)}
-                    native_outputs = sorted(
-                        (path for path in files if Path(path).suffix.casefold() in {".sldprt", ".sldasm"}),
-                        key=lambda path: saved_order.get(path.casefold(), -1),
-                    )
-                    assemblies = [path for path in native_outputs if Path(path).suffix.casefold() == ".sldasm"]
-                    target = (assemblies or native_outputs or [expected])[-1]
-                    identity = (written_outputs.get(target.casefold(), (None,))[0] or target) if target else None
-                    if not target or same_document(target, expected):
-                        identity = document_key or expected
-                    inputs = dict(plan.get("finalVerification") or {})
-                    if (target and Path(target).suffix.casefold() == ".sldasm"
-                            or any(row["id"] == identity and row["tool"] == "create_assembly" for row in operations)):
-                        inputs.setdefault("no_interference", True)
-                    active = await inspect_document()
-                    if target and not same_document(active, target):
-                        docs = check_result(await tool(client, "list_open_documents", wait_seconds=30))["documents"]
-                        if any(same_document(doc.get("path"), target) for doc in docs):
-                            await invoke("activate_document", {"input_data": {"title_or_path": target}}, document_expected=active)
-                        else:
-                            opened = await invoke("open_model", {"input_data": {"file_path": target}}, document_expected=active)
-                            if (opened.get("model") or {}).get("was_open") is False:
-                                record_part_path(target)
-                        active = await inspect_document()
-                    if not active or not same_document(active, target):
-                        raise HTTPException(409, "未能确认要做最终测量的文档。")
-                    final_check = await invoke("verify_model", {"input_data": inputs}, document_expected=target)
-                    saved = written_outputs.get(target.casefold())
-                    measured = final_check.get("measured")
-                    if (saved and Path(target).suffix.casefold() == ".sldprt" and isinstance(measured, dict)
-                            and measured and final_check.get("status") == "success" and "get_model_info" in catalog):
-                        try:
-                            info = check_result(await tool(client, "get_model_info", wait_seconds=15)).get("model_info") or {}
-                            reference = {"path": target, "digest": saved[1]}
-                            if same_document(info.get("path"), target) and info.get("is_dirty") is False:
-                                await asyncio.to_thread(verified_checkpoint_path, reference)
-                                await asyncio.to_thread(save_inventory, reference, artifact.parent,
-                                                        ("geometry", None), (measured, len(measured)))
-                        except Exception:
-                            logger.debug("Could not cache the saved SolidWorks verification", exc_info=True)
+                    if not target:
+                        raise HTTPException(422, "无法将验收规则匹配到本次保存的唯一零件或装配体。")
+                    if not {"open_model", "close_model", "list_open_documents"} <= catalog.keys():
+                        raise HTTPException(503, "当前 SolidWorks 连接无法独立打开并关闭验收副本。")
+                    previous = await inspect_document()
+                    try:
+                        async with checkpoint_copy(evidence, artifact.parent, client, tool, read_only=True,
+                                                   close_detached=True, current_client=lambda: client) as copy:
+                            async def read_copy(name, arguments):
+                                if name not in catalog:
+                                    raise HTTPException(503, f"当前 SolidWorks 连接未提供 {name}。")
+                                if not same_document(await inspect_document(), str(copy)):
+                                    raise HTTPException(409, "验收期间活动文档已离开成果副本。")
+                                result = await invoke(name, arguments, document_expected=str(copy))
+                                if not same_document(await inspect_document(), str(copy)):
+                                    raise HTTPException(409, "验收期间活动文档已离开成果副本。")
+                                return result
+
+                            measured = {}
+                            if (verify_final and target == primary) or any(
+                                    not row.get("unresolved") and row["measure"] != "dimension" for row in rules):
+                                reading = await read_copy("verify_model", {"input_data": native_inputs})
+                                native_rows = reading.get("checks") or []
+                                measured = reading.get("measured") or {}
+                            bound_rows = await read_bound_expectations(rules, read_copy, measured)
+                            await asyncio.to_thread(verified_checkpoint_path, {**evidence, "path": str(copy)})
+                        await asyncio.to_thread(verified_checkpoint_path, evidence)
+                        if measured and Path(target).suffix.casefold() == ".sldprt":
+                            await asyncio.to_thread(save_inventory, evidence, artifact.parent,
+                                                    ("geometry", None), (measured, len(measured)))
+                        rows = [*native_rows, *bound_rows]
+                        verdict = acceptance_verdict(rows, reading.get("verdict", "report_only") if not rules else "report_only")
+                        if native_inputs and reading.get("verdict") in {"fail", "inconclusive"} and verdict != "fail":
+                            verdict = reading["verdict"]
+                        reading = {**reading, "status": "success", "verdict": verdict, "checks": rows}
+                        if rules:
+                            passed = sum(row.get("passed") is True for row in rows)
+                            failed = sum(row.get("passed") is False for row in rows)
+                            reading["message"] = f"{passed} 项通过，{failed} 项未通过，{len(rows) - passed - failed} 项未确认。"
+                    finally:
+                        current = await inspect_document()
+                        if previous and not same_document(current, previous) and "activate_document" in catalog:
+                            await invoke("activate_document", {"input_data": {"title_or_path": previous}},
+                                         document_expected=current)
                 except Exception as error:
                     detail = str(getattr(error, "detail", error))
                     event.update(status="failed", detail=detail)
-                    final_check = {"status": "error", "verdict": "inconclusive", "message": detail}
+                    reading = {"status": "error", "verdict": "inconclusive", "message": detail,
+                               "checks": [expectation_result(row, detail=row.get("unresolved") or detail) for row in rules],
+                               "requested": native_inputs}
+            final_checks.append({"step": "最终验收", "tool": "verify_model", "result": reading,
+                                 **({"document": label} if label else {}),
+                                 **({"evidence": evidence} if evidence else {})})
         checks = [results[row["id"]] for row in operations if row["tool"] in {
             "verify_model", "check_drawing", "generate_drawing_package",
         }]
-        if final_check is not None:
-            checks.append(final_check)
+        checks.extend(entry["result"] for entry in final_checks)
         if initial_paths is not None and stage_paths and stage_checks_passed(checks):
             with activity("step", "_close_stage_parts") as event:
                 cleanup = await close_stage_parts(client, tool, initial_paths, stage_paths)
                 event["detail"] = f"已收起 {sum(row['window'] in {'closed', 'hidden'} for row in cleanup)} 个零件窗口。"
-    model_checks = [{"step": "最终验收", "tool": "verify_model", "result": final_check}] if final_check is not None else []
+    model_checks = final_checks
     drawing_checks = []
     for row in operations:
         result = results[row["id"]]

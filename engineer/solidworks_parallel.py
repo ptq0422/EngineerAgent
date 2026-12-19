@@ -19,6 +19,7 @@ from agent_react import (
 )
 from engineering_tasks import digest
 from solidworks_background import SolidWorksWorkers, parallel_worker_count
+from solidworks_evidence import SolidWorksAcceptanceBinding, expectation_result
 from solidworks_graph import compile_graph, group_native_calls
 from solidworks_live_preview import LivePartPreview, live_mesh_path
 from solidworks_tools import (
@@ -75,6 +76,7 @@ class SolidWorksParallelPlan(BaseModel):
     parts: list[ParallelPart] = Field(min_length=2, max_length=32)
     shared_requirements: str = Field(min_length=1, max_length=12000, description="跨零件共用的尺寸、坐标系、接口和资料依据。")
     assembly: ParallelAssembly | None = None
+    acceptance_bindings: list[SolidWorksAcceptanceBinding] = Field(default_factory=list, max_length=80)
 
 
 class ParallelOperation(SolidWorksOperation):
@@ -100,6 +102,7 @@ class ParallelRecoveryOperations(ParallelUnitOperations):
 class GlobalPlanQuery(BaseModel):
     ids: list[str] = Field(default_factory=list, max_length=4, description="选填。按任务目录中的 ID 读取零件详细要求。")
     include_assembly: bool = Field(default=False, description="是否读取本批总装任务的详细要求。")
+    dwg_reference: int | None = Field(default=None, ge=1, description="按目录序号读取一份已固定的 DWG 实测。")
 
 
 class PlanningConversationQuery(BaseModel):
@@ -236,6 +239,7 @@ async def plan_unit(job, manifest, catalog, *, components=(), recovery=None):
                  for part in parts.values()]
     assembly = manifest.get("assembly")
     conversation = manifest.get("planning_conversation") or []
+    dwg_references = manifest.get("dwg_references") or []
 
     if components:
         initial_tools = {"create_assembly", "insert_components"}
@@ -249,12 +253,14 @@ async def plan_unit(job, manifest, catalog, *, components=(), recovery=None):
             delivered.difference_update({name for name in delivered if name.casefold() in requested})
         return search_catalog(scope, query, names, queries, delivered=delivered, keyword_limit=4)
 
-    async def read_global_solidworks_plan(ids=None, include_assembly=False):
+    async def read_global_solidworks_plan(ids=None, include_assembly=False, dwg_reference=None):
         requested = list(dict.fromkeys(ids or ()))
         return {"output_title": manifest["output_title"], "task_list": task_list,
                 "shared_requirements": manifest["shared_requirements"],
                 "parts": [parts[key] for key in requested if key in parts],
                 "unknown_ids": [key for key in requested if key not in parts],
+                **({"dwg": dwg_references[dwg_reference - 1] if dwg_reference <= len(dwg_references) else None}
+                   if dwg_reference else {}),
                 **({"assembly": assembly if include_assembly else {"filename": assembly["filename"]}}
                    if assembly else {})}
 
@@ -289,6 +295,9 @@ async def plan_unit(job, manifest, catalog, *, components=(), recovery=None):
     context = {"job": job, "shared_requirements": manifest["shared_requirements"],
                "engineering_parameters": manifest.get("engineering_parameters", []),
                "task_list": task_list, "conversation_message_count": len(conversation),
+                **({"dwg_references": [{"index": index, "source": row["source"], "filters": row.get("filters"),
+                                       "unit_code": row["unitCode"], "truncated": row["truncated"]}
+                                      for index, row in enumerate(dwg_references, 1)]} if dwg_references else {}),
                **({"assembly_task": assembly["filename"]} if assembly and not components else {}),
                **({"retry_evidence": {key: value for key, value in recovery.items() if key != "model"},
                    "checkpoint_available": bool(checkpoint)} if recovery else {}),
@@ -305,6 +314,7 @@ async def plan_unit(job, manifest, catalog, *, components=(), recovery=None):
         "数值用 JSON 数字，引用用 $result 指向同一操作数组中的前序节点。校验有误时，修正后重交当前工作单的完整 JSON。"
         "一次提交从模型起点到最终交付的全部操作，末尾只提交一个保存节点，首选 save_file，arguments 留空。提交成功即结束。"
         "需要核对零件接口或总装坐标时，按 task_list 中的 ID 调用 read_global_solidworks_plan。"
+        "需要 DWG 实测时，用 read_global_solidworks_plan 的 dwg_reference 读取已固定的二维证据。"
         "需要核对用户原始要求时，调用 read_solidworks_conversation 按需翻页。"
         + ("只规划、提交并保存 job 指定的当前零件。其他零件各有自己的任务单，禁止为它们生成建模步骤或规划总装和出图。"
            if not components else "")
@@ -427,7 +437,9 @@ def unit_recovery(plan, report_file, trace, failure, *, use_checkpoint):
 
 async def execute_parallel_build(task, artifact, service, tool, phase, update, *, repair_callback=None):
     manifest = {**task["plan"]["parallelBuild"], "engineering_parameters": task.get("parameters", []),
-                "planning_conversation": task["plan"].get("planningConversation", [])}
+                "planning_conversation": task["plan"].get("planningConversation", []),
+                "dwg_references": task["plan"].get("dwgReferences", [])}
+    acceptance = task["plan"].get("acceptanceRules", [])
     root = Path(task["plan"]["outputFolder"]).resolve()
     title = artifact_filename(manifest["output_title"], "SolidWorks", "")[:55].rstrip(" .")
     delivery = {"outputFolder": str(root), "outputBatch": f"{title}-{task['id'][:8]}", "organizeOutputs": True}
@@ -472,7 +484,9 @@ async def execute_parallel_build(task, artifact, service, tool, phase, update, *
                 if attempt > 1:
                     update(key, status="repairing", attempt=attempt, error=None)
                     draft = await prepare(unit, recovery=recovery)
-                plan = {**draft, **delivery, "verifyFinalModel": bool(components)}
+                rules = [row for row in acceptance if (row.get("output") or "").casefold() == unit["filename"].casefold()]
+                plan = {**draft, **delivery, "verifyFinalModel": bool(components),
+                        **({"acceptanceRules": rules} if rules else {})}
                 steps = execution_signature(plan)
                 if recovery and not draft.get("inputCheckpoint") and steps == previous_steps:
                     raise HTTPException(422, "续建未修改失败的建模方案。已保留执行记录。")
@@ -520,7 +534,7 @@ async def execute_parallel_build(task, artifact, service, tool, phase, update, *
                         await asyncio.to_thread(verify_saved_files, components)
                     result = await execute_sequence(
                         plan, report_file, partial(service, solidworks_worker=worker), tool,
-                        verification_phase if components else ignore_phase, on_node=on_node,
+                        verification_phase if components or rules else ignore_phase, on_node=on_node,
                         **({"on_part_preview": preview.snapshot} if preview else {}),
                         **({"propose_repair": propose_repair, "agent_attempts": repair_calls} if propose else {}),
                     )
@@ -653,12 +667,18 @@ async def execute_parallel_build(task, artifact, service, tool, phase, update, *
             await phase("verifying")
         await asyncio.to_thread(verify_saved_files, saved_models)
         files = list(dict.fromkeys(file for result in results for file in result["files"]))
+        targets = {Path(item["path"]).name.casefold() for item in saved_models}
+        unassigned = [expectation_result(row, detail="未能将规则匹配到本次保存的目标文件。")
+                      for row in acceptance if (row.get("output") or "").casefold() not in targets]
         report = {"workflow": "solidworks_mcp", "parallel": True, "files": files,
                   "stepCount": sum(result.get("stepCount", 0) for result in results),
                   "parts": [{"id": job["id"], "path": item["path"], "quantity": item["quantity"]}
                             for job, item in zip(manifest["parts"], parts, strict=True)],
                   "modelChecks": [check for result in results for check in result.get("modelChecks", ())],
                   "drawingChecks": [check for result in results for check in result.get("drawingChecks", ())]}
+        if unassigned:
+            report["modelChecks"].append({"step": "最终验收", "tool": "verify_model",
+                                          "result": {"status": "error", "verdict": "inconclusive", "checks": unassigned}})
         if assembly and finished["verifiedReferences"]:
             report["assemblyReference"] = {"path": finished["path"], "digest": finished["digest"],
                                            "parts": [item["path"] for item in parts]}

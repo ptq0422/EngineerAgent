@@ -76,9 +76,10 @@ class SolidWorksToolTests(unittest.IsolatedAsyncioTestCase):
                 active = "Part1"
                 verify_calls = []
                 closed = []
+                copies = []
                 client = SimpleNamespace(list_tools=AsyncMock(return_value=[
                     SimpleNamespace(name=name, description=name, input_params={})
-                    for name in ("create_part", "save_file", "list_open_documents", "verify_model")
+                    for name in ("create_part", "save_file", "list_open_documents", "verify_model", "open_model")
                 ] + [SimpleNamespace(name="close_model", description="close_model", input_params={
                     "properties": {"input_data": {"properties": {"file_path": {"type": "string"}}}},
                 })]))
@@ -95,15 +96,27 @@ class SolidWorksToolTests(unittest.IsolatedAsyncioTestCase):
                         active = kwargs["input_data"]["file_path"]
                         Path(active).write_bytes(b"model")
                         return {"status": "success", "file_path": active}
+                    if name == "open_model":
+                        active = kwargs["input_data"]["file_path"]
+                        self.assertTrue(kwargs["input_data"]["read_only"])
+                        self.assertNotEqual(output, Path(active))
+                        self.assertEqual(output.read_bytes(), Path(active).read_bytes())
+                        copies.append(Path(active))
+                        return {"status": "success"}
                     if name == "verify_model":
                         self.assertTrue(output.is_file())
                         self.assertFalse(closed)
+                        self.assertEqual(copies[-1], Path(active))
                         verify_calls.append(kwargs["input_data"])
                         if isinstance(verification, Exception):
                             raise verification
                         return verification
                     if name == "close_model":
                         self.assertTrue(output.is_file())
+                        if kwargs["input_data"] == {"save": False}:
+                            self.assertEqual(copies[-1], Path(active))
+                            active = str(output)
+                            return {"status": "success"}
                         self.assertEqual({"file_path": str(output)}, kwargs["input_data"])
                         closed.append(str(output))
                         return {"status": "success", "window": "closed"}
@@ -122,6 +135,7 @@ class SolidWorksToolTests(unittest.IsolatedAsyncioTestCase):
                 phase = AsyncMock()
                 result = await execute_sequence(plan, Path(directory) / "task.json", service, tool, phase)
                 self.assertEqual([str(output)], result["files"])
+                self.assertTrue(all(not copy.exists() for copy in copies))
                 message = solidworks_completion_text({"plan": plan, "result": result})
                 if stage == 1:
                     self.assertEqual([], verify_calls)
@@ -132,7 +146,10 @@ class SolidWorksToolTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual([{"solid_body_count": 1}], verify_calls)
                     phase.assert_awaited_once_with("verifying")
                     expectation = "inconclusive" if isinstance(verification, Exception) else verification["verdict"]
-                    self.assertEqual(expectation, result["modelChecks"][0]["result"]["verdict"])
+                    evidence = result["modelChecks"][0]
+                    self.assertEqual(expectation, evidence["result"]["verdict"])
+                    self.assertEqual({"path": str(output), "digest": digest(output), "method": "saved_copy"},
+                                     evidence["evidence"])
                     self.assertIn({"inconclusive": "未确认", "fail": "未通过", "pass": "测量已完成"}[expectation], message)
                 if stage == 1 or expectation == "pass":
                     self.assertEqual([str(output)], closed)

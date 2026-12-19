@@ -104,6 +104,7 @@ from engineering_runtime import MAX_SOLIDWORKS_CONTINUATIONS
 from file_preview import uploaded_preview
 from solidworks_acceptance import SolidWorksAcceptanceRequest, run_operation
 from solidworks_acceptance_workflow import AcceptanceWorkflowRequest, run_acceptance
+from solidworks_evidence import acceptance_sources, pin_acceptance
 from context_budget import compact_capability_index
 from workflow_intent import (
     WORKFLOW_NAMES, catalog_assembly_request, existing_cad_edit, separate_catalog_assembly, standalone_cad_creation, workflow_intent,
@@ -1586,6 +1587,14 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
     acceptance = drawing_criteria(latest_request)
     document_requested = requests_document(latest_request)
     requested_families, ordered = workflow_intent(latest_request, document_requested)
+    # A DWG named as the input to SolidWorks is a reference rather than a second deliverable.
+    if ("solidworks" in requested_families and "cad" in requested_families
+            and re.search(r"(?:读取|查看|分析|参考|根据|依据|基于)[^。！？；\n]{0,40}(?:DWG|AutoCAD)", latest_request, re.I)
+            and not re.search(r"(?:生成|新建|创建|画|绘制|输出|交付|出)\s*(?:一[张幅份套]\s*)?"
+                              r"(?:AutoCAD|DWG|二维|2D|图纸)|(?:同时|另|还|再)(?:用|使用)\s*AutoCAD",
+                              latest_request, re.I)):
+        remaining = tuple(family for family in requested_families if family != "cad")
+        requested_families, ordered = (remaining, ordered) if len(remaining) > 1 else ((), False)
     if continuation:
         requested_families, ordered, document_requested = ("solidworks",), False, False
     fresh_drawing = not requested_families and standalone_cad_creation(latest_request, document_requested)
@@ -2260,14 +2269,57 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
 
     solidworks_draft = None
     rejected_solidworks_node = None
+    solidworks_dwg_readings = {}
+    solidworks_dwg_versions = {}
+    solidworks_dwg_artifacts = {UUID(row["cadId"]) for row in completed_artifacts}
 
-    async def plan_solidworks_parallel(output_title, parts, shared_requirements, assembly=None):
+    class SolidWorksDwgQuery(BaseModel):
+        source: str | None = Field(default=None, max_length=1500, description="工作区相对路径或本对话的 DWG 成果 ID，省略时读当前选中图纸。")
+        layer: str | None = Field(default=None, max_length=200)
+        object_type: str | None = Field(default=None, max_length=100, description="AutoCAD 实体类型，例如 AcDbCircle。")
+        limit: int = Field(default=80, ge=1, le=160)
+
+    async def inspect_solidworks_dwg(source=None, layer=None, object_type=None, limit=80):
+        reference = source or body.active_dwg
+        if not reference:
+            return {"error": "请指定工作区的 DWG 相对路径或选中一份图纸。"}
+        try:
+            path = cad_source_path(reference, solidworks_dwg_artifacts, DATA / "cad", await workspace_source_root())
+            key = (path, layer, object_type, limit)
+            reading = solidworks_dwg_readings.get(key)
+            if reading is None:
+                result = await inspect_cad_workflow(service, tool, DATA, path, layer=layer,
+                                                    object_type=object_type, max_entities=limit,
+                                                    expected_digest=solidworks_dwg_versions.get(path))
+                reading = {**result, "source": reference}
+                solidworks_dwg_versions[path] = result["sourceDigest"]
+                solidworks_dwg_readings[key] = reading
+            return reading
+        except (HTTPException, OSError, ValueError) as exc:
+            return {"error": str(getattr(exc, "detail", exc))}
+
+    def available_solidworks_acceptance():
+        cad = planned_tasks.get("cad") or (active_base if body.active_dwg else None)
+        rules = acceptance_sources(parameter_snapshot, source_acceptance, (cad or {}).get("plan"))
+        if continuation:
+            rules = {**rules, **continuation["task"]["plan"].get("acceptanceSources", {})}
+        return rules
+
+    class SolidWorksAcceptanceQuery(BaseModel):
+        offset: int = Field(default=0, ge=0)
+
+    async def read_solidworks_acceptance_rules(offset=0):
+        rules = list(available_solidworks_acceptance().values())
+        end = offset + 40
+        return {"rules": rules[offset:end], "next_offset": end if end < len(rules) else None}
+
+    async def plan_solidworks_parallel(output_title, parts, shared_requirements, assembly=None, acceptance_bindings=None):
         if guard := plan_guard("solidworks"):
             return guard
         try:
             manifest = parallel_plan_manifest(SolidWorksParallelPlan.model_validate({
                 "output_title": output_title, "parts": parts, "shared_requirements": shared_requirements,
-                "assembly": assembly,
+                "assembly": assembly, "acceptance_bindings": acceptance_bindings or [],
             }))
         except (HTTPException, ValidationError) as exc:
             return {"error": exc.detail if isinstance(exc, HTTPException) else exc.errors(include_input=False)[0]["msg"]}
@@ -2283,14 +2335,15 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
         })
 
     async def plan_solidworks_operations(output_title, operations, expected_document=None, final_verification=None,
-                                         delivery_progress=None, **_legacy_stage_options):
+                                         delivery_progress=None, acceptance_bindings=None, **_legacy_stage_options):
         nonlocal solidworks_plan_error, solidworks_draft, rejected_solidworks_node
         if guard := plan_guard("solidworks"):
             return guard
         if _legacy_stage_options.get("resume_task_id"):
             return {"error": "已取消从失败任务的保存点继续执行。可以以已保存的模型文件为输入创建新任务。"}
         solidworks_draft = {"output_title": output_title, "operations": deepcopy(operations), "expected_document": expected_document,
-                            "final_verification": final_verification or {}, "delivery_progress": delivery_progress}
+                            "final_verification": final_verification or {}, "delivery_progress": delivery_progress,
+                            "acceptance_bindings": acceptance_bindings or []}
         rejected_solidworks_node = None
         catalog = {}
         try:
@@ -2386,6 +2439,8 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
             "inputFolder": source_workspace or folder,
             "continuationRequest": origin,
             **({"finalVerification": sequence.final_verification} if sequence.final_verification else {}),
+            **({"acceptanceBindings": [row.model_dump(exclude_none=True) for row in sequence.acceptance_bindings]}
+               if sequence.acceptance_bindings else {}),
             **({"deliveryProgress": sequence.delivery_progress.model_dump(), "autoAdvance": True}
                if sequence.delivery_progress else {}),
             **({"repairProfile": profile} if isinstance(profile, str) else {}),
@@ -3066,6 +3121,8 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
         batch_inspection_tool,
         ability(find_solidworks_task_nodes, "从任务保存的原始任务图查找真实节点 ID，支持按 ID、工具、说明和参数值搜索。读节点日志前先查这里。", SolidWorksTaskNodeQuery),
         ability(read_solidworks_task_logs, "分页读取当前对话的 MCP 或 COM 日志。节点必须用 find_solidworks_task_nodes 返回的原任务图 ID；续读用 next_offset。", SolidWorksTaskLogQuery),
+        ability(inspect_solidworks_dwg, "通过现有 AutoCAD 只读分析读取 DWG 单位、图层、图元位置和标注测量值。优先从这里取得明确指定的二维参考图实测数据。", SolidWorksDwgQuery),
+        ability(read_solidworks_acceptance_rules, "读取可复用的工程参数、Excel 和已规划二维任务单里的验收值。用规则 ID 填 acceptance_bindings，勿重复填写同一规格值。", SolidWorksAcceptanceQuery),
     )
     if continuation:
         previous = continuation["task"]
@@ -3321,8 +3378,12 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
         "有长度的表达式遵循当前文档单位，三角函数用弧度，核对工具回读的原生方程和端点。"
         "避免为了中间进度另存重复零件；$output 始终写不含目录的文件名，通过 $result 引用实际保存路径。"
         "仅在要修改来源模型或用户明确要求交付副本时另存。后台在最后一个阶段保存成果后执行最终验收。"
-        "仅在最后一个阶段用 final_verification 填写明确的验收指标，格式与 verify_model 的 input_data 一致。"
-        "验收结果只反馈到前端，请勿添加单独的交付验收节点。"
+        "用户明确引用当前、已有或工作区 DWG 时，调 inspect_solidworks_dwg 取得只读实测。单位未设置、读数缺失或截断时如实说明。"
+        "已有工程参数、Excel 或二维任务单规则时，可用 read_solidworks_acceptance_rules 取得 ID。"
+        "跨二维和三维的同一规格用 acceptance_bindings 指定三维测量方法和文件名，沿用已有期望值，只绑定同一物理量。"
+        "同时做二维和三维时，按用户要求的执行顺序安排；规划时可先在已确认的工程参数或 Excel 找共享规格。"
+        "需要绑定共享规格时使用原生任务图或并行任务单。三维专用的最终指标才填 final_verification。"
+        "提交任务单时只校验结构，不做三维需求覆盖检查。后台保存后打开副本取证，请勿添加重复的交付验收节点。"
         "批量读入或盘点是一个只读步骤。先确定用户需要的全部文件和每件所需字段，一次调用 inspect_solidworks_stages。"
         "仅盘点用 bodies。dimensions 读取归属特征的原生标注。整项任务可传顶层 task_id。只读请求在首批返回后汇总已读、无标注和读取失败项，立即答复。"
         "有 dimension_features_without_values 时复用无标注的结论，实际几何尺寸需测量目标面或边。"
@@ -3372,6 +3433,11 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
         + solidworks_instructions + web_prompt
     )
     planning_prompt = cross_workflow_prompt + solidworks_instructions + document_prompt + unit_context + web_prompt
+    if {"cad", "solidworks"} <= set(requested_families):
+        planning_prompt += (
+            "没有参数表或 Excel 可复用时，先在二维草稿中登记可共享的尺寸规则，"
+            "再让 SolidWorks 任务引用这些规则 ID。草稿提交顺序与用户指定的执行顺序独立。"
+        )
     if requested_families:
         context["requested_workflows"] = [WORKFLOW_NAMES[family] for family in requested_families]
         context["workflow_order"] = "sequential" if ordered else "independent"
@@ -3632,8 +3698,20 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
         for family in visible_order:
             key = f"{family}:{request_key}"
             draft = planned_tasks[family]
+            if family == "solidworks" and solidworks_dwg_readings:
+                draft["plan"]["dwgReferences"] = list(solidworks_dwg_readings.values())
             if draft["kind"] == "solidworks_mcp":
-                await ensure_delivery_plan(draft["plan"], latest_request)
+                plan = draft["plan"]
+                bindings = plan.pop("acceptanceBindings", [])
+                if parallel := plan.get("parallelBuild"):
+                    bindings = parallel.pop("acceptance_bindings", [])
+                if bindings:
+                    rules = available_solidworks_acceptance()
+                    plan["acceptanceRules"] = pin_acceptance(bindings, rules)
+                    plan["acceptanceSources"] = {row["rule"]: rules[row["rule"]] for row in bindings if row["rule"] in rules}
+                if continuation and not plan.get("dwgReferences") and continuation["task"]["plan"].get("dwgReferences"):
+                    plan["dwgReferences"] = continuation["task"]["plan"]["dwgReferences"]
+                await ensure_delivery_plan(plan, latest_request)
             batch.append((key, draft["kind"], draft["plan"], preceding))
             if ordered and family in requested_families:
                 preceding = key
