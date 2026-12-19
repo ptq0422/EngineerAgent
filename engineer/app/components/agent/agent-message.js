@@ -11,6 +11,7 @@ import { useLiveActivity, useOpenPreview, useThreadTasks } from "../../lib/chat-
 import ToolCallList from "../tool-call-card";
 import TaskTimeline, { openTaskReview } from "../task-timeline";
 import ArtifactCard from "../artifact-card";
+import SolidWorksResult from "../solidworks-result";
 import { WorkbenchPreviewButton } from "../file-preview";
 import WorkflowConfirmation from "./workflow-confirmation";
 import { markdownParts } from "./markdown-text";
@@ -42,16 +43,12 @@ function DrawingOutput({ task, threadId, drawingId, savedPath, verification, cur
 
 function FileOutput({ task, threadId }) {
   const { kind, plan, result } = task;
-  const wps = kind === "wps";
-  const native = kind === "solidworks_mcp";
-  const name = result?.filename || (native ? "SolidWorks 执行报告.json" : wps
-    ? plan?.outputTitle || "WPS 文档" : (plan?.outputTitle || "SolidWorks 零件") + ".sldprt");
-  const type = native ? name.split(".").at(-1)?.toLowerCase() : wps ? "docx" : "sldprt";
-  const meta = native ? (result?.stepCount || 0) + " 个 SolidWorks MCP 步骤已完成" : wps ? "WPS 文档" : undefined;
+  if (kind.startsWith("solidworks")) return <SolidWorksResult task={task} threadId={threadId}
+    onAcceptance={() => openTaskReview(task, threadId, "acceptance")} />;
+  const name = result?.filename || plan?.outputTitle || "WPS 文档";
   const url = "/api/tasks?" + new URLSearchParams({ thread: threadId || task.thread, file: task.id });
-  return <ArtifactCard kind={type} name={name} downloadHref={url} meta={meta}>
-    {(!native || /\.(sldprt|sldasm|slddrw|step|stp|pdf)$/i.test(name)) &&
-      <WorkbenchPreviewButton name={name} path={result?.primaryFile || result?.savedPath} url={url + "&preview=1"} />}
+  return <ArtifactCard kind="docx" name={name} downloadHref={url} meta="WPS 文档">
+    <WorkbenchPreviewButton name={name} path={result?.savedPath} url={url + "&preview=1"} />
     <OpenOutput receipt={result?.outputReceipt} />
   </ArtifactCard>;
 }

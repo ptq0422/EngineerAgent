@@ -23,6 +23,7 @@ from agent_outputs import INTERMEDIATE_FOLDER, OUTPUT_FOLDERS, output_subfolder
 from engineering_tasks import digest
 from solidworks_evidence import SolidWorksAcceptanceBinding, acceptance_verdict, expectation_result, read_bound_expectations
 from solidworks_graph import result_dependencies
+from solidworks_snapshot import capture_model_snapshot
 
 logger = logging.getLogger(__name__)
 
@@ -2377,7 +2378,7 @@ def validate_execution_graph(operations, graph):
 
 
 async def execute_sequence(plan, artifact, service, tool, phase, propose_repair=None, *, on_node=None,
-                           agent_attempts=0, on_part_preview=None):
+                           agent_attempts=0, on_part_preview=None, snapshot_artifact=None):
     if plan.get("resumeCheckpoint"):
         raise HTTPException(409, "已取消保存点回放，可用已保存的模型文件创建新任务。")
     validate_execution_graph(plan["operations"], plan.get("taskGraph"))
@@ -2391,6 +2392,7 @@ async def execute_sequence(plan, artifact, service, tool, phase, propose_repair=
     return await execute_sequence_attempt(
         plan, artifact, service, tool, phase, on_node=on_node,
         ask_repair=ask_repair if propose_repair else None, on_part_preview=on_part_preview,
+        snapshot_artifact=snapshot_artifact or artifact,
     )
 
 
@@ -2421,12 +2423,13 @@ async def close_stage_parts(client, tool, initial_paths, stage_paths):
 
 
 async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_node=None, ask_repair=None,
-                                   on_part_preview=None):
+                                   on_part_preview=None, snapshot_artifact=None):
     operations = plan["operations"]
     results = {}
     repairs = []
     created_planes = {}
     final_checks = []
+    model_snapshots = {}
     cleanup = []
     artifact.parent.mkdir(parents=True, exist_ok=True)
     output_root = Path(plan["outputFolder"])
@@ -3145,7 +3148,10 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
 
         if targets:
             await phase("verifying")
-        for target, rules in targets.items():
+        snapshot_targets = [path for path in files if path in models] if snapshot_artifact and "export_image" in catalog else []
+        for target in dict.fromkeys([*targets, *snapshot_targets]):
+            checking = target in targets
+            rules = targets.get(target, [])
             native_inputs = dict(plan.get("finalVerification") or {}) if verify_final and target == primary else {}
             if verify_final and target == primary and target in assemblies:
                 native_inputs.setdefault("no_interference", True)
@@ -3153,7 +3159,7 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
             evidence = {"path": target, "digest": models[target], "method": "saved_copy"} if target else None
             reading = {"status": "error", "verdict": "inconclusive"}
             native_rows = []
-            with activity("step", "_final_model_check") as event:
+            with activity("step", "_final_model_check" if checking else "_model_snapshot") as event:
                 try:
                     if not target:
                         raise HTTPException(422, "无法将验收规则匹配到本次保存的唯一零件或装配体。")
@@ -3173,6 +3179,16 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
                                     raise HTTPException(409, "验收期间活动文档已离开成果副本。")
                                 return result
 
+                            if target in snapshot_targets:
+                                async def export_snapshot(inputs):
+                                    if not same_document(await read_active_document(wait_seconds=5), str(copy)):
+                                        raise HTTPException(409, "活动文档已离开成果副本。")
+                                    check_result(await tool(client, "export_image", wait_seconds=15, input_data=inputs))
+                                    if not same_document(await read_active_document(wait_seconds=5), str(copy)):
+                                        raise HTTPException(409, "活动文档已离开成果副本。")
+
+                                if await capture_model_snapshot(snapshot_artifact, models[target], export_snapshot):
+                                    model_snapshots[target] = models[target]
                             measured = {}
                             if (verify_final and target == primary) or any(
                                     not row.get("unresolved") and row["measure"] != "dimension" for row in rules):
@@ -3205,9 +3221,10 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
                     reading = {"status": "error", "verdict": "inconclusive", "message": detail,
                                "checks": [expectation_result(row, detail=row.get("unresolved") or detail) for row in rules],
                                "requested": native_inputs}
-            final_checks.append({"step": "最终验收", "tool": "verify_model", "result": reading,
-                                 **({"document": label} if label else {}),
-                                 **({"evidence": evidence} if evidence else {})})
+            if checking:
+                final_checks.append({"step": "最终验收", "tool": "verify_model", "result": reading,
+                                     **({"document": label} if label else {}),
+                                     **({"evidence": evidence} if evidence else {})})
         checks = [results[row["id"]] for row in operations if row["tool"] in {
             "verify_model", "check_drawing", "generate_drawing_package",
         }]
@@ -3236,6 +3253,7 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
     report = {"workflow": "solidworks_mcp", "steps": [
         {"id": row["id"], "tool": row["tool"], "result": results[row["id"]]} for row in operations
     ], "files": files, "repairs": repairs, "modelChecks": model_checks, "drawingChecks": drawing_checks,
+        **({"modelSnapshots": model_snapshots} if model_snapshots else {}),
         **({"closedPartWindows": cleanup} if cleanup else {})}
     pending = artifact.with_suffix(".pending")
     pending.write_text(json.dumps(report, ensure_ascii=False), encoding="utf-8")
@@ -3247,6 +3265,7 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
             **({"primaryFile": str(primary)} if primary else {}),
             "repairs": repairs, **({"checkpoint": checkpoint} if checkpoint else {}),
             **({"modelChecks": model_checks} if model_checks else {}),
+            **({"modelSnapshots": model_snapshots} if model_snapshots else {}),
             **({"drawingChecks": drawing_checks} if drawing_checks else {}),
             **({"closedPartWindows": cleanup} if cleanup else {}),
             **({"bodyVerifications": verifications} if verifications else {})}

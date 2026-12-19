@@ -10,7 +10,7 @@ import { isAssembly, readSolidWorks } from "../lib/solidworks";
 const ModelPreview = dynamic(() => import("./model-preview"), { ssr: false });
 
 // 三维预览 + 点选参数：单击网格 → 零部件名 → 后端按名取 IComponent2 → 表格。
-export default function SwModelView({ url, format, source, name, referencePath, onReference }) {
+export default function SwModelView({ url, format, source, name, referencePath, onReference, onStatusChange }) {
   const [components, setComponents] = useState(null);
   const [selected, setSelected] = useState("");
   const [params, setParams] = useState(null);
@@ -44,7 +44,7 @@ export default function SwModelView({ url, format, source, name, referencePath, 
   return <section className="sw-model-view" aria-label="三维模型与零部件参数">
     <div className="sw-model-canvas">
       <ModelPreview url={url} format={format} components={components}
-        selected={selected} onSelect={picking ? setSelected : undefined} />
+        selected={selected} onSelect={picking ? setSelected : undefined} onStatusChange={onStatusChange} />
     </div>
     {picking && <div className="sw-model-params">
       <header className="sw-params-head">

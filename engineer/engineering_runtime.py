@@ -25,6 +25,7 @@ from solidworks_trace import CURRENT_TRACE, SolidWorksTrace
 from solidworks_parallel import execute_parallel_build
 from solidworks_background import solidworks_task
 from solidworks_live_preview import MAX_LIVE_MESH_BYTES, live_mesh_path
+from solidworks_snapshot import has_model_snapshot, model_snapshot_path
 from cad_request_evidence import assess_request
 from cad_resources import verify_resources
 from cad_plan_revision import verify_revision_base
@@ -690,7 +691,8 @@ async def execute_task(task):
                     CURRENT_TRACE.reset(trace_token)
             elif task['kind'] == 'solidworks':
                 result = await build_radial_part(app.service, app.tool, artifact_path,
-                                                 RadialPart.model_validate(plan['radialPart']), Path(template['snapshot']), phase)
+                                                 RadialPart.model_validate(plan['radialPart']), Path(template['snapshot']), phase,
+                                                 snapshot=True)
             else:
                 if "reportRows" in plan:
                     result = await execute_source_report(plan, artifact_path, app.service, app.tool, phase)
@@ -1113,6 +1115,17 @@ async def file_request(request):
         return FileResponse(path, media_type="model/stl", headers={"Cache-Control": "no-store"})
     result = task.get('result') or {}
     preview = body.action == 'preview'
+    model_snapshot = body.action == "model_snapshot"
+    if model_snapshot and task["kind"] not in {"solidworks", "solidworks_mcp"}:
+        raise HTTPException(404, "此成果没有三维模型快照。")
+
+    async def snapshot_response(artifact, model, checksum):
+        image = model_snapshot_path(artifact, checksum)
+        if (not has_model_snapshot(image) or model is None or model.is_symlink() or not model.is_file()
+                or await asyncio.to_thread(digest, model) != checksum):
+            raise HTTPException(404, "该版本没有可查看的模型快照。")
+        return FileResponse(image, media_type="image/png", filename="model.png", content_disposition_type="inline")
+
     if body.action in {"verification", "verification_preview"}:
         saved = (task.get("verificationFailure") or {}).get("savedModel")
         path = Path(saved["path"]) if saved else None
@@ -1149,6 +1162,8 @@ async def file_request(request):
                 model = Path(files[body.preview_model])
             else:
                 model = primary_solidworks_file(files)
+            if model_snapshot:
+                return await snapshot_response(path, model, verified_result.get("modelSnapshots", {}).get(str(model)))
             if model and preview:
                 from file_preview import render_preview
                 return await render_preview(model, app.service, app.tool, body.preview_page or 0)
@@ -1159,6 +1174,8 @@ async def file_request(request):
             if preview:
                 raise HTTPException(415, "本次任务没有可预览的成果文件。")
             return FileResponse(path, filename="SolidWorks 执行报告.json", media_type="application/json")
+        if model_snapshot:
+            return await snapshot_response(path, path, verified_result.get("snapshotDigest"))
         if preview and task['kind'] in ('wps', 'solidworks'):
             if task['kind'] == 'wps':
                 pdf = path.with_name('preview.pdf')

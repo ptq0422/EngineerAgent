@@ -10,6 +10,8 @@ from tempfile import TemporaryDirectory
 from pydantic import BaseModel, Field, model_validator
 from starlette.exceptions import HTTPException
 from agent_activity import activity
+from engineering_tasks import digest
+from solidworks_snapshot import capture_model_snapshot
 
 logger = logging.getLogger(__name__)
 
@@ -95,8 +97,9 @@ def measured_profile(plan, faces):
     return profile
 
 
-async def build_radial_part(service, tool, target, plan, template, phase):
+async def build_radial_part(service, tool, target, plan, template, phase, *, snapshot=False):
     target.parent.mkdir(parents=True, exist_ok=True)
+    snapshot_digest = None
     with TemporaryDirectory(prefix="sw-", dir=target.parent, ignore_cleanup_errors=True) as folder:
         staged = Path(folder) / target.name
         async with AsyncExitStack() as stack:
@@ -158,6 +161,18 @@ async def build_radial_part(service, tool, target, plan, template, phase):
                     geometry = measured["measured"]
                     faces = await call("list_faces", type="cylinder")
                     profile = measured_profile(plan, faces["faces"])
+                    if snapshot:
+                        checksum = digest(staged)
+
+                        async def export_snapshot(inputs):
+                            await check_active()
+                            result = await tool(client, "export_image", wait_seconds=15, input_data=inputs)
+                            if result.get("status") != "success":
+                                raise RuntimeError("SolidWorks 未导出模型快照。")
+                            await check_active()
+
+                        if await capture_model_snapshot(target, checksum, export_snapshot):
+                            snapshot_digest = checksum
                     await change("close_model", save=False)
                     document = None
             finally:
@@ -167,6 +182,18 @@ async def build_radial_part(service, tool, target, plan, template, phase):
                     except HTTPException:
                         logger.warning("Could not close SolidWorks task document", exc_info=True)
         staged.replace(target)
+    checks = list(measured.get("checks", []))
+    for index, (actual, expected) in enumerate(zip(profile, plan.circles(), strict=True)):
+        label = ("外轮廓" if index == 0 else "中心通孔" if index == 1 and plan.bore_diameter
+                 else f"安装孔 {index - int(bool(plan.bore_diameter))}")
+        checks.append({"name": f"{label}直径", "expected": 2 * expected[2], "actual": 2 * actual["radius"],
+                       "tolerance": 0.002, "unit": "mm", "passed": True})
+        if index:
+            checks.append({"name": f"{label}圆心 X / Y", "expected": expected[:2],
+                           "actual": [actual["x"], actual["y"]], "tolerance": 0.001, "unit": "mm", "passed": True})
     return {"workflow": "solidworks", "verified": True, "bodies": geometry["solid_body_count"],
             "volumeMm3": geometry["volume_mm3"], "boundingBoxMm": geometry["bounding_box_mm"]["size"],
-            "measuredProfile": profile}
+            "measuredProfile": profile,
+            "modelChecks": [{"step": "最终验收", "tool": "verify_model",
+                             "result": {"verdict": "pass", "checks": checks}}],
+            **({"snapshotDigest": snapshot_digest} if snapshot_digest else {})}

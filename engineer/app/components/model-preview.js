@@ -9,6 +9,7 @@ import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 const clean = value => String(value ?? "").toLowerCase()
   .replace(/\.(sldprt|sldasm)$/i, "").replace(/@.*$/, "").trim();
 const withoutInstance = value => value.replace(/[-_ ]\d+$/, "");
+const LOADING_MODEL = "正在加载三维模型…";
 
 // SolidWorks 的 glTF 节点名与零部件实例名不一定逐字相同：先按全名匹配，
 // 再按去掉实例序号的基名匹配，且只在基名唯一时才认定，避免 bracket-1/-2 混淆。
@@ -30,22 +31,23 @@ function componentName(object, components) {
   return chain[0];
 }
 
-export default function ModelPreview({ url, format = "sample", components, selected, onSelect, rememberView = false }) {
+export default function ModelPreview({ url, format = "sample", components, selected, onSelect, rememberView = false, onStatusChange }) {
   const host = useRef(null);
   const highlight = useRef(null);
   const select = useRef(onSelect);
   const current = useRef(selected);
   const savedView = useRef(null);
-  const [status, setStatus] = useState("正在加载三维模型…");
+  const [status, setStatus] = useState(LOADING_MODEL);
   const [pickable, setPickable] = useState(false);
   select.current = onSelect;
   current.current = selected;
 
   useEffect(() => { highlight.current?.(selected); }, [selected]);
+  useEffect(() => { onStatusChange?.(status === LOADING_MODEL ? null : status); }, [onStatusChange, status]);
 
   useEffect(() => {
     const container = host.current;
-    setStatus("正在加载三维模型…");
+    setStatus(LOADING_MODEL);
     setPickable(false);
     highlight.current = null;
     let renderer;

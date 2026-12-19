@@ -72,7 +72,30 @@ function PdfPreview({ data, page, onPageChange, loading }) {
   </section>;
 }
 
-export function RemoteFilePreview({ url, name, onReference, referencePath }) {
+function SavedModelPreview({ snapshotUrl, name, data, error, onRetry, onReference, referencePath }) {
+  const [image, setImage] = useState("loading");
+  const [modelStatus, setModelStatus] = useState(null);
+  const model = data?.format === "stl" || data?.format === "glb";
+  const ready = model && modelStatus === "" && image !== "loading";
+  const failure = error || modelStatus || (data && !model ? "预览服务未返回三维模型。" : "");
+  return <section className="saved-model-preview" aria-label="保存的三维模型">
+    {model && <div className="saved-model-interactive" aria-hidden={!ready}>
+      <SwModelView url={data.url} format={data.format} source={data.source} name={name}
+        referencePath={referencePath} onReference={onReference} onStatusChange={setModelStatus} />
+    </div>}
+    {!ready && <div className="saved-model-poster">
+      {image !== "missing" && <img src={snapshotUrl} alt={`${name} 的保存快照`}
+        onLoad={() => setImage("ready")} onError={() => setImage("missing")} />}
+      <div className="saved-model-status" role="status">
+        <span>{failure ? (image === "ready" ? `已保留快照，${failure}` : failure)
+          : image === "ready" ? "正在显示保存快照，交互模型在后台加载…" : "正在加载三维模型…"}</span>
+        {failure && <Button size="sm" onClick={onRetry}>重试</Button>}
+      </div>
+    </div>}
+  </section>;
+}
+
+export function RemoteFilePreview({ url, name, onReference, referencePath, snapshotUrl }) {
   const [index, setIndex] = useState(0);
   const [data, setData] = useState(null);
   const [error, setError] = useState("");
@@ -110,8 +133,15 @@ export function RemoteFilePreview({ url, name, onReference, referencePath }) {
     return () => { abort.abort(); if (objectUrl) URL.revokeObjectURL(objectUrl); };
   }, [url, index, retry, excel]);
 
+  function retryPreview() {
+    setError("");
+    setData(null);
+    setRetry(value => value + 1);
+  }
+  if (snapshotUrl) return <SavedModelPreview key={retry} snapshotUrl={snapshotUrl} name={name} data={data}
+    error={error} onRetry={retryPreview} onReference={onReference} referencePath={referencePath} />;
   if (error) return <EmptyState icon="alert" title="无法预览文件" description={error}
-    action={<Button size="sm" onClick={() => { setError(""); setRetry(value => value + 1); }}>重试</Button>} />;
+    action={<Button size="sm" onClick={retryPreview}>重试</Button>} />;
   if (excel && data) return <SheetPreview data={data} sheet={index} onSheetChange={setIndex} loading={loading} />;
   if (data?.pages) return <PdfPreview data={data} page={index} onPageChange={setIndex} loading={loading} />;
   if (loading) return <p className="preview-message" role="status">
@@ -125,26 +155,28 @@ export function RemoteFilePreview({ url, name, onReference, referencePath }) {
   return <WordPreview data={data} />;
 }
 
-export function WorkbenchPreviewButton({ name, url, path, label = "预览", tutorialTarget }) {
+export function WorkbenchPreviewButton({ name, url, path, label = "预览", variant = "ghost", snapshotUrl, tutorialTarget }) {
   const open = useOpenPreview();
   if (!open) return <FilePreviewDialog name={name} url={url} triggerLabel={label}
+    triggerVariant={variant} snapshotUrl={snapshotUrl}
     tutorialTarget={tutorialTarget?.replace(/-open$/, "")} />;
-  return <Button size="sm" variant="ghost" icon="eye" aria-label={`${label} ${name}`}
+  return <Button size="sm" variant={variant} icon="eye" aria-label={`${label} ${name}`}
     aria-controls="workbench-preview" data-tutorial-target={tutorialTarget}
     onClick={event => {
       event.currentTarget.closest("dialog")?.close();
-      open({ name, path, previewUrl: url });
+      open({ name, path, previewUrl: url, snapshotUrl });
     }}>{label}</Button>;
 }
 
-export function FilePreviewDialog({ name, url, download, children, renderPreview, className = "", triggerLabel = "预览",
+export function FilePreviewDialog({ name, url, snapshotUrl, download, children, renderPreview, className = "", triggerLabel = "预览",
+  triggerVariant = "ghost",
   downloadLabel = "下载原文件", description, dialogClassName = "", tutorialTarget }) {
   const dialog = useRef(null);
   const heading = useRef(null);
   const titleId = useId();
   const [open, setOpen] = useState(false);
   return <>
-    <Button className={className} type="button" size="sm" variant="ghost" icon="eye" aria-haspopup="dialog"
+    <Button className={className} type="button" size="sm" variant={triggerVariant} icon="eye" aria-haspopup="dialog"
       data-tutorial-target={tutorialTarget && `${tutorialTarget}-open`}
       aria-label={`${triggerLabel} ${name}`} onClick={() => {
         dialog.current.showModal();
@@ -163,7 +195,7 @@ export function FilePreviewDialog({ name, url, download, children, renderPreview
           <IconButton icon="close" label="关闭预览" onClick={() => dialog.current.close()} />
         </header>
         <div className="file-preview-dialog-view" data-tutorial-target={tutorialTarget && `${tutorialTarget}-preview`}>
-          {open && (renderPreview ? renderPreview() : <RemoteFilePreview key={url} name={name} url={url} />)}
+          {open && (renderPreview ? renderPreview() : <RemoteFilePreview key={url} name={name} url={url} snapshotUrl={snapshotUrl} />)}
         </div>
         {(download || children) && <footer className="task-review-footer">
           {children}

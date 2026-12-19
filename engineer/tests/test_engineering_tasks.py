@@ -2791,6 +2791,38 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(HTTPException, "保存点不可用或已变化"):
                 await self.runtime.file_request(request)
 
+    async def test_saved_model_snapshot_serves_only_the_recorded_file_version(self):
+        from PIL import Image
+
+        from solidworks_snapshot import model_snapshot_path
+
+        task = self.store.create(self.owner, "A", "saved-snapshot", "solidworks_mcp", {}, status="queued")
+        artifact = self.runtime.task_artifact(task, self.root)
+        artifact.parent.mkdir()
+        artifact.write_text("{}")
+        model = self.root / "part.sldprt"
+        model.write_bytes(b"saved part")
+        checksum = digest(model)
+        image = model_snapshot_path(artifact, checksum)
+        image.parent.mkdir()
+        Image.new("RGB", (32, 24)).save(image)
+        result = {"files": [str(model)], "modelSnapshots": {str(model): checksum}}
+        self.store.checkpoint(task, result, artifact)
+        self.store.state(task, "completed", result=result)
+        request = SimpleNamespace(headers={}, json=AsyncMock(return_value={
+            "user_id": str(self.owner), "thread_id": "A", "task_id": task["id"], "action": "model_snapshot",
+            "preview_model": 0,
+        }))
+        with (patch.object(self.app, "authorize"), patch.object(self.app, "service") as service):
+            response = await self.runtime.file_request(request)
+            self.assertEqual(image, response.path)
+            self.assertEqual("image/png", response.media_type)
+            model.write_bytes(b"modified part")
+            with self.assertRaises(HTTPException) as error:
+                await self.runtime.file_request(request)
+            self.assertEqual(404, error.exception.status_code)
+            service.assert_not_called()
+
     async def test_stop_thread_cancels_only_its_chat_and_engineering_jobs(self):
         thread = "stop-chat"
         scope = (str(self.owner), thread)

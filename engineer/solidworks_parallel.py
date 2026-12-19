@@ -535,6 +535,7 @@ async def execute_parallel_build(task, artifact, service, tool, phase, update, *
                     result = await execute_sequence(
                         plan, report_file, partial(service, solidworks_worker=worker), tool,
                         verification_phase if components or rules else ignore_phase, on_node=on_node,
+                        snapshot_artifact=artifact,
                         **({"on_part_preview": preview.snapshot} if preview else {}),
                         **({"propose_repair": propose_repair, "agent_attempts": repair_calls} if propose else {}),
                     )
@@ -676,6 +677,9 @@ async def execute_parallel_build(task, artifact, service, tool, phase, update, *
                             for job, item in zip(manifest["parts"], parts, strict=True)],
                   "modelChecks": [check for result in results for check in result.get("modelChecks", ())],
                   "drawingChecks": [check for result in results for check in result.get("drawingChecks", ())]}
+        snapshots = {path: checksum for result in results for path, checksum in result.get("modelSnapshots", {}).items()}
+        if snapshots:
+            report["modelSnapshots"] = snapshots
         if unassigned:
             report["modelChecks"].append({"step": "最终验收", "tool": "verify_model",
                                           "result": {"status": "error", "verdict": "inconclusive", "checks": unassigned}})

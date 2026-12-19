@@ -63,7 +63,10 @@ class SolidWorksToolTests(unittest.IsolatedAsyncioTestCase):
                     validate_sequence(operations, catalog)
 
     async def test_delivery_acceptance_only_runs_after_final_stage_and_is_advisory(self):
+        from PIL import Image
+
         from engineering_runtime import solidworks_completion_text
+        from solidworks_snapshot import model_snapshot_path
 
         for stage, verification in [
             (1, None),
@@ -77,9 +80,10 @@ class SolidWorksToolTests(unittest.IsolatedAsyncioTestCase):
                 verify_calls = []
                 closed = []
                 copies = []
+                snapshots = []
                 client = SimpleNamespace(list_tools=AsyncMock(return_value=[
                     SimpleNamespace(name=name, description=name, input_params={})
-                    for name in ("create_part", "save_file", "list_open_documents", "verify_model", "open_model")
+                    for name in ("create_part", "save_file", "list_open_documents", "verify_model", "open_model", "export_image")
                 ] + [SimpleNamespace(name="close_model", description="close_model", input_params={
                     "properties": {"input_data": {"properties": {"file_path": {"type": "string"}}}},
                 })]))
@@ -102,6 +106,11 @@ class SolidWorksToolTests(unittest.IsolatedAsyncioTestCase):
                         self.assertNotEqual(output, Path(active))
                         self.assertEqual(output.read_bytes(), Path(active).read_bytes())
                         copies.append(Path(active))
+                        return {"status": "success"}
+                    if name == "export_image":
+                        self.assertEqual(copies[-1], Path(active))
+                        snapshots.append(Path(kwargs["input_data"]["file_path"]))
+                        Image.new("RGB", (32, 24)).save(snapshots[-1])
                         return {"status": "success"}
                     if name == "verify_model":
                         self.assertTrue(output.is_file())
@@ -133,8 +142,14 @@ class SolidWorksToolTests(unittest.IsolatedAsyncioTestCase):
                     "finalVerification": {"solid_body_count": 1},
                 }
                 phase = AsyncMock()
-                result = await execute_sequence(plan, Path(directory) / "task.json", service, tool, phase)
+                report = Path(directory) / "task.json"
+                result = await execute_sequence(plan, report, service, tool, phase)
                 self.assertEqual([str(output)], result["files"])
+                self.assertEqual(1, len(copies))
+                self.assertEqual(1, len(snapshots))
+                self.assertFalse(snapshots[0].exists())
+                self.assertEqual({str(output): digest(output)}, result["modelSnapshots"])
+                self.assertTrue(model_snapshot_path(report, digest(output)).is_file())
                 self.assertTrue(all(not copy.exists() for copy in copies))
                 message = solidworks_completion_text({"plan": plan, "result": result})
                 if stage == 1:

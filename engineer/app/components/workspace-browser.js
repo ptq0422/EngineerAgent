@@ -138,7 +138,7 @@ export function LocalFileContent(props) {
   const { entry, onReference } = props;
   if (/\.(?:sldprt|sldasm|slddrw|step|stp|docx|xlsx|pdf)$/i.test(entry.name)) {
     return <RemoteFilePreview key={entry.previewUrl} url={entry.previewUrl} name={entry.name}
-      referencePath={entry.path} onReference={onReference} />;
+      snapshotUrl={entry.snapshotUrl} referencePath={entry.path} onReference={onReference} />;
   }
   return <BrowserFileContent {...props} />;
 }

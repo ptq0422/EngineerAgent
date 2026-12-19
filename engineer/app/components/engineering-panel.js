@@ -8,7 +8,7 @@ import WorkflowStepList from "./workflow-step-list";
 import { WorkbenchPreviewButton } from "./file-preview";
 import { useOpenPreview } from "../lib/chat-context";
 import Icon from "./ui-icon";
-import OpenOutput from "../lib/open-output";
+import SolidWorksResult, { SolidWorksFilePreview, solidWorksResultFiles } from "./solidworks-result";
 import EmptyState from "./ui/empty-state";
 import Button from "./ui/button";
 import IconButton from "./ui/icon-button";
@@ -187,6 +187,7 @@ function TaskReviewDialog({ task, threadId, currentVersion, view, setView, refre
   const completed = task.status === "completed";
   const acceptance = view === "acceptance";
   const canViewAcceptance = hasTaskAcceptance(task);
+  const solidworks = task.kind.startsWith("solidworks");
   const name = task.result?.filename || task.plan.outputTitle || kinds[task.kind];
   const open = useOpenPreview();
   useEffect(() => {
@@ -205,7 +206,7 @@ function TaskReviewDialog({ task, threadId, currentVersion, view, setView, refre
     <div className="task-review-frame">
       <header className="task-review-header">
         <div>
-          <span className="task-review-context">{acceptance ? "图纸验收" : "任务单"}</span>
+          <span className="task-review-context">{acceptance ? (solidworks ? "模型验收" : "图纸验收") : "任务单"}</span>
           <h2 id={titleId} ref={heading} tabIndex={-1}>{name}</h2>
         </div>
         <TaskStatus task={task} role="status" />
@@ -230,6 +231,10 @@ function TaskReviewDialog({ task, threadId, currentVersion, view, setView, refre
           dialog.current.close();
           open("cad", null, task.result?.cadId || task.id, name);
         }}>打开图纸</Button>}
+        {acceptance && solidworks && completed && solidWorksResultFiles(task, threadId).slice(0, 1).map(file =>
+          <SolidWorksFilePreview key={file.url} file={file} variant="primary" />)}
+        {acceptance && task.kind === "solidworks_mcp" && completed && <a className="icon-label"
+          href={"/api/tasks?" + new URLSearchParams({ thread: threadId, file: task.id, report: "1" })} download>下载执行报告</a>}
         {stopFeedback}{stopButton}
       </footer>}
       <div className="workbench-tutorial-slot" data-tutorial-slot />
@@ -262,68 +267,45 @@ function ResultRow({ task, threadId, currentVersion, onAcceptance }) {
     </div>
     <div className="result-actions"><a className="icon-label" href={fileUrl}>创建记录</a></div>
   </li>;
-  if (task.kind === "solidworks_mcp") {
-    const primary = task.result?.primaryFile;
-    const files = (task.result?.files || []).map((path, index) => ({ path, index }))
-      .sort((a, b) => Number(b.path === primary) - Number(a.path === primary));
-    const verdicts = (task.result?.modelChecks ?? []).map(check => check.result?.verdict);
-    const acceptanceStatus = verdicts.includes("fail") ? "模型验收未通过"
-      : verdicts.includes("inconclusive") ? "模型验收待核对"
-      : verdicts.includes("pass") ? "已记录的模型验收通过" : null;
-    return <li className="result-row result-file-group">
-      <header className="result-file-group-header">
-        <span className="result-icon"><Icon name="block" /></span>
-        <div className="result-description">
-          <strong>{task.plan.outputTitle}</strong>
-          <small>{files.length} 个文件 · {task.result?.stepCount || 0} 个步骤完成</small>
-          {acceptanceStatus && <small>{acceptanceStatus}</small>}
-          <TaskExecutionTime task={task} />
-        </div>
-        <div className="result-actions">
-          <a className="icon-label" href={fileUrl + "&report=1"}>执行报告</a>
-          <OpenOutput receipt={task.result?.outputReceipt} />
-        </div>
-      </header>
-      {files.length > 0 && <ul className="result-files" aria-label="成果文件">
-        {files.map(({ path, index }) => {
-          const file = path.split(/[\\/]/).at(-1);
-          const download = fileUrl + "&model=" + index;
-          const previewable = /\.(sldasm|sldprt|slddrw|step|stp|pdf)$/i.test(file);
-          return <li key={path} className="result-file">
-            <Icon name={/\.(sldasm|sldprt)$/i.test(file) ? "block" : /\.slddrw$/i.test(file) ? "drawing" : "file"} />
-            <span className="result-file-name" title={path}>{file}</span>
+  if (solidworks || task.kind === "solidworks_mcp") {
+    const otherFiles = solidWorksResultFiles(task, threadId).slice(1);
+    return <li className="model-result">
+      <SolidWorksResult task={task} threadId={threadId} onAcceptance={() => onAcceptance(task.id)} />
+      {otherFiles.length > 0 && <details className="task-history">
+        <summary>其他成果 ({otherFiles.length})</summary>
+        <ul className="result-files" aria-label="其他成果文件">{otherFiles.map(file =>
+          <li key={file.url} className="result-file">
+            <Icon name={file.kind === "slddrw" ? "drawing" : "file"} />
+            <span className="result-file-name" title={file.name}>{file.name}</span>
             <div className="result-file-actions">
-              {previewable && <WorkbenchPreviewButton name={file} path={path} url={download + "&preview=1"} />}
-              <a className="icon-label" href={download} download aria-label={`下载 ${file}`}>下载</a>
+              <SolidWorksFilePreview file={file} />
+              <a className="icon-label" href={file.url} download aria-label={`下载 ${file.name}`}>下载</a>
             </div>
-          </li>;
-        })}
-      </ul>}
+          </li>)}</ul>
+      </details>}
     </li>;
   }
   return <li className="result-row">
-    <span className="result-icon"><Icon name={wps ? "file" : solidworks ? "block" : "drawing"} /></span>
+    <span className="result-icon"><Icon name={wps ? "file" : "drawing"} /></span>
     <div className="result-description">
       <div className="result-name" title={name}>{name}</div>
-      {!wps && !solidworks && <CadDeliveryStatus task={task} compact />}
+      {!wps && <CadDeliveryStatus task={task} compact />}
       {task.reportOutdated && <small className="task-warning">历史报告，仅适用于修订前的图纸</small>}
       {!wps && <TaskVersion task={task} currentVersion={currentVersion} result />}
-      {task.result?.desktopOpened && <small>{solidworks ? "已在 SolidWorks 中打开" : "已在 AutoCAD 中打开"}</small>}
+      {task.result?.desktopOpened && <small>已在 AutoCAD 中打开</small>}
       {task.result?.desktopOpenWarning && <small className="task-warning" role="status">{task.result.desktopOpenWarning}</small>}
     </div>
     <div className="result-actions" data-tutorial-artifact={task.result?.cadId}>
-      {solidworks || wps
+      {wps
         ? <WorkbenchPreviewButton name={name} path={task.result?.savedPath} url={fileUrl + "&preview=1"}
             tutorialTarget={wps ? "wps-result-open" : undefined} />
         : open && <Button variant="ghost" size="sm" icon="eye" aria-label={"预览 " + name}
             aria-controls="workbench-preview" onClick={() => open("cad", null, task.result?.cadId || task.id, name)}>预览</Button>}
-      {!wps && !solidworks && <Button size="sm" aria-haspopup="dialog" data-tutorial-target="acceptance-open"
+      {!wps && <Button size="sm" aria-haspopup="dialog" data-tutorial-target="acceptance-open"
         onClick={() => onAcceptance(task.id)}>查看验收</Button>}
       {wps && <a className="result-preview icon-label" href={fileUrl} aria-label={`下载 ${name}`} data-tutorial-target="wps-download">
         <Icon name="file" />下载 Word
       </a>}
-      {solidworks && <><a className="icon-label" href={fileUrl} download aria-label={`下载 ${name}`}>下载</a>
-        <OpenOutput receipt={task.result?.outputReceipt} /></>}
     </div>
   </li>;
 }
@@ -646,7 +628,6 @@ function Plan({ task, threadId, refresh, currentVersion, closeReview }) {
         <a className="icon-label" href={`/api/tasks?${new URLSearchParams({ thread: threadId, file: task.id, partial: "1" })}`}>
           下载部分模型
         </a>
-        <OpenOutput receipt={task.partialResult?.outputReceipt} />
       </div>}
     {canRetry && <Button variant="primary" icon="refresh" disabled={busy}
       onClick={() => void run({ action: "retry", version: task.attempt ?? 0 })}>{busy ? "提交中…" : "重试"}</Button>}

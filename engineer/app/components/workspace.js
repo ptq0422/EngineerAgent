@@ -21,6 +21,7 @@ import EmptyState from "./ui/empty-state";
 import Button from "./ui/button";
 import IconButton from "./ui/icon-button";
 import { LiveActivity, OpenPartPreview, OpenPreview, markThreadRunning } from "../lib/chat-context";
+import { solidWorksResultFiles } from "./solidworks-result";
 import { WorkspaceBrowser, LocalFileContent } from "./workspace-browser";
 import { commitConversationDraft, conversationScope, conversationsKey, conversationTitle, restoreConversations,
   startConversationDraft, updateConversation } from "../lib/conversation-state.mjs";
@@ -645,6 +646,13 @@ function Conversation({ threadId, currentThread, restored, selection, setSelecti
     }
     if (!["solidworks", "solidworks_mcp", "wps"].includes(task.kind)) return false;
     if (task.plan?.parallelBuild?.parts.some(part => task.parallelProgress?.[part.id]?.preview?.version)) return false;
+    if (task.kind.startsWith("solidworks")) {
+      const [file] = solidWorksResultFiles(task, threadId);
+      if (!file || !/\.(sldprt|sldasm|slddrw|step|stp|pdf)$/i.test(file.name)) return false;
+      openPreview({ name: file.name, path: file.path, previewUrl: file.url + "&preview=1",
+        snapshotUrl: file.snapshot ? file.url + "&snapshot=1" : undefined }, null, null, null, false);
+      return true;
+    }
     const path = result.primaryFile || result.savedPath;
     const name = result.filename || path?.split(/[\\/]/).at(-1);
     if (!name || !/\.(sldprt|sldasm|slddrw|step|stp|pdf|docx|xlsx)$/i.test(name)) return false;
