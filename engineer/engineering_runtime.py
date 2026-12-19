@@ -692,7 +692,7 @@ async def execute_task(task):
             elif task['kind'] == 'solidworks':
                 result = await build_radial_part(app.service, app.tool, artifact_path,
                                                  RadialPart.model_validate(plan['radialPart']), Path(template['snapshot']), phase,
-                                                 snapshot=True)
+                                                 snapshot=True, acceptance_rules=plan.get("acceptanceRules", ()))
             else:
                 if "reportRows" in plan:
                     result = await execute_source_report(plan, artifact_path, app.service, app.tool, phase)

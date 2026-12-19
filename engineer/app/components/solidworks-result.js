@@ -35,9 +35,12 @@ export function SolidWorksFilePreview({ file, variant }) {
 export default function SolidWorksResult({ task, threadId, onAcceptance }) {
   const files = solidWorksResultFiles(task, threadId);
   const primary = files[0];
-  const verdicts = (task.result?.modelChecks ?? []).map(check => check.result?.verdict);
+  const modelChecks = task.result?.modelChecks ?? [];
+  const verdicts = modelChecks.map(check => check.result?.verdict);
+  const recorded = new Set(modelChecks.flatMap(check => (check.result?.checks ?? []).map(row => row.basis?.id)));
+  const waiting = Object.keys(task.plan.sharedSpecifications ?? {}).some(id => !recorded.has(id));
   const status = verdicts.includes("fail") ? "验收未通过"
-    : verdicts.includes("inconclusive") ? "验收待核对"
+    : verdicts.includes("inconclusive") || waiting ? "验收待核对"
     : verdicts.includes("pass") ? "已记录的验收通过" : undefined;
   const meta = files.length > 1 ? `共 ${files.length} 个文件` : undefined;
   return <ArtifactCard name={primary?.name || task.plan.outputTitle || "SolidWorks 执行报告"}

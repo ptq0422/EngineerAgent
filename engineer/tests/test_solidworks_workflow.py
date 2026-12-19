@@ -9,6 +9,7 @@ from pydantic import ValidationError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from solidworks_workflow import RadialPart, build_radial_part
+from solidworks_evidence import pin_acceptance
 
 
 class SolidWorksTests(unittest.IsolatedAsyncioTestCase):
@@ -64,9 +65,14 @@ class SolidWorksTests(unittest.IsolatedAsyncioTestCase):
             return {"status": "success"}
 
         phase = AsyncMock()
+        acceptance = pin_acceptance([{"rule": "spec:1", "measure": "bbox_x"}], {
+            "spec:1": {"id": "spec:1", "expected": 15.01, "unit": "cm", "tolerance": 0.005,
+                       "source": "外径 15.01 cm"},
+        })
         with tempfile.TemporaryDirectory() as folder:
             target = Path(folder) / "part.sldprt"
-            result = await build_radial_part(service, tool, target, part, Path("test.prtdot"), phase)
+            result = await build_radial_part(service, tool, target, part, Path("test.prtdot"), phase,
+                                             acceptance_rules=acceptance)
             self.assertEqual(target.read_bytes(), b"solidworks-test")
         self.assertEqual([name for name in calls if name != "get_model_info"], [
             "create_part", "create_sketch", "add_circles", "exit_sketch", "create_extrusion",
@@ -75,4 +81,8 @@ class SolidWorksTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(calls), 18)
         self.assertEqual(result["bodies"], 1)
         self.assertEqual(len(result["measuredProfile"]), 7)
+        acceptance, = result["modelChecks"]
+        check, = [row for row in acceptance["result"]["checks"] if row.get("name") == "spec:1"]
+        self.assertEqual((150.1, 150, 0.05), (check["expected"], check["actual"], check["tolerance"]))
+        self.assertEqual("fail", acceptance["result"]["verdict"])
         phase.assert_awaited_once_with("verifying")

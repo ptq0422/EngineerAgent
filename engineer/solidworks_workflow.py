@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field, model_validator
 from starlette.exceptions import HTTPException
 from agent_activity import activity
 from engineering_tasks import digest
+from solidworks_evidence import acceptance_verdict, expectation_result, read_bound_expectations
 from solidworks_snapshot import capture_model_snapshot
 
 logger = logging.getLogger(__name__)
@@ -97,7 +98,7 @@ def measured_profile(plan, faces):
     return profile
 
 
-async def build_radial_part(service, tool, target, plan, template, phase, *, snapshot=False):
+async def build_radial_part(service, tool, target, plan, template, phase, *, snapshot=False, acceptance_rules=()):
     target.parent.mkdir(parents=True, exist_ok=True)
     snapshot_digest = None
     with TemporaryDirectory(prefix="sw-", dir=target.parent, ignore_cleanup_errors=True) as folder:
@@ -161,6 +162,15 @@ async def build_radial_part(service, tool, target, plan, template, phase, *, sna
                     geometry = measured["measured"]
                     faces = await call("list_faces", type="cylinder")
                     profile = measured_profile(plan, faces["faces"])
+
+                    async def read_saved_model(name, arguments):
+                        await check_active()
+                        return await call(name, **arguments.get("input_data", arguments))
+
+                    try:
+                        shared_checks = await read_bound_expectations(acceptance_rules, read_saved_model, geometry)
+                    except HTTPException as exc:
+                        shared_checks = [expectation_result(rule, detail=str(exc.detail)) for rule in acceptance_rules]
                     if snapshot:
                         checksum = digest(staged)
 
@@ -182,7 +192,7 @@ async def build_radial_part(service, tool, target, plan, template, phase, *, sna
                     except HTTPException:
                         logger.warning("Could not close SolidWorks task document", exc_info=True)
         staged.replace(target)
-    checks = list(measured.get("checks", []))
+    checks = [*measured.get("checks", []), *shared_checks]
     for index, (actual, expected) in enumerate(zip(profile, plan.circles(), strict=True)):
         label = ("外轮廓" if index == 0 else "中心通孔" if index == 1 and plan.bore_diameter
                  else f"安装孔 {index - int(bool(plan.bore_diameter))}")
@@ -195,5 +205,5 @@ async def build_radial_part(service, tool, target, plan, template, phase, *, sna
             "volumeMm3": geometry["volume_mm3"], "boundingBoxMm": geometry["bounding_box_mm"]["size"],
             "measuredProfile": profile,
             "modelChecks": [{"step": "最终验收", "tool": "verify_model",
-                             "result": {"verdict": "pass", "checks": checks}}],
+                             "result": {"verdict": acceptance_verdict(checks, "pass"), "checks": checks}}],
             **({"snapshotDigest": snapshot_digest} if snapshot_digest else {})}

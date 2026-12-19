@@ -133,7 +133,7 @@ def reconcile_sources(message, rules, replies):
     return questions
 
 
-def compile_source_rules(rules, plan, compiled):
+def compile_source_rules(rules, plan, compiled, *, id_prefix="source_acceptance"):
     if not rules:
         return []
     views = {view.id: view for view in plan.views}
@@ -143,7 +143,7 @@ def compile_source_rules(rules, plan, compiled):
     result, errors = [], []
     for index, row in enumerate(rules, 1):
         expected = row["expected"]
-        rule = {**row, "id": f"source_acceptance:{index}", "severity": "error"}
+        rule = {**row, "id": f"{id_prefix}:{index}", "severity": "error"}
         view_id = rule["view"]
         if view_id not in views:
             errors.append(f"{row['source']} 缺少视图 {view_id}")

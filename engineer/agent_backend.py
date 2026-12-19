@@ -56,6 +56,7 @@ from project_components import component_draft, library_for
 from cad_analysis import export_excel, file_digest, find_report, load_report, save_report, source_history
 from copy import deepcopy
 from engineering_parameters import binding_paths, DrawingParameter, bind_geometry, bind_plan_parameters, resolve_source_parameters
+from engineering_specifications import CadAcceptanceBinding, cad_specification_rows, extract_shared_specifications
 import cad_equipment_concepts as equipment
 import cad_plate_concepts as plates
 import cad_layout_concepts as concepts
@@ -80,7 +81,7 @@ from solidworks_tools import DRAWING_WRITE_TOOLS, LOFT_TERMINAL_GUIDANCE, SOLIDW
 from document_sources import (VISUAL_LIMIT, ChatAttachment, load_visuals, prepare_attachment, read_visual_sources,
                               source_catalog, workspace_visuals)
 from web_visuals import web_visuals
-from cad_plan_contract import operation_field_guide
+from cad_plan_contract import PlanRequirement, operation_field_guide
 from cad_draft import DrawingDraft, DraftPatch, DraftRead, expand_feature_rows
 from cad_point_links import PlanPointLink
 from cad_request_audit import RequestAudit, UnboundChange
@@ -104,7 +105,7 @@ from engineering_runtime import MAX_SOLIDWORKS_CONTINUATIONS
 from file_preview import uploaded_preview
 from solidworks_acceptance import SolidWorksAcceptanceRequest, run_operation
 from solidworks_acceptance_workflow import AcceptanceWorkflowRequest, run_acceptance
-from solidworks_evidence import acceptance_sources, pin_acceptance
+from solidworks_evidence import SolidWorksAcceptanceBinding, acceptance_sources, pin_acceptance
 from context_budget import compact_capability_index
 from workflow_intent import (
     WORKFLOW_NAMES, catalog_assembly_request, existing_cad_edit, separate_catalog_assembly,
@@ -458,6 +459,8 @@ class DrawingText(BaseModel):
 
 
 class Geometry(BaseModel):
+    acceptance_bindings: list[CadAcceptanceBinding] = Field(default_factory=list, max_length=80,
+        description="共享规格验收。只填写规格 ID、目标对象、视图和二维测量方式，预期值由后台填入。")
     semantic_proposals: list[Proposal] = Field(default_factory=list, max_length=32,
         description="新建图可按 cad_request_contract 逐条提出明确原文的对象和属性。grid 为孔阵列，entry 为入户首达房间，route 为指定设备检修距离最短，compare 为方案数量。不得填写推测、条件、否定或自定参数。")
     equipment_choice: concepts.LayoutChoice | None = Field(default=None, description="已比较的设备布置 token 和选案理由，代替 plan。")
@@ -1906,6 +1909,23 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
     parameter_snapshot = STORE.parameters(body.user_id, body.thread_id)
     context["engineering_parameters"] = parameter_snapshot
     context["engineering_parameter_rule"] = "已确认工程参数为本对话共同数据源，禁止自行改写。新要求与参数冲突时先要求用户在参数表更新。"
+    separate_geometry_planners = {"cad", "solidworks"} <= set(requested_families)
+    shared_specifications = {}
+    if continuation:
+        shared_specifications = continuation["task"]["plan"].get("sharedSpecifications", {})
+    elif separate_geometry_planners and not source_questions:
+        with activity("step", "提取共享工程规格"):
+            shared_specifications = await extract_shared_specifications(
+                request_turns, acceptance_sources(parameter_snapshot, source_acceptance, None),
+                sources, parameter_sources, run_react, files=context.get("workspace_files", ()))
+    if separate_geometry_planners or shared_specifications:
+        context["shared_specifications"] = list(shared_specifications.values())
+
+    specification_guidance = (
+        "shared_specifications 是已固定的共同设计规格。沿用其值、单位及公差。"
+        "验收只在 acceptance_bindings 填规格 ID 和本工作流的测量对象、方法。"
+        "同一规格的期望值无需另外填入本工作流自定规则。只绑定同一物理量。"
+    ) if shared_specifications else ""
 
     def plan_guard(family):
         if family in questions_by_family:
@@ -1995,19 +2015,26 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
             raise ValueError("安装示意缺少从组件库检索并插入的真实图块。请选取适用规格并同步孔径；"
                              "确实没有匹配件时，请先确认替代规格或图示方式。")
 
-    async def create_solidworks_part(output_title, outer_diameter, thickness, bore_diameter=0, bolt_pattern=None):
+    class RadialPartPlan(RadialPart):
+        acceptance_bindings: list[SolidWorksAcceptanceBinding] = Field(default_factory=list, max_length=80)
+
+    async def create_solidworks_part(output_title, outer_diameter, thickness, bore_diameter=0, bolt_pattern=None,
+                                     acceptance_bindings=None):
         if guard := plan_guard("solidworks"):
             return guard
         try:
-            radial = RadialPart(output_title=output_title, outer_diameter=outer_diameter,
-                               thickness=thickness, bore_diameter=bore_diameter, bolt_pattern=bolt_pattern)
+            radial = RadialPartPlan(output_title=output_title, outer_diameter=outer_diameter,
+                                   thickness=thickness, bore_diameter=bore_diameter, bolt_pattern=bolt_pattern,
+                                   acceptance_bindings=acceptance_bindings or [])
             executable, _ = server_config(ENGINEER)
             if not executable.is_file():
                 return {"error": "请先在工程服务端配置 SOLIDWORKS_MCP_EXE。"}
             template = STORE.pin(part_template())
         except (ValueError, HTTPException, OSError) as exc:
             return {"error": exc.detail if isinstance(exc, HTTPException) else str(exc)}
-        payload = {"outputTitle": radial.output_title, "template": template, "radialPart": radial.model_dump(),
+        payload = {"outputTitle": radial.output_title, "template": template,
+                   "radialPart": radial.model_dump(exclude={"acceptance_bindings"}),
+                   "acceptanceBindings": [item.model_dump(exclude_none=True) for item in radial.acceptance_bindings],
                    "outputFolder": body.workspace_path or conversation_directory(
                        await output_folder(body.user_id), body.user_id, body.thread_id)}
         return save_task("solidworks", "solidworks", payload)
@@ -2306,11 +2333,24 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
             return {"error": str(getattr(exc, "detail", exc))}
 
     def available_solidworks_acceptance():
+        if separate_geometry_planners or shared_specifications:
+            return shared_specifications
         cad = planned_tasks.get("cad") or (active_base if body.active_dwg else None)
         rules = acceptance_sources(parameter_snapshot, source_acceptance, (cad or {}).get("plan"))
         if continuation:
             rules = {**rules, **continuation["task"]["plan"].get("acceptanceSources", {})}
         return rules
+
+    def pin_model_specifications(plan):
+        bindings = plan.pop("acceptanceBindings", [])
+        if parallel := plan.get("parallelBuild"):
+            bindings = parallel.pop("acceptance_bindings", [])
+        if shared_specifications:
+            plan["sharedSpecifications"] = shared_specifications
+        if bindings:
+            rules = available_solidworks_acceptance()
+            plan["acceptanceRules"] = pin_acceptance(bindings, rules)
+            plan["acceptanceSources"] = {item["rule"]: rules[item["rule"]] for item in bindings if item["rule"] in rules}
 
     class SolidWorksAcceptanceQuery(BaseModel):
         offset: int = Field(default=0, ge=0)
@@ -2707,7 +2747,7 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
     async def create_drawing(entities=None, dimensions=None, texts=None, unit=None, parameter_bindings=None,
                              stages=None, output_title=None, assumptions=None, plan=None, title_fields=None, sheet=None,
                              source_parameters=None, layout_choice=None, plate_choice=None, equipment_choice=None,
-                             semantic_proposals=None):
+                             semantic_proposals=None, acceptance_bindings=None):
         nonlocal plan_error, coverage_error, parameter_questions, rejected_drawing
         if guard := plan_guard("cad"):
             return guard
@@ -2749,6 +2789,7 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
             "parameter_bindings": parameter_bindings, "stages": stages, "output_title": output_title,
             "assumptions": assumptions, "plan": None if selection else plan,
             "semantic_proposals": semantic_proposals,
+            "acceptance_bindings": acceptance_bindings,
             "title_fields": title_fields, "sheet": sheet, "source_parameters": source_parameters,
         })
 
@@ -2782,7 +2823,8 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
             geometry = Geometry.model_validate({**bound, "parameter_bindings": parameter_bindings or {}, "stages": stages or [],
                                                 "assumptions": assumptions or [], "dimensions": dimensions or [], "texts": texts or [],
                                                 "plan": plan, "title_fields": title_fields or {}, "sheet": sheet,
-                                                "source_parameters": source_parameters or []})
+                                                "source_parameters": source_parameters or [],
+                                                "acceptance_bindings": acceptance_bindings or []})
             resolved_parameters = resolve_source_parameters(geometry.source_parameters, sources, parameter_sources)
             if any("lengthEquation" in row and not row.get("withdrawnBy")
                    for row in request_contract["clauses"]) and (not geometry.source_parameters or geometry.plan is None):
@@ -2840,6 +2882,15 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
                     and not any(tool == "dimension_create" for tool, _ in calls)):
                 raise ValueError("工程图缺少原生尺寸标注。请为关键轮廓及安装接口补上关联尺寸后提交。")
             workbook_rules = compile_source_rules(source_acceptance, plan_v2, compiled)
+            shared_rows = cad_specification_rows(geometry.acceptance_bindings, shared_specifications)
+            shared_rules = compile_source_rules(shared_rows, plan_v2, compiled, id_prefix="shared_acceptance")
+            if shared_rules:
+                # Retain authored verification for future plan recompilation.
+                declared = [PlanRequirement.model_validate({
+                    "id": rule["id"], "kind": rule["kind"], "target": rule["target"], "view": rule["view"],
+                    "expected": rule["source_expected"],
+                }) for rule in shared_rules]
+                plan_v2 = plan_v2.model_copy(update={"requirements": [*plan_v2.requirements, *declared]})
             coverage, coverage_rules = check_drawing_coverage(acceptance, plan_v2, compiled) if acceptance else ([], [])
             issues = coverage_errors(coverage)
             if issues:
@@ -2876,7 +2927,7 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
         unit, unit_code = UNITS[plan_v2.unit]
         payload = {"calls": calls, "callOutputs": compiled["call_outputs"], "callViews": compiled["call_views"],
                    "runtimeOperations": compiled["runtime_operations"],
-                   "requirements": [*compiled["requirements"], *coverage_rules, *workbook_rules],
+                   "requirements": [*compiled["requirements"], *coverage_rules, *workbook_rules, *shared_rules],
                    "viewOutputs": compiled["view_outputs"], "viewFrames": compiled["view_frames"],
                    "planV2": plan_v2.model_dump(mode="json"), "geometry": geometry.model_dump(exclude={"semantic_proposals"}),
                    "unit": unit, "unitCode": unit_code,
@@ -3066,14 +3117,18 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
             web_image_cache[key] = result
             return result
 
-    web_tools = []
-    web_prompt = "本轮未启用联网搜索，不得声称已联网或引用本轮未查阅的在线资料。"
-    if body.web_search:
-        web_tools.extend((
+    def online_planning_tools():
+        if not body.web_search:
+            return ()
+        return (
             ability(search_online, f"通过 DeepSeek 搜索公开互联网。{DEEPSEEK_QUERY_RULE}返回来源、日期和摘要。", WebQuery),
             ability(read_web_document, "读取本轮搜索来源的网页正文并返回节选。只读取，不写入工作区。", WebDocument),
             ability(inspect_web_images, "读取本轮搜索来源的网页插图、PDF 页面或 DOCX 插图，由当前模型识读。", WebVisual),
-        ))
+        )
+
+    web_tools = online_planning_tools()
+    web_prompt = "本轮未启用联网搜索，不得声称已联网或引用本轮未查阅的在线资料。"
+    if body.web_search:
         web_prompt = (
             "联网搜索已启用。在用户要求联网，或工程参数、标准、版本缺失且相关工作区和 search_standards 没有充分依据时，"
             "应调用 search_online，再给出带单位、版本与适用条件的建议。"
@@ -3092,8 +3147,13 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
         ability(create_wps_document, "规划可编辑的 WPS 文档，提交完整正文和章节，交后台生成 DOCX。", DocumentPlan),
         ability(create_document_report, "规划可编辑的 Word 核对表或检验记录，逐项引用来源，交后台写入。", ReportPlan),
     )
-    clarification_tool = ability(clarify_workflows, "仅提交无法推导、采用默认或按授权决定的交付阻塞项，以及用户明确要求先确认的事项。跨工作流共用的问题只提交一次。", WorkflowClarification)
-    standards_tool = ability(search_standards, "检索工程资料。standards 查规范条款和约定，design 查设计方法、原厂选型和技术手册，all 查两个库。", StandardsQuery)
+    def planning_support():
+        return (
+            ability(clarify_workflows, "仅提交无法推导、采用默认或按授权决定的交付阻塞项，以及用户明确要求先确认的事项。跨工作流共用的问题只提交一次。", WorkflowClarification),
+            ability(search_standards, "检索工程资料。standards 查规范条款和约定，design 查设计方法、原厂选型和技术手册，all 查两个库。", StandardsQuery),
+        )
+
+    clarification_tool, standards_tool = planning_support()
     create_drawing_tool = ability(create_drawing, "规划新建 CAD 任务单。用 region 记录空间边界；门用 opens_into、组件用 inputs.region 表达归属，系统生成相应验收。", Geometry)
     draft_tools = (
         ability(read_drawing_draft, "按对象 ID 读取本轮退回草稿的几何、标注、视图或验收条目。", DraftRead),
@@ -3130,7 +3190,7 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
         read_cad_tool,
         ability(modify_drawing, "在已核对的 DWG 上规划成组修改，支持线段端点、轻量多段线顶点和凸度、原生线性尺寸测量点。", CadModification),
     )
-    solidworks_tool = ability(create_solidworks_part, "规划 SolidWorks 圆盘、轮毂或法兰零件，单位毫米。", RadialPart)
+    solidworks_tool = ability(create_solidworks_part, "规划 SolidWorks 圆盘、轮毂或法兰零件，单位毫米。", RadialPartPlan)
     solidworks_tools = (
         solidworks_tool,
         *((ability(plan_solidworks_parallel, "提交从零创建多个独立零件的任务。写明各零件尺寸和共享接口，可选总装和出图。各零件由后台单独规划、并行建模，全部保存成功后才总装。", SolidWorksParallelPlan),) if not continuation else ()),
@@ -3197,6 +3257,7 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
                 "对装配实例使用当前装配中的完整引用路径，重复实例配合已核实的 Name2。重新打开、另存、替换或切换配置后重新核对。"
                 "如果现有成果无法使用，只重建所需部分。不要重做已经完成且可复用的文档，也不要靠旧节点的结果引用运行。"
                 "保留原规格和交付目标。只在最后一个阶段的任务单填写 final_verification，验收由后台在文件保存后执行并反馈。"
+                + specification_guidance +
                 "按绝对路径用 open_model 打开已保存的模型，修改结果保存到新的 $output 文件。"
                 "仅当 solidworks_native_drawing_requested 为真时规划 SolidWorks 出图。所需装配图可复用已保存的总装调用 generate_drawing_package，"
                 "write_model_properties=false。按规格书填写 assembly_spec 的 source、fits 和 instructions，"
@@ -3234,6 +3295,9 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
             new_plan["finalVerification"] = {**new_plan.get("finalVerification", {}), **old_plan["finalVerification"]}
         if old_plan.get("continuationRequest"):
             new_plan["continuationRequest"] = old_plan["continuationRequest"]
+        if old_plan.get("dwgReferences"):
+            new_plan["dwgReferences"] = old_plan["dwgReferences"]
+        pin_model_specifications(new_plan)
         if old_plan.get("reasoningEffort"):
             new_plan.update(repairProfile=old_plan["repairProfile"], reasoningEffort=old_plan["reasoningEffort"])
         if citations:
@@ -3451,14 +3515,9 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
         "你是当前对话的 SolidWorks 工程助手。逐一处理用户要求，沿用工作区资料与已确认的工程参数。"
         "用户仅要求检查已保存文件时，直接报告实测结果，无需创建建模任务单。"
         "建模所需信息足够时提交任务单，等用户在任务卡确认后执行。"
-        + solidworks_instructions + web_prompt
+        + solidworks_instructions + specification_guidance + web_prompt
     )
     planning_prompt = cross_workflow_prompt + solidworks_instructions + document_prompt + unit_context + web_prompt
-    if {"cad", "solidworks"} <= set(requested_families):
-        planning_prompt += (
-            "没有参数表或 Excel 可复用时，先在二维草稿中登记可共享的尺寸规则，"
-            "再让 SolidWorks 任务引用这些规则 ID。草稿提交顺序与用户指定的执行顺序独立。"
-        )
     if requested_families:
         context["requested_workflows"] = [WORKFLOW_NAMES[family] for family in requested_families]
         context["workflow_order"] = "sequential" if ordered else "independent"
@@ -3522,6 +3581,8 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
                 payload = await plan_cad_record(body, active_base, path, parameter_snapshot, WPS_ROOT)
             save_task("wps", "wps", payload)
             reply = ""
+        elif separate_geometry_planners:
+            reply = ""
         elif document_requested and not requested_families:
             reply = await run_react(
                 json.dumps(context, ensure_ascii=False), "你是工程文档助手。" + planning_prompt,
@@ -3584,11 +3645,12 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
         raise write_error
     followup_families = list(dict.fromkeys([*required_plans, *(["cad"] if rejected_drawing else [])]))
     supplemental_intro = ""
-    for family in followup_families:
+    planner_usage = []
+
+    async def plan_family(family, *, dedicated=False):
+        nonlocal plan_error
         if plan_guard(family):
-            continue
-        # A model can end a tool round after its first task. Give the missing
-        # deliverable a focused planning pass with only its applicable tools.
+            return ""
         planned_inputs = []
         for item, previous in planned_tasks.items():
             plan = previous["plan"]
@@ -3632,6 +3694,9 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
         try:
             instructions = fresh_cad_prompt if fresh_drawing else CAD_PROMPT + planning_prompt
             tools = family_tools[family]
+            if dedicated and family == "cad":
+                instructions = CAD_PROMPT + planning_defaults + unit_context + specification_guidance + web_prompt
+                tools = (*cad_tools, *assembly_tools)
             if family == "cad" and linked_plan_edit:
                 tools = revision_tools
                 instructions = CAD_PROMPT + planning_defaults + linked_prompt
@@ -3643,17 +3708,21 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
                 tools = (*cad_creation_tools, *assembly_tools)
             followup_prompt = "此轮只补齐 plan_only_workflow 对应的任务。"
             followup_iterations = 8 if family == "cad" and drawing_draft.payload is not None else 4
+            if dedicated and family == "cad":
+                followup_iterations = 10
             if family == "solidworks":
                 instructions = solidworks_prompt
                 followup_iterations = None
                 tools = (*tools, workspace_tool, workspace_file_tool, workspace_visual_tool)
                 if rejected_solidworks_node:
                     followup_prompt += "用一次 revise_solidworks_operations 提交 rejected_solidworks_node、其他已知错误节点及必须调整的依赖。"
+            support_tools = planning_support() if dedicated else (clarification_tool, standards_tool)
+            online_tools = online_planning_tools() if dedicated else ()
             followup_reply = await run_react(json.dumps(remaining_context, ensure_ascii=False),
-                            instructions + followup_prompt, *tools, clarification_tool, standards_tool,
+                             instructions + followup_prompt, *tools, *support_tools, *online_tools,
                             max_iterations=followup_iterations,
-                            completed=(lambda: "cad" in planned_tasks and "cad" not in questions_by_family)
-                            if family == "cad" and fresh_drawing else None)
+                             completed=(lambda: family in planned_tasks or family in questions_by_family)
+                             if dedicated or family == "cad" and fresh_drawing else None)
             if family == "solidworks" and followup_reply and not "".join(supplement).strip().endswith(followup_reply):
                 supplement.append(followup_reply)
         except HTTPException as exc:
@@ -3664,8 +3733,22 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
                 plan_error = exc.detail
         finally:
             TEXT_STREAM.reset(token)
-        if supplement and family in planned_tasks:
-            supplemental_intro = "".join(supplement).strip()
+            if dedicated and (usage := CONTEXT_USAGE.get()):
+                planner_usage.append(usage)
+        return "".join(supplement).strip() if supplement and family in planned_tasks else ""
+
+    if separate_geometry_planners and not source_questions:
+        initial = await asyncio.gather(plan_family("cad", dedicated=True), plan_family("solidworks", dedicated=True),
+                                       return_exceptions=True)
+        for item in initial:
+            if isinstance(item, BaseException):
+                raise item
+            if item:
+                supplemental_intro = item
+    for family in followup_families:
+        intro = await plan_family(family, dedicated=separate_geometry_planners and family in {"cad", "solidworks"})
+        if intro:
+            supplemental_intro = intro
     if component_drafts and "cad" not in questions_by_family:
         drawing = planned_tasks.get("cad")
         if drawing:
@@ -3680,7 +3763,7 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
                        for hit in list(web_hits.values())[:8]],
         "workspaceChanged": workspace_changed,
         "webWarning": next(iter(web_warnings), None),
-        "contextUsage": CONTEXT_USAGE.get(),
+        "contextUsage": max(planner_usage, key=lambda usage: usage.get("tokens", 0), default=CONTEXT_USAGE.get()),
     }
     if questions_by_family:
         families = dict.fromkeys([*requested_families, *questions_by_family, *planned_tasks])
@@ -3720,19 +3803,14 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
         for family in visible_order:
             key = f"{family}:{request_key}"
             draft = planned_tasks[family]
+            if family == "cad" and shared_specifications:
+                draft["plan"]["sharedSpecifications"] = shared_specifications
             if family == "solidworks" and solidworks_dwg_readings:
                 draft["plan"]["dwgReferences"] = list(solidworks_dwg_readings.values())
+            if family == "solidworks":
+                pin_model_specifications(draft["plan"])
             if draft["kind"] == "solidworks_mcp":
                 plan = draft["plan"]
-                bindings = plan.pop("acceptanceBindings", [])
-                if parallel := plan.get("parallelBuild"):
-                    bindings = parallel.pop("acceptance_bindings", [])
-                if bindings:
-                    rules = available_solidworks_acceptance()
-                    plan["acceptanceRules"] = pin_acceptance(bindings, rules)
-                    plan["acceptanceSources"] = {row["rule"]: rules[row["rule"]] for row in bindings if row["rule"] in rules}
-                if continuation and not plan.get("dwgReferences") and continuation["task"]["plan"].get("dwgReferences"):
-                    plan["dwgReferences"] = continuation["task"]["plan"]["dwgReferences"]
                 await ensure_delivery_plan(plan, latest_request)
             batch.append((key, draft["kind"], draft["plan"], preceding))
             if ordered and family in requested_families:

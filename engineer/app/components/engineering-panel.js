@@ -374,6 +374,21 @@ function Plan({ task, threadId, refresh, currentVersion, closeReview }) {
   const resources = <>
     {Object.values(task.activityRuns ?? {}).map(activity =>
       <ToolCallList key={activity.id} run={activity} label={activity.model} />)}
+    {Object.keys(plan.sharedSpecifications ?? {}).length > 0 && <details className="task-resources">
+      <summary>共同工程规格</summary>
+      <div className="confirmation-scroll" role="region" tabIndex={0} aria-label="共同工程规格">
+        <table>
+          <thead><tr>{["编号", "规格", "期望", "比较容差", "来源"].map(label =>
+            <th scope="col" key={label}>{label}</th>)}</tr></thead>
+          <tbody>{Object.values(plan.sharedSpecifications).map(spec =>
+            <tr key={spec.id}>
+              <td>{spec.id}</td><th scope="row">{spec.label}</th>
+              <td>{spec.expected} {spec.unit}</td><td>±{spec.tolerance} {spec.unit}</td>
+              <td>{spec.source}<small>{spec.toleranceSource}</small></td>
+            </tr>)}</tbody>
+        </table>
+      </div>
+    </details>}
     {plan.template && <section className="task-resources" aria-label="模板来源">
       <h4>模板来源</h4>
       <p>{plan.template.name} · SHA-256 <code title={plan.template.digest}>{plan.template.digest.slice(0, 12)}</code></p>

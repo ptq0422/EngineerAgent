@@ -336,7 +336,7 @@ def evaluate_relation(rule, facts):
             return False, f"缺少尺寸 {rule['target']} 的实测值"
         actual = dimension["measurement"]
         target = expected.get("value", linear_distance(first, second, axis) / view_scale)
-        passed = math.isclose(actual, target, rel_tol=0, abs_tol=TOLERANCE)
+        passed = math.isclose(actual, target, rel_tol=0, abs_tol=expected.get("tolerance", TOLERANCE))
         return passed, f"要求 {target:g}，实测 {actual:g} {expected.get('unit', '')}".rstrip()
 
     if rule["kind"] == "diameter_relation":
@@ -450,6 +450,8 @@ def bind_reference_rule(rule, owners, views, unit, *, groups=None, facts=None):
         if "value" in expected:
             source = source_unit(expected.get("unit", unit))
             expected["value"] = _plan_length(expected["value"], source, unit)
+            if "tolerance" in expected:
+                expected["tolerance"] = _plan_length(expected["tolerance"], source, unit, allow_zero=True)
         expected["unit"] = unit
     if grouped and kind in MEMBER_MEASUREMENTS:
         if kind == "feature_geometry" and "center" in expected:
