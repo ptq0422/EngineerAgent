@@ -216,7 +216,7 @@ export function TaskReviewDialog({ task, threadId, currentVersion, view, setView
     dialog.current?.querySelector(".task-review-content")?.scrollTo(0, 0);
   }, [view]);
 
-  return <dialog data-cad-review={["create","modify"].includes(task.kind) || undefined} className="task-review-dialog engineering-review-dialog" ref={dialog} aria-labelledby={titleId} data-tutorial-task={task.id}
+  return <dialog data-cad-acceptance={acceptance && ["create", "modify"].includes(task.kind) || undefined} data-cad-review={["create","modify"].includes(task.kind) || undefined} className="task-review-dialog engineering-review-dialog" ref={dialog} aria-labelledby={titleId} data-tutorial-task={task.id}
     onClose={event => { if (!event.currentTarget.open) onClose(); }}>
     <div className="task-review-frame">
       <header className="task-review-header">
@@ -224,7 +224,8 @@ export function TaskReviewDialog({ task, threadId, currentVersion, view, setView
           <span className="task-review-context">{acceptance ? "图纸验收" : "任务单"}</span>
           <h2 id={titleId} ref={heading} tabIndex={-1}>{name}</h2>
         </div>
-        <TaskStatus task={task} role="status" />
+        {(!acceptance || !completed || !["create", "modify"].includes(task.kind) || task.reportOutdated || task.result?.saveError) &&
+          <TaskStatus task={task} role="status" />}
         <IconButton icon="close" label="关闭任务窗口" onClick={() => dialog.current.close()} />
       </header>
       <div className="task-review-content" data-tutorial-target="task-content">
@@ -310,14 +311,15 @@ function ResultRow({ task, threadId, currentVersion, onAcceptance }) {
       </ul>}
     </li>;
   }
-  return <li className="result-row">
+  const cadResult = ["create", "modify"].includes(task.kind);
+  return <li className={cadResult ? "result-row cad-result" : "result-row"}>
     <span className="result-icon"><Icon name={wps ? "file" : solidworks ? "block" : "drawing"} /></span>
     <div className="result-description">
       <div className="result-name" title={name}>{name}</div>
       {!wps && !solidworks && <CadDeliveryStatus task={task} compact />}
       {task.reportOutdated && <small className="task-warning">历史报告，仅适用于修订前的图纸</small>}
-      {!wps && <TaskVersion task={task} currentVersion={currentVersion} result />}
-      {task.result?.desktopOpened && <small>{solidworks ? "已在 SolidWorks 中打开" : "已在 AutoCAD 中打开"}</small>}
+      {!wps && <TaskVersion task={task} currentVersion={currentVersion} result showDesktop={cadResult} />}
+      {!cadResult && task.result?.desktopOpened && <small>{solidworks ? "已在 SolidWorks 中打开" : "已在 AutoCAD 中打开"}</small>}
       {task.result?.desktopOpenWarning && <small className="task-warning" role="status">{task.result.desktopOpenWarning}</small>}
     </div>
     <div className="result-actions" data-tutorial-artifact={task.result?.cadId}>
@@ -326,9 +328,9 @@ function ResultRow({ task, threadId, currentVersion, onAcceptance }) {
             tutorialTarget={wps ? "wps-result" : undefined}>
           {solidworks && <OpenOutput receipt={task.result?.outputReceipt} />}
         </FilePreviewDialog>
-        : <Button variant="ghost" size="sm" aria-label={"预览 " + name}
+        : <Button variant={cadResult ? "secondary" : "ghost"} size="sm" aria-label={"预览 " + name}
             onClick={() => openTaskDrawing(task, threadId, name)}>{caption}</Button>}
-      {!wps && !solidworks && <Button size="sm" aria-haspopup="dialog" data-tutorial-target="acceptance-open"
+      {!wps && !solidworks && <Button icon="task" size="sm" aria-haspopup="dialog" data-tutorial-target="acceptance-open"
         onClick={() => onAcceptance(task.id)}>查看验收</Button>}
       {wps && <a className="result-preview icon-label" href={fileUrl} aria-label={`下载 ${name}`} data-tutorial-target="wps-download">
         <Icon name="file" />下载 Word

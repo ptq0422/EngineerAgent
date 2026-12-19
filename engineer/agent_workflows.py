@@ -70,15 +70,16 @@ async def prepare_components(client, tool, calls):
         return
     for attempt in range(3):
         offset = 0
-        while offset is not None and pending:
+        while offset is not None:
             page = await tool(client, "component_list", offset=offset, limit=100)
             pending.difference_update(row["component_id"] for row in page["components"])
+            if not pending:
+                return
             offset = page["next_offset"]
-        if not pending:
-            return
         if attempt < 2:
             await asyncio.sleep(1)
-    raise HTTPException(422, "所选组件当前无法读取，请在组件库重新查找。")
+    raise HTTPException(422, f"工作台组件库未找到 {len(pending)} 个指定图块。"
+                            f"请从组件库重新复制引用后规划。缺失 ID：{'、'.join(sorted(pending)[:5])}")
 
 
 async def prepare_call_layers(client, tool, drawing, calls):
@@ -121,6 +122,8 @@ def component_resource_digest(source):
 
 def verify_component_resources(resources):
     for resource in resources or []:
+        if resource.get("library") == "designcenter":
+            raise HTTPException(409, "旧任务引用了 AutoCAD 安装示例。请从工作台组件库复制引用，重新规划并确认。")
         source = Path(resource["source"])
         if not source.is_file() or component_resource_digest(source) != resource["sha256"]:
             raise HTTPException(409, f"组件“{resource['name']}”在任务确认后发生变化，请重新搜索并规划。")

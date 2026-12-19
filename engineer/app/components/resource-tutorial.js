@@ -11,9 +11,9 @@ const tutorials = {
       { title: "按文件名查找规范", targets: ["knowledge-query"],
         description: "在搜索框输入规范名称或编号，下方文件列表会随输入更新。试试输入一份已有规范的名称。" },
       { title: "检索规范正文", targets: ["knowledge-submit", "knowledge-query"],
-        description: "也可以输入「图层」「线型」等关键词，然后点击「检索正文」。" },
+        description: "也可以输入「尺寸」「单位」等关键词，然后点击「检索正文」。" },
       { title: "阅读命中片段", targets: ["knowledge-hit", "knowledge-results", "knowledge-files"],
-        description: "正文检索结果会显示命中片段，部分结果还会显示章节。可从结果或文件列表下载原文核对。" },
+        description: "正文检索结果会高亮匹配词。长片段可以展开，未找到原词的片段会单独提示。可从结果或文件列表下载原文核对。" },
     ] }],
   },
   templates: {

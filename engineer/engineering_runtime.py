@@ -21,7 +21,7 @@ from wps_document_workflow import execute_new_document, execute_source_report, e
 from solidworks_workflow import RadialPart, build_radial_part
 from solidworks_tools import execute_sequence, primary_solidworks_file, read_resume, resume_manifest, verified_feature_reference
 from solidworks_trace import CURRENT_TRACE, SolidWorksTrace
-from cad_request_evidence import assess_request
+from cad_request_evidence import assess_request, link_delivery_records
 from cad_resources import verify_resources
 from cad_plan_revision import verify_revision_base
 from cad_wps_report import verify_report_source
@@ -889,6 +889,11 @@ async def request(body: TaskRequest):
         tasks = STORE.list(body.user_id, body.thread_id)
         notes = []
         for task in tasks:
+            # Resolve legacy evidence for display without rewriting the archived result or review receipt.
+            if task["kind"] == "create" and task["status"] == "completed":
+                result = task.get("result") or {}
+                if evidence := result.get("requestEvidence"):
+                    task["result"] = {**result, "requestEvidence": link_delivery_records(task["plan"], result, evidence)}
             present_solidworks_delivery(task)
             task['dependencyPending'] = STORE.is_dependency_pending(task)
             failure_notes = task.pop("failureNotes", {})

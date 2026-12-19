@@ -272,7 +272,8 @@ CAD_PROMPT = (
     "inputs 给两个 anchors，如 [hole_a:center,plate:vertex.0]。轮廓包络中点用 :bounds_center，"
     "也支持线段的 :start、:end 和轮廓极值 :min_x、:max_x、:min_y、:max_y。轮廓有多处等极值时，明确角点可用 :vertex.序号。"
     "尺寸必须落在真正参与测量的边、圆心或基准线上。水平或垂直测量点可省略 axis，其他情况明确给 axis（x、y 或 aligned）。"
-    "标注位置 position 可省略或写 auto。水平尺寸可指定 top 或 bottom，垂直尺寸可指定 left 或 right，也可给二维坐标。"
+    "关联尺寸默认省略 parameters.position 或用 auto，让后端综合避让。仅在用户或资料明确限定排布时指定水平尺寸 top/bottom、垂直尺寸 left/right 或固定坐标。"
+    "若同一基准边有多个等价测量点，优先选靠近被测特征的端点，避免尺寸界线贯穿视图。保留用户或资料指定的锚点。"
     "工程图需标注关键尺寸，草稿退回后修正引用或方向，保留应有的尺寸。"
     "提供 source_drawing_acceptance 时，沿用其中的视图、对象及测量点 ID。程序会直接对照附件规则验收，不要在 requirements 重复提交这些规则，source_parameters 仅用于实际几何参数绑定。confirmed_clauses 表示用户已确认的冲突处理，采用表值。直径和外廓尺寸验收可引用整个阵列，逐个成员核对。"
     "独立的 linear_dimension_relation 只在需要额外验收时填写。target 必须是原生线性尺寸 ID，"
@@ -573,7 +574,7 @@ class ComponentQuery(BaseModel):
     query: str = Field(default="", max_length=100)
     spec: str = Field(default="", max_length=100)
     offset: int = Field(default=0, ge=0, le=100000)
-    library: Literal["project", "components", "custom", "designcenter"] | None = None
+    library: Literal["project", "components", "custom"] | None = None
 
 
 class ComponentSearch(ComponentQuery):
@@ -595,6 +596,7 @@ class ResourceUser(BaseModel):
 
 
 class BoundComponentQuery(ComponentQuery, ResourceUser):
+    include_previews: bool = False
     project_path: str | None = Field(default=None, max_length=32_000)
 
 
@@ -630,6 +632,7 @@ async def service(name: str, *, component_library=None, component_root=None):
         # The MCP stdio client forwards a minimal environment by default.
         env.update({key: os.environ[key] for key in AUTOCAD_ENV if key in os.environ})
     if name == "autocad":
+        env["AUTOCAD_MCP_WORKBENCH_ONLY"] = "1"
         env.pop("AUTOCAD_MCP_PROJECT_COMPONENT_DIR", None)
         if component_library and component_library.is_dir():
             env["AUTOCAD_MCP_PROJECT_COMPONENT_DIR"] = str(component_library)
@@ -1110,7 +1113,8 @@ async def cad_library(body: LibraryRequest):
 COMPONENT_PAGE_SIZE = 25
 
 
-async def components(body: ComponentQuery, snapshot_sink=None, project_root=None, user_id=None, component_root=None):
+async def components(body: ComponentQuery, snapshot_sink=None, project_root=None, user_id=None, component_root=None,
+                     include_previews=False):
     COMPONENT_ROOT.mkdir(parents=True, exist_ok=True)
     library = library_for(project_root)
     if body.library == "project" and (not library or not library.is_dir()):
@@ -1123,6 +1127,7 @@ async def components(body: ComponentQuery, snapshot_sink=None, project_root=None
         await tool(client, "acad_start", wait_seconds=100)
         for attempt in range(3):
             result = await tool(client, "component_search", query=body.query, limit=COMPONENT_PAGE_SIZE,
+                                **({"include_previews": True} if include_previews else {}),
                                 **({"spec": body.spec} if body.spec else {}),
                                 **({"library": body.library} if body.library else {}),
                                 **({"offset": body.offset} if body.offset else {}))
@@ -1139,14 +1144,16 @@ async def components(body: ComponentQuery, snapshot_sink=None, project_root=None
     return {"components": [
         {**{key: row[key] for key in ("component_id", "name", "category", "block_name", "unit_code", "unit",
                                      "spec", "library", "base_point", "size", "ports")},
-         "source_ref": row.get("source_ref", Path(row["source"]).name), "same_name_count": row.get("same_name_count", 1)}
+         "source_ref": row.get("source_ref", Path(row["source"]).name), "same_name_count": row.get("same_name_count", 1),
+         **({"preview": row.get("preview")} if include_previews else {})}
         for row in result["components"]
     ], "total": result["total"], "warnings": warnings, "next_offset": result.get("next_offset"),
         "offset": result.get("offset", body.offset), "page_size": result.get("page_size", COMPONENT_PAGE_SIZE)}
 
 
 async def bound_components(body: BoundComponentQuery):
-    return await components(body, project_root=body.project_path, user_id=body.user_id)
+    return await components(body, project_root=body.project_path, user_id=body.user_id,
+                            include_previews=body.include_previews)
 
 
 async def validate_components(body: BoundComponentQuery):
@@ -2724,7 +2731,9 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
         *draft_tools,
         ability(clarify_cad, "仅提交 AutoCAD 的实际阻塞项，或用户明确要求先确认的事项。", CadClarification),
         ability(search_cad_resources, "按名称搜索已配置的 PAT 和 LIN 资源。自定义填充把名称放在 hatch 操作的 pattern 或闭合实体的 hatch_pattern，自定义线型把名称放在实体或 v2 特征 geometry 的 line_style。", CadResourceQuery),
-        ability(search_components, "查找图块，返回 ID、单位、基点和接口。查多个构件时一次传 queries，逐条填写名称和规格。可指定组件库 library。", ComponentSearch),
+        ability(search_components, "查找图块，返回 ID、单位、基点和接口。查多个构件时一次传 queries，逐条填写名称、规格和 library。"
+                "只使用工作台组件库：内置 components、用户 custom、当前项目 project。用户粘贴的组件引用优先按完整 ID 查询，"
+                "必须使用该 ID，不得按同名图块替换。未指定来源时可省略 library。", ComponentSearch),
         define_component_tool,
     )
     read_cad_tool = ability(inspect_drawing, "只读查看已有 DWG 的单位、实体几何及线性尺寸测量点。已知多个句柄时传 handles。", CadInspection)
@@ -2882,7 +2891,8 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
         CAD_PROMPT + planning_defaults + unit_context + web_prompt
         + "本轮只交付新的二维 DWG。提交前核对特征引用、尺寸操作的测量点及图纸单位。"
         "直线、圆、多段线等直接绘制的对象放在 plan.features；plan.operations 用于投影、填充、组件插入等操作。"
-        "组件库优先是选件偏好。需要查多个构件时集中在一次 search_components 的 queries。查无匹配时，按已有尺寸和视向用可编辑实体表达，记录需要确认的替代。"
+        "用户指定库来源或要求真实图块时必须遵守，查无匹配先询问，不得自行换库或仿画。"
+        "需要查多个构件时集中在一次 search_components 的 queries。仅偏好使用组件库时，查无匹配可按已有尺寸和视向用可编辑实体表达，记录需要确认的替代。"
         "首次新建时按 cad_request_contract 为支持且明确的条目填写 semantic_proposals，使用原始条目 ID 和原文对象名。"
         "条件、否定和设计假设不得转成无条件候选。返回 planned 后停止提交。"
         "比较后先读 requestReview，eligible 为空时调整方案，不得忽略冲突。若有 swapSearch，说明换位前后的检修距离和其他设备的取舍。"

@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { parseDwgSvg } from "../lib/dwg-svg.mjs";
+import { dimensionFit, dimensionObstacles } from "../lib/dwg-dimension-fit.mjs";
 import { cadDisplayCategory, cadEntityVisible, defaultCadDisplay } from "./cad-drawing-tools";
 import EntityInspector, { entityShape } from "./entity-inspector";
 import Button from "./ui/button";
@@ -32,18 +33,41 @@ function pickEdge(event) {
 export function enhanceDimensions(svg, entities) {
   const handles = new Set(entities.filter(e => e.type === "DIMENSION").map(e => String(e.handle)));
   const labels = new Set();
+  const blocks = new Set();
   for (const group of svg.querySelectorAll("g[data-dwg-handle]")) {
     if (!handles.has(group.dataset.dwgHandle)) continue;
+    blocks.add(group);
     for (const text of group.querySelectorAll("text[font-size]")) labels.add(text);
     for (const use of group.querySelectorAll("use[href]")) {
       const block = svg.getElementById(use.getAttribute("href").slice(1));
+      if (block) blocks.add(block);
       for (const text of block?.querySelectorAll("text[font-size]") ?? []) labels.add(text);
     }
   }
+  if (!labels.size) return;
+  const edges = dimensionObstacles(entities);
+  for (const block of blocks) {
+    for (const line of block.querySelectorAll("line")) {
+      edges.push([{x:line.x1.baseVal.value,y:line.y1.baseVal.value},
+        {x:line.x2.baseVal.value,y:line.y2.baseVal.value}, 0, true]);
+    }
+  }
+  const fits = new Map(), transforms = new Map();
+  const context = document.createElement("canvas").getContext("2d");
+  if (context) context.font = '600 100px "Microsoft YaHei", SimHei, sans-serif';
   // Stacked dimension chains share an axis. Reserve a gap between rows.
   const stacks = new Map(), clearance = new Map();
   for (const text of labels) {
     const rotation = text.parentElement.getAttribute("transform") || "";
+    const angle = rotation ? Number(/^rotate\(([^ ]+)/.exec(rotation)?.[1]) * Math.PI/180 : 0;
+    const size = Number(text.getAttribute("font-size"));
+    if (Number.isFinite(angle) && size > 0 && text.getAttribute("text-anchor") === "middle" &&
+        text.parentElement.getAttribute("dominant-baseline") === "central") {
+      const width = (context ? context.measureText(text.textContent).width/100 : text.textContent.length) + .3;
+      fits.set(text, dimensionFit({ x:Number(text.getAttribute("x")), y:Number(text.getAttribute("y")),
+        size, width, angle }, edges, svg.viewBox.baseVal));
+      transforms.set(text, text.parentElement.getAttribute("transform"));
+    }
     const vertical = /^rotate\((90|-90|270)\s/.test(rotation);
     if (rotation && !vertical) continue;
     const key = (vertical ? "v" : "h") + Math.round(Number(text.getAttribute(vertical ? "y" : "x")) * 1e5);
@@ -62,13 +86,21 @@ export function enhanceDimensions(svg, entities) {
     for (const text of labels) {
       const size = Number(text.getAttribute("font-size"));
       const desired = Math.min(size * 4, 12 / scale, clearance.get(text) ?? Infinity);
-      if (size > 0 && desired > size) {
-        text.style.fontSize = desired + "px";
+      const fit = desired > size && fits.get(text)?.(desired);
+      if (fit) {
+        const transform = transforms.get(text);
+        text.parentElement.setAttribute("transform", `translate(${fit.dx} ${fit.dy}) ${transform || ""}`);
+        text.style.fontSize = fit.font + "px";
         text.classList.add("dwg-readable-dimension");
       } else restore(text);
     }
   }
   function restore(text) {
+    if (transforms.has(text)) {
+      const transform = transforms.get(text);
+      if (transform === null) text.parentElement.removeAttribute("transform");
+      else text.parentElement.setAttribute("transform", transform);
+    }
     text.style.removeProperty("font-size");
     text.classList.remove("dwg-readable-dimension");
   }
@@ -195,7 +227,7 @@ export default function DwgPreview({ file, highlights = noHighlights, inspector,
       setResult({ error: "DWG 超出 50 MB 预览上限。" });
       return;
     }
-    const worker = new Worker("/dwg-worker.js?v=paper-2", { type: "module" });
+    const worker = new Worker("/dwg-worker.js?v=paper-3", { type: "module" });
     let active = true;
     const timeout = setTimeout(() => {
       worker.terminate();
@@ -208,9 +240,9 @@ export default function DwgPreview({ file, highlights = noHighlights, inspector,
       setResult(message);
     }
     worker.onmessage = ({ data }) => {
-      const { svg, ...drawing } = data;
+      const { svg, weights, ...drawing } = data;
       if (svg === undefined) return finish(drawing);
-      const svgSource = parseDwgSvg(svg, drawing.entities, drawing.inherited);
+      const svgSource = parseDwgSvg(svg, drawing.entities, drawing.inherited, weights);
       if (!svgSource) return finish({ error: "图纸已读取，但生成的 SVG 无法显示。可以尝试重新解析或在 CAD 中另存后再打开。" });
       finish({ ...drawing, svgSource, viewBox: svgSource.getAttribute("viewBox") });
     };

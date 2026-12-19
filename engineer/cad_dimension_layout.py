@@ -194,6 +194,103 @@ def _candidate(fact, axis, level):
     return {**fact, "dimension_point": ends[1], "label_boxes": boxes, "annotation_lines": lines}
 
 
+
+def _shaft(fact, line):
+    axis = _normal_axis(fact)
+    point = fact.get("dimension_point")
+    return (axis is not None and point and
+            all(abs(p[axis] - point[axis]) < 1e-6 for p in line))
+
+
+def chain_cost(dimensions, targets):
+    """Count overlaps, shaft crossings and extension-only crossings separately."""
+    overlaps = crossings = extensions = 0
+    seen = set()
+    for key in targets:
+        seen.add(key)
+        fact = dimensions[key]
+        axis = _normal_axis(fact)
+        if axis is None:
+            continue
+        for other, peer in dimensions.items():
+            if other in seen or _normal_axis(peer) is None:
+                continue
+            for line in fact.get("annotation_lines", []):
+                for edge in peer.get("annotation_lines", []):
+                    if _cuts(line, edge):
+                        if _shaft(fact, line) or _shaft(peer, edge):
+                            crossings += 1
+                        else:
+                            extensions += 1
+                    elif (axis == _normal_axis(peer) and _shaft(fact, line) and _shaft(peer, edge)
+                          and abs(line[0][axis] - edge[0][axis]) < 1e-6):
+                        a, b = sorted(p[1-axis] for p in line)
+                        c, d = sorted(p[1-axis] for p in edge)
+                        overlaps += min(b, d) - max(a, c) > 1e-6
+    return overlaps, crossings, extensions
+
+
+def clear_lane_obstacles(original, proposed, keys, edges, circles):
+    for key in keys:
+        fact = proposed.get(key, {})
+        if not fact.get("annotation_lines") or not fact.get("label_boxes"):
+            return False
+        if any(_crosses_circle(box, c["center"], c["radius"])
+               for box in fact["label_boxes"] for c in circles):
+            return False
+        for edge in edges:
+            if (any(_cuts(line, edge) for line in fact["annotation_lines"])
+                    and not any(_cuts(line, edge) for line in original[key]["annotation_lines"])):
+                return False
+    return True
+
+
+def exchange_lanes(dimensions, texts, groups, circles=()):
+    """Exchange existing exterior offsets within one view. Never change a witness."""
+    working = dict(dimensions)
+    moves = {}
+    buckets = {}
+    for key in sorted(groups):
+        fact = dimensions.get(key, {})
+        axis = _normal_axis(fact)
+        view, frame = groups[key]
+        if (axis is None or not frame or fact.get("plane_z") != 0 or not fact.get("dimension_point")
+                or not fact.get("label_boxes") or len(fact.get("witnesses", [])) != 2
+                or not fact.get("annotation_lines")):
+            continue
+        level = fact["dimension_point"][axis]
+        if frame[axis] <= level <= frame[axis+2]:
+            continue
+        buckets.setdefault((view, axis, level < frame[axis]), []).append(key)
+
+    for (_, axis, _), keys in buckets.items():
+        for i, key in enumerate(keys):
+            if key in moves:
+                continue
+            for other in keys[i+1:]:
+                if other in moves:
+                    continue
+                a, b = working[key], working[other]
+                x, y = a["dimension_point"][axis], b["dimension_point"][axis]
+                if abs(x-y) < 1e-6 or not chain_cost({key: a, other: b}, [key])[1]:
+                    continue
+                pair = (key, other)
+                before = chain_cost(working, pair)
+                working[key], working[other] = _candidate(a, axis, y), _candidate(b, axis, x)
+                after = chain_cost(working, pair)
+                if (after[0] <= before[0] and after[1] < before[1] and after[2] <= before[2]
+                        and not conflicts(working, texts, pair)
+                        and clear_lane_obstacles(dimensions, working, pair,
+                                                 dimensions.get("geometry", {}).get("annotation_lines", ()), circles)):
+                    for k in pair:
+                        point = list(dimensions[k]["dimension_point"])
+                        point[axis] = working[k]["dimension_point"][axis]
+                        moves[k] = point
+                    break
+                working[key], working[other] = a, b
+    return moves
+
+
 def diameter_text_anchor(fact):
     """Project the actual label center onto its diameter, removing the style's text gap."""
     points, boxes = fact.get("witnesses", []), fact.get("label_boxes", [])
@@ -244,8 +341,8 @@ def _diameter_move(working, texts, handle, baseline):
     return None
 
 
-def linear_slides(dimensions, texts, targets, circles):
-    """Slide only the label inside its witness interval when moving a lane failed."""
+def linear_slides(dimensions, texts, targets, circles, *, outside=False):
+    """Try internal shifts first. Reserve short external leaders for narrow spans."""
     work = dict(dimensions)
     shifts = {}
     for key in sorted(targets):
@@ -260,12 +357,19 @@ def linear_slides(dimensions, texts, targets, circles):
         step = box[normal+2] - box[normal]
         if step <= 1e-7:
             continue
+        width = box[axis+2] - box[axis]
+        if outside and hi - lo >= width + 4 * step:
+            continue
         for n in range(1, 13):
             for sign in (-1, 1):
                 delta = [0., 0.]
                 delta[axis] = sign * n * step
                 moved = [v + delta[i % 2] for i, v in enumerate(box)]
-                if moved[axis] < lo + 2*step or moved[axis+2] > hi - 2*step:
+                if outside:
+                    gap = lo - moved[axis+2] if sign < 0 else moved[axis] - hi
+                    if not step <= gap <= 3 * step:
+                        continue
+                elif moved[axis] < lo + 2*step or moved[axis+2] > hi - 2*step:
                     continue
                 if any(_crosses_circle(moved, c["center"], c["radius"]) for c in circles):
                     continue

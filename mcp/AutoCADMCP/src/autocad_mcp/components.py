@@ -11,6 +11,7 @@ import unicodedata
 from win32com.client import gencache
 
 from . import activex as cad
+from .component_preview import add_previews
 from .component_validation import library_files, load_sidecar, validate_library
 from .geometry import _array, _positive
 from .protocol import CadError, Point, mcp
@@ -45,6 +46,8 @@ class LibraryFile:
 
 def _library_roots(library_type=None):
     if library_type == "designcenter":
+        if os.environ.get("AUTOCAD_MCP_WORKBENCH_ONLY") == "1":
+            raise CadError("工作台只使用内置、用户和项目组件库。")
         samples = Path(os.environ.get("AUTOCAD_EXE", cad.DEFAULT_EXE)).parent / "Sample"
         for locale in ("zh-CN", "en-US"):
             root = samples / locale / "DesignCenter"
@@ -392,7 +395,8 @@ def component_list(category: str = "", library: str | None = None,
 @mcp.tool()
 @cad.on_sta(retry_busy=True)
 def component_search(query: str = "", spec: str = "", category: str = "",
-                     library: str | None = None, offset: int = 0, limit: int = 25) -> dict:
+                     library: str | None = None, offset: int = 0, limit: int = 25,
+                     include_previews: bool = False) -> dict:
     """按名称、别名或规格查找组件，结果按相关度排序。不知道名称时，可先调用 component_list 浏览。
 
     排序只看匹配位置：名称完全一致 > 名称开头 > 名称包含 > 规格 > 别名 > 分类 > 描述。
@@ -412,7 +416,10 @@ def component_search(query: str = "", spec: str = "", category: str = "",
     scored.sort(key=lambda item: (-item[0], item[1]["library"] != "project", len(item[1]["name"]), item[1]["name"],
                                   item[1]["library"], item[1]["source_ref"], item[1]["component_id"]))
     ordered = [{**row, "score": score} for score, row in scored]
-    return _page(ordered, warnings, offset, limit, preserve=True)
+    page = _page(ordered, warnings, offset, limit, preserve=True)
+    if include_previews:
+        add_previews(cad.application(), page["components"], _db)
+    return page
 
 
 def _provenance(block):
@@ -461,7 +468,7 @@ def component_insert(component_id: str, position: Point, drawing: str, scale: fl
     drawing_name, drawing_unit_code = cad.retry_busy(lambda: (str(doc.Name), int(doc.GetVariable("INSUNITS"))))
     rows, _ = _catalog(app, None)
     row = next((item for item in rows if item["component_id"] == component_id), None)
-    if row is None:
+    if row is None and os.environ.get("AUTOCAD_MCP_WORKBENCH_ONLY") != "1":
         legacy_rows, _ = _catalog(app, "designcenter")
         row = next((item for item in legacy_rows if item["component_id"] == component_id), None)
     if row is None:

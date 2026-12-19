@@ -454,14 +454,19 @@ def _pair_cost(one, two, size):
 
 
 def _choose_lane(options, neighbors, size):
-    def score(option):
-        hits, cost, footprint = option
+    # Pair penalties are nonnegative, so each partial score is a lower bound.
+    best = (math.inf, math.inf)
+    winner = None
+    for hits, cost, footprint in options:
         for other in neighbors:
+            if (hits, cost) >= best:
+                break
             clash, crosses = _pair_cost(footprint, other, size)
             hits += clash
             cost += 2 * crosses
-        return hits, cost
-    return min(options, key=score)[2]
+        if (hits, cost) < best:
+            winner, best = footprint, (hits, cost)
+    return winner
 
 
 def saved_lane_warnings(calls, outputs, geometry):
@@ -504,6 +509,28 @@ def saved_lane_warnings(calls, outputs, geometry):
     return warnings
 
 
+def _oblique_ends(args):
+    if args["kind"] != "aligned" or len(args["points"]) != 3:
+        return None
+    a, b, point = args["points"]
+    dx, dy = b[0]-a[0], b[1]-a[1]
+    length = math.hypot(dx, dy)
+    if min(abs(dx), abs(dy)) <= length * 1e-9:
+        return None
+    normal = (-dy / length, dx / length)
+    offset = sum((point[i]-a[i])*normal[i] for i in (0, 1))
+    return [[p[i]+offset*normal[i] for i in (0, 1)] for p in (a, b)]
+
+
+def _measured_span(args):
+    first, second = args["points"][:2]
+    dx, dy = second[0]-first[0], second[1]-first[1]
+    if args["kind"] == "rotated":
+        angle = args["rotation"]
+        return abs(dx * math.cos(angle) + dy * math.sin(angle))
+    return math.hypot(dx, dy)
+
+
 def _arrange_dimensions(calls, indexes, bounds, size, gap, *, move, footprints=None, placements=None):
     left, bottom, right, top = bounds
     edges = {"left": left, "right": right, "bottom": bottom, "top": top}
@@ -517,8 +544,10 @@ def _arrange_dimensions(calls, indexes, bounds, size, gap, *, move, footprints=N
     dimensions = [index for index in indexes if calls[index][0] == "dimension_create"]
     if move:
         _place_round_labels(calls, dimensions, size, labels, levels, footprints)
-        # Keep shorter measurements inside the overall dimensions on each side.
-        dimensions.sort(key=lambda index: math.dist(*calls[index][1]["points"][:2]))
+        # Reserve exact coordinates first. A rotated dimension measures its
+        # projection, not the diagonal between two staggered witnesses.
+        dimensions.sort(key=lambda index: ((placements or {}).get(index) != "fixed",
+                                           _measured_span(calls[index][1])))
     for index in dimensions:
         name, args = calls[index]
         if size is not None:
@@ -549,10 +578,11 @@ def _arrange_dimensions(calls, indexes, bounds, size, gap, *, move, footprints=N
                                       min(first[axis], second[axis]) - gap))
                     levels_to_try.extend(edges[other] - sign * gap * i for i in range(1, len(placed) + 2))
                 # Interior features can use nearby free space on either side.
-                # Keep chains anchored to hole centers outside the feature field.
-                through_center = any(math.dist(p[:2], circle["center"][:2]) < 1e-7
-                                     for circle in circles for p in (first, second))
-                interior = (not overall and not through_center
+                # Hole pitch belongs outside the feature field. A datum-to-hole
+                # projection may also use a clear lane next to the datum.
+                centers = [any(math.dist(p[:2], circle["center"][:2]) < 1e-7 for circle in circles)
+                           for p in (first, second)]
+                interior = (not overall and not any(centers)
                             and min(first[axis], second[axis]) > edges[low] + gap
                             and max(first[axis], second[axis]) < edges[high] - gap)
                 if interior:
@@ -568,6 +598,8 @@ def _arrange_dimensions(calls, indexes, bounds, size, gap, *, move, footprints=N
                     levels_to_try = [edges[placement] + direction * gap * i for i in range(1, len(placed)+2)]
                 candidates = []
                 for level in dict.fromkeys(levels_to_try):
+                    if all(centers) and not placement and edges[low] < level < edges[high]:
+                        continue
                     if (interior and not placement
                             and min(abs(level - p[axis]) for p in (first, second)) > 5 * gap):
                         continue
@@ -585,23 +617,24 @@ def _arrange_dimensions(calls, indexes, bounds, size, gap, *, move, footprints=N
                     travel = sum(abs(level - p[axis]) for p in (first, second)) / gap
                     crossings = sum(_cuts(line, edge) for line in segments for edge in edges_in_view)
                     cost = travel + 3 * crossings
-                    # Exterior chains retain their requested side and shared baseline.
+                    # A preferred side breaks ties for a free chain. Explicit
+                    # sides are constrained by levels_to_try above.
                     if not interior:
-                        cost = (abs(level - edges[side]) / gap + crossings
-                                + (1000 if sign * (level - edges[side]) < 0 else 0))
+                        cost = .5 * travel + 3 * crossings + (1 if sign * (level - edges[side]) < 0 else 0)
                     candidates.append((hits, cost, footprint))
                     # A clear first exterior lane cannot be improved by going farther out.
                     if not interior and not hits and cost <= 1.000001 and not any(
                             any(_pair_cost(footprint, other_lane, size)) for other_lane in placed):
                         break
                 placed.append(_choose_lane(candidates, placed, size))
-                alternatives.append((index, candidates, interior))
+                alternatives.append((index, candidates, not overall and not placement))
         calls[index] = (name, args)
 
-    # Revisit interior choices with the complete chain present, including longer dimensions.
+    # Revisit free lanes against the complete chain. Explicit sides, exact
+    # coordinates and overall lanes stay put during this refinement.
     for n in reversed(range(len(placed))):
-        index, candidates, interior = alternatives[n]
-        if interior:
+        index, candidates, adjustable = alternatives[n]
+        if adjustable and len(candidates) > 1:
             placed[n] = _choose_lane(candidates, placed[:n] + placed[n+1:], size)
         axis, level, label, _, _ = placed[n]
         name, args = calls[index]
@@ -612,6 +645,11 @@ def _arrange_dimensions(calls, indexes, bounds, size, gap, *, move, footprints=N
         _extend_levels(levels, label)
     for index in dimensions:
         args = calls[index][1]
+        # AutoCAD projects the placement point onto both extension lines.
+        # Reserve the actual ends even for fixed oblique dimensions.
+        if size:
+            for x, y in _oblique_ends(args) or []:
+                _extend_levels(levels, (x-size, y-size, x+size, y+size))
         for x, y in [*args["points"][2:], *([args["text_position"]] if "text_position" in args else [])]:
             _extend_levels(levels, (x, y, x, y))
     return levels
@@ -732,7 +770,7 @@ def _place_multiview_text(calls, groups, bounds, size, gap, *, sheet_area=None, 
                 calls[index] = (name, {**args, "height": size, "insertion_point": [middle, cursor], "alignment": "center"})
                 _extend_levels(edges, _text_box(calls[index][1]))
                 cursor -= 1.5 * size
-        if auto and view_id:
+        if auto and view_id and geometry:
             local_width = max(view_bounds[2] - view_bounds[0], size * 8)
             for index in indexes:
                 name, args = calls[index]
@@ -808,6 +846,8 @@ def annotated_view_footprints(compiled, views):
             first, second, *locations = args["points"]
             rectangles[view_id].extend((x - size, y - size, x + size, y + size)
                                        for x, y, *_ in locations)
+            for x, y in _oblique_ends(args) or []:
+                rectangles[view_id].append((x-size, y-size, x+size, y+size))
             if index in footprints:
                 rectangles[view_id].append(footprints[index])
             elif text := args.get("text_position"):
@@ -903,6 +943,8 @@ def _add_layout_requirement(compiled, repair_saved_dimensions, auto_diameters):
         settings["repair_saved_dimensions"] = True
         if compiled.get("dimension_placements"):
             settings["fixed_dimensions"] = [compiled["call_outputs"][i] for i in compiled["dimension_placements"]]
+            settings["side_dimensions"] = [compiled["call_outputs"][i] for i, placement
+                                           in compiled["dimension_placements"].items() if placement != "fixed"]
         if auto_diameters:
             settings["auto_diameters"] = auto_diameters
 
@@ -1012,6 +1054,17 @@ def check_saved_annotations(calls, outputs, inspected_by_output, geometry_by_out
                 continue
             a, b = entity["bounds"]
             if all(min(upper[i], b[i]) - max(lower[i], a[i]) > 1e-7 for i in (0, 1)):
+                # An oblique dimension's bounds include large empty corners.
+                # Keep the conservative check if native graphics are incomplete.
+                shape = geometry_by_output.get(other, {})
+                lines = shape.get("annotation_lines")
+                boxes = shape.get("label_boxes")
+                if (shape.get("axis") == "aligned" and lines and boxes
+                        and any(abs(a[0]-b[0]) > 1e-7 and abs(a[1]-b[1]) > 1e-7 for a, b in lines)):
+                    box = (*lower[:2], *upper[:2])
+                    if not (any(_boxes_intersect(box, area) for area in boxes)
+                            or any(_line_crosses_label(line, box) for line in lines)):
+                        continue
                 notes.append(f"{output} 与 {other} 的范围重叠")
     for index, (output, box) in enumerate(labels):
         for other, area in labels[index + 1:]:

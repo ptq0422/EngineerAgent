@@ -8,6 +8,8 @@ export function cadDelivery(task, rows) {
   const layouts = checks.filter(c => c.kind === "annotation_check");
   const layoutIssues = layouts.filter(c => c.passed === false)
     .flatMap(c => Array.isArray(c.actual) ? c.actual : [c.actual || "标注检查未通过"]);
+  const layoutPending = layouts.filter(c => c.passed == null)
+    .flatMap(c => [c.actual ?? "缺少检查结果"].flat().map(text => [c.target, text].filter(Boolean).join(" · ")));
   const evidence = result.requestEvidence?.rows ?? [];
   const pending = rows.filter(row => row.status === "pending").length;
   const failed = rows.filter(row => row.status === "failed").length;
@@ -21,7 +23,7 @@ export function cadDelivery(task, rows) {
     ? conflict ? "已知悉问题，仍需修订" : "已人工复核"
     : conflict ? "已生成，需修订"
     : incomplete ? "已生成，需复核" : "已记录的检查均通过";
-  return { title, conflict, layoutIssues, open: open.length, pending, failed, total: evidence.length,
+  return { title, conflict, incomplete: Boolean(incomplete), layoutIssues, layoutPending, open: open.length, pending, failed, total: evidence.length,
     layout: !layouts.length ? "无记录" : layoutIssues.length ? `${layoutIssues.length} 条冲突`
       : layouts.every(c => c.passed === true) ? "通过" : "待核对" };
 }

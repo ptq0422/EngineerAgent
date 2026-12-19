@@ -74,7 +74,7 @@
 .preview .dwg-readable-notes summary span { border-radius: 12px; background: var(--surface-hover); padding: 0 6px; }
 
 /* CurrentColor follows the sanitized group, including block instances. */
-.dwg-vector-preview svg text { fill: currentColor; stroke: none !important; }
+.dwg-vector-preview svg text { fill: currentColor; }
 [data-mono] .dwg-vector-preview svg g[data-dwg-handle] { color: var(--dwg-default-stroke) !important; }
 [data-theme="dark"] .dwg-vector-preview svg g[data-dwg-handle] { filter: none; }
 [data-theme="dark"] .dwg-vector-preview svg > g { filter: brightness(1.55); }
@@ -173,13 +173,65 @@
 }
 [data-cad-review] .task-review-context { font-size: 12px; color: var(--brand-strong); font-weight: 600; }
 [data-cad-review] .task-review-content { background: var(--surface-panel); }
-[data-cad-review] .task-report-counts { position: sticky; top: -1px; padding: 7px 0; z-index: 1; background: var(--surface-panel); }
-[data-cad-review] .task-report-counts button {
-  border-radius: 10px; border: 1px solid transparent; min-height: 30px; cursor:pointer; background:transparent; color:var(--text-secondary);
+/* DWG delivery rows and the acceptance dialog share a compact status line. */
+.result-row.cad-result { align-items: start; gap: 10px; padding: 15px 4px; }
+.cad-result .result-icon { width: 32px; height: 32px; border-radius: 10px; }
+.cad-result .result-description { display: grid; gap: 7px; }
+.cad-result .result-name { font-size: 14px; font-weight: 600; line-height: 1.5; }
+.cad-result .result-actions { grid-column: 2; gap: 8px; }
+.cad-result .result-actions .ui-button { min-height: 32px; padding-inline: 11px; border-radius: 9px; font-size: 13px; }
+.cad-result .result-actions .ui-button:last-child { color: var(--brand-strong); background: var(--brand-soft); border-color: transparent; }
+.cad-result .result-actions .ui-button:last-child:hover { border-color: var(--brand); }
+.cad-result-status { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; color: var(--text-secondary); font-size: 12px; }
+.cad-result-status .ui-badge { font-size: 12px; line-height: 1.5; padding: 3px 8px; }
+.cad-result-status .ui-icon { width: 14px; height: 14px; }
+.cad-layout-verdict[data-issue=true] { color: var(--warning); }
+.cad-result .task-version, [data-cad-acceptance] .task-version {
+  font-size: 12px; margin: 0; gap: 4px 12px; line-height: 1.55; color: var(--text-secondary); font-variant-numeric: tabular-nums;
 }
-[data-cad-review] .task-report-counts button:disabled { opacity:.65; cursor:default; }
-[data-cad-review] .task-report-counts button:hover:not(:disabled), [data-cad-review] .task-report-counts button[aria-pressed=true] {
-  border-color:var(--border-strong); background:var(--surface-subtle);
+.cad-result .task-version > span, [data-cad-acceptance] .task-version > span { white-space: nowrap; }
+[data-cad-acceptance] .task-acceptance { grid-template-columns: minmax(0, 1fr); }
+[data-cad-acceptance] :is(.cad-request-trace, .cad-verdict) {
+  display: grid; gap: 9px; padding: 14px 16px; border: 1px solid var(--border-default); border-radius: 14px;
+}
+[data-cad-acceptance] :is(.cad-request-trace, .cad-verdict) > p,
+[data-cad-acceptance] .cad-review-controls p { font-size: 13px; margin: 0; line-height: 1.65; }
+[data-cad-acceptance] .task-report-heading { align-items: center; flex-wrap: wrap; }
+[data-cad-acceptance] .task-report-heading > strong { font-size: 14px; font-weight: 600; }
+[data-cad-acceptance] .task-report-heading > .ui-button { min-height: 33px; padding-inline: 12px; border-radius: 9px; }
+.cad-verdict { background: var(--surface-subtle); font-size: 13px; }
+.cad-review-action { display: grid; gap: 10px; border-top: 1px solid var(--border-default); padding-top: 12px; }
+.cad-review-action [role=alert] { color: var(--danger); }
+.cad-review-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 10px 18px; }
+.cad-review-controls p { flex: 1 1 230px; display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.cad-review-controls time { font-variant-numeric: tabular-nums; color: var(--text-primary); }
+.cad-review-controls .ui-button { min-height: 36px; padding: 7px 15px; border-radius: 10px; font-size: 13px; font-weight: 550; }
+.cad-review-controls .ui-button--secondary {
+  background: var(--surface-panel); border: 1px solid var(--border-strong); box-shadow: 0 1px 2px #0001;
+}
+.cad-review-controls .ui-button--secondary:hover { color: var(--brand-strong); border-color: var(--brand); background: var(--brand-soft); }
+.cad-review-controls .ui-button--primary { background: var(--brand); color: var(--text-on-brand); border-color: var(--brand); }
+.cad-review-controls .ui-button--primary:hover { background: var(--brand-hover); }
+[data-cad-acceptance] summary { padding: 5px 0; font-size: 13px; line-height: 1.6; }
+[data-cad-acceptance] summary:hover { color: var(--brand-strong); }
+[data-cad-acceptance] .task-report-counts { position: sticky; top: -1px; padding: 6px 0; gap: 6px; z-index: 1; background: var(--surface-panel); }
+[data-cad-acceptance] .task-report-counts button {
+  display: inline-flex; align-items: center; gap: 6px; padding: 6px 10px; border-radius: 9px; border: 1px solid var(--border-default);
+  min-height: 33px; background: var(--surface-panel); color: var(--text-secondary); font-size: 13px; font-variant-numeric: tabular-nums;
+}
+.cad-count-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--text-tertiary); }
+.cad-count-dot[data-status=passed] { background: var(--success); }
+.cad-count-dot[data-status=failed] { background: var(--danger); }
+[data-cad-acceptance] .task-report-counts button:disabled { opacity: .7; cursor: default; }
+[data-cad-acceptance] .task-report-counts button:disabled .cad-count-dot { background: var(--text-tertiary); }
+[data-cad-acceptance] .task-report-counts button:is(:hover:not(:disabled), [aria-pressed=true]) {
+  border-color: var(--brand); background: var(--brand-soft); color: var(--brand-strong);
+}
+[data-cad-acceptance] .task-report-values { font-size: 13px; line-height: 1.65; }
+@media (max-width: 540px) {
+  [data-cad-acceptance] .task-report-values { grid-template-columns: 1fr; }
+  [data-cad-acceptance] .task-report-counts button { padding-inline: 7px; gap: 4px; font-size: 12px; }
+  .cad-review-controls .ui-button { width: 100%; }
 }
 [data-cad-review] .task-report-item { padding: 14px; border-radius: 12px; }
 [data-cad-review] .task-report-item[data-status=failed] { border-left: 3px solid var(--danger); }

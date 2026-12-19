@@ -21,7 +21,7 @@ export function paperInk(value) {
   return "rgb(" + rgb.map(n => Math.round(n * factor)).join(",") + ")";
 }
 
-export function parseDwgSvg(source, entities = [], inherited = {}) {
+export function parseDwgSvg(source, entities = [], inherited = {}, weights = new Map()) {
   if (typeof source !== "string" || source.includes("<!DOCTYPE")) return null;
   const document = new DOMParser().parseFromString(source, "image/svg+xml");
   const root = document.documentElement;
@@ -88,15 +88,30 @@ export function parseDwgSvg(source, entities = [], inherited = {}) {
       if (paint && paint !== "none" && !paint.startsWith("url(")) group.setAttribute(attr,"currentColor");
     }
   }
-  stabilizeBlockStrokes(root, blockIds, entities);
+  stabilizeBlockStrokes(root, blockIds, entities, weights);
   return root;
 }
 
-export function stabilizeBlockStrokes(root, blockIds, entities) {
+// A non-scaling SVG stroke is in CSS pixels. Use the original hundredths of
+// a millimetre, not the model-space width computed for the sheet viewBox.
+export function blockStrokePixels(weight) {
+  return Number.isFinite(weight) ? Math.min(3, Math.max(1, weight * 96 / 2540)) : 1;
+}
+
+export function stabilizeBlockStrokes(root, blockIds, entities, weights = new Map()) {
   // SVG <use> scales inherited strokes along with the block coordinates.
   // CAD lineweights are independent of insert scale (including unit conversion).
   // Apply the effect after sanitizing, on the actual geometry, not on <use>.
-  const pending = entities.filter(e => e.type === "INSERT").map(e => blockIds.get(e.name));
+  const inserts = entities.filter(e => e.type === "INSERT");
+  if (!inserts.length) return;
+  const pending = inserts.map(e => blockIds.get(e.name || e.blockName));
+  const handles = new Set(inserts.map(e => e.handle));
+  for (const group of root.querySelectorAll("g[data-dwg-handle]")) {
+    const handle = group.dataset.dwgHandle;
+    if (handles.has(handle) && !group.closest("defs")) {
+      group.setAttribute("stroke-width", String(blockStrokePixels(weights.get(handle.toUpperCase()))));
+    }
+  }
   const visited = new Set();
   while (pending.length) {
     const id = pending.pop();
@@ -104,6 +119,12 @@ export function stabilizeBlockStrokes(root, blockIds, entities) {
     visited.add(id);
     const block = root.getElementById(id);
     if (!block) continue;
+    // Leave BYBLOCK and layer-0 members without explicit weights so each
+    // instance inherits its own insertion layer's screen stroke.
+    for (const group of block.querySelectorAll("g[data-dwg-handle]")) {
+      const weight = weights.get(group.dataset.dwgHandle.toUpperCase());
+      if (weight !== undefined) group.setAttribute("stroke-width", String(blockStrokePixels(weight)));
+    }
     for (const use of block.querySelectorAll("use[href]")) pending.push(use.getAttribute("href").slice(1));
     for (const shape of block.querySelectorAll("line,path,circle,ellipse,rect,polyline,polygon")) {
       shape.setAttribute("vector-effect", "non-scaling-stroke");

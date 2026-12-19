@@ -156,7 +156,8 @@ self.onmessage = async ({ data }) => {
     const geometryViewBox = modelGeometryViewBox(database, toSvg);
     svg = fitDwgText(finishDimensionGraphics(svg, dimensionGraphics), database.entities, dimensionGraphics.padding, geometryViewBox);
     svg = withLineTypeDashes(svg, lineTypes);
-    svg = withDwgLineweights(svg, dwgLineweights(database));
+    const weights = dwgLineweights(database);
+    svg = withDwgLineweights(svg, weights);
     if (hatchGraphics.size) {
       const hatches = [...hatchGraphics.values()];
       svg = svg.replace("</svg>", `<defs>${hatches.map(hatch => hatch.pattern).join("")}</defs><g transform="matrix(1,0,0,-1,0,0)">${hatches.map(hatch => hatch.group).join("")}</g></svg>`);
@@ -189,7 +190,7 @@ self.onmessage = async ({ data }) => {
         else if (e.layer === "0" && e.colorIndex === 256) inherited[e.handle] = "layer";
       }
     }
-    self.postMessage({ svg, entities, inherited, total: database.entities.length });
+    self.postMessage({ svg, entities, inherited, weights, total: database.entities.length });
   } catch {
     self.postMessage({ error: "无法解析 DWG，请检查文件是否损坏，或尝试从 CAD 另存为 DWG。" });
   } finally {

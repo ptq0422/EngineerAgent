@@ -11,7 +11,7 @@ from cad_resources import draw_with_resources
 from agent_activity import activity
 from cad_coverage import read_saved_geometry, verify_saved_coverage
 from cad_dimension_layout import (inset_label_shifts, note_shifts, caption_shifts, choose_positions,
-                                  conflicts, diameter_text_anchor, linear_slides)
+                                  conflicts, diameter_text_anchor, linear_slides, exchange_lanes, chain_cost, clear_lane_obstacles)
 from cad_drawing_style import drawing_layer_lineweights, with_default_text_style
 from cad_revision_checks import comparable, verify_revision
 from cad_geometry_checks import check_geometry
@@ -131,7 +131,7 @@ async def repair_inset_labels(client, tool, drawing, calls, outputs, handles, in
     return False, previous, {}
 
 
-async def repair_created_dimensions(client, tool, drawing, staged, dimensions, texts, targets, matches, circles=(), edges=(), bounds=None):
+async def repair_created_dimensions(client, tool, drawing, staged, dimensions, texts, targets, matches, circles=(), edges=(), bounds=None, lane_groups=None):
     """Keep a second placement pass only when the saved DWG has fewer collisions."""
     async def placements(geometry, positions):
         for handle, point in positions.items():
@@ -149,12 +149,19 @@ async def repair_created_dimensions(client, tool, drawing, staged, dimensions, t
     repaired = set()
     try:
         original = await read_saved_geometry(staged, dimensions)
-        for mode in ("linear", "lanes", "slide", "margin"):
-            slide = mode == "slide"
+        # Keep narrow spans local before trying long extensions. For longer
+        # spans try the margin before TextPosition pins the label in place.
+        for mode in ("linear", "lanes", "outside", "margin", "slide", "exchange"):
+            exchange = mode == "exchange"
+            slide = mode in ("slide", "outside")
             if mode == "margin" and not bounds:
                 continue
-            if slide:
-                moves = linear_slides(obstacles(original), texts, targets, circles)
+            if exchange:
+                if not lane_groups:
+                    continue
+                moves = exchange_lanes(obstacles(original), texts, lane_groups, circles)
+            elif slide:
+                moves = linear_slides(obstacles(original), texts, targets, circles, outside=mode == "outside")
             else:
                 eligible = {h for h in targets if mode != "linear" or original.get(h, {}).get("axis") != "diametric"}
                 moves = choose_positions(obstacles(original), texts, eligible, circles,
@@ -184,8 +191,19 @@ async def repair_created_dimensions(client, tool, drawing, staged, dimensions, t
                     for handle, before in original.items() if before.get("label_boxes")
                 )
 
-            previous = set(conflicts(obstacles(original), texts, targets))
-            if not stable(readback) or not set(conflicts(obstacles(readback), texts, targets)) < previous:
+            checked = set(moves) if exchange else targets
+            previous = set(conflicts(obstacles(original), texts, checked))
+            remaining = set(conflicts(obstacles(readback), texts, checked))
+            improved = remaining < previous
+            if exchange:
+                before = chain_cost(original, moves)
+                after = chain_cost(readback, moves) if all(k in readback for k in moves) else before
+                improved = (not remaining and after[0] <= before[0] and after[1] < before[1]
+                            and after[2] <= before[2]
+                            and clear_lane_obstacles(original, readback, moves, edges, circles) and all(
+                                matches(readback[k].get("dimension_point"), measured(point))
+                                for k, point in moves.items()))
+            if not stable(readback) or not improved:
                 restore = {key: (diameter_text_anchor(original[key]) if original[key].get("axis") == "diametric"
                                  else original[key]["dimension_point"]) for key in moves}
                 if slide:
@@ -195,7 +213,10 @@ async def repair_created_dimensions(client, tool, drawing, staged, dimensions, t
                 else:
                     await placements(original, restore)
                 restored = await read_saved_geometry(staged, dimensions)
-                if not stable(restored) or set(conflicts(obstacles(restored), texts, targets)) - previous:
+                if (not stable(restored) or set(conflicts(obstacles(restored), texts, checked)) - previous
+                        or (exchange and not all(restored.get(k, {}).get("annotation_lines") and
+                                                 matches(restored[k].get("dimension_point"), measured(point))
+                                                 for k, point in restore.items()))):
                     raise HTTPException(502, "回退标注排版后测量数据或碰撞状态异常，已停止交付。")
                 if not stable(readback):
                     break
@@ -410,9 +431,13 @@ async def cad_workflow(service, tool, data_root, calls, unit, unit_code, templat
                     targets.update(handle for handle, args in dimensions.items()
                                    if args["kind"] == "diametric" and "annotation_scale" in args
                                    and "text_position" in args and not args.get("diameter_layout"))
+                    # A named side permits reordering on that side, never a free move.
+                    eligible_lanes = targets.copy()
                     targets.difference_update(handles_by_id[key].upper() for key in layout.get("fixed_dimensions", [])
                                               if key in handles_by_id)
-                    if targets:
+                    eligible_lanes.intersection_update(targets | {handles_by_id[key].upper()
+                        for key in layout.get("side_dimensions", []) if key in handles_by_id})
+                    if targets or eligible_lanes:
                         texts = {handle.upper(): [(*info["bounds"][0][:2], *info["bounds"][1][:2])]
                                  for handle, info in inspected.items()
                                  if info.get("type") in {"AcDbText", "AcDbMText"} and info.get("bounds")}
@@ -424,6 +449,9 @@ async def cad_workflow(service, tool, data_root, calls, unit, unit_code, templat
                             client, tool, drawing, staged_dwg, dimensions, texts, targets, cad_value_matches,
                             circles=[args for name, args in calls if name == "draw_circle"],
                             edges=[edge for name, args in calls for edge in straight_edges(name, args)],
+                            lane_groups={handles_by_id[key].upper(): (view, frames.get(view))
+                                         for key, view in zip(call_outputs or (), call_views or ())
+                                         if key in handles_by_id and handles_by_id[key].upper() in eligible_lanes},
                             bounds={handles_by_id[key].upper(): frames[view]
                                     for key, view in zip(call_outputs or (), call_views or ()) if key in handles_by_id},
                         )
