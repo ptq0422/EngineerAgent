@@ -1,5 +1,6 @@
 """Resolve directed one-dimensional layouts before expanding CAD features."""
 import math
+from copy import deepcopy
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -55,6 +56,40 @@ def _locate(key, unit, *args):
         raise PositionQuestion(f"{key}（{unit}）{exc}") from exc
     except ValueError as exc:
         raise ValueError(f"{key} 的定位条件冲突。{exc}") from exc
+
+
+def normalize_pitch_bindings(plan, bindings):
+    """Collapse redundant draft pitch fields only for the same source and value."""
+    if not isinstance(plan, dict) or not bindings:
+        return plan, bindings
+    plan, bindings = deepcopy(plan), dict(bindings)
+    for feature in plan.get("features") or []:
+        if not isinstance(feature, dict) or feature.get("kind") != "hole_pattern":
+            continue
+        key = feature.get("id")
+        owners = [p for p in plan.get("hole_patterns") or []
+                  if isinstance(p, dict) and p.get("holes") == [key]]
+        if len(owners) != 1:
+            continue
+        owner = owners[0]
+        canonical = f"hole_patterns.{owner.get('id')}.pitch_x"
+        if canonical not in bindings:
+            continue
+        geometry = feature.get("geometry") or {}
+        if not isinstance(geometry, dict):
+            continue
+        for prefix, container in (("", geometry), ("axis_layout.", geometry.get("axis_layout"))):
+            path = f"features.{key}.geometry.{prefix}pitch_x"
+            if path not in bindings:
+                continue
+            if bindings[path] != bindings[canonical]:
+                raise ValueError(f"{path} 与 {canonical} 的孔距来源冲突。")
+            if isinstance(container, dict) and "pitch_x" in container:
+                if container["pitch_x"] != owner.get("pitch_x"):
+                    raise ValueError(f"{path} 与 {canonical} 的孔距数值冲突。")
+                del container["pitch_x"]
+            del bindings[path]
+    return plan, bindings
 
 
 def _layouts(data):

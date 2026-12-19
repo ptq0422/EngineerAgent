@@ -41,6 +41,44 @@ class SpacingTests(TestCase):
         with self.assertRaisesRegex(ValueError, "矩形底板"):
             apply_pitch(model, rule, (90, 95, "mm"), "center")
 
+    def test_pattern_pitch_binding_survives_repeated_updates(self):
+        base = fixture()
+        plan = base["plan"]
+        path = "hole_patterns.grid.pitch_x"
+        fact = deepcopy(plan["drawingParameters"][0])
+        fact.update(id="spacing", value=90, unit="mm", bindings=[dict(path=path, value=90, unit="mm")])
+        fact["evidence"][0].update(cell="G2", value=90, unit="mm")
+        plan["drawingParameters"].append(fact)
+        plan["geometry"]["parameter_bindings"][path] = "spacing"
+        frozen = deepcopy(base)
+        with self.assertRaisesRegex(ValueError, "请选择定位基准"):
+            plan_excel_revision(base, {}, attachment("new", G2=95))
+        revised = plan_excel_revision(base, {}, attachment("new", G2=95), "center")
+        self.assertEqual(frozen, base)
+        self.assertEqual(95, revised["drawingParameters"][-1]["bindings"][0]["value"])
+        self.assertEqual([25, 120, 215], revised["excelRevision"]["changes"][-1]["columnsAfter"])
+        restored = plan_excel_revision({"plan": revised}, {}, attachment("again", G2=90), "center")
+        self.assertEqual([30, 120, 210], restored["excelRevision"]["changes"][-1]["columnsAfter"])
+
+    def test_only_identical_pitch_aliases_are_merged(self):
+        from cad_axis_layout import normalize_pitch_bindings
+        path = "hole_patterns.grid.pitch_x"
+        for prefix in ("", "axis_layout."):
+            alias = "features.group.geometry." + prefix + "pitch_x"
+            g = {"pitch_x": 90}
+            draft = dict(features=[dict(id="group", kind="hole_pattern", geometry={"axis_layout": g} if prefix else g)],
+                         hole_patterns=[dict(id="grid", holes=["group"], pitch_x=90)])
+            bindings = {path: "pitch", alias: "pitch"}
+            cleaned, result = normalize_pitch_bindings(draft, bindings)
+            self.assertEqual({path: "pitch"}, result)
+            self.assertNotIn("pitch_x", str(cleaned["features"]))
+            self.assertEqual(90, g["pitch_x"])
+            with self.assertRaisesRegex(ValueError, "来源冲突"):
+                normalize_pitch_bindings(draft, {path: "pitch", alias: "other"})
+            g["pitch_x"] = 95
+            with self.assertRaisesRegex(ValueError, "数值冲突"):
+                normalize_pitch_bindings(draft, bindings)
+
     def test_pitch_check_tracks_movement(self):
         base = fixture()
         plan = base["plan"]

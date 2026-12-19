@@ -141,6 +141,8 @@ def _measure(rule, old, new):
         if not _equal(b["radius"], a["radius"] if rule["diameter"] is None else rule["diameter"]/2):
             raise ValueError(f"{key} 孔径与修订要求不符")
         return [b[axis]-a[axis] for axis in ("x", "y")]
+    if kind == "section_span":
+        return _material_span(new, rule["ids"], scale)
     if kind == "diameter":
         return 2*shape["radius"]/scale
     xs = [p[rule.get("axis", 0)] for p in shape["vertices"]]
@@ -158,6 +160,37 @@ def _measure(rule, old, new):
     raise ValueError("未知修订目标")
 
 
+def _section_rules(prior, plan, before, after):
+    """Use the original material span to identify full sections independently of the new cut."""
+    model = prior["planV2"]
+    ops = {op["id"]: op for op in model.get("operations", [])}
+    views = {view["id"]: view for view in model.get("views", [])}
+    for op in ops.values():
+        if op["kind"] != "plate_section_view":
+            continue
+        view = views[op["inputs"]["view"]]
+        if view["kind"] != "section":
+            continue
+        outline = ops[op["inputs"]["source"]]["inputs"]["outline"]
+        axis = "width" if view["section"]["viewing_direction"] in ("up", "down") else "height"
+        prefix = op["id"] + ".material_"
+        for row in plan.get("excelRevision", {}).get("changes", []):
+            if outline not in row["members"] or not row["path"].endswith(".geometry." + axis):
+                continue
+            old = [k for k in before if k.startswith(prefix)]
+            if not old or not _equal(_material_span(before, old, _scale(prior, old[0])), row["before"]):
+                continue
+            ids = [k for k in after if k.startswith(prefix)]
+            if not ids or not _equal(_material_span(after, ids, _scale(plan, ids[0])), row["after"]):
+                raise ValueError(f"{op['id']} 全剖视图材料跨度未随板件尺寸更新，应为 {row['after']}。")
+            yield dict(kind="section_span", ids=ids, scale=_scale(plan, ids[0]), target=row["after"])
+
+
+def _material_span(shapes, ids, scale):
+    xs = [point[0] for key in ids for point in shapes[key]["vertices"]]
+    return (max(xs) - min(xs)) / scale
+
+
 def prepare_revision_check(task, plan):
     prior = task["plan"]
     before = comparable(prior["calls"], prior["callOutputs"])
@@ -169,6 +202,7 @@ def prepare_revision_check(task, plan):
                     change=changes, keep=sorted(set(common)-changes.keys()),
                     add=sorted(after.keys()-before.keys()), remove=sorted(before.keys()-after.keys()),
                     intent=_intent(plan), unit=plan["planV2"]["unit"])
+    contract["intent"].extend(_section_rules(prior, plan, before, after))
     for rule in contract["intent"]:
         if rule["kind"] == "move":
             key = rule["ids"][0]

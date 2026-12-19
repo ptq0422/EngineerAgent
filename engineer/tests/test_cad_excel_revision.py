@@ -87,6 +87,32 @@ class ExcelRevisionTests(TestCase):
         with self.assertRaisesRegex(ValueError, "C4"):
             check_parameter_revision(base, changed)
 
+    def test_full_section_follows_plate_and_rejects_stale_material(self):
+        from cad_revision_checks import prepare_revision_check, compare_revision
+        from unittest.mock import patch
+        base = dict(fixture(), result={})
+        files = attachment("next", G4=260, G3=1.4)
+        revised = plan_excel_revision(base, {}, files)
+        check = prepare_revision_check(base, revised)
+        actual = compare_revision(check, check["before"], check["after"])
+        spans = [row["actual"] for row in actual["measures"] if row["kind"] == "section_span"]
+        self.assertEqual(1, len(spans))
+        self.assertAlmostEqual(260, spans[0])
+        with patch("cad_excel_revision._resize_full_sections"):
+            stale = plan_excel_revision(base, {}, files)
+        with self.assertRaisesRegex(ValueError, "全剖视图材料跨度"):
+            prepare_revision_check(base, stale)
+
+    def test_section_overrun_and_short_cut(self):
+        from cad_excel_revision import _resize_full_sections
+        model = fixture()["plan"]["planV2"]
+        section = next(view["section"] for view in model["views"] if view["kind"] == "section")
+        changes = [dict(path="features.plate.geometry.width", members=["plate"], before=240, after=250)]
+        for end, expected in [(245, 255), (220, 220)]:
+            section["cutting_line"] = [[end, 25], [-5, 25]]
+            _resize_full_sections(model, changes)
+            self.assertEqual([[expected, 25], [-5, 25]], section["cutting_line"])
+
     def test_two_replacements_preserve_guard_and_original(self):
         base = fixture()
         frozen = deepcopy(base)
@@ -131,6 +157,31 @@ class ExcelRevisionTests(TestCase):
         base["plan"]["parameterTargets"] = {"features.holes.geometry.diameter": ["holes_1"]}
         with self.assertRaisesRegex(ValueError, "绑定对象"):
             plan_excel_revision(base, {}, attachment("next", G3=1.6))
+
+    def test_selected_drawing_and_review_clauses(self):
+        from cad_excel_revision import check_excel_target
+        text = ("请用这份新版同名 Excel 修订刚才选中的底座。先列出变化单元格、受影响的全部孔和对应原生标注，"
+                "核对其余几何保持不变。给我修订任务单，确认后另存新版，保留原图。")
+        self.assertTrue(excel_revision_requested(text))
+        check_excel_target(text, "双孔底座")
+        with self.assertRaises(ValueError):
+            check_excel_target(text, "传动轴")
+        with self.assertRaises(ValueError):
+            excel_revision_requested(text + "再增加一个孔。")
+
+    def test_shared_cell_hole_callout(self):
+        from cad_excel_revision import _update_diameter_notes
+        note = dict(kind="technical_note", parameters=dict(content="三个安装孔均为 Ø14 通孔，板厚 14。"))
+        model = dict(features=[dict(id=k, kind="hole", geometry=dict(radius=8)) for k in "abc"],
+                     operations=[], annotations=[note])
+        rows = [dict(path=f"features.{k}.geometry.diameter", members=[k], before=14, after=16,
+                     cell="参数!B2") for k in "abc"]
+        plan = dict(planV2=model, geometry={})
+        _update_diameter_notes(plan, rows)
+        self.assertEqual(note["parameters"]["content"], "三个安装孔均为 Ø16 通孔，板厚 14。")
+        rows[-1]["cell"] = "参数!B3"
+        with self.assertRaisesRegex(ValueError, "多个孔组"):
+            _update_diameter_notes(plan, rows)
 
     def test_explicit_instruction_only(self):
         self.assertTrue(excel_revision_requested("按新版 Excel 更新当前图纸"))

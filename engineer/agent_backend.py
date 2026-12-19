@@ -85,7 +85,8 @@ from cad_point_links import PlanPointLink
 from cad_request_audit import RequestAudit, UnboundChange
 from cad_revision_checks import prepare_revision_check
 from cad_interval import PositionQuestion
-from cad_excel_revision import excel_revision_mode, plan_excel_revision, capture_parameter_tables
+from cad_axis_layout import normalize_pitch_bindings
+from cad_excel_revision import check_excel_target, excel_revision_mode, plan_excel_revision, capture_parameter_tables
 from document_sources import load_parameter_sources
 from wps_document_workflow import (DocumentPlan, ReportPlan, plan_new_document, plan_source_report,
                                    plan_template_document, requests_document)
@@ -232,7 +233,7 @@ CAD_PROMPT = (
     "圆孔用 hole 或 hole_pattern。独立矩形槽用闭合 polyline 并设置 properties.role=rectangular_slot，成组矩形槽用 slot_pattern。"
     "hole_pattern 的 geometry 用 diameter 和 grid；grid 用 x、y 两个坐标列表，取全部组合，也可用 centers 直接列圆心。"
     "可用 geometry.axis_layout 由结构推导定位。矩形底板的独立孔组需 hole_patterns 指定 outline 和 holes=[组ID]，"
-    "grid 只填 y，axis_layout 填 columns 和已知 start_margin、end_margin（到孔心），孔距已知时填 hole_patterns.pitch_x。"
+    "grid 只填 y，axis_layout 填 columns 和已知 start_margin、end_margin（到孔心），孔距已知时只绑定 hole_patterns.<阵列验收ID>.pitch_x，不要在特征 geometry 或 axis_layout 中重复填写或绑定孔距。"
     "直墙门窗可用 axis_layout 的 start_margin、end_margin 代替 offset，width 可由两侧边距推导。"
     "明确要求或获授权自行设计时可选择 centered=true，自选时在 assumptions 说明依据。优先填原始条件，不必计算坐标。"
     "slot_pattern 的 geometry 用 width、height 和 grid，grid 给槽的左下角坐标，也可用 origins 直接列左下角。"
@@ -2388,7 +2389,7 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
                 raise ValueError(cad_sheet_error)
             if source_acceptance_errors:
                 raise ValueError("来源验收表无法读取：\n" + "\n".join(source_acceptance_errors))
-            bindings = parameter_bindings or {}
+            plan, bindings = normalize_pitch_bindings(plan, parameter_bindings or {})
             plan_unit = plan.get("unit") if isinstance(plan, dict) else None
             if unit and plan_unit and unit != plan_unit:
                 raise ValueError(f"图纸单位 unit={unit} 与 plan.unit={plan_unit} 冲突，请统一坐标与尺寸单位。")
@@ -2397,7 +2398,7 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
                 plan = {"unit": drawing_unit_code, **plan}
             bound = bind_geometry({"entities": entities or [], "unit": drawing_unit_code},
                                   bindings if plan is None else {}, parameter_snapshot, drawing_unit_code)
-            geometry = Geometry.model_validate({**bound, "parameter_bindings": parameter_bindings or {}, "stages": stages or [],
+            geometry = Geometry.model_validate({**bound, "parameter_bindings": bindings, "stages": stages or [],
                                                 "assumptions": assumptions or [], "dimensions": dimensions or [], "texts": texts or [],
                                                 "plan": plan, "title_fields": title_fields or {}, "sheet": sheet,
                                                 "source_parameters": source_parameters or []})
@@ -3091,6 +3092,10 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
             audit.data["stage"] = "rebind"
             if not active_plan:
                 raise HTTPException(422, "请选择本对话中已验收的参数化图纸。")
+            try:
+                check_excel_target(latest_request, active_base["plan"].get("outputTitle"))
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
             update = await save_linked_revision(plan_excel_revision, parameter_sources, excel_update)
             if "error" in update:
                 raise HTTPException(422, update["error"])

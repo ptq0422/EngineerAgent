@@ -54,7 +54,8 @@ class ImpactTests(TestCase):
         self.assertIn("detail_dim", impact["outputs"]["changed"])
         self.assertIn("edge → cut", task_section({"plan": revised}, None))
         updated = plan_excel_revision({"plan": revised}, {}, attachment("final", G3=1.6, G4=250))
-        self.assertEqual(["plate"], updated["revisionImpact"]["objects"]["changed"])
+        self.assertEqual(["plate", "section"], updated["revisionImpact"]["objects"]["changed"])
+        self.assertIn("section.cut_line", updated["revisionImpact"]["outputs"]["changed"])
         self.assertNotIn("bore", updated["revisionImpact"]["parents"])
 
     def test_stable_output_ids_and_missing_history(self):

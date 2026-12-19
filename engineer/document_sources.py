@@ -92,13 +92,24 @@ def _workbook_cells(path):
                     acceptance["acceptance_error"] = str(exc)
             numbers = cells[sheet.title] = {}
             labels = units[sheet.title] = {}
-            value_column = unit_column = None
+            value_column = unit_column = header_unit = None
+            inline_header = False
             for row in sheet.iter_rows():
                 headers = {cell.value.strip().casefold(): index for index, cell in enumerate(row) if isinstance(cell.value, str)}
                 value_header = headers.get("数值", headers.get("value", headers.get("规格或数值")))
                 unit_header = headers.get("单位", headers.get("unit"))
-                if value_header is not None and unit_header is not None:
-                    value_column, unit_column = value_header, unit_header
+                # A single explicit header such as 数值 (mm) applies only to
+                # its own column. A new value header resets the previous unit.
+                inline = [(i, source_unit(m[1])) for i, cell in enumerate(row)
+                          if isinstance(cell.value, str) and (m := re.fullmatch(
+                              r"(?:数值|value|规格或数值)\s*[(（]([^()（）]+)[)）]", cell.value.strip(), re.I))]
+                if value_header is not None or inline:
+                    value_column, unit_column, header_unit = value_header, unit_header, None
+                    inline_header = bool(inline)
+                    if inline:
+                        value_column = None
+                        if len(inline) == 1 and value_header is None:
+                            value_column, header_unit = inline[0]
                 for index, cell in enumerate(row):
                     if cell.value is not None:
                         numeric = type(cell.value) in (int, float)
@@ -106,8 +117,13 @@ def _workbook_cells(path):
                                                  default=str).encode())
                     if type(cell.value) in (int, float) and math.isfinite(cell.value):
                         numbers[cell.coordinate] = cell.value
-                        if index == value_column and unit_column < len(row):
-                            if unit := source_unit(row[unit_column].value):
+                        if index == value_column:
+                            unit = header_unit
+                            if unit_column is not None:
+                                unit = source_unit(row[unit_column].value) if unit_column < len(row) else None
+                                if inline_header and unit != header_unit:
+                                    unit = None
+                            if unit:
                                 labels[cell.coordinate] = unit
         if not formulas and SHEET_NAME not in workbook.sheetnames:
             acceptance["parameter_layout"] = layout.hexdigest()
