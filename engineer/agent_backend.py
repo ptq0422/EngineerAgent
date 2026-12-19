@@ -76,7 +76,7 @@ from cad_plan import MAX_STAGE_ENTITIES, CadPlanV2, normalize_plan
 from engineering_runtime import CHAT_JOBS, STORE, TaskRequest, request as task_request, file_request, recover, edit_rows, spawn, task_artifact, delivery_progress_text
 from engineering_tasks import digest as saved_file_digest
 from solidworks_trace import CURRENT_TRACE, SolidWorksTrace
-from solidworks_tools import LOFT_TERMINAL_GUIDANCE, SOLIDWORKS_REQUEST, default_assembly_drawing
+from solidworks_tools import DRAWING_WRITE_TOOLS, LOFT_TERMINAL_GUIDANCE, SOLIDWORKS_REQUEST, default_assembly_drawing
 from document_sources import (VISUAL_LIMIT, ChatAttachment, load_visuals, prepare_attachment, read_visual_sources,
                               source_catalog, workspace_visuals)
 from web_visuals import web_visuals
@@ -107,7 +107,8 @@ from solidworks_acceptance_workflow import AcceptanceWorkflowRequest, run_accept
 from solidworks_evidence import acceptance_sources, pin_acceptance
 from context_budget import compact_capability_index
 from workflow_intent import (
-    WORKFLOW_NAMES, catalog_assembly_request, existing_cad_edit, separate_catalog_assembly, standalone_cad_creation, workflow_intent,
+    WORKFLOW_NAMES, catalog_assembly_request, existing_cad_edit, separate_catalog_assembly,
+    solidworks_drawing_requested, standalone_cad_creation, workflow_intent,
 )
 from agent_outputs import conversation_directory, delivery_directory, drawing_title_for_delivery, open_location, output_directory, pick_folder, publish_output
 from cad_wps_report import plan_cad_record, requests_cad_record
@@ -1585,6 +1586,7 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
     history = [m.model_dump(mode="json", exclude_none=True, exclude={"request_id"}) for m in body.messages if m.role in {"user", "assistant"}]
     latest_request = origin.content if origin else ""
     acceptance = drawing_criteria(latest_request)
+    native_drawing = solidworks_drawing_requested(latest_request)
     document_requested = requests_document(latest_request)
     requested_families, ordered = workflow_intent(latest_request, document_requested)
     # A DWG named as the input to SolidWorks is a reference rather than a second deliverable.
@@ -1597,6 +1599,7 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
         requested_families, ordered = (remaining, ordered) if len(remaining) > 1 else ((), False)
     if continuation:
         requested_families, ordered, document_requested = ("solidworks",), False, False
+        native_drawing = continuation["task"]["plan"].get("nativeDrawingRequested", native_drawing)
     fresh_drawing = not requested_families and standalone_cad_creation(latest_request, document_requested)
     if fresh_drawing or "cad" in requested_families:
         audit.start("create")
@@ -1632,6 +1635,8 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
     completed_artifacts = [task["result"] for task in previous_tasks if task["status"] == "completed" and task.get("result", {}).get("cadId")]
     artifact_ids.update(UUID(result["cadId"]) for result in completed_artifacts)
     context = {"messages": history}
+    if native_drawing:
+        context["solidworks_native_drawing_requested"] = True
     solidworks_saved_tasks = [
         {"task_id": task["id"], "status": task["status"], "title": task["plan"].get("outputTitle"),
          "model_count": len(paths), "model_paths": paths[:6]}
@@ -2017,7 +2022,9 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
             raise solidworks_catalog_error
         if solidworks_catalog is None:
             try:
-                solidworks_catalog = await catalog_for(service)
+                catalog = await catalog_for(service)
+                solidworks_catalog = {name: row for name, row in catalog.items()
+                                      if native_drawing or name not in DRAWING_WRITE_TOOLS}
                 if continuation:
                     solidworks_catalog = solidworks_catalog.copy()
                     for name, count in continuation.get("nativeFailures", {}).items():
@@ -2323,10 +2330,14 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
             }))
         except (HTTPException, ValidationError) as exc:
             return {"error": exc.detail if isinstance(exc, HTTPException) else exc.errors(include_input=False)[0]["msg"]}
+        if manifest.get("assembly"):
+            manifest["assembly"]["drawing"] = native_drawing and bool(
+                re.search(r"装配|总装|整机|\bsldasm\b|\bassembly\b", latest_request, re.I))
         folder = body.workspace_path or conversation_directory(await output_folder(body.user_id), body.user_id, body.thread_id)
         profile, effort = REQUEST_MODEL.get(), REQUEST_REASONING_EFFORT.get()
         return save_task("solidworks", "solidworks_mcp", {
             "outputTitle": manifest["output_title"], "parallelBuild": manifest,
+            "nativeDrawingRequested": native_drawing,
             "planningConversation": [{"role": message.role, "content": message.content}
                                      for message in body.messages if message.role in {"user", "assistant"}],
             "operations": [], "outputFolder": folder, "organizeOutputs": True,
@@ -2349,6 +2360,11 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
         try:
             sequence = SolidWorksSequence.model_validate(solidworks_draft)
             operations = [operation.model_dump(exclude_none=True) for operation in sequence.operations]
+            if not native_drawing:
+                for row in operations:
+                    if row["tool"] in DRAWING_WRITE_TOOLS:
+                        raise SolidWorksPlanError(row["id"], row["tool"],
+                            "普通二维图纸由 AutoCAD 任务交付。请从 SolidWorks 任务中移除出图操作，只保留三维建模与保存。")
             catalog = await solidworks_catalog_for_turn()
             progress = sequence.delivery_progress.model_dump() if sequence.delivery_progress else None
             if not continuation and any(row["tool"] == "create_part" for row in operations):
@@ -2356,9 +2372,12 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
             if continuation and (previous_stage := continuation["task"]["plan"].get("deliveryProgress")):
                 progress = {**previous_stage, "current": previous_stage["current"] +
                             int(continuation["task"]["status"] == "completed")}
-            operations = default_assembly_drawing(operations, catalog, latest_request, progress)
+            if native_drawing:
+                operations = default_assembly_drawing(operations, catalog, latest_request, progress)
             operations, task_graph = compile_graph(operations)
             output_names = validate_sequence(operations, catalog, prepare_loft_splines=True)
+            if not native_drawing and any(Path(name).suffix.casefold() == ".slddrw" for name in output_names):
+                raise HTTPException(422, "普通二维图纸由 AutoCAD 任务交付。SolidWorks 任务请只声明三维模型成果。")
             grouped = group_native_calls(operations, catalog)
             if len(grouped) < len(operations):
                 operations, task_graph = compile_graph(grouped)
@@ -2433,6 +2452,7 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
                   "project_path": body.project_path, "project_description": body.project_description}
         return save_task("solidworks", "solidworks_mcp", {
             "outputTitle": sequence.output_title, "operations": operations, "taskGraph": task_graph, "expectedDocument": expected_document,
+            "nativeDrawingRequested": native_drawing,
             "autonomous": True,
             **({"geometryGuard": True} if geometry_guard else {}),
             "pinActive": pins_active, "outputNames": output_names, "outputFolder": folder, "organizeOutputs": True,
@@ -2449,7 +2469,7 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
 
     async def revise_solidworks_operations(edits):
         if guard := plan_guard("solidworks"):
-            return {**guard, "message": "任务单已通过检查。请结束 SolidWorks 规划，后台将自动执行。"} if guard["status"] == "planned" else guard
+            return {**guard, "message": "任务单已提交。请结束 SolidWorks 规划。"} if guard["status"] == "planned" else guard
         if not solidworks_draft:
             return {"error": "请先提交一份 SolidWorks 任务单。"}
         revision = SolidWorksPlanRevision.model_validate({"edits": edits})
@@ -3178,7 +3198,7 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
                 "如果现有成果无法使用，只重建所需部分。不要重做已经完成且可复用的文档，也不要靠旧节点的结果引用运行。"
                 "保留原规格和交付目标。只在最后一个阶段的任务单填写 final_verification，验收由后台在文件保存后执行并反馈。"
                 "按绝对路径用 open_model 打开已保存的模型，修改结果保存到新的 $output 文件。"
-                "总装最终交付默认含装配图和PDF，用户明确排除时除外。复用已保存的总装调用 generate_drawing_package，"
+                "仅当 solidworks_native_drawing_requested 为真时规划 SolidWorks 出图。所需装配图可复用已保存的总装调用 generate_drawing_package，"
                 "write_model_properties=false。按规格书填写 assembly_spec 的 source、fits 和 instructions，"
                 "不猜配合等级，保留代号大小写，未定项注明待校核。需要内部剖视时设 section_required=true，已知安装面时填 mounting_view。"
                 "装配图上的介绍文字、技术要求与标题栏填写一律用简体中文，来源为英文时译成中文，代号与单位保留原文。"
@@ -3300,10 +3320,11 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
         "缺少工具时，列出整条流水线还缺的工具，一次用 find_solidworks_tools 的 names 或 queries 补齐；匹配已带完整 schema，不再逐个按名称查。"
         "拿到所需定义后用 plan_solidworks_operations 提交一次。校验出错时，先检查同类节点及引用它们的节点，"
         "用一次 revise_solidworks_operations 提交所有已知错误节点和必要依赖，由后端整批校验。"
-        "任务单通过后立即结束规划，由后台执行。需要实际几何才能确定的新问题，等执行结果出来再修订。"
+        "提交任务单后立即结束规划，由用户在任务卡确认执行。需要实际几何才能确定的新问题，等执行结果出来再修订。"
         "SolidWorks 自动建模和装配优先使用原生 MCP 工具。禁止把 execute_macro 或 VBA 当作原生工具的替代。"
-        "涉及整机或装配体交付，除非用户明确不要出图，默认交付总装模型、可编辑装配工程图和 PDF。"
-        "最终保存总装后用 generate_drawing_package，model_path 复用总装的 $output，write_model_properties=false。"
+        "普通二维工程图和零件图交给 AutoCAD，SolidWorks 任务负责三维模型。"
+        "仅当 solidworks_native_drawing_requested 为真时规划 SolidWorks 出图。需要装配图时保存总装后用 generate_drawing_package，"
+        "model_path 复用总装的 $output，write_model_properties=false。"
         "先读原始规格书，将出处和章节填入 assembly_spec.source，按接口逐条填写 fits，保留配合代号大小写，"
         "未给出公差时写待校核，严禁把建模误差、建议或示例当公差。将装配定位、间隙、润滑等原文要求填入 instructions，"
         "需要表达内部装配关系时设 section_required=true，已知安装面朝向填 mounting_view。回读 dimensions.supplement 和各视图测量结果，未确认项须报告。"
@@ -3317,7 +3338,7 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
         "配合公差、紧固、润滑和装配间隙等仅按明确依据用 add_note 写技术要求。不要编造或用文字替代尺寸，不导入全部零件加工尺寸。"
         "图纸上的介绍文字、技术要求、注释、视图标签和标题栏填写一律用简体中文，即使来源资料是英文也要译成中文；"
         "标准代号、材料牌号、单位和零件代号保留原文与大小写，不翻译。"
-        "一个任务可以创建和切换多个零件、装配体及工程图。切除和移动实体前应明确激活相应零件，"
+        "一个任务可以创建和切换多个零件和装配体，用户要求 SolidWorks 出图时可加入工程图操作。切除和移动实体前应明确激活相应零件，"
         "并在该零件中核对实体。各文档可在任意已完成的节点用不同的 $output 文件名先保存，"
         "随后引用已保存的零件文件进行装配。可继续修改并保存到同一任务自己创建的文件。"
         "SolidWorks 优先生成可稳定构建的模型。外观允许近似，优先使用简单闭合草图和已验证的基础特征。"
@@ -3429,7 +3450,7 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
     solidworks_prompt = (
         "你是当前对话的 SolidWorks 工程助手。逐一处理用户要求，沿用工作区资料与已确认的工程参数。"
         "用户仅要求检查已保存文件时，直接报告实测结果，无需创建建模任务单。"
-        "建模所需信息足够时提交任务单，检查通过后自动执行。遵守用户明确要求的确认步骤。"
+        "建模所需信息足够时提交任务单，等用户在任务卡确认后执行。"
         + solidworks_instructions + web_prompt
     )
     planning_prompt = cross_workflow_prompt + solidworks_instructions + document_prompt + unit_context + web_prompt
@@ -3446,10 +3467,11 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
     continuing_solidworks = bool(solidworks_saved_tasks and not document_requested and
                                 re.search(r"继续.{0,12}(?:阶段|建模)|下一阶段|继续吧", latest_request))
     repairing_solidworks = solidworks_failures and re.search(r"保存点|续建|继续.{0,8}修复", latest_request)
-    cad_from_model = re.search(r"(?:根据|基于|参照|用已有).*(?:生成|制作|绘制|画).*(?:二维图纸|AutoCAD|DWG)", latest_request, re.I)
+    cad_from_model = not native_drawing and re.search(
+        r"(?:根据|基于|参照|用已有).*(?:生成|制作|绘制|画).*(?:二维图纸|AutoCAD|DWG)", latest_request, re.I)
     solidworks_only = (
         not requested_families and not document_requested and not fresh_drawing and not cad_from_model
-        and bool(SOLIDWORKS_REQUEST.search(latest_request) or continuing_solidworks or repairing_solidworks)
+        and bool(SOLIDWORKS_REQUEST.search(latest_request) or native_drawing or continuing_solidworks or repairing_solidworks)
     )
     if native_solidworks or continuing_solidworks or "solidworks" in requested_families:
         try:
@@ -3717,13 +3739,15 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
                 preceding = key
     if batch:
         audit.data["stage"] = "publish_plan"
-        solidworks_batch = all(kind in {"solidworks", "solidworks_mcp"} for _, kind, _, _ in batch)
-        auto_execute = not re.search(r"待确认|确认后|先.{0,12}确认", latest_request) and (solidworks_batch or (
-            not (linked_plan_edit or excel_update or cad_record or source_acceptance or parameter_sources or component_drafts)
+        needs_model_confirmation = any(kind in {"solidworks", "solidworks_mcp"} for _, kind, _, _ in batch)
+        auto_execute = (
+            not needs_model_confirmation
+            and not re.search(r"待确认|确认后|先.{0,12}确认", latest_request)
+            and not (linked_plan_edit or excel_update or cad_record or source_acceptance or parameter_sources or component_drafts)
             and not fresh_drawing
             and (not requested_families or ordered)
-            and all(kind in {"create", "solidworks", "solidworks_mcp", "wps"} for _, kind, _, _ in batch)
-        ))
+            and all(kind in {"create", "wps"} for _, kind, _, _ in batch)
+        )
         streamed = "".join(streamed_prose).strip()
         reply = (reply or "").strip()
         if reply and streamed.endswith(reply):

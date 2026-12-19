@@ -5,8 +5,8 @@ import re
 
 WORKFLOW_NAMES = {"cad": "AutoCAD 二维图纸", "solidworks": "SolidWorks 三维模型", "wps": "WPS 文档"}
 _OUTPUTS = {
-    "cad": r"AutoCAD|\bDWG\b|(?:二维|2\s*D)\s*(?:工程)?(?:图纸|图样|图)|工程图|零件图|平面图",
-    "solidworks": r"Solid\s*Works|\bSLD(?:PRT|ASM|DRW)\b|(?:三维|3\s*D)\s*(?:零件|模型|建模)",
+    "cad": r"AutoCAD|\bDWG\b|(?:二维|2\s*[D维])\s*(?:工程)?(?:图纸|图样|图)|工程图|零件图|平面图|装配图|总装图",
+    "solidworks": r"Solid\s*Works|\bSLD(?:PRT|ASM|DRW)\b|(?:三维|3\s*[D维])\s*(?:零件|模型|建模)",
     "wps": r"WPS|Word|DOCX|说明书|报告|纪要|文档",
 }
 _JOIN = re.compile(r"和|及|、|并|同时|同步|再|然后|之后|随后|接着|最后|最终|后|完成|[,，;\n；]|\band\b|\bthen\b", re.I)
@@ -37,7 +37,7 @@ _CAD_SCHEME_OUTPUT = re.compile(
     re.I,
 )
 _NAMED_CAD_OUTPUT = re.compile(
-    r"^(?:请|帮我|给我|按(?:照)?附件|根据附件|用\s*AutoCAD|[\s，,])*(?:新建|绘制|创建|生成|画)"
+    r"^(?:请|帮我|给我|按(?:照)?附件|根据附件|用\s*AutoCAD|[\s，,])*(?:新建|绘制|创建|生成|实现|画)"
     r"[^。！？；\r\n]{1,80}?(?:二维(?:工程)?图(?:纸)?|工程图|零件图|DWG\b)", re.I,
 )
 _NAMED_CAD_DRAFT = re.compile(
@@ -52,6 +52,12 @@ _EXPLICIT_CAD_EDIT = re.compile(
 )
 _ASSEMBLY_DRAWING = r"(?:装配图|装配示意(?:图)?|安装示意(?:图)?)"
 _ASSEMBLY_OUTPUT = re.compile(rf"(?:给(?:我)?|出|画|绘制|生成|新建|另做)\s*(?:一张|一份|一版|一幅)?[^。！？；\r\n]{{0,50}}{_ASSEMBLY_DRAWING}")
+_NATIVE_DRAWING = r"装配工程图|总装工程图|工程图|零件图|装配图|总装图|(?:二维|2\s*[D维])\s*图(?:纸)?|出图|绘图|\b(?:SLDDRW|DWG)\b"
+_CAD_FORMAT = r"AutoCAD|\bDWG\b"
+_REQUESTS_OUTPUT = re.compile(r"实现|生成|创建|新建|建模|建一个|建个|绘制|画|出(?:图|一[张份套]|装配图|总装图)|制作|编写|编制|导出|"
+                              r"修改|需要|想要|给我|交付|\b(?:create|generate|draw|want|need)\b", re.I)
+_DRAWING_OMITTED = re.compile(r"(?:不要|不需要|不用|无需|不必|不做|取消|跳过|不|暂不)"
+                              r"\s*(?:再|另行)?\s*(?:生成|输出|交付|绘制|出|画)?\s*$")
 
 
 def catalog_assembly_request(text):
@@ -66,10 +72,39 @@ def separate_catalog_assembly(text):
                 and not _EXPLICIT_CAD_EDIT.search(text))
 
 
+def solidworks_drawing_requested(text):
+    """Identify native drawing deliverables directed to SolidWorks."""
+    for clause in re.split(r"[，,。！？；\r\n]", text):
+        if not _REQUESTS_OUTPUT.search(clause):
+            continue
+        for match in re.finditer(_NATIVE_DRAWING, clause, re.I):
+            prefix = clause[:match.start()]
+            if _REFERENCE.search(prefix) or _DRAWING_OMITTED.search(prefix):
+                continue
+            # The nearest named application tells us who should produce the drawing.
+            apps = list(re.finditer(rf"Solid\s*Works|{_CAD_FORMAT}", prefix, re.I))
+            explicit_app = apps and re.search(r"(?:用|在|通过|交给)\s*$", prefix[:apps[-1].start()])
+            native_app = (apps and re.match(r"Solid", apps[-1][0], re.I)
+                          and not _REFERENCE.search(prefix[:apps[-1].start()])
+                          and (explicit_app or not re.search(r"(?:三维|3\s*[D维]|建模)[^，。]{0,25}(?:和|及|、|并|再)",
+                                                             prefix[apps[-1].end():], re.I)))
+            if re.search(r"\bSLDDRW\b", match[0], re.I) or native_app:
+                return True
+            assembly_drawing = match[0] in {"装配图", "总装图", "装配工程图", "总装工程图"} or (
+                match[0] in {"工程图", "出图", "绘图"}
+                and re.search(r"(?:总装|装配体|整机)\s*(?:的|及|并|和)?\s*$", prefix))
+            if assembly_drawing and not re.search(_CAD_FORMAT, clause, re.I) and not catalog_assembly_request(text):
+                return True
+    return False
+
+
 def standalone_cad_creation(text, document_requested):
     """Require a fresh CAD plan for direct requests to draw a new object."""
-    if document_requested or _NON_CAD_DRAWING.search(text) or re.search(_OUTPUTS["solidworks"], text, re.I):
+    if document_requested or _NON_CAD_DRAWING.search(text) or solidworks_drawing_requested(text):
         return False
+    if re.search(_OUTPUTS["solidworks"], text, re.I):
+        return bool(re.search(r"(?:根据|基于|参照|用已有)[^。\r\n]{0,45}(?:Solid\s*Works|三维模型|SLDPRT|SLDASM)",
+                              text, re.I) and _EXPLICIT_CAD_OUTPUT.search(text))
     if separate_catalog_assembly(text):
         return True
     if (_EXPLICIT_CAD_OUTPUT.search(text) or _CAD_SCHEME_OUTPUT.search(text)
@@ -87,20 +122,24 @@ def existing_cad_edit(text):
 
 def workflow_intent(text, document_requested):
     """Return explicit multiple deliverables, plus whether they form a sequence."""
-    creation = re.search(r"生成|创建|建模|建一个|建个|绘制|画|出图|制作|编写|编制|导出|create|generate|draw", text, re.I)
-    if not creation and (not re.search(r"需要|想要|给我|交付|want|need", text, re.I)
-                         or re.search(r"对比|比较|区别|哪个好|怎么|如何|为什么|compare|difference", text, re.I)):
+    if (not _REQUESTS_OUTPUT.search(text)
+            or re.search(r"^\s*(?:请\s*)?(?:(?:帮我|给我|先|问)\s*)?(?:对比|比较|想了解|如何|怎么|为什么|compare)",
+                         text, re.I)):
         return (), False
-    explicit_solidworks = re.search(r"Solid\s*Works|\bSLD(?:PRT|ASM|DRW)\b", text, re.I)
-    explicit_cad = re.search(r"AutoCAD|\bDWG\b|(?:二维|2\s*D)\s*(?:工程)?(?:图纸|图样|图)", text, re.I)
+    native_drawing = solidworks_drawing_requested(text)
     matches = {}
     for family, pattern in _OUTPUTS.items():
-        if family == "cad" and explicit_solidworks and not explicit_cad:
-            continue
+        if family == "cad" and native_drawing:
+            pattern = _CAD_FORMAT
+        elif family == "solidworks" and native_drawing:
+            pattern += r"|装配(?:工程)?图|总装(?:工程)?图"
         if family == "wps" and not document_requested:
             continue
         for match in re.finditer(pattern, text, re.I):
             prefix = text[max(0, match.start() - 14):match.start()]
+            if (family == "cad" and native_drawing and match[0].casefold() == "dwg"
+                    and solidworks_drawing_requested(re.split(r"[，,。！？；\r\n]", text[:match.end()])[-1])):
+                continue
             if (family == "cad" and document_requested
                     and re.search(r"(?:当前|这张)(?:的)?\s*$", prefix)
                     and not re.search(r"(?:修改|绘制|更新|调整|编辑)\s*(?:当前|这张)(?:的)?\s*$", prefix)):
@@ -116,7 +155,7 @@ def workflow_intent(text, document_requested):
     directive = re.search(r"先(?!确认|核对|说明|列出|了解)(?:做|生成|建|画|出|用|完成|制作)|\bfirst\b", text, re.I)
     if directive:
         clause = text[directive.start():]
-        aliases = {"cad": r"|2\s*D|二维", "solidworks": r"|3\s*D|三维", "wps": ""}
+        aliases = {"cad": r"|2\s*[D维]|二维", "solidworks": r"|3\s*[D维]|三维", "wps": ""}
         explicit = {family: re.search(_OUTPUTS[family] + aliases[family], clause, re.I) for family in ordered}
         if all(explicit.values()):
             sequence = sorted(ordered, key=lambda family: explicit[family].start())

@@ -20,7 +20,7 @@ def manifest():
         "shared_requirements": "mm, separate components",
         "parts": [{"id": "base", "filename": "base.sldprt", "requirements": "base"},
                   {"id": "pin", "filename": "pin.sldprt", "requirements": "pin", "quantity": 2}],
-        "assembly": {"filename": "fixture.sldasm", "requirements": "assemble the base and two pins"},
+        "assembly": {"filename": "fixture.sldasm", "requirements": "assemble the base and two pins", "drawing": True},
     }))
 
 
@@ -336,7 +336,7 @@ async def check_parallel_delivery(tmp_path, failure):
     async def service(_name, *, solidworks_worker):
         return solidworks_worker
 
-    async def execute(plan, report_file, service, _tool, phase, on_node, on_part_preview=None):
+    async def execute(plan, report_file, service, _tool, phase, on_node, on_part_preview=None, snapshot_artifact=None):
         bound[report_file.stem] = await service("solidworks")
         if report_file.stem in {"base", "pin"}:
             assert plan["verifyFinalModel"] is False

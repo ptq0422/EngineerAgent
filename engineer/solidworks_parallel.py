@@ -66,7 +66,7 @@ class ParallelDrawingSpec(BaseModel):
 class ParallelAssembly(BaseModel):
     filename: str = Field(description="总装 .sldasm 文件名，含扩展名。")
     requirements: str = Field(min_length=1, max_length=10000, description="基准、方向、位置、配合、验收指标和出图要求。")
-    drawing: bool = Field(default=True, description="总装保存后在同一任务生成原生装配工程图和 PDF。")
+    drawing: bool = Field(default=False, description="用户要求装配图时，总装保存后生成原生装配工程图和 PDF。")
     include_bom: bool = False
     drawing_spec: ParallelDrawingSpec | None = Field(default=None, description="摘录图纸要求及来源，配合等级按原文保留。")
 
@@ -566,7 +566,7 @@ async def execute_parallel_build(task, artifact, service, tool, phase, update, *
                     *({**item, "document": job["filename"]} for item in result.get("modelChecks", ())),
                     {"step": "总装引用检查", "tool": "list_components", "result": references},
                 ]
-                if job.get("drawing", True):
+                if job.get("drawing", False):
                     update(key, status="drawing", savedPath=output["path"], digest=output["digest"])
                     drawing = await draw(job, output, key, plan["operations"])
                     result["files"] += drawing["files"]

@@ -395,6 +395,19 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             await self.runtime.JOBS[second["id"]]
         self.assertEqual([first["id"], second["id"]], executed)
 
+    async def test_automatic_repair_can_replace_a_dependency_without_confirming_the_downstream_task(self):
+        model, drawing = self.store.create_batch(
+            self.owner, "A", [("model", "solidworks_mcp", {}, None), ("drawing", "create", {}, "model")],
+            self.store.parameters(self.owner, "A"),
+        )
+        model = self.store.state(model, "failed")
+        repair = self.store.queue_solidworks_continuation(model, {"outputTitle": "修复模型"})
+        drawing = self.store.get(self.owner, drawing["id"])
+        self.assertEqual("queued", repair["status"])
+        self.assertTrue(repair["autoExecute"])
+        self.assertEqual("awaiting_confirmation", drawing["status"])
+        self.assertEqual(repair["id"], drawing["plan"]["dependsOn"])
+
     async def test_missing_schedule_is_completed_before_auto_execution(self):
         plan = {"outputTitle": "骨架", "outputNames": ["skeleton.sldprt"]}
 
@@ -2301,9 +2314,9 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             response = await self.app.chat(body)
         catalog_for.assert_awaited_once()
         self.assertEqual([None, "SolidWorks 三维模型"], workflow_passes)
-        self.assertIn("planned", response["text"])
+        self.assertIn("确认执行", response["text"])
         self.assertEqual("solidworks_mcp", response["engineeringTask"]["kind"])
-        self.assertEqual("queued", response["engineeringTask"]["status"])
+        self.assertEqual("awaiting_confirmation", response["engineeringTask"]["status"])
         saved = response["engineeringTask"]["plan"]["operations"]
         self.assertEqual(["part", "sketch", "check"], [item["id"] for item in saved])
         self.assertEqual({"value": "12"}, saved[1]["arguments"])
@@ -2359,7 +2372,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(compact["contextUsage"]["compacted"])
         self.assertFalse(full["contextUsage"].get("compacted"))
 
-    async def test_large_solidworks_plan_ignores_legacy_stage_options_and_queues(self):
+    async def test_large_solidworks_plan_ignores_legacy_stage_options_and_waits_for_review(self):
         names = ("create_part", "create_extrusion", "save_as")
         catalog = {name: {"name": name, "description": "", "schema": {"type": "object"}} for name in names}
 
@@ -2381,7 +2394,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
              patch.object(self.app, "ability", lambda fn, *_: fn), patch.object(self.app, "run_react", model):
             response = await self.app.chat(body)
         task = response["engineeringTask"]
-        self.assertEqual("queued", task["status"])
+        self.assertEqual("awaiting_confirmation", task["status"])
         plan = task["plan"]
         self.assertEqual(271, len(plan["operations"]))
         self.assertNotIn("executionPhases", plan)
@@ -2391,7 +2404,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("checkpointFile", plan)
         self.assertEqual(["large.sldprt"], plan["outputNames"])
 
-    async def test_chat_queues_parallel_parts_with_one_assembly_barrier(self):
+    async def test_chat_plans_parallel_parts_with_one_assembly_barrier(self):
         async def model(_query, _instructions, *tools, **_kwargs):
             submit = next(tool for tool in tools if tool.__name__ == "plan_solidworks_parallel")
             result = await submit("Fixture", [
@@ -2411,7 +2424,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
               patch.object(self.app, "ability", lambda fn, *_: fn), patch.object(self.app, "run_react", model)):
             response = await self.app.chat(body)
         task = response["engineeringTask"]
-        self.assertEqual("queued", task["status"])
+        self.assertEqual("awaiting_confirmation", task["status"])
         self.assertEqual([], task["plan"]["operations"])
         manifest = task["plan"]["parallelBuild"]
         self.assertEqual(["base", "pin"], [unit["id"] for unit in manifest["parts"]])
@@ -2912,6 +2925,10 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             context = json.loads(query)
             invocations.append(context.get("plan_only_workflow"))
             if len(invocations) == 1:
+                tools_by_name = {tool.__name__: tool for tool in tools}
+                rejected = await tools_by_name["plan_solidworks_operations"](
+                    "普通工程图", [{"id": "drawing", "tool": "create_drawing", "arguments": {}}])
+                self.assertIn("AutoCAD", rejected["error"])
                 await next(tool for tool in tools if tool.__name__ == "create_solidworks_part")(
                     output_title="法兰模型", outer_diameter=150, thickness=20)
             else:
@@ -2922,9 +2939,10 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
 
         body = self.app.ChatRequest(user_id=self.owner, thread_id="A", request_id="multi-independent",
             workspace_path=str(self.root),
-            messages=[{"role": "user", "content": "请同时生成 AutoCAD 二维图纸和 SolidWorks 三维模型。"}])
+            messages=[{"role": "user", "content": "帮我实现如下参数的二维图纸和三维模型"}])
         with patch.object(self.app, "server_config", return_value=(template, [])), \
              patch.object(self.app, "part_template", return_value=template), \
+             patch.object(self.app, "catalog_for", AsyncMock(return_value={})), \
              patch.object(self.app, "ability", lambda fn, *_: fn), patch.object(self.app, "run_react", model):
             response = await self.app.chat(body)
         drawing, part = response["engineeringTasks"]
@@ -2950,12 +2968,14 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             messages=[{"role": "user", "content": "先生成 SolidWorks 三维模型，完成后再生成 AutoCAD 二维图纸。"}])
         with patch.object(self.app, "server_config", return_value=(template, [])), \
              patch.object(self.app, "part_template", return_value=template), \
+             patch.object(self.app, "catalog_for", AsyncMock(return_value={})), \
              patch.object(self.app, "ability", lambda fn, *_: fn), patch.object(self.app, "run_react", model):
             response = await self.app.chat(body)
         part, drawing = response["engineeringTasks"]
         self.assertEqual(["solidworks", "create"], [part["kind"], drawing["kind"]])
         self.assertEqual(part["id"], drawing["plan"]["dependsOn"])
-        self.assertEqual("queued", drawing["status"])
+        self.assertEqual("awaiting_confirmation", part["status"])
+        self.assertEqual("awaiting_confirmation", drawing["status"])
         self.assertTrue(self.store.is_dependency_pending(drawing))
         self.store.state(part, "completed")
         self.assertFalse(self.store.is_dependency_pending(drawing))
@@ -2996,6 +3016,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
 
         with patch.object(self.app, "server_config", return_value=(template, [])), \
              patch.object(self.app, "part_template", return_value=template), \
+             patch.object(self.app, "catalog_for", AsyncMock(return_value={})), \
              patch.object(self.app, "ability", lambda fn, *_: fn), patch.object(self.app, "run_react", model):
             first = await self.app.chat(body("original-request"))
             groups = first["workflowClarification"]["groups"]
@@ -3023,7 +3044,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(3, len(self.store.list(self.owner, "A")))
         self.assertEqual(tasks[0]["id"], tasks[1]["plan"]["dependsOn"])
         self.assertEqual(tasks[1]["id"], tasks[2]["plan"]["dependsOn"])
-        self.assertEqual({"queued"}, {task["status"] for task in tasks})
+        self.assertEqual({"awaiting_confirmation"}, {task["status"] for task in tasks})
 
     async def test_component_drafts_and_assembly_publish_one_reviewable_task(self):
         async def model(query, instructions, *tools, **_):

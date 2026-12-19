@@ -179,12 +179,13 @@ class SolidWorksToolTests(unittest.IsolatedAsyncioTestCase):
         catalog = {"generate_drawing_package": {}}
         target = {"$output": "最终总装.SLDASM"}
         saved = [{"id": "finish", "tool": "save_assembly", "arguments": {"input_data": {"file_path": target}}}]
-        plan = default_assembly_drawing(saved, catalog, "建模")
+        plan = default_assembly_drawing(saved, catalog, "需要装配图")
         self.assertEqual(plan[-1]["arguments"]["input_data"], {"model_path": target, "write_model_properties": False})
         self.assertEqual(compile_graph(plan)[1][plan[-1]["id"]], ["finish"])
-        self.assertEqual(default_assembly_drawing(plan, catalog, "建模"), plan)
+        self.assertEqual(default_assembly_drawing(plan, catalog, "需要装配图"), plan)
+        self.assertEqual(default_assembly_drawing(saved, catalog, "建模"), saved)
         self.assertEqual(default_assembly_drawing(saved, catalog, "只要模型，不用出图"), saved)
-        self.assertEqual(default_assembly_drawing(saved, catalog, "建模", {"titles": ["A", "B"], "current": 1}), saved)
+        self.assertEqual(default_assembly_drawing(saved, catalog, "需要装配图", {"titles": ["A", "B"], "current": 1}), saved)
 
     async def test_snapshot_write_failure_keeps_previous_verified_snapshot(self):
         from solidworks_tools import save_partial_progress
@@ -1198,8 +1199,15 @@ class SolidWorksToolTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(b"source", source.read_bytes())
 
     def test_solidworks_engineering_drawing_stays_in_native_workflow(self):
+        from workflow_intent import solidworks_drawing_requested
+
         self.assertEqual(((), False), workflow_intent("请用 SolidWorks 建模并生成工程图", False))
         self.assertEqual((("solidworks", "cad"), True), workflow_intent("先生成 SLDASM，再生成 AutoCAD 二维图纸", False))
+        self.assertEqual((("solidworks", "cad"), False), workflow_intent("生成 SolidWorks 三维装配体和二维零件图", False))
+        self.assertTrue(solidworks_drawing_requested("请出一张装配图"))
+        self.assertTrue(solidworks_drawing_requested("请用 SolidWorks 生成二维 DWG"))
+        self.assertFalse(solidworks_drawing_requested("创建三维装配体，不要生成装配图"))
+        self.assertFalse(solidworks_drawing_requested("请用 AutoCAD 画装配图"))
 
     def test_discovery_returns_full_schemas_in_one_batch_without_resending(self):
         tools = [card("add_rectangle", "size"), card("export_step", "file"),

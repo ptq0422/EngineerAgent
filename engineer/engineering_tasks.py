@@ -324,7 +324,8 @@ class TaskStore:
                                 'solidworks_mcp', plan, 'queued',
                                 {'version': source['parameterVersion'], 'rows': source['parameters']})
             rows = db.execute("""SELECT id,document FROM tasks WHERE owner=? AND thread=? AND (id=? OR
-                (? AND json_extract(document, '$.status')='queued' AND json_extract(document, '$.plan.dependsOn')=?))""",
+                (? AND json_extract(document, '$.status') IN ('queued', 'awaiting_confirmation')
+                   AND json_extract(document, '$.plan.dependsOn')=?))""",
                 (source['owner'], source['thread'], source['id'], source['status'] != 'completed', source['id'])).fetchall()
             for item in rows:
                 row = json.loads(item['document'])

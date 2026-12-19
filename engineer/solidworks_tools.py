@@ -24,6 +24,7 @@ from engineering_tasks import digest
 from solidworks_evidence import SolidWorksAcceptanceBinding, acceptance_verdict, expectation_result, read_bound_expectations
 from solidworks_graph import result_dependencies
 from solidworks_snapshot import capture_model_snapshot
+from workflow_intent import solidworks_drawing_requested
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +59,11 @@ COMMON_DRAWING_TOOLS = (
     "create_section_view", "create_detail_view", "auto_dimension_view", "add_dimension",
     "arrange_dimensions", "check_drawing", "add_note", "export_pdf",
 )
+DRAWING_WRITE_TOOLS = frozenset(COMMON_DRAWING_TOOLS) - {"check_drawing"} | {
+    "new_drawing", "add_drawing_view", "add_sheet", "insert_model_dimensions", "insert_bom_table",
+    "add_gtol", "add_datum_tag", "set_sheet_scale", "update_sheet_format", "update_title_block",
+    "auto_center_marks", "add_balloons", "export_dwg",
+}
 EXPORT_TOOLS = ("export_step", "export_pdf", "export_stl", "export_iges")
 # These are routing hints. Schemas and availability always come from the installed MCP.
 PLANNING_GROUPS = (
@@ -82,7 +88,7 @@ PLANNING_GROUPS = (
     (r"\bIGES\b", ("export_iges",)),
     (r"\bPDF\b", ("export_pdf",)),
 )
-SOLIDWORKS_REQUEST = re.compile(r"Solid\s*Works|\bSLD(?:PRT|ASM|DRW)\b|(?:三维|3\s*D)\s*(?:零件|模型|建模)", re.I)
+SOLIDWORKS_REQUEST = re.compile(r"Solid\s*Works|\bSLD(?:PRT|ASM|DRW)\b|(?:三维|3\s*[D维])\s*(?:零件|模型|建模)", re.I)
 RADIAL_REQUEST = re.compile(r"轮毂|法兰|圆盘|圆环|\b(?:hub|flange|disk|disc|ring)\b", re.I)
 
 EXPLICIT_DOCUMENT_START = {"open_model", "open_models", "create_part", "create_assembly", "create_drawing", "activate_document"}
@@ -317,7 +323,7 @@ def is_final_delivery_stage(plan):
 def default_assembly_drawing(operations, catalog, request, progress=None):
     """Append a native drawing package for the last assembly delivery."""
     tool = "generate_drawing_package"
-    if tool not in catalog or catalog[tool].get("blocked"):
+    if not solidworks_drawing_requested(request) or tool not in catalog or catalog[tool].get("blocked"):
         return operations
     if progress and progress["current"] < len(progress["titles"]):
         return operations
@@ -349,13 +355,14 @@ def default_assembly_drawing(operations, catalog, request, progress=None):
 
 
 def planning_tool_names(query):
-    if (not SOLIDWORKS_REQUEST.search(query) or re.search(r"怎么|如何|为什么|\b(?:how|why)\b", query, re.I)
-            or not re.search(r"创建|设计|生成|建模|拉伸|挤出|出图|导出|装配(?!体|件|文件|关系|干涉|尺寸|数量)|修改|制作|画|"
+    drawing_requested = solidworks_drawing_requested(query)
+    if (not (SOLIDWORKS_REQUEST.search(query) or drawing_requested) or re.search(r"怎么|如何|为什么|\b(?:how|why)\b", query, re.I)
+            or not re.search(r"创建|设计|实现|生成|建模|拉伸|挤出|出(?:图|一[张份套])|导出|装配(?!体|件|文件|关系|干涉|尺寸|数量)|修改|制作|画|"
                              r"另存|(?<!已)(?<!已经)(?<!已被)保存(?!的|版本)|建一|做一|"
                              r"\b(?:create|design|build|model|extrude|export|assemble|save|modify|generate)\b", query, re.I)):
         return ()
     groups = [names for pattern, names in PLANNING_GROUPS if re.search(pattern, query, re.I)]
-    if re.search(r"装配|总装|整机|减速器|assembly|sldasm", query, re.I):
+    if drawing_requested and re.search(r"装配|总装|整机|减速器|assembly|sldasm", query, re.I):
         groups.insert(0, ("generate_drawing_package",))
     # The verified radial workflow already handles holes without the native catalog.
     radial_groups = {"add_circles", "create_extrusion"}
@@ -366,7 +373,8 @@ def planning_tool_names(query):
                           "add_circles", "create_cut_extrude", "save_part", "save_file"))
     if re.search(r"已有|现有|打开|修改|\b(?:existing|open|modify)\b", query, re.I):
         groups.insert(0, ("open_model", "get_model_info", "save_as"))
-    return tuple(dict.fromkeys([*COMMON_PART_TOOLS, *(name for group in groups for name in group)]))
+    return tuple(dict.fromkeys(name for name in [*COMMON_PART_TOOLS, *(name for group in groups for name in group)]
+                               if drawing_requested or name not in DRAWING_WRITE_TOOLS))
 
 
 def capability_index(catalog):
