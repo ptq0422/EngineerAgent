@@ -1130,7 +1130,15 @@ class ClearanceInput(ComponentDofInput):
     assembly_path: str = Field(min_length=1)
 
 
+class LimitDriveInput(BaseModel):
+    name: str = Field(min_length=1, description="Exact native limit mate feature name")
+    reference: str = Field(min_length=1, description="Stationary instance mated to the driver")
+    kind: Literal["limit_distance", "limit_angle"]
+    value: float = Field(allow_inf_nan=False, description="Absolute mate value in mm or degrees, including datum offset")
+
+
 class SolvePoseInput(ComponentDofInput):
+    limit_drive: LimitDriveInput | None = Field(default=None, description="Drive the existing limit on a read-only inspection copy")
     assembly_path: str = Field(min_length=1, description="Expected active assembly full path")
     transform: list[float] = Field(min_length=16, max_length=16, description="Absolute MathTransform ArrayData, translation in m")
 

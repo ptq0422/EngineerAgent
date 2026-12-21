@@ -126,6 +126,24 @@ def _entity(side, model, facts):
     return first
 
 
+def _named_parts(parameter, models, ids):
+    """Count an embedded alias only if it also occurs independently (活塞 / 活塞杆)."""
+    named, spans = set(), []
+    for model in models.values():
+        part = model.get("part")
+        if part not in ids:
+            continue
+        if re.search(r"(?<!\w)" + re.escape(part) + r"(?!\w)", parameter, re.ASCII):
+            named.add(part)
+        for alias in model.get("targets", ()):
+            if len(alias) > 1 and alias != part:
+                spans.extend((m.start(), m.end(), part) for m in re.finditer(re.escape(alias), parameter))
+    for start, end, part in spans:
+        if not any(a <= start and end <= b and b - a > end - start for a, b, _ in spans):
+            named.add(part)
+    return named
+
+
 def check_interface(row, binding, actuals, models, *, at_pose=False):
     op = binding["operation"]
     rule = row["rule"]
@@ -152,9 +170,7 @@ def check_interface(row, binding, actuals, models, *, at_pose=False):
             ids = set(re.split(r"\s*[/、]\s*", group)) & declared
             if not (ids & pair and ids - pair):
                 continue
-            named = {m["part"] for m in models.values() if m.get("part") in ids and (
-                re.search(r"(?<!\w)" + re.escape(m["part"]) + r"(?!\w)", row["parameter"], re.ASCII)
-                or any(len(alias) > 1 and alias in row["parameter"] for alias in m.get("targets", ())))}
+            named = _named_parts(row["parameter"], models, ids)
             if len(named) != 1 or not named <= pair:
                 return gap("来源中有多个零件，仅绑定其中一对。请拆分每一对同轴关系。", "coverage")
     assemblies = [m for m in models.values() if m.get("instances")]

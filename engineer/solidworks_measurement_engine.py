@@ -768,7 +768,7 @@ def _bores(row, facts, model, actuals):
                 count += 1
             end = max(end, hi)
     if row["rule"]["op"] == "count":
-        if not re.search(r"通孔|轴孔|贯穿孔|内孔(?:数|个数)", row["parameter"]):
+        if not re.search(r"通孔|轴孔|贯穿孔|内孔(?:数|个数|实例数)", row["parameter"]):
             return _reject(row, "role", "孔段计数仅用于直通孔。", evidence)
         return _group(row, [_item(walls[0], count, "count", "按孔轴和独立材料区间去重")], evidence)
     expected_axis = row["rule"]["axis"]

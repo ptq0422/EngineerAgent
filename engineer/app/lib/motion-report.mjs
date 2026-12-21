@@ -24,12 +24,12 @@ tr{break-inside:avoid}small{color:#456477}@media print{body{font-size:10px}}</st
 <p>检查范围为原生装配求解后的离散姿态。相邻采样点之间未做连续碰撞判定。本报告不包含载荷、应力或动力学结论。</p>`];
   for (const run of studies) {
     parts.push(`<h2>${escape(run.name)} · ${status(run.status)}</h2>
-<p>驱动件 ${escape(run.driver)} · 固定参考 ${escape(run.reference)} · ${escape(run.axis)} 轴 · ${escape(run.start)} ～ ${escape(run.end)} ${escape(run.unit)} · 采样 ${run.frames.length} / ${run.total}</p>
+<p>驱动件 ${escape(run.driver)} · 固定参考 ${escape(run.reference)} · ${escape(run.axis)} 轴 · ${escape(run.start)} ～ ${escape(run.end)} ${escape(run.unit)} · 到位 ${run.frames.filter(f => f.reached).length} / ${run.total} · 已采样 ${run.frames.length}</p>
 <p>最近表面距离取 ${escape(run.clearancePair?.join(" 与 "))}。传动项记录从动件转角或相对位移。</p>
 <p>总装 SHA-256 · ${escape(run.snapshot)}</p>`);
-    if (run.error) parts.push("<p>" + escape(run.error) + "</p>");
-    parts.push(table(["姿态", "目标", "实测", "到位", "外包 X / Y / Z", "最近距离", "干涉数", "随动读数"],
-      run.frames.map(f => [f.index, f.target, f.actual, f.reached ? "是" : "否", f.box?.size,
+    if (run.error || run.detail) parts.push("<p>" + escape(run.error || run.detail) + "</p>");
+    parts.push(table(["姿态", "目标", "实测", "到位", "限位配合读数", "外包 X / Y / Z", "最近距离", "干涉数", "随动读数"],
+      run.frames.map(f => [f.index, f.target, f.actual, f.reached ? "是" : "否", f.drive?.limit?.value, f.box?.size,
         f.clearance?.distance_mm, f.interferences, f.transmission ? fmt(f.transmission.actual) + " " + f.transmission.unit : null])));
     if (run.mates?.length) parts.push("<h3>原生配合</h3>", table(["名称", "配合类型", "组件", "下限", "上限", "抑制"],
       run.mates.map(m => [m.name, m.type || m.error, m.components, m.minimum, m.maximum,

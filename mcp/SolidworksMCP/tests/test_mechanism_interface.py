@@ -32,12 +32,15 @@ async def main():
         "set_component_pose": {
             "component": "a",
             "assembly_path": "a.sldasm",
+            "limit_drive": {"kind": "limit_distance", "name": "limit", "reference": "b", "value": 12.5},
             "transform": [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0],
         },
         "component_clearance": {"assembly_path": "a.sldasm", "component": "a", "other": "b"},
     }.items():
         result = await tools[t].run({"input_data": data} if data else {})
         assert result.structured_content["received"]["action"] == t
+        if t == "set_component_pose":
+            assert result.structured_content["received"]["limit_drive"] == data["limit_drive"]
 
     for kind, args in [
         ("limit_distance", {"minimum": 0, "maximum": 100, "distance": 25}),
@@ -81,6 +84,10 @@ class MechanismContract(unittest.TestCase):
         adapter = NS(_attempt=lambda func, default: func())
         read = native.describe_mate(adapter, feature, "stroke")
         assert read["maximum"] == 100 and read["components"] == ["a", "b"] and read["value"] == 20
+        native._verify_limit(read, {**read, "value": 50}, 50)
+        for invalid in [{"type": "distance"}, {"maximum": 50}, {"reverse": True}, {"value": 25}]:
+            with self.assertRaises(ValueError):
+                native._verify_limit(read, {**read, "value": 50, **invalid}, 50)
         assert not native.rigid([1] * 16)
 
     def test_reject_ambiguous_or_unbounded_mates(self):

@@ -203,7 +203,7 @@ function Study({ run, task, compact }) {
   function select(i) { play(false); seek(i); }
   return <>
     <div className="sw-motion-heading">
-      <span>{run.kind === "linear" ? "直线" : "旋转"} · {run.axis} 轴 · {frames.length}/{run.total} 个姿态</span>
+      <span>{run.kind === "linear" ? "直线" : "旋转"} · {run.axis} 轴 · 已到位 {frames.filter(f => f.reached).length}/{run.total}</span>
       <strong data-state={run.status}>{label(run.status)}</strong>
     </div>
     {(run.error || run.detail) && <div role="status">{run.error || run.detail}</div>}
@@ -227,6 +227,7 @@ function Study({ run, task, compact }) {
       </dl>
       {!compact && <>
         <small>最近距离取 {run.clearancePair?.join(" 与 ")}。三维回放在实测姿态间插值，未做连续碰撞判定。</small>
+        {frame.drive?.limit && <small>原生限位驱动 · {frame.drive.limit.name} · 配合读数 {num(frame.drive.limit.value)} {run.unit}</small>}
         {frame.errors?.map((message, i) => <small key={i}>{message}</small>)}
         {frame.clearance?.error && <small>{frame.clearance.error}</small>}
         <details><summary>逐姿态读数与原生约束</summary>

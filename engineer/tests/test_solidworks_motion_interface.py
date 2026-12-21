@@ -31,7 +31,7 @@ def test_rotation_about_external_pivot_and_unwrapped_turn():
     assert frames[-1] == pytest.approx(IDENTITY)
 
 
-@pytest.mark.parametrize("failure", ["", "blocked", "collision", "drift", "gap"])
+@pytest.mark.parametrize("failure", ["", "blocked", "middle", "limit_changed", "collision", "drift", "gap"])
 def test_sample_receipts_use_solver_return_and_discard_copy(tmp_path, failure):
     @asynccontextmanager
     async def service(name):
@@ -82,6 +82,7 @@ def test_sample_receipts_use_solver_return_and_discard_copy(tmp_path, failure):
         end=100,
         samples=3,
         limit=True,
+        datum_offset=10,
         checks=[
             {"requirement": "stroke", "operation": "travel"},
             {"requirement": "extended", "operation": "size", "at": [100]},
@@ -132,9 +133,9 @@ def test_sample_receipts_use_solver_return_and_discard_copy(tmp_path, failure):
                     {
                         "type": "limit_distance",
                         "name": "stroke",
-                        "minimum": 0,
-                        "maximum": 100,
-                        "value": 0,
+                        "minimum": 10,
+                        "maximum": 110,
+                        "value": 10,
                         "suppressed": False,
                         "components": ["slide-1", "base-1"],
                     }
@@ -142,11 +143,22 @@ def test_sample_receipts_use_solver_return_and_discard_copy(tmp_path, failure):
             }
         if name == "set_component_pose":
             assert input_data["assembly_path"] == active
-            if failure != "blocked":
+            target = input_data["transform"][11] * 1000
+            assert input_data["limit_drive"] == {
+                "kind": "limit_distance",
+                "name": "stroke",
+                "reference": "base-1",
+                "value": target + 10,
+            }
+            limit = (await tool(None, "list_mates"))["mates"][0]
+            limit["value"] = target + 10
+            if failure == "limit_changed":
+                limit["minimum"] = 0
+            if failure != "blocked" and not (failure == "middle" and target == 50):
                 slide[:] = input_data["transform"]
             if failure == "drift":
                 fixed[11] = 0.01
-            return {"transform": input_data["transform"]}
+            return {"method": "limit_mate", "transform": input_data["transform"], "limit": limit}
         if name == "verify_model":
             size = [20, 20, 50 + 1000 * slide[11]]
             return {"measured": {"bounding_box_mm": {"min": [0, 0, 0], "max": size, "size": size}}}
@@ -184,8 +196,17 @@ def test_sample_receipts_use_solver_return_and_discard_copy(tmp_path, failure):
     elif failure == "gap":
         assert summary[0]["status"] == "missing"
         assert updates["extended"]["passed"] and updates["stroke"]["passed"] and updates["nohit"]["passed"]
-    elif failure == "blocked":
-        assert summary[0]["status"] == "failed" and updates["extended"]["passed"] is None
+    elif failure == "limit_changed":
+        assert summary[0]["status"] == "missing"
+        assert "第 2 个姿态" in runs[0]["error"] and "原生限位" in runs[0]["error"]
+    elif failure in {"blocked", "middle"}:
+        assert summary[0]["status"] == "failed"
+        assert len(runs[0]["frames"]) == 3
+        assert runs[0]["frames"][1]["box"] is None
+        assert "目标 50 mm" in updates["stroke"]["detail"] and "实测 0 mm" in updates["stroke"]["detail"]
+        assert updates["stroke"]["passed"] is None
+        assert updates["extended"]["passed"] is (True if failure == "middle" else None)
+        assert updates["limits"]["passed"] is True
     else:
         assert len(runs[0]["frames"]) == 3 and len(events) >= 3
         assert updates["extended"]["actual"] == 150 and updates["limits"]["passed"] is True
@@ -266,3 +287,12 @@ def test_limit_uses_native_datum_and_checks_initial():
     assert run["limit"]["minimum"] == 0 and run["limit"]["maximum"] == 100
     with pytest.raises(ValueError):
         _binding(study, rows, [{**mate, "value": 15}], {})
+
+
+def test_nested_part_names_do_not_hide_separate_references():
+    from solidworks_assembly_acceptance import _named_parts
+
+    parts = {"P": {"part": "P", "targets": ["活塞"]}, "R": {"part": "R", "targets": ["活塞杆"]}}
+    assert _named_parts("滑动过程中活塞杆与前盖同心", parts, set(parts)) == {"R"}
+    assert _named_parts("活塞杆、活塞和前盖同心", parts, set(parts)) == {"R", "P"}
+    assert _named_parts("P/R 同心", parts, set(parts)) == {"R", "P"}

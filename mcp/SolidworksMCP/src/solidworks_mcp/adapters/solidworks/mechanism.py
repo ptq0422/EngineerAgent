@@ -160,6 +160,59 @@ def rigid(matrix):
     )
 
 
+def _drive_limit(adapter, model, component, drive):
+    """Set the current native dimension on a disposable read-only assembly."""
+    import pythoncom
+    from win32com.client import VARIANT
+
+    from .io import _assembly_mate_features
+
+    sw_type_info.flag_members(model, "IsOpenedReadOnly")
+    if not model.IsOpenedReadOnly():
+        raise ValueError("限位驱动仅允许在只读验收副本中执行。")
+    name = drive["name"]
+    feature = (_assembly_mate_features(adapter, model) or {}).get(name)
+    if feature is None:
+        raise ValueError(f"未找到限位配合 {name}。")
+    before = describe_mate(adapter, feature, name)
+    pair = {component, drive["reference"]}
+    if (
+        len(pair) != 2
+        or before["suppressed"] is not False
+        or before["type"] != drive["kind"]
+        or set(before["components"]) != pair
+    ):
+        raise ValueError(f"{name} 的类型、抑制状态或配合组件与计划不一致。")
+    lo, hi, target = before["minimum"], before["maximum"], drive["value"]
+    if not all(math.isfinite(v) for v in (lo, hi, target)) or not lo - 1e-9 <= target <= hi + 1e-9:
+        raise ValueError(f"{name} 目标 {target:g} 超出原生限位 [{lo:g}, {hi:g}]。")
+    field = INTERFACES[TYPES[drive["kind"]]]
+    scale = 0.001 if field == "Distance" else math.pi / 180
+    data = sw_type_info.flagged(feature.GetDefinition(), f"I{field}MateFeatureData")
+    # ModifyDefinition can silently turn a limit into a fixed distance if only
+    # the current dimension is assigned. Reassert both bounds and verify after rebuild.
+    data.IsAdvancedMate = True
+    setattr(data, "Maximum" + field, hi * scale)
+    setattr(data, "Minimum" + field, lo * scale)
+    setattr(data, field, min(hi, max(lo, target)) * scale)
+    if not feature.ModifyDefinition(data, model, VARIANT(pythoncom.VT_DISPATCH, None)):
+        raise ValueError(f"{name} 限位驱动失败，目标 {target:g}。")
+    return before
+
+
+def _verify_limit(before, after, target):
+    if any(
+        before[k] != after.get(k)
+        for k in ("type", "name", "components", "suppressed", "alignment", "reverse")
+    ) or any(
+        not math.isclose(before[k], after.get(k, math.nan), rel_tol=0, abs_tol=1e-8)
+        for k in ("minimum", "maximum")
+    ):
+        raise ValueError(f"{before['name']} 求解后限位、方向或配合对象发生变化，拒绝使用该姿态。")
+    if not math.isclose(target, after["value"], rel_tol=0, abs_tol=1e-6):
+        raise ValueError(f"{before['name']} 限位目标 {target:g}，重建后回读 {after['value']:g}。")
+
+
 def execute(adapter: Any, request: dict):
     from .io import (
         _active_assembly_inventory,
@@ -217,19 +270,33 @@ def execute(adapter: Any, request: dict):
     if part.IsSuppressed() or part.IsFixed():
         raise ValueError("Cannot drive a suppressed or fixed component")
     before = _component_transforms(adapter, assembly)
-    sw_type_info.flag_members(adapter.swApp, "GetMathUtility")
-    math_util = sw_type_info.flagged(adapter.swApp.GetMathUtility(), "IMathUtility")
-    transform = math_util.CreateTransform(double_array(request["transform"]))
-    if not part.SetTransformAndSolve3(transform, True):
-        raise ValueError("SetTransformAndSolve3 failed")
+    drive = request.get("limit_drive")
+    if drive:
+        original = _drive_limit(adapter, model, name, drive)
+    else:
+        sw_type_info.flag_members(adapter.swApp, "GetMathUtility")
+        math_util = sw_type_info.flagged(adapter.swApp.GetMathUtility(), "IMathUtility")
+        transform = math_util.CreateTransform(double_array(request["transform"]))
+        if not part.SetTransformAndSolve3(transform, True):
+            raise ValueError("SetTransformAndSolve3 failed")
     if not model.EditRebuild3() or any(not x.is_warning for x in collect_rebuild_issues(adapter, model)):
         raise ValueError("Unsolved assembly after pose change")
+    receipt = {}
+    if drive:
+        feature = (_assembly_mate_features(adapter, model) or {}).get(drive["name"])
+        if feature is None:
+            raise ValueError("重建后无法重新定位限位配合。")
+        observed = describe_mate(adapter, feature, drive["name"])
+        _verify_limit(original, observed, drive["value"])
+        receipt["limit"] = observed
     after = _component_transforms(adapter, assembly)
     if name not in after or set(before) != set(after):
         raise ValueError("Incomplete component transform readback")
     return {
         "assembly_path": identity,
         "component": name,
+        **receipt,
+        "method": "limit_mate" if drive else "SetTransformAndSolve3",
         "transform": list(after[name]),
         "moved": sorted(n for n in after if after[n] != before[n]),
     }
