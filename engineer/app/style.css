@@ -1888,6 +1888,27 @@ body { background: var(--surface-page); color: var(--text-primary); }
 .sw-motion tr[aria-current="true"] { background: var(--brand-soft); }
 .sw-motion td button { color: var(--brand); background: transparent; border: 0; cursor: pointer; }
 
+.sw-probe, .sw-motion-note {
+  border-inline-start: 3px solid var(--brand); padding: 8px 10px; border-radius: 4px;
+  background: var(--surface-subtle); overflow-wrap: anywhere; font-variant-numeric: tabular-nums;
+}
+.sw-probe { display: grid; gap: 5px; min-width: 0; font-size: var(--font-size-xs); }
+.sw-probe summary { cursor: pointer; color: var(--brand); }
+.sw-probe[data-state="failed"], .sw-motion-note[data-state="failed"] { border-color: var(--danger, #bd462b); }
+.sw-probe [data-state="failed"] { color: var(--danger, #bd462b); }
+.sw-pose-track { display: flex; gap: 3px; min-width: 0; overflow-x: auto; padding: 3px; }
+.sw-pose-track button {
+  cursor: pointer; border: none; padding: 0; flex: 1 0 10px; height: 12px; border-radius: 3px;
+  background: var(--border-default);
+}
+.sw-pose-track button:disabled { cursor: default; }
+.sw-pose-track [data-state="passed"] { background: var(--brand); }
+.sw-pose-track [data-state="failed"] { background: var(--danger, #bd462b); }
+.sw-pose-track [data-state="missing"] { background: #ba8627; }
+.sw-pose-track [aria-current="true"] { outline: 1px solid var(--text-primary); outline-offset: 2px; }
+.sw-group-readings { display: flex; flex-wrap: wrap; gap: 6px; font-size: var(--font-size-xs); }
+.sw-group-readings span { padding: 4px 7px; border-radius: 5px; background: var(--surface-hover); }
+
 .sw-inspection-methods { display: grid; gap: 8px; padding: 10px 12px; min-width: 0;
   background: var(--surface-subtle); border: 1px solid var(--border-subtle); border-radius: var(--radius-md);
   font-size: var(--font-size-xs); color: var(--text-secondary);

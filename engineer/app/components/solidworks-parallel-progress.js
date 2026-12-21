@@ -33,6 +33,29 @@ function operationSteps(state, status) {
   });
 }
 
+function ProbeProgress({ probe, diagnosing }) {
+  if (!probe) return null;
+  const last = probe.steps?.at(-1);
+  const state = diagnosing ? "checking" : probe.status;
+  return <div className="sw-probe" data-state={state}>
+    <div className="sw-motion-heading" role="status">
+      <strong>装配预检 · {diagnosing ? "正在诊断配合" : probe.phase}</strong>
+      {probe.total > 0 && <span>{state === "passed" ? "已复位" : probe.step + " / " + probe.total}</span>}
+    </div>
+    {probe.study && <span>{probe.study}{probe.target != null && " · 目标 " + Number(probe.target.toFixed(5)) + " " + probe.unit}</span>}
+    {!!probe.steps?.length && <details>
+      <summary>试驱动 {probe.steps.length} 次 · 最近实测 {last.actual} {last.unit}</summary>
+      {probe.steps.map((s,i) => <div key={i} data-state={s.reached && !s.interference ? "passed" : "failed"}>
+        {s.study} · {Number(s.target.toFixed(5))} → {s.actual} {s.unit} · {s.interference || (s.reached ? "到位" : "偏离")}
+      </div>)}
+    </details>}
+    {probe.detail && <span>{probe.detail}</span>}
+    {probe.repairs?.length > 0 && <details><summary>装配修复记录 · {probe.repairs.length}</summary>
+      {probe.repairs.map(item => <p key={item.attempt}>第 {item.attempt} 次 · {item.detail} {item.action}</p>)}
+    </details>}
+  </div>;
+}
+
 function ParallelUnit({ job, state, task, showPlan, onPreview, events = [] }) {
   let status = state.status || (job.dependent ? "waiting" : "pending");
   if (["failed", "interrupted", "superseded"].includes(task.status) && !["completed", "failed"].includes(status)) {
@@ -52,6 +75,7 @@ function ParallelUnit({ job, state, task, showPlan, onPreview, events = [] }) {
       <strong title={job.filename}>{job.label || job.filename}</strong>
       <span>{state.worker && active ? `执行器 ${state.worker} · ` : ""}{label}</span>
     </div>
+    <ProbeProgress probe={state.preflight} diagnosing={state.operationStatus === "diagnosing"} />
     {(state.total > 0 || (state.preview && onPreview)) && <div className="sw-parallel-unit-progress">
       {state.total > 0 && <progress aria-label={`${job.label || job.filename}建模进度`} max={state.total}
         value={Math.min(state.done || 0, state.total)} />}
@@ -126,9 +150,11 @@ export default function SolidWorksParallelProgress({ task, showPlan = false, bef
     {showPlan && <details><summary>共享设计要求</summary><p>{build.shared_requirements}</p></details>}
     {build.assembly?.motions?.length > 0 && <details className="sw-motion-plan">
       <summary>机构运动计划 · {build.assembly.motions.length} 项</summary>
-      {build.assembly.motions.map((m, i) => <p key={i}>{m.name} · {m.driver} 相对 {m.reference} · {m.axis} 轴
+      {build.assembly.motions.map((m, i) => <p key={i}>{m.name} · {m.driver} 相对 {m.reference} · {m.direction < 0 ? "−" : "+"}{m.axis} 轴
         {m.kind === "linear" ? "平移" : "旋转"} {m.start} ～ {m.end} {m.kind === "linear" ? "mm" : "°"}
-        {m.limit ? " · 原生限位" : " · 指定采样范围"} · 至少 {m.samples} 个姿态</p>)}
+        {m.limit ? " · 原生限位" : " · 指定采样范围"} · 至少 {m.samples} 个姿态
+        {m.rigid_group?.length > 0 && " · 刚性随动 " + m.rigid_group.join("、")}
+        {m.stationary?.length > 0 && " · 静止 " + m.stationary.join("、")}</p>)}
     </details>}
     <ul className="sw-parallel-units">
       {build.parts.map(part => <ParallelUnit key={part.id} job={{ ...part, icon: "block" }}

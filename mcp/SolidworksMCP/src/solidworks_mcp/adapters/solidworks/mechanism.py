@@ -145,6 +145,14 @@ def constraints(adapter, component):
         return {"code": code, "directions": values}
 
     result["remaining"] = adapter._attempt(remaining, None)
+    result["constraintCode"] = value
+    result["remainingStatus"] = {
+        0: "restricted",
+        1: "unrestricted",
+        2: "unavailable",
+        3: "failed",
+        4: "root",
+    }.get((result["remaining"] or {}).get("code"), "unknown")
     return result
 
 
@@ -160,7 +168,7 @@ def rigid(matrix):
     )
 
 
-def _drive_limit(adapter, model, component, drive):
+def _drive_limit(adapter, model, component, drive, draft=False):
     """Set the current native dimension on a disposable read-only assembly."""
     import pythoncom
     from win32com.client import VARIANT
@@ -168,8 +176,12 @@ def _drive_limit(adapter, model, component, drive):
     from .io import _assembly_mate_features
 
     sw_type_info.flag_members(model, "IsOpenedReadOnly")
-    if not model.IsOpenedReadOnly():
-        raise ValueError("限位驱动仅允许在只读验收副本中执行。")
+    if draft:
+        sw_type_info.flag_members(model, "GetPathName")
+        if model.GetPathName() != "":
+            raise ValueError("装配预检只允许操作尚未保存的新总装。")
+    elif not model.IsOpenedReadOnly():
+        raise ValueError("配合驱动仅允许在只读验收副本中执行。")
     name = drive["name"]
     feature = (_assembly_mate_features(adapter, model) or {}).get(name)
     if feature is None:
@@ -183,17 +195,20 @@ def _drive_limit(adapter, model, component, drive):
         or set(before["components"]) != pair
     ):
         raise ValueError(f"{name} 的类型、抑制状态或配合组件与计划不一致。")
-    lo, hi, target = before["minimum"], before["maximum"], drive["value"]
+    bounded = drive["kind"].startswith("limit_")
+    target = drive["value"]
+    lo, hi = (before["minimum"], before["maximum"]) if bounded else (0, max(0, target))
     if not all(math.isfinite(v) for v in (lo, hi, target)) or not lo - 1e-9 <= target <= hi + 1e-9:
         raise ValueError(f"{name} 目标 {target:g} 超出原生限位 [{lo:g}, {hi:g}]。")
-    field = INTERFACES[TYPES[drive["kind"]]]
+    field = "Distance" if drive["kind"].endswith("distance") else "Angle"
     scale = 0.001 if field == "Distance" else math.pi / 180
     data = sw_type_info.flagged(feature.GetDefinition(), f"I{field}MateFeatureData")
     # ModifyDefinition can silently turn a limit into a fixed distance if only
     # the current dimension is assigned. Reassert both bounds and verify after rebuild.
-    data.IsAdvancedMate = True
-    setattr(data, "Maximum" + field, hi * scale)
-    setattr(data, "Minimum" + field, lo * scale)
+    if bounded:
+        data.IsAdvancedMate = True
+        setattr(data, "Maximum" + field, hi * scale)
+        setattr(data, "Minimum" + field, lo * scale)
     setattr(data, field, min(hi, max(lo, target)) * scale)
     if not feature.ModifyDefinition(data, model, VARIANT(pythoncom.VT_DISPATCH, None)):
         raise ValueError(f"{name} 限位驱动失败，目标 {target:g}。")
@@ -202,11 +217,12 @@ def _drive_limit(adapter, model, component, drive):
 
 def _verify_limit(before, after, target):
     if any(
-        before[k] != after.get(k)
+        before.get(k) != after.get(k)
         for k in ("type", "name", "components", "suppressed", "alignment", "reverse")
     ) or any(
         not math.isclose(before[k], after.get(k, math.nan), rel_tol=0, abs_tol=1e-8)
         for k in ("minimum", "maximum")
+        if k in before
     ):
         raise ValueError(f"{before['name']} 求解后限位、方向或配合对象发生变化，拒绝使用该姿态。")
     if not math.isclose(target, after["value"], rel_tol=0, abs_tol=1e-6):
@@ -272,7 +288,7 @@ def execute(adapter: Any, request: dict):
     before = _component_transforms(adapter, assembly)
     drive = request.get("limit_drive")
     if drive:
-        original = _drive_limit(adapter, model, name, drive)
+        original = _drive_limit(adapter, model, name, drive, request.get("draft_probe", False))
     else:
         sw_type_info.flag_members(adapter.swApp, "GetMathUtility")
         math_util = sw_type_info.flagged(adapter.swApp.GetMathUtility(), "IMathUtility")
@@ -296,7 +312,11 @@ def execute(adapter: Any, request: dict):
         "assembly_path": identity,
         "component": name,
         **receipt,
-        "method": "limit_mate" if drive else "SetTransformAndSolve3",
+        "method": ("limit_mate" if drive["kind"].startswith("limit_") else "dimension")
+        if drive
+        else "SetTransformAndSolve3",
+        "translationErrorMm": math.dist(after[name][9:12], request["transform"][9:12]) * 1000,
+        "rotationMatrixError": math.dist(after[name][:9], request["transform"][:9]),
         "transform": list(after[name]),
         "moved": sorted(n for n in after if after[n] != before[n]),
     }

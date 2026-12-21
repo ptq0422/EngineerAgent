@@ -31,7 +31,9 @@ def test_rotation_about_external_pivot_and_unwrapped_turn():
     assert frames[-1] == pytest.approx(IDENTITY)
 
 
-@pytest.mark.parametrize("failure", ["", "blocked", "middle", "limit_changed", "collision", "drift", "gap"])
+@pytest.mark.parametrize(
+    "failure", ["", "blocked", "middle", "fully", "fixed", "limit_changed", "collision", "drift", "gap"]
+)
 def test_sample_receipts_use_solver_return_and_discard_copy(tmp_path, failure):
     @asynccontextmanager
     async def service(name):
@@ -125,7 +127,7 @@ def test_sample_receipts_use_solver_return_and_discard_copy(tmp_path, failure):
                 "instances": [{**i, "transform": t.copy()} for i, t in zip(instances, [slide, fixed])],
             }
         if name == "get_component_dof":
-            return {"status": "under", "fixed": False}
+            return {"status": "fully" if failure == "fully" else "under", "fixed": failure == "fixed"}
         if name == "list_mates":
             return {
                 "assembly_path": active,
@@ -196,7 +198,11 @@ def test_sample_receipts_use_solver_return_and_discard_copy(tmp_path, failure):
     elif failure == "gap":
         assert summary[0]["status"] == "missing"
         assert updates["extended"]["passed"] and updates["stroke"]["passed"] and updates["nohit"]["passed"]
+    elif failure == "fixed":
+        assert len(runs[0]["frames"]) == 1 and runs[0]["frames"][0]["box"]
+        assert updates["limits"]["passed"] and updates["extended"]["passed"] is None
     elif failure == "limit_changed":
+        assert updates["limits"]["passed"] and len(runs[0]["frames"]) == 1
         assert summary[0]["status"] == "missing"
         assert "第 2 个姿态" in runs[0]["error"] and "原生限位" in runs[0]["error"]
     elif failure in {"blocked", "middle"}:
@@ -210,8 +216,8 @@ def test_sample_receipts_use_solver_return_and_discard_copy(tmp_path, failure):
     else:
         assert len(runs[0]["frames"]) == 3 and len(events) >= 3
         assert updates["extended"]["actual"] == 150 and updates["limits"]["passed"] is True
-        assert updates["stroke"]["actual"] == 100 and updates["nohit"]["passed"] == (not failure)
-        assert summary[0]["passed"] == (not failure)
+        assert updates["stroke"]["actual"] == 100 and updates["nohit"]["passed"] == (failure in ("", "fully"))
+        assert summary[0]["passed"] == (failure in ("", "fully"))
 
 
 def test_gear_follower_must_match_native_ratio():

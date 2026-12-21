@@ -2889,6 +2889,7 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
             save_digest = None
             saved_model = None
             arguments = operation["arguments"]
+            probe_failed = False
             document_verified = False
             write_started = False
             source_arguments = operation["arguments"]
@@ -2908,6 +2909,40 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
                         if not same_document(actual, expected):
                             raise HTTPException(409, "SolidWorks 活动文档已切换，无法恢复并核实任务目标。")
                 document_verified = True
+                if name in SAVE_TOOLS and plan.get("mechanismProbe"):
+                    from solidworks_mechanism_probe import inspect_draft
+
+                    probe_failed = True
+                    if (
+                        not expected
+                        or document_key not in assembly_documents
+                        or PureWindowsPath(expected).is_absolute()
+                        or written_outputs
+                    ):
+                        raise HTTPException(409, "装配预检只允许尚未发布的本次新建装配。")
+
+                    async def measure(op, **inputs):
+                        args = {"input_data": inputs} if inputs or op == "verify_model" else {}
+                        return check_result(await tool(client, op, **args))
+
+                    def publish_probe(state):
+                        if state.get("reverseMate"):
+                            nodes = [
+                                key
+                                for key, value in results.items()
+                                if isinstance(value, dict)
+                                and ((value.get("mate") or {}).get("native") or {}).get("name")
+                                == state["reverseMate"]
+                            ]
+                            if len(nodes) == 1:
+                                state = {**state, "reverseNode": nodes[0]}
+                        if on_node:
+                            on_node(step, "preflight", state)
+
+                    await inspect_draft(plan["mechanismProbe"], expected, measure, publish_probe)
+                    if not same_document(await inspect_document(), expected):
+                        raise HTTPException(409, "预检后活动文档发生变化。")
+                    probe_failed = False
                 if name in ROUNDING_REPAIR_TOOLS:
                     queries = {op["id"]: op["arguments"] for op in operations[:index] if op["tool"] == "list_edges"}
                     producer = rounding_edge_reference(source_arguments, queries, legacy=True)
@@ -3232,7 +3267,7 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
                         "verifiedResultReference": verified_feature_reference(exc.spec, operations, results)}
                        if isinstance(exc, ResultReferenceError) else {}),
                 }
-                if ask_repair:
+                if ask_repair and not probe_failed:
                     can_retry_live = known_no_write and not is_transport_error(exc)
                     with activity("step", "_agent_repair_attempt") as event:
                         try:
@@ -3287,7 +3322,9 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
                         except (HTTPException, ValueError, TypeError) as error:
                             message += f" 修复建议未能执行：{getattr(error, 'detail', str(error))}"
                             event.update(status="failed", detail=message)
-                if geometry_guard and private_document and expected:
+                if (geometry_guard and private_document and expected) or (
+                        probe_failed and expected and document_key in assembly_documents
+                        and not PureWindowsPath(expected).is_absolute()):
                     try:
                         with activity("step", "_discard_unverified_model"):
                             if not same_document(await read_active_document(wait_seconds=8), expected):

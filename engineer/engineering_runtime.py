@@ -306,9 +306,23 @@ def solidworks_completion_text(task):
         f"「{title}」已执行 {delivery.get('stepCount', 0)} 个步骤{name}。",
     ])) + "\n```"
     if delivery.get("motionStudies"):
-        summary += "\n\n**机构运动验收** · " + "，".join(
-            f"{study['name']} 已测 {len(study['frames'])}/{study['total']} 个姿态"
-            for study in delivery["motionStudies"]) + "。可在查看验收中回放并核对实测证据。"
+        lines = []
+        for study in delivery["motionStudies"]:
+            reached = sum(bool(frame.get("reached")) for frame in study["frames"])
+            state = {"passed": "通过", "failed": "未通过"}.get(study.get("status"), "待复核")
+            reason = study.get("error") or study.get("detail") or ""
+            action = (
+                "可在查看验收中回放实测姿态"
+                if reached >= 2
+                else "仅有一个到位姿态"
+                if reached
+                else "暂无可回放姿态"
+            )
+            lines.append(
+                f"{study['name']} · {state} · 到位 {reached}/{study['total']} · {action}"
+                + (f"。{reason}" if state != "通过" and reason else "")
+            )
+        summary += "\n\n**机构运动验收**\n\n" + "\n\n".join(lines)
     if "modelRequirements" in task["plan"] or delivery.get("motionStudies"):
         rows = delivery.get("requirementAcceptance", [])
         if rows:
@@ -826,6 +840,15 @@ async def verify_solidworks_requirements(task, parameters, result, artifact, app
                                                          pre_cut_crowns=pre_cut)
             except (HTTPException, OSError, ValueError, TimeoutError):
                 logger.warning("SolidWorks shell batch inspection failed for %s", task["id"], exc_info=True)
+        manifest = plan.get("parallelBuild")
+        probe = result.get("mechanismPreflight") or {}
+        if (
+            probe.get("status") == "passed"
+            and probe.get("initialOrigins")
+            and manifest
+            and manifest.get("assembly")
+        ):
+            manifest = {**manifest,"assembly":{**manifest["assembly"],"verifiedOrigins":probe["initialOrigins"]}}
         return await accept_required_parameters(
             parameters, files, service, app.tool,
             inventory_folder=artifact.parent, profile=plan.get("repairProfile"),
@@ -833,7 +856,7 @@ async def verify_solidworks_requirements(task, parameters, result, artifact, app
             aliases={str(Path(row["path"]).resolve()): row["id"] for row in result.get("parts", ())},
             parameter_readings=readings, stage_evidence=stage_evidence,
             part_snapshots=snapshots, native_checks=result.get("modelChecks", ()),
-            manifest=plan.get("parallelBuild"),
+            manifest=manifest,
             motion_runs=result.setdefault("motionStudies", []) if (
                 (plan.get("parallelBuild") or {}).get("assembly") or {}).get("motions") else None,
             evidence_path=artifact.with_suffix(".evidence.json"), on_progress=on_progress,

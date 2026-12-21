@@ -1,0 +1,320 @@
+"""Typed assembly intent and native joint compilation shared by build and inspection."""
+
+from collections import defaultdict
+from pathlib import PureWindowsPath
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from solidworks_motion_plan import MechanismSpec
+
+
+class AssemblyVerification(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    bounding_box_mm: tuple[float, float, float] | None = None
+    mass_kg: float | None = Field(None, ge=0)
+    volume_mm3: float | None = Field(None, ge=0)
+    length_tolerance_mm: float | None = Field(None, ge=0)
+    relative_tolerance: float | None = Field(None, ge=0)
+    component_count: int | None = Field(None, ge=0)
+    feature_count: int | None = Field(None, ge=0)
+    solid_body_count: int | None = Field(None, ge=0)
+    mate_count: int | None = Field(None, ge=0)
+    no_interference: Literal[True] = True
+
+    @field_validator("bounding_box_mm", mode="before")
+    @classmethod
+    def axes(cls, value):
+        if isinstance(value, dict) and set(value) == set("xyz"):
+            return [value[k] for k in "xyz"]
+        return value
+
+    def inputs(self, quantity):
+        if self.component_count not in (None, quantity):
+            raise ValueError("总装数量与零件用量不一致。")
+        return {
+            **self.model_dump(exclude_none=True, mode="json"),
+            "component_count": quantity,
+            "no_interference": True,
+        }
+
+
+class DatumPair(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    a: str | tuple[float, float, float]
+    b: str | tuple[float, float, float]
+    alignment: Literal["closest", "aligned", "anti_aligned"] = "closest"
+
+
+class JointRecipe(BaseModel):
+    """The planner selects geometry, the compiler owns component references and limits."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    left: str
+    right: str
+    left_index: int = Field(0, ge=0)
+    right_index: int = Field(0, ge=0)
+    mate: Literal[
+        "prismatic",
+        "revolute",
+        "rigid",
+        "cylindrical",
+        "concentric",
+        "coincident",
+        "parallel",
+        "perpendicular",
+        "tangent",
+        "distance",
+        "angle",
+        "limit_distance",
+        "limit_angle",
+        "screw",
+        "gear",
+        "rack_pinion",
+    ]
+    a: str | tuple[float, float, float]
+    b: str | tuple[float, float, float]
+    alignment: Literal["closest", "aligned", "anti_aligned"] = "closest"
+    clock: DatumPair | None = Field(None, description="含轴的定向平面，移动副和刚性连接必填")
+    clock_relation: Literal["parallel", "perpendicular"] = "parallel"
+    seat: DatumPair | None = Field(None, description="沿轴向定位的贴合端面，转动副和刚性连接必填")
+    travel: DatumPair | None = Field(None, description="移动或转动副的限位或尺寸基准，按匹配工况生成")
+    reverse: bool = False
+    value: float | None = None
+    numerator: float | None = Field(None, gt=0)
+    denominator: float | None = Field(None, gt=0)
+    travel_per_rev_mm: float | None = Field(None, gt=0)
+
+    @model_validator(mode="after")
+    def compatible(self):
+        if bool(self.clock) != (self.mate in ("prismatic", "rigid")):
+            raise ValueError("移动副和刚性连接需提供 clock 定向平面；其他类型请勿附加此约束。")
+        if bool(self.seat) != (self.mate in ("revolute", "rigid")):
+            raise ValueError("转动副和刚性连接需提供 seat 轴向定位面；其他类型请勿附加此约束。")
+        if self.travel and self.mate not in ("prismatic", "revolute"):
+            raise ValueError("仅移动副和转动副可自动编译 travel，其他类型单独提供限位配合。")
+        if (
+            self.reverse
+            and not self.travel
+            and self.mate
+            not in {
+                "gear",
+                "screw",
+                "rack_pinion",
+                "limit_distance",
+                "limit_angle",
+            }
+        ):
+            raise ValueError("reverse 只能用于传动或限位配合。")
+        required = {
+            "gear": {"numerator", "denominator"},
+            "screw": {"travel_per_rev_mm"},
+            "rack_pinion": {"travel_per_rev_mm"},
+            "angle": {"value"},
+            "distance": {"value"},
+        }.get(self.mate, set())
+        provided = {
+            k
+            for k in ("numerator", "denominator", "travel_per_rev_mm", "value")
+            if getattr(self, k) is not None
+        }
+        if required != provided:
+            raise ValueError(f"{self.mate} 配合应指定的附加参数为 {sorted(required)}。")
+        return self
+
+
+def expand_joint(joint, studies):
+    """Compile coaxial lower pairs without inferring any faces or locking free axes."""
+    if joint.mate not in ("prismatic", "revolute", "rigid", "cylindrical"):
+        yield joint
+        return
+
+    def native(kind, pair, **extra):
+        return JointRecipe(
+            left=joint.left,
+            right=joint.right,
+            left_index=joint.left_index,
+            right_index=joint.right_index,
+            mate=kind,
+            a=pair.a,
+            b=pair.b,
+            alignment=pair.alignment,
+            **extra,
+        )
+
+    yield native("concentric", joint)
+    if joint.seat:
+        yield native("coincident", joint.seat)
+    if joint.clock:
+        yield native(joint.clock_relation, joint.clock)
+    if joint.travel:
+        linear = joint.mate == "prismatic"
+        plans = [
+            MechanismSpec.model_validate(s)
+            for s in studies
+            if {s["driver"], s["reference"]} == {joint.left, joint.right}
+            and (s["kind"] == "linear") == linear
+        ]
+        if len(plans) != 1:
+            raise ValueError("travel 需要唯一、同方向类型且连接相同零件的运动定义。")
+        spec = plans[0]
+        field = "distance" if linear else "angle"
+        if spec.limit:
+            yield native("limit_" + field, joint.travel, reverse=joint.reverse)
+        elif spec.drive_mode == "dimension" and not joint.reverse:
+            yield native(field, joint.travel, value=spec.initial + spec.datum_offset)
+        else:
+            raise ValueError("未指定限位或尺寸驱动，不能附加 travel 配合。")
+
+
+def insertions(operations, components):
+    files = {PureWindowsPath(c["path"]): c["part_id"] for c in components}
+    by_part = defaultdict(list)
+    for op in operations:
+        if op.tool not in ("insert_components", "insert_component"):
+            continue
+        args = op.arguments.get("input_data", op.arguments)
+        batch = op.tool == "insert_components"
+        for i, item in enumerate(args.get("components", []) if batch else [args]):
+            if not isinstance(item, dict) or not isinstance(item.get("file_path"), str):
+                raise ValueError("运动副插入节点缺少已保存零件的文件路径。")
+            part = files.get(PureWindowsPath(item["file_path"]))
+            if not part:
+                raise ValueError("运动副只能引用已登记的零件文件。")
+            source = op.id + "#/component/component" if not batch else f"{op.id}#/components/{i}/component"
+            by_part[part].append(({"$result": source}, item))
+    return by_part
+
+
+def compile_joints(draft, components, studies):
+    from solidworks_motion_plan import validate_motion_build
+
+    if not draft.joints and not studies:
+        return
+    lookup = insertions(draft.operations, components)
+
+    def ref(part, index):
+        if index >= len(lookup[part]):
+            raise ValueError(f"找不到 {part} 第 {index + 1} 个插入实例。")
+        return lookup[part][index][0]
+
+    built = []
+    joints = (j for recipe in draft.joints for j in expand_joint(recipe, studies))
+    for i, j in enumerate(joints, 1):
+        a = {
+            "component_a": ref(j.left, j.left_index),
+            "component_b": ref(j.right, j.right_index),
+            "mate_type": j.mate,
+            "alignment": j.alignment,
+        }
+        if a["component_a"] == a["component_b"]:
+            raise ValueError("运动副两侧不能为同一实例。")
+        for k in ("a", "b"):
+            v = getattr(j, k)
+            a["entity_" + k if isinstance(v, str) else "face_" + k] = v if isinstance(v, str) else list(v)
+        if j.reverse:
+            a["reverse"] = True
+        if j.mate in ("distance", "angle"):
+            a[j.mate] = j.value
+        for key in ("numerator", "denominator", "travel_per_rev_mm"):
+            if getattr(j, key) is not None:
+                a[key] = getattr(j, key)
+        built.append(
+            type(draft.operations[0])(
+                id=f"joint_{i}",
+                tool="add_mate",
+                arguments={"input_data": a},
+                description=f"{j.left} / {j.right} · {j.mate}",
+                phase="机构配合",
+            )
+        )
+    if built:
+        insert_at = (
+            max(
+                i
+                for i, o in enumerate(draft.operations)
+                if o.tool
+                in (
+                    "insert_components",
+                    "insert_component",
+                    "set_component_states",
+                    "set_component_state",
+                    "add_mate",
+                )
+            )
+            + 1
+        )
+        draft.operations[insert_at:insert_at] = built
+    mates = [o.arguments.get("input_data", o.arguments) for o in draft.operations if o.tool == "add_mate"]
+    for raw in studies:
+        spec = MechanismSpec.model_validate(raw)
+        expected = []
+        if spec.limit or spec.drive_mode == "dimension":
+            field = "distance" if spec.kind == "linear" else "angle"
+            expected.append((("limit_" if spec.limit else "") + field, spec.reference))
+        if spec.coupling:
+            expected.append((spec.coupling, spec.follower))
+        for kind, other in expected:
+
+            def belongs(value, part):
+                explicit = (
+                    spec.instance
+                    if part == spec.driver
+                    else (spec.reference_instance if part == spec.reference else spec.follower_instance)
+                )
+                if isinstance(value, dict) and "$result" not in value:
+                    value = value.get("name") or value.get("file_path")
+                return bool(explicit and value == explicit) or any(
+                    value == source or value == item["file_path"] for source, item in lookup[part]
+                )
+
+            matched = [
+                a
+                for a in mates
+                if a.get("mate_type") == kind
+                and any(
+                    belongs(a.get("component_" + k), spec.driver) and belongs(a.get("component_" + l), other)
+                    for k, l in (("a", "b"), ("b", "a"))
+                )
+            ]
+            if len(matched) != 1:
+                raise ValueError(
+                    f"{spec.name} 必须在 {spec.driver} 与 {other} 间唯一绑定 {kind}，使用插入结果引用。"
+                )
+            if kind.startswith("limit_"):
+                matched[0].update(
+                    minimum=spec.start + spec.datum_offset,
+                    maximum=spec.end + spec.datum_offset,
+                    **{field: spec.initial + spec.datum_offset},
+                )
+            elif kind in ("distance", "angle"):
+                matched[0][kind] = spec.initial + spec.datum_offset
+    validate_motion_build(studies, [o.model_dump() for o in draft.operations])
+
+
+def probe_spec(studies, operations, components, verification):
+    files = [{k: c[k] for k in ("part_id", "path", "quantity")} for c in components]
+    origins = defaultdict(list)
+    for op in operations:
+        if op["tool"] not in ("insert_components", "insert_component"):
+            continue
+        inputs = op["arguments"].get("input_data", op["arguments"])
+        for item in inputs.get("components", [inputs]):
+            origins[str(PureWindowsPath(item["file_path"])).casefold()].append(
+                [item.get(k, 0) for k in "xyz"]
+            )
+    compiled = []
+    for raw in studies:
+        spec = MechanismSpec.model_validate(raw)
+        for part in files:
+            positions = origins[str(PureWindowsPath(part["path"])).casefold()]
+            if len(positions) == 1 and part["part_id"] in (
+                spec.driver,
+                spec.reference,
+                spec.follower,
+                *spec.rigid_group,
+                *spec.stationary,
+            ):
+                spec.initial_origins_mm.setdefault(part["part_id"], tuple(positions[0]))
+        compiled.append(spec.model_dump())
+    return dict(studies=compiled, parts=files, verification=verification)

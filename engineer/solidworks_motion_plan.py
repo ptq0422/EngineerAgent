@@ -19,7 +19,22 @@ class MotionCheck(BaseModel):
     )
 
 
-class MotionStudy(BaseModel):
+class MechanismSpec(BaseModel):
+    """Shared joint definition for assembly compilation, probes and acceptance."""
+
+    rigid_group: list[str] = Field(default_factory=list, description="与驱动件保持相对位姿的其他零件 ID")
+    stationary: list[str] = Field(default_factory=list, description="除参考件外必须静止的零件 ID")
+    initial_origins_mm: dict[str, tuple[float, float, float]] = Field(
+        default_factory=dict, description="零件 ID 对应保存初态的零件原点总装坐标，勿填面坐标"
+    )
+    initial_bases: dict[str, tuple[float, ...]] = Field(
+        default_factory=dict, description="有方向依据时给出各零件初态局部 XYZ 单位轴在总装中的九个分量"
+    )
+    drive_mode: Literal["auto", "free", "limit", "dimension"] = Field(
+        default="auto", description="明确要求自由滑动或自由转动用 free。普通距离或角度尺寸驱动用 dimension"
+    )
+    follower_direction: Literal[1, -1] | None = Field(default=None, description="从动量相对驱动量的符号")
+    joint: Literal["prismatic", "revolute", "cylindrical", "screw", "gear", "rack_pinion"] | None = None
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
     name: str = Field(min_length=1, max_length=80)
     driver: str = Field(description="浮动驱动件 ID")
@@ -58,6 +73,35 @@ class MotionStudy(BaseModel):
             or self.driver == self.reference
         ):
             raise ValueError("运动区间须递增且包含保存初态，驱动件不得是固定参考件。")
+        if self.joint is None:
+            self.joint = self.coupling or ("prismatic" if self.kind == "linear" else "revolute")
+        if (
+            (self.joint == "prismatic" and self.kind != "linear")
+            or (self.joint == "revolute" and self.kind != "rotary")
+            or (self.joint in ("gear", "screw", "rack_pinion") and self.joint != self.coupling)
+        ):
+            raise ValueError("运动副与驱动方式不匹配。")
+        if self.coupling and self.joint != self.coupling:
+            raise ValueError("传动工况的 joint 必须匹配 coupling。")
+        if self.follower_direction and not self.coupling:
+            raise ValueError("仅传动副能指定从动方向。")
+        if self.drive_mode == "limit" and not self.limit or self.drive_mode == "dimension" and self.limit:
+            raise ValueError("普通尺寸驱动和限位驱动须与配合类型一致。")
+        members = [self.driver, self.reference, *self.rigid_group, *self.stationary]
+        if len(set(members)) != len(members) or self.follower and self.follower in self.rigid_group:
+            raise ValueError("运动组和固定组的成员不得冲突或重复。")
+        if self.follower in self.stationary and self.coupling in ("gear", "rack_pinion"):
+            raise ValueError("从动件不能同时指定为静止件。")
+        for basis in self.initial_bases.values():
+            if len(basis) != 9 or any(
+                abs(sum(basis[i + k] * basis[j + k] for k in range(3)) - (i == j)) > 1e-6
+                for i in (0, 3, 6)
+                for j in (0, 3, 6)
+            ):
+                raise ValueError("初始方向应为九个正交单位轴分量。")
+            a, b, c, d, e, f, g, h, i = basis
+            if a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g) < 0:
+                raise ValueError("初始坐标轴须为右手坐标系。")
         if self.kind == "rotary" and self.pivot_mm is None:
             raise ValueError("旋转运动需要 pivot_mm。")
         if self.coupling and (not self.follower or self.follower == self.driver):
@@ -70,7 +114,7 @@ class MotionStudy(BaseModel):
             raise ValueError("最近距离需要两个不同组件。")
         if self.coupling and self.kind != "rotary":
             raise ValueError("传动副请从旋转轴驱动。")
-        if self.datum_offset and not self.limit:
+        if self.datum_offset and not self.limit and self.drive_mode != "dimension":
             raise ValueError("基准偏移只适用于原生限位。")
         if self.limit and self.start + self.datum_offset < 0:
             raise ValueError("原生限位须使用非负的配合读数，以 direction 表示反向。")
@@ -87,6 +131,16 @@ class MotionStudy(BaseModel):
             raise ValueError("单次运动最多 64 个采样点，请缩小区间。")
         return self
 
+    @property
+    def strategy(self):
+        if self.drive_mode == "free":
+            return "free"
+        if self.limit:
+            return "limit"
+        if self.drive_mode == "dimension":
+            return "dimension"
+        return "transmission" if self.coupling else "free"
+
     def positions(self):
         n = self.samples - 1
         if self.kind == "rotary":
@@ -98,13 +152,27 @@ class MotionStudy(BaseModel):
         return sorted(set(round(v, 9) for v in values))
 
 
+MotionStudy = MechanismSpec  # compatibility with existing stored plans
+
+
 def validate_motion_plan(studies, parts, interfaces):
     seen = set()
     if sum(len(s.positions()) for s in studies) > 128:
         raise ValueError("每个总装最多 128 个运动采样点。")
     for study in studies:
         if any(
-            k not in parts for k in (study.driver, study.reference, study.follower, study.clearance_part) if k
+            k not in parts
+            for k in (
+                study.driver,
+                study.reference,
+                study.follower,
+                study.clearance_part,
+                *study.rigid_group,
+                *study.stationary,
+                *study.initial_origins_mm,
+                *study.initial_bases,
+            )
+            if k
         ):
             raise ValueError("运动计划须引用已登记的零件 ID。")
         for check in study.checks:

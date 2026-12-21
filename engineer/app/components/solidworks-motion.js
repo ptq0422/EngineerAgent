@@ -5,7 +5,7 @@ import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { STLLoader } from "three/addons/loaders/STLLoader.js";
 import Button from "./ui/button";
-import { motionReport } from "../lib/motion-report.mjs";
+import { motionReport, driveLabel } from "../lib/motion-report.mjs";
 
 const num = v => Number.isFinite(v) ? String(Number(v.toFixed(4))) : "—";
 const label = v => ({ passed: "采样通过", failed: "存在异常", missing: "待复核", checking: "正在采样" })[v];
@@ -103,9 +103,9 @@ function AssemblyScene({ task, run, frame, ghost }) {
       const render = () => renderer.render(scene, camera);
       const show = () => {
         cancelAnimationFrame(raf);
-        const animate = last != null && frameRef.current.index === last + 1 &&
+        const animate = frameRef.current.reached && last != null && frameRef.current.index === last + 1 &&
           !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-        last = frameRef.current.index;
+        last = frameRef.current.reached ? frameRef.current.index : null;
         const transitions = [];
         for (const [name, mesh] of parts) {
           const next = pose(frameRef.current.transforms[name]);
@@ -113,7 +113,11 @@ function AssemblyScene({ task, run, frame, ghost }) {
           const qa = new THREE.Quaternion(), qb = new THREE.Quaternion();
           mesh.matrix.decompose(from, qa, scale);
           next.decompose(to, qb, scale);
-          const fade = ghostRef.current && name !== driver;
+          const group = frameRef.current.groups?.find(g => g.instance === name);
+          const hit = frameRef.current.overlaps?.some(pair => pair.components?.includes(name));
+          mesh.material.color.setHex(hit || group?.passed === false ? 0xd25c37 :
+            name === driver ? 0x078a93 : group && !group.static ? 0x30aba0 : 0x899bb2);
+          const fade = ghostRef.current && name !== driver && !hit && (!group || group.static);
           mesh.material.transparent = fade;
           mesh.material.opacity = fade ? .24 : 1;
           mesh.material.depthWrite = !fade;
@@ -178,6 +182,7 @@ function AssemblyScene({ task, run, frame, ghost }) {
 function download(task, runs, raw = false) {
   const data = { title: task.plan.outputTitle, taskId: task.id, plan: task.plan.parallelBuild.assembly.motions,
     scope: "离散姿态实测。长度 mm，角度 deg，原生变换平移分量为 m。", studies: runs,
+    preflight: task.result.mechanismPreflight || task.parallelProgress?._assembly?.preflight,
     parameters: task.result.requirementAcceptance, nativeChecks: task.result.modelChecks };
   const link = document.createElement("a");
   link.href = URL.createObjectURL(new Blob([raw ? JSON.stringify(data, null, 2) : motionReport(task, runs)],
@@ -193,24 +198,44 @@ function Study({ run, task, compact }) {
   const [ghost, fade] = useState(false);
   const frames = run.frames;
   const end = frames.length - 1;
+  const valid = frames.filter(f => f.reached);
+  const positions = run.positions || frames.map(f => f.target);
+  const byIndex = new Map(frames.map((f, i) => [f.index, i]));
   const index = Math.min(cursor ?? end, end);
   const frame = frames[index];
   useEffect(() => {
     if (!playing) return;
-    const timer = setInterval(() => seek(i => i == null || i >= end ? 0 : i + 1), 420);
+    const timer = setInterval(() => seek(i => {
+      const next = frames.findIndex((f, j) => f.reached && j > (i ?? end));
+      return next < 0 ? frames.findIndex(f => f.reached) : next;
+    }), 420);
     return () => clearInterval(timer);
-  }, [playing, end]);
+  }, [playing, end, frames]);
   function select(i) { play(false); seek(i); }
   return <>
     <div className="sw-motion-heading">
-      <span>{run.kind === "linear" ? "直线" : "旋转"} · {run.axis} 轴 · 已到位 {frames.filter(f => f.reached).length}/{run.total}</span>
+      <span>{run.kind === "linear" ? "直线" : "旋转"} · {run.direction < 0 ? "−" : "+"}{run.axis} 轴 · 到位 {valid.length}/{run.total}</span>
       <strong data-state={run.status}>{label(run.status)}</strong>
     </div>
-    {(run.error || run.detail) && <div role="status">{run.error || run.detail}</div>}
+    {run.strategy && <small>{driveLabel(run.strategy)} · 已采样 {frames.length} · 未采样 {Math.max(0, run.total - frames.length)}
+      {run.strategy === "limit" || run.strategy === "dimension" ? " · 配合驱动结果不证明可自由移动" : ""}</small>}
+    <div className="sw-pose-track" aria-label="各目标姿态">
+      {positions.map((p, i) => {
+        const j = byIndex.get(i + 1), f = frames[j];
+        const state = !f ? "pending" : !f.reached || f.interferences || f.transmission?.passed === false ||
+          f.groups?.some(g => !g.passed) ? "failed" : f.interferences == null || !f.box || f.clearance?.distance_mm == null ? "missing" : "passed";
+        const hint = num(p) + " " + run.unit + " · " + ({ pending: "未采样", failed: "异常", missing: "读数不全", passed: "已到位" })[state];
+        return <button key={i} type="button" disabled={!f} title={hint} aria-label={hint} data-state={state}
+          aria-current={index === j} onClick={() => select(j)} />;
+      })}
+    </div>
+    {(run.error || run.detail) && <div className="sw-motion-note" data-state={run.status} role="status">{run.error || run.detail}</div>}
+    {run.status === "checking" && run.pending && <small role="status">{run.pending}</small>}
+    {!frame && !run.pending && <small>{run.status === "checking" ? "正在核实初态与原生配合…" : "暂无实测姿态，无法回放。"}</small>}
     {frame && <>
       <AssemblyScene task={task} run={run} frame={frame} ghost={ghost} />
       <div className="sw-motion-controls">
-        <Button size="sm" variant="secondary" disabled={end < 1} onClick={() => play(v => !v)}>{playing ? "暂停" : "回放"}</Button>
+        <Button size="sm" variant="secondary" disabled={valid.length < 2} onClick={() => play(v => !v)}>{playing ? "暂停" : "回放"}</Button>
         <input aria-label="实测姿态" type="range" min={0} max={end} value={index} disabled={!end}
           onChange={event => select(+event.target.value)} />
         <span>{index + 1} / {end + 1}</span>
@@ -227,6 +252,12 @@ function Study({ run, task, compact }) {
       </dl>
       {!compact && <>
         <small>最近距离取 {run.clearancePair?.join(" 与 ")}。三维回放在实测姿态间插值，未做连续碰撞判定。</small>
+        {frame.groups?.length > 0 && <div className="sw-group-readings">
+          {frame.groups.map(g => <span key={g.instance} data-state={g.passed ? "passed" : "failed"}>
+            {g.part} · {g.static ? "静止" : "随动"} · 偏差 {num(g.errorMm)} mm / {num(g.rotationErrorDeg)}°
+          </span>)}
+        </div>}
+        {frame.drive?.dimension && <small>尺寸驱动 · {frame.drive.dimension.name} · {num(frame.drive.dimension.value)} {run.unit}</small>}
         {frame.drive?.limit && <small>原生限位驱动 · {frame.drive.limit.name} · 配合读数 {num(frame.drive.limit.value)} {run.unit}</small>}
         {frame.errors?.map((message, i) => <small key={i}>{message}</small>)}
         {frame.clearance?.error && <small>{frame.clearance.error}</small>}
@@ -236,7 +267,7 @@ function Study({ run, task, compact }) {
           <div className="confirmation-scroll"><table>
             <thead><tr>{["姿态", "目标", "回读", "外包尺寸 (mm)", "最近距离 (mm)", "干涉数"].map(x => <th key={x}>{x}</th>)}</tr></thead>
             <tbody>{frames.map((f,i) => <tr key={i} aria-current={i === index}>
-              <td><button type="button" onClick={() => select(i)}>#{i + 1}</button></td>
+              <td><button type="button" onClick={() => select(i)}>#{f.index}</button></td>
               <td>{num(f.target)}</td><td>{num(f.actual)}{!f.reached && " 未到位"}</td>
               <td>{sizes(f)}</td><td>{num(distance(f))}</td><td>{num(f.interferences)}</td>
             </tr>)}</tbody>

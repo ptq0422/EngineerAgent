@@ -7,6 +7,8 @@ const fmt = value => Array.isArray(value) ? value.map(fmt).join(" / ") :
 
 const status = state => ({ passed: "通过", failed: "未通过", missing: "待复核", criteria: "验收条件" })[state] ?? "待复核";
 
+export const driveLabel = key => ({ limit: "原生限位驱动", free: "自由位姿求解", transmission: "传动副联动", dimension: "原生尺寸驱动" })[key] || "装配求解";
+
 function table(headers, rows) {
   const line = (row, tag) => "<tr>" + row.map(value => "<" + tag + ">" + escape(fmt(value)) + "</" + tag + ">").join("") + "</tr>";
   return "<table><thead>" + line(headers, "th") + "</thead><tbody>" + rows.map(row => line(row, "td")).join("") + "</tbody></table>";
@@ -22,15 +24,25 @@ tr{break-inside:avoid}small{color:#456477}@media print{body{font-size:10px}}</st
 <body><small>SolidWorks · 机构运动验收</small><h1>${escape(task.plan.outputTitle)}</h1>
 <p>任务 ${escape(task.id)} · 长度 mm · 角度 °</p>
 <p>检查范围为原生装配求解后的离散姿态。相邻采样点之间未做连续碰撞判定。本报告不包含载荷、应力或动力学结论。</p>`];
+  const probe = task.result?.mechanismPreflight || task.parallelProgress?._assembly?.preflight;
+  if (probe?.steps?.length) {
+    parts.push("<h2>保存前运动预检</h2>", table(["工况","目标","实测","单位","到位","干涉数"],
+      probe.steps.map(s => [s.study,s.target,s.actual,s.unit,s.reached ? "是" : "否",s.interferences])));
+    for (const r of probe.repairs || []) parts.push("<p>" + escape(r.detail) + " · " + escape(r.action) + "</p>");
+  }
   for (const run of studies) {
     parts.push(`<h2>${escape(run.name)} · ${status(run.status)}</h2>
-<p>驱动件 ${escape(run.driver)} · 固定参考 ${escape(run.reference)} · ${escape(run.axis)} 轴 · ${escape(run.start)} ～ ${escape(run.end)} ${escape(run.unit)} · 到位 ${run.frames.filter(f => f.reached).length} / ${run.total} · 已采样 ${run.frames.length}</p>
+<p>${escape(driveLabel(run.strategy))} · 配合尺寸驱动与自由运动验证分别判定。</p>
+<p>驱动件 ${escape(run.driver)} · 固定参考 ${escape(run.reference)} · ${run.direction === -1 ? "−" : run.direction === 1 ? "+" : ""}${escape(run.axis)} 轴 · ${escape(run.start)} ～ ${escape(run.end)} ${escape(run.unit)} · 到位 ${run.frames.filter(f => f.reached).length} / ${run.total} · 已采样 ${run.frames.length}</p>
 <p>最近表面距离取 ${escape(run.clearancePair?.join(" 与 "))}。传动项记录从动件转角或相对位移。</p>
 <p>总装 SHA-256 · ${escape(run.snapshot)}</p>`);
     if (run.error || run.detail) parts.push("<p>" + escape(run.error || run.detail) + "</p>");
-    parts.push(table(["姿态", "目标", "实测", "到位", "限位配合读数", "外包 X / Y / Z", "最近距离", "干涉数", "随动读数"],
-      run.frames.map(f => [f.index, f.target, f.actual, f.reached ? "是" : "否", f.drive?.limit?.value, f.box?.size,
+    parts.push(table(["姿态", "目标", "实测", "到位", "配合读数", "外包 X / Y / Z", "最近距离", "干涉数", "随动读数"],
+      run.frames.map(f => [f.index, f.target, f.actual, f.reached ? "是" : "否", f.drive?.limit?.value ?? f.drive?.dimension?.value, f.box?.size,
         f.clearance?.distance_mm, f.interferences, f.transmission ? fmt(f.transmission.actual) + " " + f.transmission.unit : null])));
+    const groups = run.frames.flatMap(f => (f.groups || []).map(g => [f.index,g.instance,g.static ? "静止" : "刚性随动",
+      g.errorMm,g.rotationErrorDeg,g.passed ? "通过" : "偏离"]));
+    if (groups.length) parts.push(table(["姿态","实例","约束","位置偏差 mm","方向偏差 °","结果"], groups));
     if (run.mates?.length) parts.push("<h3>原生配合</h3>", table(["名称", "配合类型", "组件", "下限", "上限", "抑制"],
       run.mates.map(m => [m.name, m.type || m.error, m.components, m.minimum, m.maximum,
         m.suppressed == null ? null : m.suppressed ? "是" : "否"])));
