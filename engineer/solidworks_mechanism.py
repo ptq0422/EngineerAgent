@@ -118,6 +118,8 @@ class JointRecipe(BaseModel):
             for k in ("numerator", "denominator", "travel_per_rev_mm", "value")
             if getattr(self, k) is not None
         }
+        if self.mate in {"limit_distance", "limit_angle"} and self.value is not None:
+            provided.discard("value")
         if required != provided:
             raise ValueError(f"{self.mate} 配合应指定的附加参数为 {sorted(required)}。")
         return self
@@ -216,6 +218,18 @@ def compile_joints(draft, components, studies):
             a["reverse"] = True
         if j.mate in ("distance", "angle"):
             a[j.mate] = j.value
+        if j.mate in {"limit_distance", "limit_angle"}:
+            specs = [
+                MechanismSpec.model_validate(s)
+                for s in studies
+                if s.get("limit")
+                and {s["driver"], s["reference"]} == {j.left, j.right}
+                and (s["kind"] == "linear") == (j.mate == "limit_distance")
+            ]
+            if len(specs) != 1:
+                raise ValueError("限位配合须匹配唯一的限位工况。")
+            if j.value is not None and abs(j.value - specs[0].initial - specs[0].datum_offset) > 1e-7:
+                raise ValueError("限位初始值与工况不一致，省略 value 由程序绑定。")
         for key in ("numerator", "denominator", "travel_per_rev_mm"):
             if getattr(j, key) is not None:
                 a[key] = getattr(j, key)

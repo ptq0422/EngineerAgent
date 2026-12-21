@@ -2749,6 +2749,14 @@ async def register_modeling_tools(
             input_data.face_b,
             **({"mechanical": input_data.mechanical()} if input_data.mechanical() else {}),
         )
+        message = str(getattr(result, "error", "") or "")
+        if "MATE_FAILURE " in message:
+            import json
+            try:
+                failure, _ = json.JSONDecoder().raw_decode(message.split("MATE_FAILURE ", 1)[1])
+                return {"status": "error", "message": message, "failure": failure}
+            except ValueError:
+                pass
         require_success(result, context="Failed to add mate")
         data = result.data if isinstance(result.data, dict) else {}
         message = (

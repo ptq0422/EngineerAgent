@@ -174,6 +174,12 @@ def _report_gap(row, detail):
 
 def _check(row, check, run, frames, assembly, study):
     op = check.operation
+    if (
+        op == "travel"
+        and study.coupling in {"screw", "rack_pinion"}
+        and re.search("导程|螺距|每转|每圈|转一圈", row["parameter"])
+    ):
+        op = "lead"
     doc = assembly["document"]
     unit = run["unit"]
     name = row["parameter"]
@@ -203,7 +209,7 @@ def _check(row, check, run, frames, assembly, study):
         actual = [limit["minimum"], limit["maximum"]]
         spec = rule["expected"].replace("−", "-").replace("°", "deg")
         match = re.fullmatch(
-            r"(?:[A-Za-zθ]+\s*[=＝]\s*)?([+-]?[\d.]+)\s*(mm|deg)?\s*(?:至|到|~|～|—|-)\s*([+-]?[\d.]+)\s*(mm|deg)?",
+            r"(?:[A-Za-zθ]+\s*[=＝]\s*)?([+-]?[\d.]+)\s*(mm|deg)?\s*(?:至|到|~|～|—|-|[,，]|\s+)\s*([+-]?[\d.]+)\s*(mm|deg)?",
             spec.strip(),
         )
         if not match:
@@ -249,11 +255,83 @@ def _check(row, check, run, frames, assembly, study):
             if not missed and (run.get("stopped") or run.get("error")):
                 reasons.append(run.get("stopped") or run["error"])
         return _report_gap(row, "，".join(reasons) + "。")
-    if op in ("travel", "position") and (run.get("unverifiedDatum") or run.get("initialErrors")):
+    if op in ("travel", "driver_angle", "position", "lead", "ratio", "follower_travel") and (
+        run.get("unverifiedDatum") or run.get("initialErrors")
+    ):
         return _report_gap(row, "未核实运动坐标零点，不能以计划值代替实测位移。")
     if op == "travel" and re.search("限位|最大允许|机械极限", name) and not run.get("limit"):
         return _report_gap(row, "采样跨度无法证明原生机械限位。")
-    if op == "travel":
+    if op in {"lead", "ratio", "follower_travel"}:
+        if not study.coupling or len(picked) < 2 or not all(f.get("transmission") for f in picked):
+            return _report_gap(row, "缺少主从件的实测传动记录。")
+        first, last = picked[0], picked[-1]
+        if op == "lead":
+            last = next((f for f in picked if abs(f["target"] - first["target"] - 360) < 1e-7), None)
+            if not last:
+                return _report_gap(row, "运动范围没有覆盖完整一转，无法核验每转位移。")
+        angle = last["actual"] - first["actual"]
+        if abs(angle) < DEG_EPS:
+            return _report_gap(row, "驱动件实测转角不足。")
+        delta = last["transmission"]["actual"] - first["transmission"]["actual"]
+        follower_unit = last["transmission"]["unit"]
+        for frame in (first, last):
+            evidence.append(item(frame, frame["actual"], unit, "驱动转角"))
+            reading = item(
+                frame,
+                frame["transmission"]["actual"],
+                follower_unit,
+                "从动相对位移" if follower_unit == "mm" else "从动转角",
+            )
+            evidence.append({**reading, "id": reading["id"] + ".follower", "instance": run["follower"]})
+        signed = delta if op == "follower_travel" else delta / angle * (360 if op == "lead" else 1)
+        comparison = dict(row.get("comparison") or {})
+        expected = rule["expected"].strip()
+        if op == "lead":
+            expected = re.sub(r"(?:mm|毫米)\s*/\s*(?:rev|转|圈)", "mm", expected, flags=re.I)
+            comparison["unit"] = (
+                "mm" if comparison.get("unit") in (None, "mm/rev", "mm/转") else comparison["unit"]
+            )
+            if comparison.get("toleranceUnit") in ("mm/rev", "mm/转"):
+                comparison["toleranceUnit"] = "mm"
+        if op == "ratio" and (match := re.fullmatch(r"([+-]?[\d.]+)\s*[:：/]\s*([\d.]+)", expected)):
+            if float(match[2]) == 0:
+                return _report_gap(row, "传动比分母为零。")
+            expected = str(float(match[1]) / float(match[2]))
+        # Positive magnitudes use the declared direction. Explicit signs refer to the measured axis.
+        value = (
+            signed
+            if expected.startswith(("+", "-", "−"))
+            else (
+                signed * study.follower_direction
+                if study.follower_direction and op != "follower_travel"
+                else abs(signed)
+            )
+        )
+        result = measured_acceptance(
+            {**row, "comparison": comparison, "rule": {**rule, "expected": expected}},
+            {
+                "actual": value,
+                "unit": "count" if op == "ratio" else follower_unit,
+                "document": doc,
+                "evidence": evidence,
+                "measurement": {
+                    "lead": "从动相对轴向位移 ÷ 驱动实测圈数",
+                    "ratio": "从动转角 ÷ 驱动转角",
+                    "follower_travel": "从动件两端坐标差",
+                }[op],
+            },
+        )
+        result.update(
+            rule=rule,
+            signedActual=signed,
+            driverAngle=angle,
+            followerDelta=delta,
+            unit={"lead": "mm/rev", "ratio": "1"}.get(op, follower_unit),
+        )
+        if any(f["transmission"].get("passed") is False for f in picked):
+            result.update(passed=False, status="failed", detail="传动方向或中间姿态的随动量与原生配合不符。")
+        return result
+    if op in ("travel", "driver_angle"):
         if not re.search("行程|位移|转角|旋转角|移动距离", name):
             return _report_gap(row, "测项与行程含义不符。")
         actual = abs(picked[-1]["actual"] - picked[0]["actual"])
@@ -308,6 +386,7 @@ def _check(row, check, run, frames, assembly, study):
                     return _report_gap(row, "缺少组件最近表面距离读数。")
                 u, method = "mm", "组件最近表面距离"
             elif op == "position" and re.search("位移|转角|转动角|旋转角", name):
+                row = {**row, "comparison": {"unit": unit, **(row.get("comparison") or {})}}
                 value, u, method = frame["actual"], unit, "驱动位移"
             else:
                 return _report_gap(row, "测项与运动读数类型不匹配。")
@@ -874,6 +953,13 @@ async def inspect_motion(
                 )
             except (KeyError, ValueError, TypeError, IndexError) as exc:
                 updates[check.requirement] = _report_gap(row, f"运动读数不完整，{exc}")
+        reached_count = sum(bool(f.get("reached")) for f in run["frames"])
+        run["coverage"] = {
+            "reached": reached_count,
+            "unreached": len(run["frames"]) - reached_count,
+            "unmeasured": max(0, run["total"] - len(run["frames"])),
+            "mismatched": sum(updates.get(c.requirement, {}).get("passed") is False for c in study.checks),
+        }
         summary = _summary(run, assembly)
         if run.get("stopped") and not run.get("error"):
             run["error"] = run["stopped"]

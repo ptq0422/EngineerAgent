@@ -18,7 +18,7 @@ from .. import sw_type_info as _sw_type_info
 from ..base import AdapterResult, AdapterResultStatus, MassProperties, SolidWorksModel
 from ..component_identity import ComponentReference, is_full_path, resolve_component
 from . import default_entities
-from .com_utils import SAVE_AS_COPY, SAVE_AS_CURRENT_VERSION, as_list, double_array, selection_count, string_array
+from .com_utils import SAVE_AS_COPY, SAVE_AS_CURRENT_VERSION, double_array, selection_count, string_array
 from .configurations import (
     SPECIFY_CONFIGURATION,
     THIS_CONFIGURATION,
@@ -3323,7 +3323,8 @@ class SolidWorksIOMixin:
         """
         adapter = self._adapter(self)
         mate_key = str(mate_type).strip().lower()
-        from .mechanism import TYPES, create_mechanical, describe_mate
+        import json
+        from .mechanism import TYPES, create_mechanical, describe_mate, mate_difference, correct_screw_pitch
         if mate_key in TYPES and not mechanical:
             return AdapterResult(status=AdapterResultStatus.ERROR, error="Missing mechanical mate parameters")
         if mate_key not in _MATE_TYPES and mate_key not in TYPES:
@@ -3430,18 +3431,24 @@ class SolidWorksIOMixin:
                        or adapter._attempt(lambda: model.ForceRebuild3(False), default=False)) if not rejected else False
             issues = collect_rebuild_issues(adapter, model) if not rejected else []
             errors = [issue.feature for issue in issues if not issue.is_warning]
+            mismatch = None
             if mechanical and rebuilt and not rejected:
                 after = _assembly_mate_features(adapter, model) or {}
                 added = set(after) - set(mates_before or {})
                 if len(added) == 1:
                     label = next(iter(added))
                     verified = adapter._attempt(lambda: describe_mate(adapter, after[label], label))
-                if (not verified or verified.get("type") != mate_key or verified.get("suppressed") is not False
-                        or set(verified.get("components", [])) != set(names)
-                        or any(k not in verified or not math.isclose(verified[k], v, abs_tol=1e-6)
-                               for k, v in mechanical.items() if k not in {"initial", "reverse"})
-                        or bool(verified.get("reverse")) != mechanical["reverse"]):
-                    errors.append("Native mechanical mate type, references or parameters not verified")
+                mismatch = mate_difference(mate_key, names, mechanical, verified)
+                if (not errors and mismatch and mate_key == "screw"
+                        and mismatch["field"] == "travel_per_rev_mm" and verified
+                        and verified.get("reverse") is mechanical["reverse"]):
+                    try:
+                        verified = correct_screw_pitch(adapter, model, after[label], verified, mechanical["travel_per_rev_mm"])
+                        mismatch = mate_difference(mate_key, names, mechanical, verified)
+                    except Exception as exc:
+                        mismatch["correctionError"] = str(exc)[:160]
+                if mismatch:
+                    errors.append("Native mate readback differs from the requested definition")
             # swAddMateError_e reports 1 for success on this build (measured:
             # a mate that demonstrably moved a component returned 1).
             if rejected or not rebuilt or errors:
@@ -3454,18 +3461,27 @@ class SolidWorksIOMixin:
                     message = "SolidWorks did not rebuild the assembly after adding the mate."
                     if errors:
                         message += " Failing features: " + ", ".join(errors[:5]) + "."
+                def rejection(rollback):
+                    detail = mismatch or {"code":"MATE_REJECTED" if rejected else "MATE_REBUILD_FAILED",
+                                         "mate":mate_key,"components":list(names),"features":errors[:5]}
+                    return "MATE_FAILURE " + json.dumps({
+                        **detail, "rollback": rollback, "alignment": align_key,
+                        "reverse": (mechanical or {}).get("reverse"),
+                        "readReverse": (verified or {}).get("reverse"),
+                        "references": [mate_entity_label(entity_a, face_a), mate_entity_label(entity_b, face_b)],
+                    }, ensure_ascii=False) + " " + message
                 mates_after = _assembly_mate_features(adapter, model)
                 removed = (mates_before is not None and mates_after is not None
                            and adapter._attempt(lambda: _remove_rejected_mate(adapter, model, mates_before, mates_after), False))
                 if not removed:
-                    raise RuntimeError(f"{message} The rejected mate could not be isolated and removed safely.")
+                    raise RuntimeError(f"{rejection('unverified')} The rejected mate could not be isolated and removed safely.")
                 restored = (adapter._attempt(lambda: model.ForceRebuild3(False), default=False)
                             and not any(not issue.is_warning for issue in collect_rebuild_issues(adapter, model)))
                 positions = _component_transforms(adapter, assembly)
                 same_positions = set(names) <= transforms_before.keys() and transforms_before == positions
                 if restored and same_positions:
-                    raise RuntimeError(f"{message} The previous mates and component placements were restored.")
-                raise RuntimeError(f"{message} The prior mate list was restored. Rebuild or placement could not be verified.")
+                    raise RuntimeError(f"{rejection('restored')} The previous mates and component placements were restored.")
+                raise RuntimeError(f"{rejection('partial')} The prior mate list was restored. Rebuild or placement could not be verified.")
 
             transforms_after = _component_transforms(adapter, assembly)
             moved = sorted(

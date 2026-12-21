@@ -22,6 +22,7 @@ from wps_document_workflow import execute_new_document, execute_source_report, e
 from solidworks_workflow import RadialPart, build_radial_part
 from solidworks_tools import execute_sequence, is_final_delivery_stage, primary_solidworks_file, read_resume, resume_manifest, verified_feature_reference
 from solidworks_trace import CURRENT_TRACE, SolidWorksTrace
+from solidworks_project import acceptance_summary, blocked_project, recovery_plan, require_delivery, verify_receipts
 from solidworks_parallel import WORKERS, execute_parallel_build
 from solidworks_delivery_evidence import load_part_snapshots
 from solidworks_requirement_acceptance import accept_required_parameters, acceptance_state, unavailable_acceptance
@@ -298,6 +299,8 @@ def delivery_progress_text(plan, outcome):
 def solidworks_completion_text(task):
     title = task["plan"].get("outputTitle") or "SolidWorks 模型"
     delivery = task.get("result") or {}
+    if delivery.get("diagnosticOnly"):
+        return f"「{title}」诊断已完成，未生成新的交付模型。"
     primary = primary_solidworks_file(delivery.get("files", []))
     name = f"，主要成果为「{primary.name}」" if primary else ""
     # delivery 围栏是给前端的显式标记，让它把交付摘要渲染成卡片而不是散文。
@@ -490,7 +493,7 @@ def record_solidworks_completion(task):
         plan = row["plan"]
         progress = plan.get("deliveryProgress") or {}
         current, titles = progress.get("current"), progress.get("titles") or []
-        if (plan.get("autoAdvance") and not row.get("error") and not row.get('stopRequestedAt') and isinstance(current, int) and 1 <= current < len(titles)
+        if (plan.get("autoAdvance") and not row.get("error") and not row.get('stopRequestedAt') and isinstance(current, int) and (1 <= current < len(titles) or (plan.get("stageKind") == "diagnostic" and titles))
                 and not row.get("continuation")):
             row["continuation"] = {"status": "planning"}
 
@@ -747,12 +750,15 @@ async def execute_task(task):
                 result["projectComponents"] = components
             result['templateVersion'] = template['digest'] if template else None
             result['parameterVersion'] = task['parameterVersion']
+            if task["kind"] == "solidworks_mcp":
+                require_delivery(plan, result)
             if category == "solidworks" and is_final_delivery_stage(plan):
                 parameters = plan.get("modelRequirements", {}).get("parameters", ())
                 motions = ((plan.get("parallelBuild") or {}).get("assembly") or {}).get("motions")
                 if parameters or motions:
                     result["requirementAcceptance"] = unavailable_acceptance(parameters, "模型已保存，参数验收尚未完成。")
-                    STORE.checkpoint(task, result, artifact_path)
+                    if not plan.get("mechanicalProject"):
+                        STORE.checkpoint(task, result, artifact_path)
                     def report_progress(stage, rows=None):
                         progress = {"stage": stage, "saved": True, "rows": rows,
                                     "modelChecks": result.get("modelChecks", []),
@@ -768,6 +774,9 @@ async def execute_task(task):
                         task, parameters, result, artifact_path, app, on_progress=report_progress,
                     )
                     report_progress("正在汇总验收报告", result["requirementAcceptance"])
+            if plan.get("mechanicalProject"):
+                await asyncio.to_thread(verify_receipts, plan, result, digest)
+                result["projectAcceptance"] = acceptance_summary(plan, result)
             STORE.checkpoint(task, result, artifact_path)
             # Delivery is separate from successful execution: recovery never repeats desktop writes.
             with activity("step", "deliver"):
@@ -946,6 +955,16 @@ async def handle_failure(task, exc, artifact_path, started):
     except (OSError, HTTPException, ValueError, KeyError):
         artifact_unchanged = False
     error = exc.detail if isinstance(exc, HTTPException) else '执行失败，请检查桌面程序及日志。'
+    if task["plan"].get("mechanicalProject"):
+        snapshot = STORE.get(task["owner"], task["id"])
+        partial = await asyncio.to_thread(blocked_project, snapshot, artifact_path)
+        def block(row):
+            row["projectBlock"] = partial
+            row["error"] = row["projectBlock"]["detail"] or str(error)
+            row["status"] = "interrupted" if row.get("stopRequestedAt") else "failed"
+            row["retryable"] = False
+        STORE.change(task["owner"], task["id"], block)
+        return
     auto_continue = (started and task['kind'] == 'solidworks_mcp' and task['plan'].get('autonomous')
                      and task['plan'].get('continuationDepth', 0) < MAX_SOLIDWORKS_CONTINUATIONS)
     if started and task['kind'] == 'solidworks_mcp' and task['plan'].get('continuationDepth', 0) >= MAX_SOLIDWORKS_CONTINUATIONS:
@@ -1168,6 +1187,16 @@ async def request(body: TaskRequest):
             with STORE.connect() as db:
                 task['reportOutdated'] = source['taskId'] in STORE.revision_parents(db, task['owner'], task['thread'])
         return task
+    if body.action in {"resume_project", "inspect_project"}:
+        if (task["kind"] != "solidworks_mcp" or not (task["plan"].get("parallelBuild") or {}).get("assembly")
+                or task["revision"] != body.revision):
+            raise HTTPException(409, "当前任务不支持此工程操作，请刷新任务单。")
+        params = STORE.parameters(body.user_id, body.thread_id)
+        mode = "inspect" if body.action == "inspect_project" else "resume"
+        plan = await asyncio.to_thread(recovery_plan, task, params, mode, digest)
+        return STORE.create_batch(body.user_id, body.thread_id,
+                                  [(f"solidworks:{mode}:{task['id']}:{body.revision}", "solidworks_mcp", plan, None)],
+                                  params)[0]
     if body.action == 'confirm':
         task = STORE.confirm(body.user_id, body.task_id, body.revision)
         if task['status'] == 'queued':

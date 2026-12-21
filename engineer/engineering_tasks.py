@@ -88,6 +88,9 @@ class TaskStore:
         task = dict(id=str(uuid4()), owner=str(owner), thread=thread, kind=kind, status=status,
                     revision=1, createdAt=now(), updatedAt=now(), parameterVersion=params['version'],
                     parameters=params['rows'], plan=plan, result=None, error=None, events=[])
+        if kind == 'solidworks_mcp':
+            from solidworks_project import attach_project
+            attach_project(task, params)
         task['events'].append({'at': now(), 'status': status})
         if conversation_intro:
             task['conversationIntro'] = conversation_intro
@@ -99,6 +102,19 @@ class TaskStore:
             row = db.execute('SELECT document FROM tasks WHERE owner=? AND thread=? AND request_key=?',
                              (str(owner), thread, request_key)).fetchone()
             return json.loads(row['document'])
+        project = task["plan"].get("mechanicalProject", {})
+        if project.get("parent"):
+            parent = db.execute("SELECT document FROM tasks WHERE id=? AND owner=? AND thread=?",
+                                (project["parent"], str(owner), thread)).fetchone()
+            if not parent:
+                raise HTTPException(409, "找不到本会话的原始工程。")
+            source = json.loads(parent["document"])
+            if project["mode"] in {"resume", "inspect"} and source.get("projectSuccessor"):
+                raise HTTPException(409, "已有后续工程任务，请在最新任务单上继续。")
+            source["projectSuccessor"] = task["id"]
+            source["updatedAt"] = now()
+            db.execute("UPDATE tasks SET document=? WHERE id=?",
+                       (json.dumps(source, ensure_ascii=False), source["id"]))
         if delivery:
             db.execute('INSERT INTO solidworks_deliveries VALUES (?,?,?,?)', delivery)
         if kind != 'clarification':
@@ -304,8 +320,10 @@ class TaskStore:
                   AND json_extract(document, '$.error') IS NULL
                   AND json_extract(document, '$.plan.autoAdvance')=1
                   AND json_extract(document, '$.continuation') IS NULL
-                  AND json_extract(document, '$.plan.deliveryProgress.current')
-                    < json_array_length(document, '$.plan.deliveryProgress.titles')""").fetchall()
+                  AND (json_extract(document, '$.plan.deliveryProgress.current')
+                    < json_array_length(document, '$.plan.deliveryProgress.titles')
+                    OR (json_extract(document, '$.plan.stageKind')='diagnostic'
+                      AND json_array_length(document, '$.plan.deliveryProgress.titles')>0))""").fetchall()
         return [json.loads(row['document']) for row in rows]
 
     def queue_solidworks_continuation(self, source, plan):
@@ -321,7 +339,10 @@ class TaskStore:
                                       (delivery_id, source['owner'], source['thread'])).fetchone()
                 if not delivery:
                     raise HTTPException(409, '找不到原设计阶段计划。')
-                current = parent['deliveryProgress']['current'] + int(source['status'] == 'completed')
+                from solidworks_project import advances_delivery
+                current = parent['deliveryProgress']['current'] + int(advances_delivery(source))
+                if plan.get("stageKind") == "diagnostic":
+                    raise HTTPException(409, "诊断步骤不能代替交付任务，请继续原设计阶段。")
                 plan = {**plan, 'deliveryId': delivery_id, 'autoAdvance': True,
                         'deliveryProgress': {'titles': json.loads(delivery['titles']), 'current': current}}
             task = self._create(db, source['owner'], source['thread'], f"solidworks:continue:{source['id']}",

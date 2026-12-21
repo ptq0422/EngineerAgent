@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import shutil
 from collections import Counter
 from copy import deepcopy
 from functools import partial
@@ -20,7 +21,9 @@ from agent_react import (
 )
 from engineering_tasks import digest
 from solidworks_background import SolidWorksWorkers, parallel_worker_count
-from solidworks_evidence import SolidWorksAcceptanceBinding
+from solidworks_evidence import SolidWorksAcceptanceBinding, acceptance_verdict, read_bound_expectations
+from solidworks_mechanism_probe import identify
+from solidworks_project import fault_record, matches_output, revision
 from solidworks_delivery_evidence import collect_part_snapshot, save_part_snapshot, select_part_rows
 from solidworks_motion_plan import MotionStudy, validate_motion_build, validate_motion_plan
 from solidworks_mechanism import AssemblyVerification, JointRecipe, compile_joints, probe_spec
@@ -29,7 +32,7 @@ from solidworks_graph import compile_graph, group_native_calls
 from solidworks_live_preview import LivePartPreview, live_mesh_path
 from solidworks_tools import (
     CHECKPOINT_FEATURES, COMMON_PART_TOOLS, ELLIPSE_SECTION_GUIDANCE, GUARDED_BODY_TOOLS, LOFT_TERMINAL_GUIDANCE, PLANE_REFERENCE_GUIDANCE,
-    SAVE_TOOLS, SolidWorksOperation, SolidWorksToolQuery,
+    check_result, open_inspection_copy, SAVE_TOOLS, SolidWorksOperation, SolidWorksToolQuery,
     catalog_for, capability_index, execute_sequence, is_transport_error, output_name, read_resume, resume_manifest,
     same_document, search_catalog, solidworks_output_folder, solidworks_output_paths, stage_checks_passed, tool_definition,
     validate_guarded_sequence, validate_sequence,
@@ -280,6 +283,20 @@ def validate_unit(draft, native_catalog, scope, filename, component_files, *, ch
             **({"assemblyInventory": inventory} if inventory else {})}
 
 
+def normalize_references(value):
+    """Accept a split producer and JSON pointer, still validate the canonical graph."""
+    if isinstance(value, list):
+        return [normalize_references(item) for item in value]
+    if not isinstance(value, dict):
+        return value
+    if set(value) == {"$result", "path"}:
+        producer, pointer = value["$result"], value["path"]
+        if (isinstance(producer, str) and "#" not in producer and isinstance(pointer, str)
+                and pointer.startswith("/") and "#" not in pointer):
+            return {"$result": producer + "#" + pointer}
+    return {k: normalize_references(v) for k, v in value.items()}
+
+
 async def plan_unit(job, manifest, catalog, *, components=(), recovery=None):
     scope = scoped_catalog(catalog, bool(components))
     checkpoint = (recovery or {}).get("model")
@@ -337,7 +354,7 @@ async def plan_unit(job, manifest, catalog, *, components=(), recovery=None):
         if accepted is not None:
             return {"status": "planned"}
         try:
-            draft = schema.model_validate({"operations": operations, **options})
+            draft = schema.model_validate({"operations": normalize_references(operations), **options})
             source = checkpoint if getattr(draft, "use_checkpoint", False) else None
             bind_unit_output(draft, scope, job["filename"])
             if components:
@@ -388,7 +405,8 @@ async def plan_unit(job, manifest, catalog, *, components=(), recovery=None):
            "优先通过 joints 提交每对实体的配合，left/right 为零件 ID，a/b 是局部面上点或基准名，索引从零开始。"
            "已知同轴基准时用 prismatic、revolute、cylindrical、rigid，a/b 为同轴圆柱面；移动副和刚性连接补 clock 定向平面，"
            "转动副和刚性连接补 seat 贴合面，受限的移动副或转动副另填 travel 对应的限位基准。其他结构逐对提供配合。"
-           "由程序生成 add_mate 和运动限位数值。不要重复提交。直接提供 add_mate 时使用插入结果引用。"
+           '由程序生成 add_mate 和运动限位数值。限位示例 {"left":"A","right":"B","mate":"limit_distance","a":"Front Plane","b":"Front Plane"}，不填 value。'
+           '直接引用批量插入首件用 {"$result":"insert#/components/0/component"}，单件用 {"$result":"insert#/component/component"}，insert 换成实际节点 ID。'
            "逐个核实初始原点、轴向和正向限位，rigid_group 要消除相对自由度，stationary 保持静止。"
            "检查有向法向、reverse 和配合对齐，尺寸正值不保证沿正轴。保留自由滑动时不要用固定距离代替限位。"
            "若有 retry_evidence.mechanism，依据实测纠正配合、约束和组件位置，禁止更改要求或绕过干涉。"
@@ -398,6 +416,7 @@ async def plan_unit(job, manifest, catalog, *, components=(), recovery=None):
            "gear 使用 numerator/denominator，screw 和 rack_pinion 用 travel_per_rev_mm，齿条在第一侧。"
            "在 initial 保存。仅核对初态的静态规格，逐姿态驱动和检查由独立验收器执行。"
            "总装保存后由后台生成选定的工程图和 PDF，无须查询或提交绘图工具。" if components else
+           '草图节点 id 和 sketch_name 分开指定，退出草图后通过 {"$result":"sk1#/sketch/name"} 引用 id 为 sk1 的实际草图名。' +
            PLANE_REFERENCE_GUIDANCE +
            "实体放样先统一所有截面的世界坐标、同源轮廓、起点、绕向和边段对应，再按高程单调排列。"
            "采用凸多边形外偏置时，分型面可在基准草图中用 add_sketch_entities 的 rounded_polygon，"
@@ -458,6 +477,10 @@ def execution_signature(draft):
 def saved_output(plan, filename, result):
     path = solidworks_output_paths(plan)[filename]
     root = Path(plan["outputFolder"]).resolve()
+    candidates = [Path(value) for value in result.get("files", ())
+                  if Path(value).parent == path.parent and matches_output(value, filename)]
+    if len(candidates) == 1:
+        path = candidates[0]
     if (not any(same_document(value, str(path)) for value in result.get("files", ()))
             or not path.resolve().is_relative_to(root) or path.is_symlink() or not path.is_file() or not path.stat().st_size):
         raise HTTPException(409, f"未取得可用的已保存成果：{filename}。")
@@ -558,6 +581,12 @@ async def execute_parallel_build(task, artifact, service, tool, phase, update, *
                 "solidworks_requirements": task["plan"].get("modelRequirements", {}),
                 "planning_conversation": task["plan"].get("planningConversation", []),
                 "dwg_references": task["plan"].get("dwgReferences", [])}
+    project = task["plan"].get("mechanicalProject") or {}
+    pins = project.get("inputs", {})
+    if project and revision(task["plan"], {"version": task["parameterVersion"], "rows": task["parameters"]}) != project["revision"]:
+        raise HTTPException(409, "机械工程设计版本已改变，请重新规划。")
+    if pins:
+        await asyncio.to_thread(verify_saved_files, list(pins.values()))
     assembly = manifest.get("assembly")
     assembly_filename = assembly["filename"].casefold() if assembly else None
     assembly_rules = [
@@ -581,8 +610,120 @@ async def execute_parallel_build(task, artifact, service, tool, phase, update, *
     async def ignore_phase(_status):
         pass
 
+    async def inspect_part(job, key, output, result, worker):
+        parameters = manifest["solidworks_requirements"].get("parameters", ())
+        update(key, status="verifying")
+        hints = result.get("featureLocators", ())
+        interfaces = {row["requirement"] for row in (assembly or {}).get("interfaces", ())}
+        local = select_part_rows(job, parameters, hints, interfaces)
+        try:
+            scoped = partial(service, solidworks_worker=worker)
+            snapshot = await collect_part_snapshot(job, output, local, scoped, tool, report_folder)
+            if key in pins and ((snapshot.get("raw", {}).get("geometry") or {}).get("document_type") != "part"
+                                or not same_document(snapshot["raw"].get("model_path"), output["path"])):
+                raise HTTPException(409, "复用零件未取得有效的几何和文档标识。")
+            rows = await accept_required_parameters(
+                local, [output["path"]], scoped, tool, inventory_folder=report_folder,
+                stage_evidence=hints, part_snapshots={output["path"]: snapshot}, deterministic_only=True)
+            output["inspectionDigest"] = await asyncio.to_thread(save_part_snapshot, report_folder, snapshot, rows)
+            update(key, inspectionDigest=output["inspectionDigest"], inspection={"total": len(rows), "passed": sum(r["passed"] is True for r in rows),
+                                    "failed": sum(r["passed"] is False for r in rows)})
+        except (HTTPException, OSError, ValueError, TimeoutError, EOFError) as exc:
+            if key in pins:
+                raise
+            logger.warning("Part inspection will retry at delivery: %s", exc)
+            update(key, inspection={"retry": True})
+
+    def restore_cache(key, ref, output):
+        folder = artifact.parent / (project["parent"] + ".units")
+        if folder.is_symlink() or folder.resolve().parent != artifact.parent.resolve():
+            return False
+        mesh = folder / f"{key}.preview.stl"
+        if ref.get("preview") and mesh.is_file() and not mesh.is_symlink():
+            shutil.copyfile(mesh, live_mesh_path(artifact, key))
+            update(key, preview=ref["preview"])
+        receipt = folder / f"{key}.inspection.json"
+        if (not ref.get("inspectionDigest") or not receipt.is_file() or receipt.is_symlink()
+                or digest(receipt) != ref["inspectionDigest"]):
+            return False
+        data = json.loads(receipt.read_bytes())
+        if (data.get("digest") != ref["digest"] or data.get("id") != key
+                or not same_document(data.get("path"), ref["path"])
+                or not same_document(data.get("raw", {}).get("model_path"), ref["path"])):
+            return False
+        shutil.copyfile(receipt, report_folder / receipt.name)
+        output["inspectionDigest"] = ref["inspectionDigest"]
+        update(key, inspection=ref.get("inspection"), inspectionDigest=ref["inspectionDigest"], evidenceReused=True)
+        return True
+
+    async def reuse(job, key, components):
+        ref = pins[key]
+        output = {"path": ref["path"], "digest": ref["digest"]}
+        result = {"files": [ref["path"]], "featureLocators": ref.get("featureLocators", [])}
+        update(key, status="verifying", savedPath=ref["path"], digest=ref["digest"], reused=True,
+               changed=ref["changed"], featureLocators=result["featureLocators"])
+        try:
+            cached = await asyncio.to_thread(restore_cache, key, ref, output)
+            if not cached or components:
+                async with WORKERS.lease(f"{manifest['output_title']} · 核对 {job['filename']}") as worker:
+                    if components:
+                        await verify_existing(job, key, components, ref, result, worker)
+                    else:
+                        await inspect_part(job, key, output, result, worker)
+                        if not live_mesh_path(artifact, key).exists() and "export_stl" in catalog:
+                            try:
+                                async with service("solidworks", solidworks_worker=worker) as client:
+                                    async with open_inspection_copy(output, report_folder, client, tool,
+                                                                    cleanup_options={"wait_seconds": 10}) as path:
+                                        preview = LivePartPreview(live_mesh_path(artifact, key), tool,
+                                                                  lambda mesh: update(key, preview=mesh))
+                                        await preview.snapshot(client, catalog, "save_file", "复核", str(path))
+                            except (HTTPException, OSError, TimeoutError, EOFError, ValueError):
+                                logger.info("Reused part preview unavailable for %s", key)
+            if components and job.get("drawing") and project["mode"] != "inspect":
+                drawing = await draw(job, output, key, [])
+                result["files"] += drawing["files"]
+                result["drawingChecks"] = drawing.get("drawingChecks", [])
+            await asyncio.to_thread(verify_saved_files, [output, *components])
+            update(key, status="completed", filename=job["filename"])
+            return {**output, "part_id": key, "quantity": job.get("quantity", 1), "result": result,
+                    "verifiedReferences": bool(components)}
+        except asyncio.CancelledError:
+            update(key, status="interrupted")
+            raise
+        except Exception as exc:
+            logger.warning("Cannot reuse %s", key, exc_info=True)
+            update(key, status="failed", error=str(getattr(exc, "detail", exc))[:600])
+            return None
+
+    async def verify_existing(job, key, components, ref, result, worker):
+        evidence = {"path": ref["path"], "digest": ref["digest"], "method": "saved_copy",
+                    "dependencies": [{"path": c["path"], "digest": c["digest"]} for c in components]}
+        async with service("solidworks", solidworks_worker=worker) as client:
+            async with open_inspection_copy(evidence, report_folder, client, tool, cleanup_options={"wait_seconds": 10}) as path:
+                async def read(name, args):
+                    raw = await tool(client, name, **args)
+                    return raw if name == "verify_model" and raw.get("measured") else check_result(raw)
+                identify(await read("list_components", {}), path, components)
+                native = await read("verify_model", {"input_data": ref.get("verification") or {"no_interference": True}})
+                bound = await read_bound_expectations(assembly_rules, read, native.get("measured") or {})
+                checks = [*(native.get("checks") or []), *bound]
+                verdict = native.get("verdict")
+                if verdict not in {"fail", "inconclusive"}:
+                    verdict = acceptance_verdict(checks, verdict or "report_only")
+                result["modelChecks"] = [
+                    {"step": "总装引用检查", "tool": "list_components", "document": job["filename"],
+                     "result": {"verdict": "pass", "message": "已重新核对实例、配置与零件来源。"}},
+                    {"step": "最终验收", "tool": "verify_model", "document": job["filename"],
+                     "result": {**native, "checks": checks, "verdict": verdict}, "evidence": evidence}]
+        result["mechanismPreflight"] = ref.get("preflight")
+        update(key, verifiedReferences=True, componentDigests={c["part_id"]: c["digest"] for c in components},
+               verification=ref.get("verification"), preflight=ref.get("preflight"))
+
     async def build(job, key, *, components=()):
         with activity_unit(key):
+            if key in pins:
+                return await reuse(job, key, components)
             return await build_unit(job, key, components=components)
 
     async def build_unit(job, key, *, components):
@@ -609,6 +750,8 @@ async def execute_parallel_build(task, artifact, service, tool, phase, update, *
             diagnosed = False
             flipped = set()
             history = []
+            faults = []
+            seen = {item["signature"] for item in project.get("failures", [])}
             for attempt in range(1, (len(unit.get("motions",())) + 4) if components else 3):
                 if attempt > 1:
                     update(key, status="repairing", attempt=attempt, error=None)
@@ -621,6 +764,17 @@ async def execute_parallel_build(task, artifact, service, tool, phase, update, *
                     plan["mechanismProbe"] = probe_spec(
                         unit.get("motions", ()), plan["operations"], components, plan["finalVerification"]
                     )
+                if components:
+                    for op in plan["operations"]:
+                        if op["tool"] != "add_mate":
+                            continue
+                        for known in [*project.get("failures", []), *faults]:
+                            if known.get("tool") != "add_mate":
+                                continue
+                            detail = "MATE_FAILURE " + json.dumps({k: known.get(k) for k in ("code", "field")})
+                            same = fault_record(op, detail, components, operations=plan["operations"])
+                            if same["signature"] == known["signature"]:
+                                raise HTTPException(409, f"配合 {op['id']} 的输入与失败方案相同，请调整约束或几何。")
                 steps = execution_signature(plan)
                 if recovery and not draft.get("inputCheckpoint") and steps == previous_steps:
                     raise HTTPException(422, "续建未修改失败的建模方案。已保留执行记录。")
@@ -683,6 +837,27 @@ async def execute_parallel_build(task, artifact, service, tool, phase, update, *
                     if (not failure or is_transport_error(exc)
                             or any(path.exists() or path.is_symlink() for path in outputs)):
                         raise
+                    if components and failure:
+                        op = next((o for o in plan["operations"] if o["id"] == failure["node"]), {})
+                        fault = fault_record(op, exc.detail, components, probe, plan["operations"])
+                        repeated = fault["signature"] in seen
+                        unsafe = fault.get("rollback") in {"partial", "unverified"}
+                        seen.add(fault["signature"])
+                        faults.append(fault)
+                        if unsafe or repeated:
+                            fault["action"] = ("回滚未确认，已停止写入" if unsafe else "同一输入重复失败，已停止自动重试")
+                        update(key, faults=faults)
+                        if unsafe or repeated:
+                            raise HTTPException(409, fault["action"] + "。" + str(exc.detail)[:350]) from exc
+                        if op.get("tool") == "add_mate" and not probe and not diagnosed:
+                            diagnosed = True
+                            update(key, status="repairing", operationStatus="diagnosing")
+                            fault["action"] = await diagnose_mechanism(unit, fault, plan)
+                            update(key, faults=faults)
+                            recovery = {"failed_node": op, "mechanism": fault, "diagnosis": fault["action"],
+                                        "error": str(exc.detail)[:600]}
+                            previous_steps = execution_signature(plan)
+                            continue
                     if probe and probe.get("status") != "passed":
                         reason = probe.get("detail") or str(exc.detail)[:500]
                         probe.update(status="failed", detail=reason)
@@ -726,28 +901,16 @@ async def execute_parallel_build(task, artifact, service, tool, phase, update, *
 
         try:
             update(key, status="planning", attempt=1)
-            draft = await prepare(job)
+            prior = project.get("failures", [])[-3:] if components else None
+            draft = await prepare(job, recovery={"prior_failures": prior} if prior else None)
             update(key, status="queued")
             async with WORKERS.lease(f"{manifest['output_title']} · {job['filename']}") as worker:
                 output, result, plan, report_file = await run_single(job, draft, worker)
+                update(key, savedPath=output["path"], digest=output["digest"],
+                       featureLocators=result.get("featureLocators", []))
                 parameters = manifest["solidworks_requirements"].get("parameters", ())
                 if not components and parameters:
-                    update(key, status="verifying")
-                    hints = result.get("featureLocators", ())
-                    interfaces = {row["requirement"] for row in (assembly or {}).get("interfaces", ())}
-                    local = select_part_rows(job, parameters, hints, interfaces)
-                    try:
-                        scoped = partial(service, solidworks_worker=worker)
-                        snapshot = await collect_part_snapshot(job, output, local, scoped, tool, report_folder)
-                        rows = await accept_required_parameters(
-                            local, [output["path"]], scoped, tool, inventory_folder=report_folder,
-                            stage_evidence=hints, part_snapshots={output["path"]: snapshot}, deterministic_only=True)
-                        output["inspectionDigest"] = await asyncio.to_thread(save_part_snapshot, report_folder, snapshot, rows)
-                        update(key, inspection={"total": len(rows), "passed": sum(r["passed"] is True for r in rows),
-                                                "failed": sum(r["passed"] is False for r in rows)})
-                    except (HTTPException, OSError, ValueError, TimeoutError, EOFError) as exc:
-                        logger.warning("Part inspection will retry at delivery: %s", exc)
-                        update(key, inspection={"retry": True})
+                    await inspect_part(job, key, output, result, worker)
             references = None
             if components:
                 references = await asyncio.to_thread(verify_assembly_references, report_file,
@@ -756,6 +919,11 @@ async def execute_parallel_build(task, artifact, service, tool, phase, update, *
                     *({**item, "document": job["filename"]} for item in result.get("modelChecks", ())),
                     {"step": "总装引用检查", "tool": "list_components", "result": references, "document": job["filename"]},
                 ]
+                if references["verdict"] != "pass":
+                    raise HTTPException(409, references["message"])
+                await asyncio.to_thread(verify_saved_files, components)
+                update(key, verifiedReferences=True, componentDigests={c["part_id"]: c["digest"] for c in components},
+                       preflight=result.get("mechanismPreflight"), verification=plan.get("finalVerification"))
                 if job.get("drawing", False):
                     update(key, status="drawing", savedPath=output["path"], digest=output["digest"])
                     if on_verification:
@@ -849,6 +1017,17 @@ async def execute_parallel_build(task, artifact, service, tool, phase, update, *
             raise HTTPException(422, "部分零件未能完成建模或保存。已保存的零件保留在本次输出目录。")
         results = [item["result"] for item in parts]
         if assembly:
+            capabilities = {"list_components", "verify_model", "open_model", "close_model", "check_interference"}
+            if assembly.get("motions"):
+                capabilities.update({"get_model_info", "list_mates", "get_component_dof", "set_component_pose",
+                                     "component_clearance"})
+            missing = sorted(capabilities - set(catalog))
+            update(ASSEMBLY_JOB, componentDigests={c["part_id"]: c["digest"] for c in parts},
+                   missingCapabilities=missing)
+            if missing:
+                reason = "当前 SolidWorks 接口缺少 " + "、".join(missing) + "，请更新连接后继续总装。"
+                update(ASSEMBLY_JOB, status="failed", error=reason)
+                raise HTTPException(503, reason)
             finished = await build(assembly, ASSEMBLY_JOB, components=parts)
             if not finished:
                 raise HTTPException(422, "总装任务未能完成。已保存的模型保留在本次输出目录。")
@@ -857,9 +1036,7 @@ async def execute_parallel_build(task, artifact, service, tool, phase, update, *
                 on_verification("正在核对总装文件", finished["result"]["modelChecks"])
             else:
                 await phase("verifying")
-            # Component digests protect the inputs before insertion. Assembly saves can update
-            # those references, so the delivery digest here belongs to the assembly.
-            await asyncio.to_thread(verify_saved_files, [finished])
+            await asyncio.to_thread(verify_saved_files, [finished, *parts])
         files = list(dict.fromkeys(file for result in results for file in result["files"]))
         report = {"workflow": "solidworks_mcp", "parallel": True, "files": files,
                   "stepCount": sum(result.get("stepCount", 0) for result in results),
@@ -868,6 +1045,9 @@ async def execute_parallel_build(task, artifact, service, tool, phase, update, *
                             for job, item in zip(manifest["parts"], parts, strict=True)],
                   "modelChecks": finished["result"].get("modelChecks", []) if assembly else [],
                   "drawingChecks": [check for result in results for check in result.get("drawingChecks", ())]}
+        if project:
+            report["mechanicalProject"] = {k: project[k] for k in ("id", "generation", "revision", "mode")}
+            report["componentVersions"] = {p["part_id"]: p["digest"] for p in parts}
         locators = [hint for result in results for hint in result.get("featureLocators", ())]
         if locators:
             report["featureLocators"] = locators

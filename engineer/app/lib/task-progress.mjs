@@ -19,6 +19,12 @@ export function taskState(task) {
   const { status } = task;
   if (task.reportOutdated) return { label: "旧版报告", tone: "neutral", icon: "clock" };
   if (status === "completed" && task.result?.saveError) return { label: "保存异常", tone: "warning", icon: "alert" };
+  if (status === "completed" && task.result?.diagnosticOnly)
+    return { label: "诊断完成", tone: "neutral", icon: "task" };
+  if (status === "completed" && task.result?.projectAcceptance?.status === "failed")
+    return { label: "验收未通过", tone: "danger", icon: "alert" };
+  if (status === "completed" && task.result?.projectAcceptance?.status === "incomplete")
+    return { label: "验收待复核", tone: "warning", icon: "alert" };
   if (reviewed(task)) return { label: task.result.requirements?.some(item => item.passed === false)
     ? "已知悉问题" : "已人工复核", tone: "neutral", icon: "check" };
   if (unresolvedRequirements(task).length) return { label: "验收待处理", tone: "warning", icon: "alert" };

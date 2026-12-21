@@ -201,7 +201,7 @@ function Study({ run, task, compact }) {
   const valid = frames.filter(f => f.reached);
   const positions = run.positions || frames.map(f => f.target);
   const byIndex = new Map(frames.map((f, i) => [f.index, i]));
-  const index = Math.min(cursor ?? end, end);
+  const index = Math.min(cursor ?? frames.findLastIndex(f => f.reached), end);
   const frame = frames[index];
   useEffect(() => {
     if (!playing) return;
@@ -211,13 +211,16 @@ function Study({ run, task, compact }) {
     }), 420);
     return () => clearInterval(timer);
   }, [playing, end, frames]);
-  function select(i) { play(false); seek(i); }
+  function select(i) {
+    if (i !== null && !frames[i]?.reached) return;
+    play(false); seek(i);
+  }
   return <>
     <div className="sw-motion-heading">
       <span>{run.kind === "linear" ? "直线" : "旋转"} · {run.direction < 0 ? "−" : "+"}{run.axis} 轴 · 到位 {valid.length}/{run.total}</span>
       <strong data-state={run.status}>{label(run.status)}</strong>
     </div>
-    {run.strategy && <small>{driveLabel(run.strategy)} · 已采样 {frames.length} · 未采样 {Math.max(0, run.total - frames.length)}
+    {run.strategy && <small>{driveLabel(run.strategy)} · 已采样 {frames.length} · 未到位 {frames.length - valid.length} · 测项不符 {run.coverage?.mismatched ?? "—"} · 未采样 {Math.max(0, run.total - frames.length)}
       {run.strategy === "limit" || run.strategy === "dimension" ? " · 配合驱动结果不证明可自由移动" : ""}</small>}
     <div className="sw-pose-track" aria-label="各目标姿态">
       {positions.map((p, i) => {
@@ -225,7 +228,7 @@ function Study({ run, task, compact }) {
         const state = !f ? "pending" : !f.reached || f.interferences || f.transmission?.passed === false ||
           f.groups?.some(g => !g.passed) ? "failed" : f.interferences == null || !f.box || f.clearance?.distance_mm == null ? "missing" : "passed";
         const hint = num(p) + " " + run.unit + " · " + ({ pending: "未采样", failed: "异常", missing: "读数不全", passed: "已到位" })[state];
-        return <button key={i} type="button" disabled={!f} title={hint} aria-label={hint} data-state={state}
+        return <button key={i} type="button" disabled={!f?.reached} title={hint} aria-label={hint} data-state={state}
           aria-current={index === j} onClick={() => select(j)} />;
       })}
     </div>
@@ -236,8 +239,8 @@ function Study({ run, task, compact }) {
       <AssemblyScene task={task} run={run} frame={frame} ghost={ghost} />
       <div className="sw-motion-controls">
         <Button size="sm" variant="secondary" disabled={valid.length < 2} onClick={() => play(v => !v)}>{playing ? "暂停" : "回放"}</Button>
-        <input aria-label="实测姿态" type="range" min={0} max={end} value={index} disabled={!end}
-          onChange={event => select(+event.target.value)} />
+        <input aria-label="实测姿态" type="range" min={0} max={valid.length - 1} value={valid.indexOf(frame)} disabled={valid.length < 2}
+          onChange={event => select(frames.indexOf(valid[+event.target.value]))} />
         <span>{index + 1} / {end + 1}</span>
         {run.status === "checking" && <Button size="sm" variant="ghost" onClick={() => select(null)}>跟随实测</Button>}
         <label><input type="checkbox" checked={ghost} onChange={e => fade(e.target.checked)} />透视</label>
@@ -267,7 +270,7 @@ function Study({ run, task, compact }) {
           <div className="confirmation-scroll"><table>
             <thead><tr>{["姿态", "目标", "回读", "外包尺寸 (mm)", "最近距离 (mm)", "干涉数"].map(x => <th key={x}>{x}</th>)}</tr></thead>
             <tbody>{frames.map((f,i) => <tr key={i} aria-current={i === index}>
-              <td><button type="button" onClick={() => select(i)}>#{f.index}</button></td>
+              <td><button type="button" disabled={!f.reached} onClick={() => select(i)}>#{f.index}</button></td>
               <td>{num(f.target)}</td><td>{num(f.actual)}{!f.reached && " 未到位"}</td>
               <td>{sizes(f)}</td><td>{num(distance(f))}</td><td>{num(f.interferences)}</td>
             </tr>)}</tbody>

@@ -371,6 +371,12 @@ function Plan({ task, threadId, refresh, currentVersion, closeReview }) {
     setBusy(true); setError(""); setAgreed(false);
     try {
       const updated = await action(threadId, { task_id: task.id, revision: task.revision, ...body });
+      if (["resume_project", "inspect_project"].includes(body.action)) {
+        await refresh();
+        window.dispatchEvent(new CustomEvent("engineering-task-focus", {
+          detail: { threadId, taskId: updated.id, kind: updated.kind, view: "plan" },
+        }));
+      }
       if (body.action === "confirm" || body.action === "retry") {
         window.dispatchEvent(new CustomEvent("engineering-task-updated", { detail: { threadId, task: updated } }));
       }
@@ -433,6 +439,17 @@ function Plan({ task, threadId, refresh, currentVersion, closeReview }) {
       <h4>建议默认参数</h4>
       <ul>{plan.geometry.assumptions.map((value, index) => <li key={index}>{value}</li>)}</ul>
     </section>}
+    {task.projectSuccessor && <div className="sw-project-actions"><Button size="sm" onClick={() =>
+      window.dispatchEvent(new CustomEvent("engineering-task-focus", {
+        detail: { threadId, taskId: task.projectSuccessor, kind: task.kind, view: "plan" },
+      }))}>查看后续任务单</Button></div>}
+    {!task.projectSuccessor && plan.parallelBuild?.assembly && ["failed", "interrupted", "completed"].includes(task.status) && !outdated &&
+      <div className="sw-project-actions">
+        {task.status !== "completed" && <Button size="sm" disabled={busy} onClick={() => void run({ action: "resume_project" })}>
+          复用零件继续工程</Button>}
+        {task.parallelProgress?._assembly?.verifiedReferences && <Button size="sm" disabled={busy}
+          onClick={() => void run({ action: "inspect_project" })}>重新验收总装</Button>}
+      </div>}
     {plan.parallelBuild ? <SolidWorksParallelProgress task={task} showPlan beforePreview={closeReview} /> : !plan.reportRows && <WorkflowSteps task={task} />}
     <WebReferences sources={plan.webSources} />
     {plan.projectComponents?.length > 0 && <section className="task-resources" aria-label="待创建的项目组件">

@@ -101,6 +101,84 @@ def describe_mate(adapter, feature, name):
     return result
 
 
+def mate_difference(kind, names, params, observed):
+    """Report the first incompatible property, with original units retained."""
+    actual = observed or {}
+    expected = {
+        "type": kind,
+        "suppressed": False,
+        "components": sorted(names),
+        **{("value" if k == "initial" else k): v for k, v in params.items()},
+    }
+    for key, value in expected.items():
+        read = actual.get(key)
+        if key == "components":
+            read = sorted(str(c) for c in read or [])
+        if isinstance(value, bool):
+            ok = read is value
+        elif type(value) in (float, int):
+            ok = type(read) in (float, int) and math.isclose(value, read, abs_tol=1e-6, rel_tol=1e-9)
+        else:
+            ok = read == value
+        if not ok:
+            units = {
+                "travel_per_rev_mm": "mm/rev",
+                "minimum": "deg" if kind == "limit_angle" else "mm",
+                "maximum": "deg" if kind == "limit_angle" else "mm",
+                "value": "deg" if kind == "limit_angle" else "mm",
+            }
+            return {
+                "code": "MATE_PARAMETER_MISMATCH" if observed else "MATE_READBACK_FAILED",
+                "mate": kind,
+                "field": key,
+                "expected": value,
+                "actual": read,
+                "unit": units.get(key),
+                "components": sorted(names),
+            }
+    return None
+
+
+def correct_screw_pitch(adapter, model, feature, observed, mm):
+    """Only a newly inserted screw mate with one matching editable dimension qualifies."""
+    from .io import _assembly_mate_features
+
+    before = observed.get("travel_per_rev_mm")
+    if not before or not math.isfinite(before) or not math.isfinite(mm) or mm <= 0:
+        raise ValueError("Missing native screw dimension")
+    feature = sw_type_info.flagged(feature, "IFeature")
+    display = sw_type_info.flagged(feature.GetFirstDisplayDimension(), "IDisplayDimension")
+    if display is None or feature.GetNextDisplayDimension(display) is not None:
+        raise ValueError("Cannot identify a unique screw dimension")
+    dim = sw_type_info.flagged(display.GetDimension2(0), "IDimension")
+    if (
+        dim is None
+        or getattr(dim, "ReadOnly", False)
+        or not math.isclose(dim.SystemValue * 1000, before, abs_tol=1e-6)
+    ):
+        raise ValueError("Dimension differs from the screw mate or is read-only")
+    # The caller removes the new mate and verifies rollback on any error.
+    dim.SystemValue = mm / 1000
+    if not model.EditRebuild3() or any(not i.is_warning for i in collect_rebuild_issues(adapter, model)):
+        raise ValueError("Screw dimension rebuild failed")
+    fresh = (_assembly_mate_features(adapter, model) or {})[observed["name"]]
+    result = describe_mate(adapter, fresh, observed["name"])
+    if (
+        not math.isclose(dim.SystemValue * 1000, mm, abs_tol=1e-6)
+        or result["alignment"] != observed["alignment"]
+    ):
+        raise ValueError("Screw dimension or alignment changed after rebuild")
+    return {
+        **result,
+        "correction": {
+            "field": "travel_per_rev_mm",
+            "before": before,
+            "after": result.get("travel_per_rev_mm"),
+            "method": "native_dimension",
+        },
+    }
+
+
 def constraints(adapter, component):
     component = sw_type_info.flagged(component, "IComponent2")
     value = adapter._attempt(lambda: component.GetConstrainedStatus(), None)

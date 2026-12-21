@@ -333,6 +333,8 @@ async def catalog_for(service):
 
 
 def is_final_delivery_stage(plan):
+    if plan.get("stageKind") == "diagnostic":
+        return False
     progress = plan.get("deliveryProgress") or {}
     current, titles = progress.get("current"), progress.get("titles") or []
     return not (isinstance(current, int) and 1 <= current < len(titles))
@@ -3267,7 +3269,7 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
                         "verifiedResultReference": verified_feature_reference(exc.spec, operations, results)}
                        if isinstance(exc, ResultReferenceError) else {}),
                 }
-                if ask_repair and not probe_failed:
+                if ask_repair and not probe_failed and not (plan.get("assemblyDependencies") and name == "add_mate"):
                     can_retry_live = known_no_write and not is_transport_error(exc)
                     with activity("step", "_agent_repair_attempt") as event:
                         try:
@@ -3323,7 +3325,7 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
                             message += f" 修复建议未能执行：{getattr(error, 'detail', str(error))}"
                             event.update(status="failed", detail=message)
                 if (geometry_guard and private_document and expected) or (
-                        probe_failed and expected and document_key in assembly_documents
+                        (probe_failed or plan.get("assemblyDependencies")) and expected and document_key in assembly_documents
                         and not PureWindowsPath(expected).is_absolute()):
                     try:
                         with activity("step", "_discard_unverified_model"):

@@ -10,7 +10,18 @@ class MotionCheck(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
     requirement: str
     operation: Literal[
-        "travel", "limits", "size", "bounds", "interference", "interface", "position", "clearance"
+        "travel",
+        "driver_angle",
+        "follower_travel",
+        "lead",
+        "ratio",
+        "limits",
+        "size",
+        "bounds",
+        "interference",
+        "interface",
+        "position",
+        "clearance",
     ]
     at: list[float] = Field(
         default_factory=list,
@@ -121,7 +132,18 @@ class MechanismSpec(BaseModel):
         for check in self.checks:
             if any(not self.start <= pos <= self.end for pos in check.at):
                 raise ValueError("测量姿态超出运动范围。")
-            if check.operation in {"limits", "travel"} and check.at:
+            if check.operation == "lead" and self.coupling not in {"screw", "rack_pinion"}:
+                raise ValueError("每转位移需绑定螺旋或齿轮齿条副。")
+            if check.operation == "ratio" and self.coupling != "gear":
+                raise ValueError("转角比需绑定齿轮副。")
+            if check.operation == "driver_angle" and self.kind != "rotary":
+                raise ValueError("驱动转角需绑定旋转轴。")
+            if check.operation == "follower_travel" and not self.coupling:
+                raise ValueError("从动行程需绑定传动副。")
+            if (
+                check.operation in {"limits", "travel", "driver_angle", "lead", "ratio", "follower_travel"}
+                and check.at
+            ):
                 raise ValueError("限位与行程应核对完整区间。")
             if check.operation == "limits" and not self.limit:
                 raise ValueError("验收限位必须建立原生限位。")
@@ -148,6 +170,8 @@ class MechanismSpec(BaseModel):
         if n > 63:
             raise ValueError("单次旋转采样过多。")
         values = {self.start, self.initial, self.end, *(v for check in self.checks for v in check.at)}
+        if self.coupling in {"screw", "rack_pinion"} and self.end - self.start >= 360:
+            values.add(self.start + 360)
         values.update(self.start + i * (self.end - self.start) / n for i in range(1, n))
         return sorted(set(round(v, 9) for v in values))
 

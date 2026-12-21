@@ -18,6 +18,11 @@ class Probe:
         return AdapterResult(status=AdapterResultStatus.SUCCESS, data={"received": request})
 
     async def add_mate(self, *args, **kw):
+        if args[0] == "reject":
+            return AdapterResult(
+                status=AdapterResultStatus.ERROR,
+                error='MATE_FAILURE {"code":"MATE_PARAMETER_MISMATCH","rollback":"restored","expected":5,"actual":1} mismatch',
+            )
         return AdapterResult(status=AdapterResultStatus.SUCCESS, data={"received": kw})
 
 
@@ -42,6 +47,12 @@ async def main():
         if t == "set_component_pose":
             assert result.structured_content["received"]["limit_drive"] == data["limit_drive"]
 
+    failure = await tools["add_mate"].run(
+        {"input_data": dict(component_a="reject", component_b="b", mate_type="screw", travel_per_rev_mm=5)}
+    )
+    assert failure.structured_content["status"] == "error"
+    assert failure.structured_content["failure"]["rollback"] == "restored"
+
     for kind, args in [
         ("limit_distance", {"minimum": 0, "maximum": 100, "distance": 25}),
         ("limit_angle", {"minimum": 0, "maximum": 90, "angle": 10}),
@@ -57,6 +68,21 @@ async def main():
 
 
 class MechanismContract(unittest.TestCase):
+    def test_mechanical_mismatch_contract(self):
+        expected = {"travel_per_rev_mm": 6.0, "reverse": True}
+        native_reading = {"type": "screw", "components": ["b", "a"], "suppressed": False, **expected}
+        self.assertIsNone(native.mate_difference("screw", ["a", "b"], expected, native_reading))
+        diff = native.mate_difference(
+            "screw", ["a", "b"], expected, {**native_reading, "travel_per_rev_mm": 1.0}
+        )
+        self.assertEqual(
+            (diff["field"], diff["unit"], diff["expected"], diff["actual"]),
+            ("travel_per_rev_mm", "mm/rev", 6, 1),
+        )
+        self.assertEqual(
+            native.mate_difference("screw", ["a", "b"], expected, None)["code"], "MATE_READBACK_FAILED"
+        )
+
     def test_registered_tools(self):
         asyncio.run(main())
 

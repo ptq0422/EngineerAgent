@@ -24,6 +24,13 @@ tr{break-inside:avoid}small{color:#456477}@media print{body{font-size:10px}}</st
 <body><small>SolidWorks · 机构运动验收</small><h1>${escape(task.plan.outputTitle)}</h1>
 <p>任务 ${escape(task.id)} · 长度 mm · 角度 °</p>
 <p>检查范围为原生装配求解后的离散姿态。相邻采样点之间未做连续碰撞判定。本报告不包含载荷、应力或动力学结论。</p>`];
+  const project = task.plan?.mechanicalProject;
+  if (project) parts.push("<p>工程 " + escape(project.id) + " · 第 " + escape(project.generation) +
+    " 次 · 设计版本 " + escape(project.revision) + "</p>");
+  if (task.result?.componentVersions) parts.push(table(["零件", "版本 SHA-256"], Object.entries(task.result.componentVersions)));
+  const transmissions = (task.result?.requirementAcceptance || []).filter(row => row.signedActual != null);
+  if (transmissions.length) parts.push("<h2>传动实测</h2>", table(["测项","驱动转角 °","从动变化量","有向实测","单位","判定"],
+    transmissions.map(row => [row.parameter,row.driverAngle,row.followerDelta,row.signedActual,row.unit,status(row.status)])));
   const probe = task.result?.mechanismPreflight || task.parallelProgress?._assembly?.preflight;
   if (probe?.steps?.length) {
     parts.push("<h2>保存前运动预检</h2>", table(["工况","目标","实测","单位","到位","干涉数"],
@@ -36,6 +43,8 @@ tr{break-inside:avoid}small{color:#456477}@media print{body{font-size:10px}}</st
 <p>驱动件 ${escape(run.driver)} · 固定参考 ${escape(run.reference)} · ${run.direction === -1 ? "−" : run.direction === 1 ? "+" : ""}${escape(run.axis)} 轴 · ${escape(run.start)} ～ ${escape(run.end)} ${escape(run.unit)} · 到位 ${run.frames.filter(f => f.reached).length} / ${run.total} · 已采样 ${run.frames.length}</p>
 <p>最近表面距离取 ${escape(run.clearancePair?.join(" 与 "))}。传动项记录从动件转角或相对位移。</p>
 <p>总装 SHA-256 · ${escape(run.snapshot)}</p>`);
+    if (run.coverage) parts.push("<p>未到位 " + escape(run.coverage.unreached) + " · 未测 " +
+      escape(run.coverage.unmeasured) + " · 测项不符 " + escape(run.coverage.mismatched) + "</p>");
     if (run.error || run.detail) parts.push("<p>" + escape(run.error || run.detail) + "</p>");
     parts.push(table(["姿态", "目标", "实测", "到位", "配合读数", "外包 X / Y / Z", "最近距离", "干涉数", "随动读数"],
       run.frames.map(f => [f.index, f.target, f.actual, f.reached ? "是" : "否", f.drive?.limit?.value ?? f.drive?.dimension?.value, f.box?.size,

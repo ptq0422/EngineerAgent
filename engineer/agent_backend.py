@@ -34,7 +34,7 @@ from agent_models import (AGENT_TIMEOUT, DEFAULT_MODEL, REQUEST_MODEL, REQUEST_R
 from agent_activity import activity, read as read_activity, track
 from workspace_search import find_workspace_files
 from agent_react import (
-    CONTEXT_USAGE, DEFAULT_REACT_ITERATIONS, EXTENDED_REACT_ITERATIONS, TEXT_STREAM, ModelTemporarilyUnavailable, NoInputs,
+    CONTEXT_USAGE, DEFAULT_REACT_ITERATIONS, EXTENDED_REACT_ITERATIONS, TEXT_STREAM, ModelTemporarilyUnavailable,
     ReActIterationLimit, ability, run_react,
 )
 from agent_react import PLANNING_DEADLINE, ModelChannelUnavailable, PlanningTimeout
@@ -74,6 +74,7 @@ from cad_coverage import check_drawing_coverage, coverage_errors, drawing_criter
 from cad_source_checks import compile_source_rules, reconcile_sources, source_rules
 from cad_plan import MAX_STAGE_ENTITIES, CadPlanV2, normalize_plan
 from engineering_runtime import CHAT_JOBS, STORE, TaskRequest, request as task_request, file_request, recover, edit_rows, spawn, task_artifact, delivery_progress_text
+from solidworks_project import advances_delivery, project_source, recovery_plan, resume_intent, revised_project
 from engineering_tasks import digest as saved_file_digest
 from solidworks_trace import CURRENT_TRACE, SolidWorksTrace
 from solidworks_tools import DRAWING_WRITE_TOOLS, LOFT_TERMINAL_GUIDANCE, SOLIDWORKS_REQUEST, default_assembly_drawing
@@ -820,6 +821,11 @@ class SolidWorksTaskLogQuery(SolidWorksLogQuery):
     task_id: str = Field(min_length=1, max_length=36)
 
 
+class ProjectResumeQuery(BaseModel):
+    task_id: str
+    inspect_only: bool = False
+
+
 class SolidWorksTaskNodeQuery(BaseModel):
     task_id: str = Field(min_length=1, max_length=36)
     query: str = Field(default="", max_length=180, description="Search the node ID, tool, description or argument values.")
@@ -1372,6 +1378,11 @@ async def ensure_delivery_plan(plan, request):
             or re.search(r"(?:不要|无需|不必|取消|不再|不需要)分(?:阶段|多步|任务单)|只做(?:第?一阶段|阶段1)", request)):
         return
     titles = progress.get("titles", [])
+    if plan.get("stageKind") == "diagnostic":
+        plan.pop("finalVerification", None)
+        if len(titles) > 1:
+            plan.update(deliveryProgress={"titles": titles[1:], "current": 1}, autoAdvance=True)
+        return
     if len(titles) >= 2 and all(title.strip() for title in titles) and 1 <= progress["current"] <= len(titles):
         plan.update(deliveryProgress=progress, autoAdvance=True)
         return
@@ -1521,7 +1532,7 @@ async def replan_solidworks_task(task, models):
     effort = plan.get("reasoningEffort")
     steps = plan["operations"]
     states = task.get("nodeStates", {})
-    completed = task["status"] == "completed"
+    completed = advances_delivery(task)
     failed = _failure_index(task)
     stage = plan.get("deliveryProgress") or {}
     focus = len(steps) - 1 if completed else failed
@@ -1636,9 +1647,32 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
         except ValueError:
             pass
     previous_tasks = STORE.list(body.user_id, body.thread_id)
+    project = project_source(previous_tasks) if not continuation and not body.attachment_ids and not document_requested else None
+    if project and body.workspace_path and Path(project["plan"]["outputFolder"]).resolve() != Path(body.workspace_path).resolve():
+        project = None
+    if project and re.search(r"修改|改为|更改|调整|变更|改成|新建|全新", latest_request):
+        allow_resume = False
+    else:
+        allow_resume = bool(project)
+    if allow_resume and (intent := resume_intent(latest_request)):
+        audit.start("solidworks")
+        params = STORE.parameters(body.user_id, body.thread_id)
+        payload = await asyncio.to_thread(recovery_plan, project, params, intent, saved_file_digest)
+        tasks = STORE.create_batch(body.user_id, body.thread_id,
+                                   [(f"solidworks:{request_key}", "solidworks_mcp", payload, None)], params)
+        info = tasks[0]["plan"]["mechanicalProject"]
+        count = len(info["inputs"]) - int("_assembly" in info["inputs"])
+        title = "复测现有总装" if "_assembly" in info["inputs"] else "继续构建工程"
+        return {"text": f"已恢复原工程的设计要求和验收规则，可复用 {count} 种零件。请确认任务单以{title}。",
+                "sources": [], "engineeringTasks": tasks, "engineeringTask": tasks[0]}
     completed_artifacts = [task["result"] for task in previous_tasks if task["status"] == "completed" and task.get("result", {}).get("cadId")]
     artifact_ids.update(UUID(result["cadId"]) for result in completed_artifacts)
     context = {"messages": history}
+    if allow_resume:
+        context["mechanical_project"] = {
+            "task_id": project["id"], "title": project["plan"]["outputTitle"], "status": project["status"],
+            "actions": "延续原规格修复、总装或复验时调用 resume_solidworks_project，保留所有验收和运动绑定。新设计或规格变更需另行规划。",
+        }
     if native_drawing:
         context["solidworks_native_drawing_requested"] = True
     solidworks_saved_tasks = [
@@ -2354,7 +2388,7 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
             motion_rows = [r for r in context.get("solidworks_requirements", {}).get("parameters", ())
                            if r.get("frame") == "motion" and not r.get("criteria")]
             unbound = [r["id"] for r in motion_rows if r.get("id") not in bound and re.search(
-                "行程|限位范围|缩回|伸出状态|旋转范围|极限位置", r["parameter"])]
+                "行程|限位范围|缩回|伸出状态|旋转范围|极限位置|导程|每转|传动比|从动位移", r["parameter"])]
             if studies and unbound:
                 return {"error": "请在 motions.checks 中绑定指定姿态和运动测项 " + "、".join(unbound)}
             if not studies and unbound:
@@ -2403,7 +2437,7 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
                 progress = None
             if continuation and (previous_stage := continuation["task"]["plan"].get("deliveryProgress")):
                 progress = {**previous_stage, "current": previous_stage["current"] +
-                            int(continuation["task"]["status"] == "completed")}
+                            int(advances_delivery(continuation["task"]))}
             if native_drawing:
                 operations = default_assembly_drawing(operations, catalog, latest_request, progress)
             operations, task_graph = compile_graph(operations)
@@ -2485,7 +2519,7 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
         return save_task("solidworks", "solidworks_mcp", {
             "outputTitle": sequence.output_title, "operations": operations, "taskGraph": task_graph, "expectedDocument": expected_document,
             "nativeDrawingRequested": native_drawing,
-            "autonomous": True,
+            "autonomous": True, "stageKind": "delivery" if output_names else "diagnostic",
             **({"geometryGuard": True} if geometry_guard else {}),
             "pinActive": pins_active, "outputNames": output_names, "outputFolder": folder, "organizeOutputs": True,
             "inputFolder": source_workspace or folder,
@@ -2592,7 +2626,6 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
             require_catalog_components(component_resources)
         except (HTTPException, ValueError) as exc:
             return {"error": exc.detail if isinstance(exc, HTTPException) else str(exc)}
-        template = None
         rows = edit_rows(plan.edits, entities)
         payload = {"source": source, "sourcePath": str(path), "sourceDigest": digest,
                    "unit": next((label for label, code in UNITS.values() if code == inspection_units[path]), str(inspection_units[path])),
@@ -3227,9 +3260,22 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
         ability(modify_drawing, "在已核对的 DWG 上规划成组修改，支持线段端点、轻量多段线顶点和凸度、原生线性尺寸测量点。", CadModification),
     )
     solidworks_tool = ability(create_solidworks_part, "规划 SolidWorks 圆盘、轮毂或法兰零件，单位毫米。", RadialPart)
+    async def resume_solidworks_project(task_id, inspect_only=False):
+        if guard := plan_guard("solidworks"):
+            return guard
+        if not allow_resume or task_id != project["id"]:
+            return {"error": "请选择当前会话最新机械工程。"}
+        try:
+            plan = await asyncio.to_thread(recovery_plan, project, parameter_snapshot,
+                                           "inspect" if inspect_only else "resume", saved_file_digest)
+        except HTTPException as exc:
+            return {"error": exc.detail}
+        planned_tasks["solidworks"] = {"kind": "solidworks_mcp", "plan": plan}
+        return {"status": "planned", "revision": plan["mechanicalProject"]["revision"]}
+
     solidworks_tools = (
         solidworks_tool,
-        *((ability(plan_solidworks_parallel, "提交从零创建多个独立零件的任务。写明各零件尺寸和共享接口，可选总装和出图。各零件并行建模，保存后分别核对零件与总装。acceptance_bindings 的目标文件填总装文件名或省略。", SolidWorksParallelPlan),) if not continuation else ()),
+        *((ability(plan_solidworks_parallel, "提交从零创建多个独立零件的任务。写明各零件尺寸和共享接口，可选总装和出图。各零件并行建模，保存后分别核对零件与总装。运动 checks 以 driver_angle 绑定驱动转角，follower_travel 绑定从动行程，lead 绑定实测整转导程，ratio 绑定从动转角/主动转角，limits 绑定区间，position 的 at 指定姿态。acceptance_bindings 的目标文件填总装文件名或省略。", SolidWorksParallelPlan),) if not continuation else ()),
         ability(find_solidworks_tools, f"根据已提供的工具名称和用途补查细节。一次最多指定 {MAX_TOOL_QUERY} 个工具名，返回 MCP 参数结构及已整理的返回字段。already_provided 表示本轮已有定义。", SolidWorksToolQuery),
         ability(plan_solidworks_operations, "提交 SolidWorks 设计任务图。用 depends_on 或 $result 表示依赖。已明确的最终验收指标放入 final_verification，由后台自动核对并回报。", SolidWorksSequence),
         ability(revise_solidworks_operations, "修订本轮任务单并重新校验。可替换节点、在节点前插入操作，或用 operations=[] 删除节点并同步调整依赖。", SolidWorksPlanRevision),
@@ -3239,11 +3285,12 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
         ability(read_solidworks_task_logs, "分页读取当前对话的 MCP 或 COM 日志。节点必须用 find_solidworks_task_nodes 返回的原任务图 ID；续读用 next_offset。", SolidWorksTaskLogQuery),
         ability(inspect_solidworks_dwg, "通过现有 AutoCAD 只读分析读取 DWG 单位、图层、图元位置和标注测量值。优先从这里取得明确指定的二维参考图实测数据。", SolidWorksDwgQuery),
         ability(read_solidworks_acceptance_rules, "读取可复用的工程参数、Excel 和已规划二维任务单里的验收值。用规则 ID 填 acceptance_bindings，勿重复填写同一规格值。", SolidWorksAcceptanceQuery),
+        *((ability(resume_solidworks_project, "按原规格续建已有工程。仅复验时设 inspect_only，严禁用于规格变更。", ProjectResumeQuery),) if allow_resume else ()),
     )
     if continuation:
         previous = continuation["task"]
         old_plan = previous["plan"]
-        next_stage = previous["status"] == "completed"
+        next_stage = advances_delivery(previous)
         context["continuation"] = continuation["progress"]
         context["engineering_parameters"] = {"version": previous["parameterVersion"], "rows": previous["parameters"]}
         await prepare_solidworks_requirements()
@@ -3327,6 +3374,11 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
             new_plan["deliveryProgress"] = {**old_plan["deliveryProgress"],
                                             "current": old_plan["deliveryProgress"]["current"] + int(next_stage)}
             new_plan["autoAdvance"] = bool(old_plan.get("autoAdvance"))
+        if new_plan.get("stageKind") == "diagnostic":
+            return None, "本次仅取得诊断计划，尚未生成可交付的模型，保留原阶段等待续建。"
+        if (not next_stage and any(name.lower().endswith(".sldasm") for name in old_plan.get("outputNames", []))
+                and not any(name.lower().endswith(".sldasm") for name in new_plan.get("outputNames", []))):
+            return None, "原阶段要求交付总装，续建方案没有声明装配文件。"
         if not next_stage and old_plan.get("finalVerification"):
             new_plan["finalVerification"] = {**new_plan.get("finalVerification", {}), **old_plan["finalVerification"]}
         if old_plan.get("continuationRequest"):
@@ -3890,6 +3942,11 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
                     plan["acceptanceSources"] = {row["rule"]: rules[row["rule"]] for row in bindings if row["rule"] in rules}
                 if continuation and not plan.get("dwgReferences") and continuation["task"]["plan"].get("dwgReferences"):
                     plan["dwgReferences"] = continuation["task"]["plan"]["dwgReferences"]
+                if (project and (plan.get("parallelBuild") or {}).get("assembly")
+                        and not plan.get("mechanicalProject")
+                        and re.search(r"修改|改为|调整|变更|改成|更新", latest_request)
+                        and not re.search(r"新建|另一个|全新", latest_request)):
+                    revised_project(project, plan, parameter_snapshot)
                 await ensure_delivery_plan(plan, latest_request)
             batch.append((key, draft["kind"], draft["plan"], preceding))
             if ordered and family in requested_families:

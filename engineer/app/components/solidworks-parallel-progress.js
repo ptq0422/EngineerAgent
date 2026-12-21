@@ -33,6 +33,75 @@ function operationSteps(state, status) {
   });
 }
 
+function ProjectProgress({ task, build, progress, finished }) {
+  const project = task.plan.mechanicalProject || {};
+  const assembly = progress._assembly || {};
+  const receipt = task.result || task.acceptanceProgress || {};
+  const acceptance = receipt.projectAcceptance;
+  const runs = receipt.motionStudies || [];
+  const inputs = project.inputs || {};
+  const reused = build.parts.filter(part => inputs[part.id]).length;
+  const changed = build.parts.filter(part => inputs[part.id]?.changed).length;
+  const motions = build.assembly.motions || [];
+  const reached = runs.reduce((n, r) => n + r.frames.filter(f => f.reached).length, 0);
+  const total = motions.reduce((n, m, i) => n + (runs[i]?.total ?? m.samples), 0);
+  const blocked = ["failed", "interrupted"].includes(task.status);
+  const saved = finished === build.parts.length;
+  const checked = assembly.verifiedReferences || task.result?.assemblyReference;
+  const active = ["executing", "verifying"].includes(task.status);
+  const terminal = acceptance?.status || (task.status === "completed" ? "incomplete" : null);
+  const state = (done, ready) => done ? "passed" : !ready ? "waiting" : blocked ? "failed" : active ? "active" : "waiting";
+  const stages = [
+    ["零件", state(saved, true)],
+    ["总装", state(checked, saved)],
+    ...(motions.length ? [["运动预检", state(assembly.preflight?.status === "passed",
+      saved && !!assembly.preflight)], ["姿态采样", state(total > 0 && reached === total, !!checked)]] : []),
+    ["工程验收", terminal || state(false, !!checked && (!motions.length || reached === total))],
+  ];
+  const faults = [...(project.failures || []), ...(assembly.faults || [])];
+  const history = project.history || [];
+  const status = { passed: "通过", failed: "未通过", active: "执行中", incomplete: "待复核", waiting: "等待" };
+  const mode = { resume: "工程续建", inspect: "总装复测", revise: "设计变更", build: "机械工程" };
+  return <div className="sw-project">
+    <div className="sw-project-title">
+      <strong>{mode[project.mode] || "机械工程"} · 第 {project.generation || 1} 次</strong>
+      <span data-state={terminal || (blocked ? "failed" : "active")}>
+        {terminal ? "验收" + status[terminal] : blocked ? "等待恢复" : receipt.stage || (active ? "执行中" : "待确认")}
+      </span>
+    </div>
+    <ol className="sw-project-stages" aria-label="机械工程阶段">
+      {stages.map(([title, value]) => <li key={title} data-state={value} title={status[value]}>
+        <span aria-hidden="true" />{title}<small>{status[value]}</small>
+      </li>)}
+    </ol>
+    <div className="sw-project-metrics" role="status">
+      <span>零件 <b>{finished} / {build.parts.length}</b></span>
+      {reused > 0 && <span>复用 <b>{reused}</b></span>}
+      <span>装配接口 <b>{build.assembly.interfaces?.length || 0}</b></span>
+      {motions.length > 0 && <span>到位 <b>{reached} / {total}</b></span>}
+    </div>
+    {project.migration && <details>
+      <summary>规格变更 · 沿用 {Object.keys(project.migration.matched).length} 项 · 需核对 {project.migration.review.length} 项</summary>
+      <p>新增或变化 {project.migration.review.join("、") || "无"}</p>
+      <p>停用原编号 {project.migration.retired.join("、") || "无"}</p>
+    </details>}
+    {changed > 0 && <p>{changed} 种零件的文件已变化，需重新取证。</p>}
+    {blocked && <p className="sw-project-block">{task.projectBlock?.detail || task.error || "执行中断"}
+      {!checked && " 已保存的零件仍可复用，总装相关验收尚未执行。"}</p>}
+    {(history.length > 0 || faults.length > 0 || project.revision) && <details>
+      <summary>工程版本与修复记录{faults.length > 0 && " · " + faults.length + " 条"}</summary>
+      {project.revision && <p>设计版本 {project.revision.slice(0, 10)} · 参数版本 {task.parameterVersion}</p>}
+      {history.map(h => <p key={h.taskId}>任务 {h.taskId.slice(0, 8)} · 保留 {h.saved} 种零件 · {h.reason || "已归档"}</p>)}
+      {faults.map((f, index) => <div className="sw-project-fault" key={index}>
+        <strong>{f.node} · {f.mate || f.tool} · {f.field || f.code}</strong>
+        {f.field ? <p>期望 {String(f.expected)} {f.unit}，实测 {String(f.actual ?? "未读取")} {f.unit}</p> : <p>{f.detail}</p>}
+        {f.rollback && <p>{f.rollback === "restored" ? "已核实回滚" : "回滚未确认"}</p>}
+        <p>{f.action}</p>
+      </div>)}
+    </details>}
+  </div>;
+}
+
 function ProbeProgress({ probe, diagnosing }) {
   if (!probe) return null;
   const last = probe.steps?.at(-1);
@@ -49,6 +118,7 @@ function ProbeProgress({ probe, diagnosing }) {
         {s.study} · {Number(s.target.toFixed(5))} → {s.actual} {s.unit} · {s.interference || (s.reached ? "到位" : "偏离")}
       </div>)}
     </details>}
+    {probe.capabilities?.map((c, i) => <small key={i}>{c.study} · {c.mode === "solver" ? "求解器驱动" : "配合参数驱动"} · {c.method}</small>)}
     {probe.detail && <span>{probe.detail}</span>}
     {probe.repairs?.length > 0 && <details><summary>装配修复记录 · {probe.repairs.length}</summary>
       {probe.repairs.map(item => <p key={item.attempt}>第 {item.attempt} 次 · {item.detail} {item.action}</p>)}
@@ -75,6 +145,7 @@ function ParallelUnit({ job, state, task, showPlan, onPreview, events = [] }) {
       <strong title={job.filename}>{job.label || job.filename}</strong>
       <span>{state.worker && active ? `执行器 ${state.worker} · ` : ""}{label}</span>
     </div>
+    {state.reused && <small>复用已保存文件 · {state.evidenceReused ? "已核对原始证据" : "重新核验"}</small>}
     <ProbeProgress probe={state.preflight} diagnosing={state.operationStatus === "diagnosing"} />
     {(state.total > 0 || (state.preview && onPreview)) && <div className="sw-parallel-unit-progress">
       {state.total > 0 && <progress aria-label={`${job.label || job.filename}建模进度`} max={state.total}
@@ -141,8 +212,9 @@ export default function SolidWorksParallelProgress({ task, showPlan = false, bef
   const planning = build.parts.filter(part => progress[part.id]?.status === "planning").length;
   const repairing = build.parts.filter(part => progress[part.id]?.status === "repairing").length;
   return <section className={`sw-parallel-progress${showPlan ? " sw-parallel-progress--detail" : ""}`} aria-label="SolidWorks 并行建模进度">
+    {build.assembly && <ProjectProgress task={task} build={build} progress={progress} finished={finished} />}
     <div className="sw-parallel-summary" role="status">
-      <strong>零件 {finished} / {build.parts.length} 已保存</strong>
+      {!build.assembly && <strong>零件 {finished} / {build.parts.length} 已保存</strong>}
       {(planning > 0 || modeling > 0 || repairing > 0) && <span>{[
         planning && `${planning} 项规划中`, modeling && `${modeling} 项建模中`, repairing && `${repairing} 项修复中`,
       ].filter(Boolean).join(" · ")}</span>}

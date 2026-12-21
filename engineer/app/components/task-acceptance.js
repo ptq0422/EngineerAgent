@@ -73,6 +73,8 @@ function checkStatus(kind, result) {
 
 export function hasTaskAcceptance(task) {
   if (task.kind === "solidworks" || task.kind === "solidworks_mcp") {
+    if (task.projectBlock?.rows?.length) return true;
+    if (task.result?.diagnosticOnly) return false;
     return task.status === "verifying" || task.status === "completed" &&
       (Array.isArray(task.result?.requirementAcceptance) || solidWorksAssemblyChecks(task).length > 0);
   }
@@ -345,7 +347,7 @@ function SolidWorksTaskAcceptance({ task }) {
       status: check.passed === true ? "passed" : check.passed === false ? "failed" : "missing",
     }));
   });
-  const rows = [...nativeRows, ...(live ? liveRows(task) : task.result?.requirementAcceptance ?? [])];
+  const rows = [...nativeRows, ...(live ? liveRows(task) : task.result?.requirementAcceptance ?? task.projectBlock?.rows ?? [])];
   const methods = new Map(), issues = new Map();
   for (const { inspection } of rows) {
     if (!inspection) continue;
@@ -365,6 +367,8 @@ function SolidWorksTaskAcceptance({ task }) {
   const formatReading = reading => taskValue(typeof reading === "number" ? Number(reading.toFixed(6)) : reading);
   return <div className="task-acceptance" aria-label="必要参数验收">
     <AcceptanceProgress task={task} />
+    {task.projectBlock && <p className="task-warning">仅展示版本核对通过的零件初检记录。
+      本次工程尚未完成，{task.projectBlock.interfaces} 项装配接口与 {task.projectBlock.studies} 项运动工况等待核验。</p>}
     {(live ? task.acceptanceProgress : task.result)?.motionStudies?.length > 0 &&
       <SolidWorksMotion task={task} />}
     {rows.length ? <>
