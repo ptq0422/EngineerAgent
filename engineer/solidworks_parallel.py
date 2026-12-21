@@ -21,6 +21,7 @@ from engineering_tasks import digest
 from solidworks_background import SolidWorksWorkers, parallel_worker_count
 from solidworks_evidence import SolidWorksAcceptanceBinding
 from solidworks_delivery_evidence import collect_part_snapshot, save_part_snapshot, select_part_rows
+from solidworks_motion_plan import MotionStudy, validate_motion_build, validate_motion_plan
 from solidworks_requirement_acceptance import accept_required_parameters
 from solidworks_graph import compile_graph, group_native_calls
 from solidworks_live_preview import LivePartPreview, live_mesh_path
@@ -88,6 +89,7 @@ class InterfaceRule(BaseModel):
 
 
 class ParallelAssembly(BaseModel):
+    motions: list[MotionStudy] = Field(default_factory=list, max_length=8, description="每项为一个独立的总装运动驱动及实测计划")
     interfaces: list[InterfaceRule] = Field(default_factory=list, max_length=200,
         description="跨零件静态测项。间隙按左孔右轴，端面按局部轴极值。不得用静态结果证明运动或约束自由度。")
     filename: str = Field(description="总装 .sldasm 文件名，含扩展名。")
@@ -175,6 +177,10 @@ def parallel_plan_manifest(plan):
                 raise HTTPException(422, "配合间隙需要左侧内孔、右侧外圆。")
             if any(side.selector.startswith("plane_") and not side.axis for side in sides):
                 raise HTTPException(422, "选取极值端面时需给出局部轴。")
+        try:
+            validate_motion_plan(plan.assembly.motions, {p.id for p in plan.parts}, bound)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
     return plan.model_dump()
 
 
@@ -285,6 +291,8 @@ async def plan_unit(job, manifest, catalog, *, components=(), recovery=None):
 
     if components:
         initial_tools = {"create_assembly", "insert_components"}
+        if job.get("motions"):
+            initial_tools.update({"add_mate", "set_component_states", "list_components"} & set(scope))
     else:
         initial_tools = {"create_part", "list_bodies"} if checkpoint else {"create_part"}
     delivered = initial_tools.intersection(scope)
@@ -327,7 +335,10 @@ async def plan_unit(job, manifest, catalog, *, components=(), recovery=None):
             draft = schema.model_validate({"operations": operations, **options})
             source = checkpoint if getattr(draft, "use_checkpoint", False) else None
             bind_unit_output(draft, scope, job["filename"])
-            accepted = validate_unit(draft, catalog, scope, job["filename"], components, checkpoint=source)
+            candidate = validate_unit(draft, catalog, scope, job["filename"], components, checkpoint=source)
+            if components:
+                validate_motion_build(job.get("motions", ()), candidate["operations"])
+            accepted = candidate
         except (HTTPException, ValueError) as exc:
             submission_error = str(getattr(exc, "detail", exc))[:700]
             return {"error": submission_error,
@@ -367,6 +378,11 @@ async def plan_unit(job, manifest, catalog, *, components=(), recovery=None):
            "共享坐标的零件按已确认的共同原点插入。局部坐标件逐实例放置，insert_components 的 XYZ 就是实例原点。"
            "配合引用实测实例名。依据缺失时指出具体零件与实例。final_verification 只填总装验收值，"
            "总装包围盒使用 bounding_box_mm，长度公差使用 length_tolerance_mm。"
+           "job.motions 中固定 reference、浮动 driver，保留对应滑动或转动自由度。"
+           "限位用 add_mate 的 limit_distance 或 limit_angle，直接连接参考与驱动件，选零位重合的基准，"
+           "minimum=start、maximum=end、distance 或 angle=initial。如给出 datum_offset，三值均加此偏移。勿额外固定运动方向。"
+           "gear 使用 numerator/denominator，screw 和 rack_pinion 用 travel_per_rev_mm，齿条在第一侧。"
+           "在 initial 保存。仅核对初态的静态规格，逐姿态驱动和检查由独立验收器执行。"
            "总装保存后由后台生成选定的工程图和 PDF，无须查询或提交绘图工具。" if components else
            PLANE_REFERENCE_GUIDANCE +
            "实体放样先统一所有截面的世界坐标、同源轮廓、起点、绕向和边段对应，再按高程单调排列。"

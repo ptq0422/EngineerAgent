@@ -126,7 +126,7 @@ def _entity(side, model, facts):
     return first
 
 
-def check_interface(row, binding, actuals, models):
+def check_interface(row, binding, actuals, models, *, at_pose=False):
     op = binding["operation"]
     rule = row["rule"]
     evidence, geometry = [], []
@@ -135,7 +135,8 @@ def check_interface(row, binding, actuals, models):
         return _reject(row, code, detail, evidence)
 
     text = row["parameter"] + row["specification"]
-    if row.get("frame") == "motion" or re.search("滑动|限位|运动|伸出|缩回|自由度|轴向固定|过盈配合|禁止|不得|不重合", text):
+    if (re.search("自由度|轴向固定|过盈配合|禁止|不得|不重合", text)
+            or not at_pose and (row.get("frame") == "motion" or re.search("滑动|限位|运动|伸出|缩回", text))):
         return gap("静态测量不能独立证明复合约束或运动状态。")
     patterns = {"plane_position": "坐标|位置|起点|终点|端面", "diametral_clearance": "直径间隙|直径差|孔轴间隙", "radial_clearance": "径向间隙|单边间隙",
                 "coaxial": "同轴|同心|共轴", "coplanar": "齐平|共面|重合|贴合",

@@ -225,7 +225,8 @@ DOCUMENT_SWITCHES = EXPLICIT_DOCUMENT_START | {
     "close_model", "execute_macro", "create_technical_drawing",
     "generate_drawing_package",
 } | SAVE_TOOLS
-READ_ONLY = {"list_ray_hits_batch", "list_sketch_profiles", "inspect_geometry", "inspect_model_state", "list_open_documents", "list_features", "get_model_info", "get_mass_properties",
+READ_ONLY = {"list_mates", "inspect_mate", "get_component_dof", "component_clearance",
+             "list_ray_hits_batch", "list_sketch_profiles", "inspect_geometry", "inspect_model_state", "list_open_documents", "list_features", "get_model_info", "get_mass_properties",
              "list_faces", "list_edges", "list_ray_hits", "list_components", "list_bodies", "list_model_dimensions", "transform_points",
              "verify_model", "check_interference", "check_drawing", "check_surface_g2", "export_zebra_stripes",
              "render_photorealistic"}

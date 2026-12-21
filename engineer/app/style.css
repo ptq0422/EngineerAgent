@@ -1855,6 +1855,39 @@ body { background: var(--surface-page); color: var(--text-primary); }
   display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center;
   gap: var(--space-2); padding: 0 8px 8px;
 }
+.sw-motion {
+  display: flex; flex-direction: column; gap: 10px; min-width: 0; min-height: 0;
+  padding: 12px; border: 1px solid var(--border-subtle); border-radius: var(--radius-md);
+  font-size: var(--font-size-sm); color: var(--text-secondary); overflow-wrap: anywhere;
+  background: var(--surface-subtle); font-variant-numeric: tabular-nums;
+}
+.sw-motion--compact { border: 0; overflow: auto; background: var(--workbench-canvas); }
+.sw-motion-heading, .sw-motion-controls, .sw-motion-controls label {
+  display: flex; align-items: center; gap: 6px 10px; flex-wrap: wrap; min-width: 0;
+}
+.sw-motion-heading { justify-content: space-between; }
+.sw-motion-heading strong, .sw-motion-metrics dd { color: var(--text-primary); font-weight: 600; }
+.sw-motion-heading select { max-width: 100%; }
+.sw-motion [data-state="failed"] { color: var(--danger, #bd462b); }
+.sw-motion [data-state="passed"] { color: var(--brand); }
+.sw-motion-canvas { position: relative; height: clamp(215px, 32vh, 390px); overflow: hidden;
+  border-radius: var(--radius-md); background: radial-gradient(ellipse at center, var(--workbench-canvas), var(--surface-hover)); }
+.sw-motion--compact .sw-motion-canvas { min-height: 180px; flex: 1 0 190px; }
+.sw-motion-canvas > div { position: absolute; inset: 0; }
+.sw-motion-canvas > span { position: absolute; inset: 45% 10% auto; text-align: center; pointer-events: none; }
+.sw-motion-controls input[type="range"] { flex: 1; min-width: 80px; accent-color: var(--brand); padding: 0; }
+.sw-motion-controls label { gap: 4px; cursor: pointer; }
+.sw-motion-controls input[type="checkbox"] { width: auto; accent-color: var(--brand); }
+.sw-motion-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(136px,100%),1fr)); gap: 8px; margin: 0; }
+.sw-motion-metrics div { border-inline-start: 2px solid var(--border-default); padding-inline-start: 9px; }
+.sw-motion-metrics dt, .sw-motion small, .sw-motion-plan { font-size: var(--font-size-xs); }
+.sw-motion-metrics dd { margin: 3px 0 0; }
+.sw-motion summary, .sw-motion-plan summary { cursor: pointer; color: var(--brand); }
+.sw-motion table { width: 100%; text-align: left; white-space: nowrap; font-size: var(--font-size-xs); }
+.sw-motion :is(th,td) { padding: 6px; }
+.sw-motion tr[aria-current="true"] { background: var(--brand-soft); }
+.sw-motion td button { color: var(--brand); background: transparent; border: 0; cursor: pointer; }
+
 .sw-inspection-methods { display: grid; gap: 8px; padding: 10px 12px; min-width: 0;
   background: var(--surface-subtle); border: 1px solid var(--border-subtle); border-radius: var(--radius-md);
   font-size: var(--font-size-xs); color: var(--text-secondary);

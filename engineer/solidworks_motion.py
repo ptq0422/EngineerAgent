@@ -1,0 +1,678 @@
+"""Sample a saved mechanism using the native solver. Never write the delivery or synthesize a reading."""
+
+import asyncio
+import math
+import re
+
+from solidworks_assembly_acceptance import bind_assembly, check_interface
+from solidworks_measurement_engine import _quantify, measured_acceptance
+from solidworks_motion_plan import MotionStudy
+from solidworks_tools import (
+    check_inventory_version,
+    check_result,
+    open_inspection_copy,
+    same_document,
+)
+
+# Solver tracking thresholds, independent of dimensional acceptance tolerances.
+MM_EPS = 0.001
+DEG_EPS = 0.001
+
+
+def _rigid(m):
+    if not m or len(m) != 16 or not all(math.isfinite(v) for v in m) or abs(m[12] - 1) > 1e-7:
+        raise ValueError("缺少有效的实例变换矩阵。")
+    if any(
+        abs(sum(m[a + k] * m[b + k] for k in range(3)) - (a == b)) > 1e-6
+        for a in (0, 3, 6)
+        for b in (0, 3, 6)
+    ):
+        raise ValueError("实例变换不是刚体变换。")
+    return m
+
+
+def _instance(rows, part, name=None):
+    found = [i for i in rows if i["part"] == part and (not name or i["name"] == name)]
+    if len(found) != 1:
+        raise ValueError(f"{part} 需要唯一的装配实例。")
+    return found[0]
+
+
+def _rotate(v, axis, degrees):
+    a, b = (axis + 1) % 3, (axis + 2) % 3
+    angle = math.radians(degrees)
+    c, s = math.cos(angle), math.sin(angle)
+    out = list(v)
+    out[a], out[b] = v[a] * c - v[b] * s, v[a] * s + v[b] * c
+    return out
+
+
+def target_pose(study, base, position, lead=0):
+    axis = "XYZ".index(study.axis)
+    delta = (position - study.initial) * study.direction
+    out = list(_rigid(base))
+    if study.kind == "linear":
+        out[9 + axis] += delta / 1000
+    else:
+        for k in (0, 3, 6):
+            out[k : k + 3] = _rotate(base[k : k + 3], axis, delta)
+        offset = [1000 * t - c for t, c in zip(base[9:12], study.pivot_mm)]
+        out[9:12] = [(v + c) / 1000 for v, c in zip(_rotate(offset, axis, delta), study.pivot_mm)]
+        out[9 + axis] += lead * delta / 360000
+    return out
+
+
+def _angle(before, after, axis):
+    # The component basis vectors are rows in a SolidWorks MathTransform.
+    a, b = (axis + 1) % 3, (axis + 2) % 3
+    dot = sum(before[k + a] * after[k + a] + before[k + b] * after[k + b] for k in (0, 3, 6))
+    cross = sum(before[k + a] * after[k + b] - before[k + b] * after[k + a] for k in (0, 3, 6))
+    return math.degrees(math.atan2(cross, dot))
+
+
+def _matches(a, b):
+    return (
+        math.dist(a[:9], b[:9]) <= math.radians(DEG_EPS) * math.sqrt(2)
+        and math.dist(a[9:12], b[9:12]) * 1000 <= MM_EPS
+    )
+
+
+def _mate(mates, kind, names):
+    found = [
+        m
+        for m in mates
+        if m.get("type") == kind
+        and m.get("suppressed") is False
+        and set(m.get("components", ())) == set(names)
+    ]
+    if len(found) != 1:
+        raise ValueError(f"无法唯一核实 {kind} 配合及两侧组件。")
+    return found[0]
+
+
+def _binding(study, instances, mates, run):
+    driver = _instance(instances, study.driver, study.instance)
+    fixed = _instance(instances, study.reference, study.reference_instance)
+    run.update(driver=driver["name"], reference=fixed["name"])
+    if study.limit:
+        kind = "limit_distance" if study.kind == "linear" else "limit_angle"
+        limit = _mate(mates, kind, (driver["name"], fixed["name"]))
+        if any(not math.isfinite(limit.get(k, math.nan)) for k in ("minimum", "maximum", "value")):
+            raise ValueError("限位配合回读不完整。")
+        run["limit"] = {
+            **limit,
+            "datumOffset": study.datum_offset,
+            **{k: limit[k] - study.datum_offset for k in ("minimum", "maximum", "value")},
+        }
+        if abs(run["limit"]["value"] - study.initial) > (MM_EPS if study.kind == "linear" else DEG_EPS):
+            raise ValueError("原生配合初值与计划不一致，无法建立运动零点。")
+    lead = 0
+    if study.coupling:
+        follower = _instance(instances, study.follower, study.follower_instance)
+        mate = _mate(mates, study.coupling, (driver["name"], follower["name"]))
+        run.update(coupling=mate, follower=follower["name"])
+        if study.coupling == "screw" and follower["name"] == fixed["name"]:
+            lead = mate["travel_per_rev_mm"] * (-1 if mate["reverse"] else 1)
+    return driver, fixed, lead
+
+
+def _transmission(study, run, before, rows, actual, previous, angle):
+    """Compare solved follower travel to the native transmission, including screw relative translation."""
+    name = run["follower"]
+    initial = _instance(before, study.follower, name)["transform"]
+    current = _instance(rows, study.follower, name)["transform"]
+    coupling = run["coupling"]
+    axis = "XYZ".index(study.follower_axis or study.axis)
+    if study.coupling == "gear":
+        ratio = coupling["numerator"] / coupling["denominator"]
+        if coupling["components"][0] != run["driver"]:
+            ratio = 1 / ratio
+        increment = _angle(previous, current, axis)
+        observed = angle + increment
+        expected = (actual - study.initial) * ratio
+        unit, eps = "deg", DEG_EPS
+    else:
+        observed = 1000 * (current[9 + axis] - initial[9 + axis])
+        if study.coupling == "screw":
+            driver = _instance(rows, study.driver, run["driver"])["transform"]
+            start = _instance(before, study.driver, run["driver"])["transform"]
+            observed -= 1000 * (driver[9 + axis] - start[9 + axis])
+        expected = (actual - study.initial) * coupling["travel_per_rev_mm"] / 360
+        unit, eps = "mm", MM_EPS
+    return (
+        current,
+        observed,
+        {
+            "actual": round(observed, 9),
+            "expectedMagnitude": abs(expected),
+            "unit": unit,
+            "passed": abs(abs(observed) - abs(expected)) <= eps,
+        },
+    )
+
+
+def _report_gap(row, detail):
+    return {**row, "status": "missing", "passed": None, "detail": detail, "reasonCode": "motion_state"}
+
+
+def _check(row, check, run, frames, assembly, study):
+    op = check.operation
+    doc = assembly["document"]
+    unit = run["unit"]
+    name = row["parameter"]
+    rule = row["rule"]
+    axis = rule.get("axis")
+    evidence = []
+
+    def item(frame, value, u, method):
+        return {
+            "id": f"{run['id']}.{frame['index']}.{row['id']}",
+            "model": assembly["model"],
+            "document": doc,
+            "snapshot": assembly["snapshot"],
+            "instance": run["driver"],
+            "measurement": f"{method} · {frame['actual']:.6g} {unit}",
+            "actual": value,
+            "unit": u,
+        }
+
+    if check.at and re.search("两端|两极限|两个极限|缩回.*伸出|伸出.*缩回", name + rule["expected"]):
+        if not {study.start, study.end} <= set(check.at):
+            return _report_gap(row, "该项需同时核对两个端点。")
+    if op == "limits":
+        limit = run.get("limit")
+        if not limit or not re.search("限位|范围|区间|行程", name):
+            return _report_gap(row, "缺少对应的原生限位。")
+        actual = [limit["minimum"], limit["maximum"]]
+        spec = rule["expected"].replace("−", "-").replace("°", "deg")
+        match = re.fullmatch(
+            r"(?:[A-Za-zθ]+\s*[=＝]\s*)?([+-]?[\d.]+)\s*(mm|deg)?\s*(?:至|到|~|～|—|-)\s*([+-]?[\d.]+)\s*(mm|deg)?",
+            spec.strip(),
+        )
+        if not match:
+            return _report_gap(row, "限位上下界需由原文分别给出。")
+        lo, u1, hi, u2 = match.groups()
+        source_unit = u2 or u1 or (row.get("comparison") or {}).get("unit")
+        bounds = [_quantify(lo, u1 or source_unit, unit), _quantify(hi, u2 or source_unit, unit)]
+        tol = _quantify(rule.get("tolerance") or 0, rule.get("toleranceUnit") or unit, unit)
+        if tol is None or None in bounds:
+            return _report_gap(row, "限位量纲不一致。")
+        passed = all(abs(a - b) <= tol + 1e-8 for a, b in zip(actual, bounds))
+        return {
+            **row,
+            "passed": passed,
+            "status": "passed" if passed else "failed",
+            "actual": actual,
+            "unit": unit,
+            "document": doc,
+            "measurement": f"原生配合 {limit['name']} 的上下界，已减去基准偏移 {study.datum_offset:g} {unit}",
+            "evidence": [
+                {
+                    "id": run["id"] + ".limit",
+                    "model": assembly["model"],
+                    "snapshot": assembly["snapshot"],
+                    "measurement": limit["name"],
+                    "actual": actual,
+                    "unit": unit,
+                }
+            ],
+        }
+    picked = [f for f in frames if not check.at or any(abs(f["target"] - p) < 1e-8 for p in check.at)]
+    if not picked or len(picked) != (len(set(check.at)) if check.at else run["total"]):
+        return _report_gap(row, "未完成要求的全部姿态。")
+    if any(not f["reached"] for f in picked):
+        return _report_gap(row, "求解器未到达指定姿态，不能使用偏离位置的几何读数。")
+    if op == "travel" and re.search("限位|最大允许|机械极限", name) and not run.get("limit"):
+        return _report_gap(row, "采样跨度无法证明原生机械限位。")
+    if op == "travel":
+        if not re.search("行程|位移|转角|旋转角|移动距离", name):
+            return _report_gap(row, "测项与行程含义不符。")
+        actual = abs(picked[-1]["actual"] - picked[0]["actual"])
+        evidence = [item(f, f["actual"], unit, "驱动件位姿回读") for f in (picked[0], picked[-1])]
+        return measured_acceptance(
+            row,
+            {
+                "actual": actual,
+                "unit": unit,
+                "evidence": evidence,
+                "document": doc,
+                "measurement": "两端实测位移差" if unit == "mm" else "逐段实测累计转角",
+            },
+        )
+    results = []
+    for frame in picked:
+        if op == "interface":
+            result = frame["checks"].get(row["id"])
+            if not result:
+                return _report_gap(row, "缺少该姿态的几何绑定。")
+            ev = [
+                {
+                    **v,
+                    "id": f"{run['id']}.{frame['index']}.{v['id']}",
+                    "measurement": f"{v['measurement']} · {frame['actual']:.6g} {unit}",
+                }
+                for v in result.get("evidence") or []
+            ]
+            evidence.extend(ev)
+        else:
+            if op in ("size", "bounds"):
+                if not axis or not (
+                    row.get("wholeModel") or re.search("总长|整模|总装|外包|包围盒|整体|总高|总宽", name)
+                ):
+                    return _report_gap(row, "外包尺寸需要整模范围和轴向。")
+                i = "XYZ".index(axis)
+                box = frame.get("box")
+                if not box:
+                    return _report_gap(row, "未取得装配包围盒。")
+                value = box["size"][i] if op == "size" else [box["min"][i], box["max"][i]]
+                u, method = "mm", f"总装 {axis} 向外包"
+            elif op == "interference":
+                if (
+                    not re.search("干涉|穿透|碰撞", name + rule["expected"])
+                    or frame.get("interferences") is None
+                ):
+                    return _report_gap(row, "缺少全装配干涉读数。")
+                value, u, method = frame["interferences"], "count", "全装配干涉数"
+            elif op == "clearance" and re.search("最小间隙|最近距离|最短距离|最小距离", name):
+                value = (frame.get("clearance") or {}).get("distance_mm")
+                if value is None:
+                    return _report_gap(row, "缺少组件最近表面距离读数。")
+                u, method = "mm", "组件最近表面距离"
+            elif op == "position" and re.search("位移|转角|转动角|旋转角", name):
+                value, u, method = frame["actual"], unit, "驱动位移"
+            else:
+                return _report_gap(row, "测项与运动读数类型不匹配。")
+            fact = item(frame, value, u, method)
+            evidence.append(fact)
+            if op == "interference" and re.search(
+                "无(?:体积)?(?:干涉|穿透|碰撞)|不得(?:发生)?(?:干涉|穿透|碰撞)", rule["expected"]
+            ):
+                result = {**fact, "passed": value == 0}
+            else:
+                result = measured_acceptance(row, fact)
+        results.append(
+            {
+                "actual": result.get("actual"),
+                "unit": result.get("unit"),
+                "passed": result.get("passed"),
+                "measurement": f"{frame['actual']:.6g} {unit} · {result.get('measurement') or result.get('detail')}",
+            }
+        )
+    states = [r["passed"] for r in results]
+    passed = False if False in states else None if None in states else True
+    if passed and re.search("全程|连续|始终|保持|整个行程|滑动时", name + rule["expected"]):
+        return {
+            **_report_gap(row, "已核对离散姿态，无法证明相邻采样点之间连续满足要求。"),
+            "instancesChecked": results,
+            "evidence": evidence,
+        }
+    return {
+        **row,
+        "status": "missing" if passed is None else "passed" if passed else "failed",
+        "passed": passed,
+        "actual": results[0]["actual"] if len(results) == 1 else [r["actual"] for r in results],
+        "unit": results[0]["unit"],
+        "document": doc,
+        "evidence": evidence,
+        "instancesChecked": results,
+        "measurement": f"实测 {len(results)} 个采样位置",
+        **(
+            {"reasonCode": "motion_state", "detail": "部分姿态缺少有效读数或可比规格。"}
+            if passed is None
+            else {}
+        ),
+    }
+
+
+def _instances(raw, path, reference, models, manifest):
+    if not same_document(raw.get("assembly_path"), str(path)):
+        raise ValueError("姿态回读的活动总装发生变化。")
+    instances, error = bind_assembly({"assembly": raw}, reference, models, manifest)
+    if error:
+        raise ValueError(error)
+    for instance in instances:
+        _rigid(instance.get("transform"))
+        if instance.get("suppressed") is not False or instance.get("dirty") is not False:
+            raise ValueError(f"{instance['name']} 已抑制或未保存，不能绑定运动读数。")
+    return instances
+
+
+def _measure_pose(study, rows, base, driver, fixed, expected, previous, actual):
+    moving = _instance(rows, study.driver, driver["name"])["transform"]
+    anchor = _instance(rows, study.reference, fixed["name"])["transform"]
+    if not _matches(anchor, fixed["transform"]):
+        raise ValueError("静止基准随动，无法在总装坐标系测量。")
+    axis = "XYZ".index(study.axis)
+    if study.kind == "linear":
+        value = study.initial + study.direction * (moving[9 + axis] - base[9 + axis]) * 1000
+    else:
+        value = actual + study.direction * _angle(previous, moving, axis)
+    return moving, value, _matches(moving, expected)
+
+
+async def _sample(study, run, manifest, reference, models, actuals, params, service, tool, folder, publish):
+    assembly = next(m for m in models.values() if m["model"] == run["model"])
+    interfaces = {i["requirement"]: i for i in manifest["assembly"].get("interfaces", ())}
+    async with service("solidworks") as client:
+
+        async def call(name, **inputs):
+            result = await tool(client, name, **({"input_data": inputs} if inputs else {}))
+            return check_result(result)
+
+        await asyncio.to_thread(check_inventory_version, reference)
+        async with open_inspection_copy(
+            reference, folder, client, tool, cleanup_options={"wait_seconds": 10}
+        ) as path:
+            info = (await call("get_model_info")).get("model_info", {})
+            if not info.get("configuration") or info["configuration"] != assembly.get("configuration"):
+                raise ValueError("运动副本与静态验收的总装配置不一致。")
+            before = _instances(await call("list_components"), path, reference, models, manifest)
+            initial = {i["name"]: i for i in assembly.get("instances", ())}
+            if any(
+                i["name"] not in initial
+                or initial[i["name"]].get("configuration") != i.get("configuration")
+                or initial[i["name"]]["part"] != i["part"]
+                or not i.get("configuration")
+                or not _matches(_rigid(initial[i["name"]].get("transform")), i["transform"])
+                for i in before
+            ):
+                raise ValueError("运动副本初态与保存成品不一致。")
+            native = await call("list_mates")
+            if not same_document(native.get("assembly_path"), str(path)):
+                raise ValueError("配合清单属于其他装配。")
+            run["mates"] = native["mates"]
+            driver, fixed, lead = _binding(study, before, run["mates"], run)
+            run["instances"] = [
+                {"name": i["name"], "part": i["part"], "configuration": i["configuration"]} for i in before
+            ]
+            parts = {m["part"]: m for m in models.values() if m.get("part")}
+            run["geometry"] = {
+                k: {
+                    "box": m.get("box"),
+                    "snapshot": m.get("snapshot"),
+                    "configuration": m.get("configuration"),
+                }
+                for k, m in parts.items()
+            }
+            other = (
+                _instance(before, study.clearance_part, study.clearance_instance)
+                if study.clearance_part
+                else fixed
+            )
+            run["clearancePair"] = [driver["name"], other["name"]]
+            dof = await call("get_component_dof", component=driver["name"])
+            run["dof"] = dof
+            if dof.get("status") == "unknown" or dof.get("fixed") is None:
+                run["constraintWarning"] = "驱动件的固定或约束状态未完整回读。"
+            if not any(
+                driver["name"] in m.get("components", ()) and m.get("suppressed") is False
+                for m in run["mates"]
+            ):
+                run["constraintWarning"] = (
+                    "未核实驱动件参与的有效原生配合，沿指定方向移动不足以证明机构约束。"
+                )
+            if dof.get("fixed") or dof.get("status") in {
+                "fully",
+                "over",
+                "invalid",
+                "no_solution",
+                "autosolve_off",
+            }:
+                raise ValueError("驱动件已固定、完全约束或装配约束无解。")
+            base = previous = driver["transform"]
+            actual = study.initial
+            positions = study.positions()
+            if study.coupling:
+                follower_before = _instance(before, study.follower, run["follower"])["transform"]
+                follower_angle = 0
+                if study.coupling == "gear":
+                    native = run["coupling"]
+                    ratio = native["numerator"] / native["denominator"]
+                    if native["components"][0] != driver["name"]:
+                        ratio = 1 / ratio
+                    if any((b - a) * ratio >= 179 for a, b in zip(positions, positions[1:])):
+                        raise ValueError("相邻采样的从动轮转角过大，请增加采样点以消除整圈歧义。")
+            # Reach the start in small solved steps, including when a rotary study is saved mid-turn.
+            warmup = sorted((p for p in positions if study.start < p < study.initial), reverse=True)
+            sequence = [(None, p) for p in warmup] + list(enumerate(positions, 1))
+            for index, target in sequence:
+                expected = target_pose(study, base, target, lead)
+                if not _matches(previous, expected):
+                    await call(
+                        "set_component_pose",
+                        component=driver["name"],
+                        assembly_path=str(path),
+                        transform=expected,
+                    )
+                rows = _instances(await call("list_components"), path, reference, models, manifest)
+                if any(
+                    i["name"] not in initial
+                    or i["configuration"] != initial[i["name"]]["configuration"]
+                    or i["part"] != initial[i["name"]]["part"]
+                    for i in rows
+                ):
+                    raise ValueError("求解期间组件映射或引用配置发生变化。")
+                previous, actual, match = _measure_pose(
+                    study, rows, base, driver, fixed, expected, previous, actual
+                )
+                reached = match and abs(actual - target) <= (MM_EPS if study.kind == "linear" else DEG_EPS)
+                transmission = None
+                if study.coupling:
+                    follower_before, follower_angle, transmission = _transmission(
+                        study, run, before, rows, actual, follower_before, follower_angle
+                    )
+                if index is None:
+                    if not reached:
+                        raise ValueError("无法从保存姿态返回采样起点。")
+                    continue
+                errors = []
+                box, collision = None, {}
+                try:
+                    geometry = (
+                        check_result(await tool(client, "verify_model", input_data={})).get("measured") or {}
+                    )
+                    candidate = geometry.get("bounding_box_mm")
+                    if candidate and all(
+                        len(candidate.get(k, [])) == 3 and all(math.isfinite(v) for v in candidate[k])
+                        for k in ("min", "max", "size")
+                    ):
+                        box = candidate
+                except Exception as exc:
+                    errors.append("外包读取失败 · " + str(getattr(exc, "detail", exc))[:180])
+                try:
+                    collision = (await call("check_interference", include_hidden=True)).get("data") or {}
+                except Exception as exc:
+                    errors.append("干涉读取失败 · " + str(getattr(exc, "detail", exc))[:180])
+                count = (
+                    collision.get("interference_count")
+                    if collision.get("scope") == "whole assembly"
+                    else None
+                )
+                if type(count) is not int or count < 0:
+                    count = None
+                try:
+                    clearance = await call(
+                        "component_clearance",
+                        component=driver["name"],
+                        other=other["name"],
+                        assembly_path=str(path),
+                    )
+                    if not same_document(clearance.get("assembly_path"), str(path)):
+                        raise ValueError("最近距离回读的总装发生变化。")
+                    clearance = {k: clearance[k] for k in ("distance_mm", "points_mm") if k in clearance}
+                except Exception as exc:
+                    clearance = {"error": str(getattr(exc, "detail", exc))[:180]}
+                end = _instances(await call("list_components"), path, reference, models, manifest)
+                matrices = {i["name"]: i["transform"] for i in rows}
+                if any(not _matches(matrices[i["name"]], i["transform"]) for i in end):
+                    raise ValueError("取证期间组件姿态变化，不能合并读数。")
+                frame = {
+                    "index": index,
+                    "target": target,
+                    "actual": round(actual, 9),
+                    "reached": reached,
+                    "box": box,
+                    "transmission": transmission,
+                    "interferences": count,
+                    "overlaps": (collision.get("interferences") or [])[:20],
+                    "transforms": matrices,
+                    "checks": {},
+                    "errors": errors,
+                    "clearance": clearance,
+                }
+                at_pose = {**models, assembly["model"]: {**assembly, "instances": rows}}
+                for key, binding in interfaces.items():
+                    if key not in params:
+                        continue
+                    row = params[key]
+                    if binding["operation"] not in (
+                        "diametral_clearance",
+                        "radial_clearance",
+                        "plane_distance",
+                    ) and not any(c.requirement == key and c.operation == "interface" for c in study.checks):
+                        continue
+                    try:
+                        result = check_interface(row, binding, actuals, at_pose, at_pose=True)
+                    except (KeyError, ValueError, TypeError, IndexError) as exc:
+                        result = _report_gap(row, f"该姿态接口几何不完整，{exc}")
+                    frame["checks"][key] = {
+                        k: result.get(k)
+                        for k in ("actual", "unit", "passed", "detail", "evidence", "measurement")
+                    }
+                run["frames"].append(frame)
+                publish(f"{study.name} · 实测姿态 {index}/{len(positions)}")
+                if not reached:
+                    run["stopped"] = f"目标 {target:g}，回读 {actual:.6g} {run['unit']}，停止后续驱动。"
+                    break
+        # The copy is discarded even on cancellation. Nothing is saved in the delivery.
+        await asyncio.to_thread(check_inventory_version, reference)
+
+
+def _summary(run, assembly):
+    frames = run["frames"]
+    hits = [f for f in frames if f["interferences"]]
+    limit = run.get("limit")
+    mismatch = limit and (
+        abs(limit["minimum"] - run["start"]) > 1e-6 or abs(limit["maximum"] - run["end"]) > 1e-6
+    )
+    transmission_error = any((f.get("transmission") or {}).get("passed") is False for f in frames)
+    failed = bool(hits or mismatch or transmission_error or any(not f["reached"] for f in frames))
+    incomplete = (
+        bool(run.get("error") or run.get("constraintWarning"))
+        or len(frames) != run["total"]
+        or any(
+            f["interferences"] is None or not f.get("box") or f["clearance"].get("distance_mm") is None
+            for f in frames
+        )
+    )
+    status = "failed" if failed else "missing" if incomplete else "passed"
+    run["status"] = status
+    detail = (
+        run.get("error")
+        or run.get("stopped")
+        or (
+            "从动件实测行程或转角幅值不符合传动副参数。"
+            if transmission_error
+            else "原生限位与运动计划不一致。"
+            if mismatch
+            else f"有 {len(hits)} 个采样姿态存在干涉。"
+            if hits
+            else run.get("constraintWarning") or "部分尺寸、最近距离或干涉读数不完整。"
+            if incomplete
+            else "仅覆盖已测离散姿态，不代表连续扫掠或动力学分析。"
+        )
+    )
+    run["detail"] = detail
+    return {
+        "id": run["id"],
+        "target": run["name"],
+        "frame": "motion",
+        "parameter": "采样到位与干涉检查",
+        "specification": f"{run['start']:g}～{run['end']:g} {run['unit']}，采样点无干涉",
+        "actual": f"{sum(f['reached'] for f in frames)} / {run['total']} 到位，{len(hits)} 处干涉姿态",
+        "source": "运动验收计划",
+        "document": assembly.get("document"),
+        "status": status,
+        "detail": detail,
+        "passed": None if status == "missing" else not failed,
+        "evidence": [
+            {
+                "id": f"{run['id']}.{f['index']}",
+                "model": assembly.get("model"),
+                "snapshot": assembly.get("snapshot"),
+                "measurement": f"位置 {f['actual']} {run['unit']} · 干涉数",
+                "actual": f["interferences"],
+                "unit": "count",
+            }
+            for f in frames
+        ],
+    }
+
+
+async def inspect_motion(
+    manifest, models, targets, actuals, parameters, service, tool, folder, runs, publish
+):
+    params = {r["id"]: r for r in parameters if r.get("id") and r.get("rule")}
+    assemblies = [m for m in models.values() if m["document"].lower().endswith(".sldasm")]
+    assembly = assemblies[0] if len(assemblies) == 1 else {}
+    updates, summaries = {}, []
+    for i, spec in enumerate(manifest["assembly"]["motions"], 1):
+        study = MotionStudy.model_validate(spec)
+        run = {
+            "id": f"motion-{i}",
+            "model": assembly.get("model"),
+            "name": study.name,
+            "kind": study.kind,
+            "unit": "mm" if study.kind == "linear" else "deg",
+            "axis": study.axis,
+            "start": study.start,
+            "end": study.end,
+            "total": len(study.positions()),
+            "frames": [],
+            "status": "checking",
+            "snapshot": assembly.get("snapshot"),
+            "solverTolerance": {"translationMm": MM_EPS, "angleDeg": DEG_EPS},
+        }
+        runs.append(run)
+        publish(f"核实 {study.name} 的初态、原生配合和约束")
+        try:
+            if not assembly:
+                raise ValueError("运动验收需要唯一的已保存总装。")
+            await _sample(
+                study,
+                run,
+                manifest,
+                targets[assembly["model"]]["reference"],
+                models,
+                actuals,
+                params,
+                service,
+                tool,
+                folder,
+                publish,
+            )
+        except Exception as exc:
+            run["error"] = str(getattr(exc, "detail", exc))[:320] or type(exc).__name__
+        for check in study.checks:
+            if not (row := params.get(check.requirement)):
+                continue
+            row = {**row, "rule": {**row["rule"], "motion": {"study": run["id"], **check.model_dump()}}}
+            try:
+                updates[check.requirement] = (
+                    _report_gap(row, run["error"])
+                    if run.get("error")
+                    else _check(row, check, run, run["frames"], assembly, study)
+                )
+            except (KeyError, ValueError, TypeError, IndexError) as exc:
+                updates[check.requirement] = _report_gap(row, f"运动读数不完整，{exc}")
+        summary = _summary(run, assembly)
+        summaries.append(summary)
+        states = [updates[c.requirement]["status"] for c in study.checks if c.requirement in updates]
+        if "failed" in states:
+            run["status"] = "failed"
+            run["detail"] = "存在实测不符的运动参数，请查看逐项结果。"
+        elif "missing" in states and run["status"] == "passed":
+            run["status"] = "missing"
+            run["detail"] = "采样完成，部分运动测项尚需复核。"
+        publish(f"{study.name} · 已采集 {len(run['frames'])} 个姿态")
+    return updates, summaries

@@ -1,11 +1,14 @@
 "use client";
 
+import dynamic from "next/dynamic";
 import Badge from "./ui/badge";
 import Button from "./ui/button";
 import { useState } from "react";
 import { reviewed, solidWorksAcceptanceState, solidWorksAssemblyChecks } from "../lib/task-progress.mjs";
 import EmptyState from "./ui/empty-state";
 import { cadDelivery } from "./cad-delivery.mjs";
+
+const SolidWorksMotion = dynamic(() => import("./solidworks-motion"), { ssr: false });
 
 const labels = {
   entity_exists: "图元数量", text: "图纸文字", dimension: "尺寸标注",
@@ -362,6 +365,8 @@ function SolidWorksTaskAcceptance({ task }) {
   const formatReading = reading => taskValue(typeof reading === "number" ? Number(reading.toFixed(6)) : reading);
   return <div className="task-acceptance" aria-label="必要参数验收">
     <AcceptanceProgress task={task} />
+    {(live ? task.acceptanceProgress : task.result)?.motionStudies?.length > 0 &&
+      <SolidWorksMotion task={task} />}
     {rows.length ? <>
       <div className="task-report-counts" aria-label="验收统计">
         {Object.entries(verdicts).filter(([key]) => !live || counts[key]).map(([key, [label, tone]]) => <Badge key={key} tone={tone}>{label} {counts[key]}</Badge>)}

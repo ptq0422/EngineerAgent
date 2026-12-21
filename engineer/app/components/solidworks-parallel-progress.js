@@ -124,6 +124,12 @@ export default function SolidWorksParallelProgress({ task, showPlan = false, bef
       ].filter(Boolean).join(" · ")}</span>}
     </div>
     {showPlan && <details><summary>共享设计要求</summary><p>{build.shared_requirements}</p></details>}
+    {build.assembly?.motions?.length > 0 && <details className="sw-motion-plan">
+      <summary>机构运动计划 · {build.assembly.motions.length} 项</summary>
+      {build.assembly.motions.map((m, i) => <p key={i}>{m.name} · {m.driver} 相对 {m.reference} · {m.axis} 轴
+        {m.kind === "linear" ? "平移" : "旋转"} {m.start} ～ {m.end} {m.kind === "linear" ? "mm" : "°"}
+        {m.limit ? " · 原生限位" : " · 指定采样范围"} · 至少 {m.samples} 个姿态</p>)}
+    </details>}
     <ul className="sw-parallel-units">
       {build.parts.map(part => <ParallelUnit key={part.id} job={{ ...part, icon: "block" }}
         state={progress[part.id] || {}} events={unitEvents.get(part.id)} task={task} showPlan={showPlan} onPreview={openPartPreview && (() => {

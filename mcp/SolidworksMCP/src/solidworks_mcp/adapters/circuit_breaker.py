@@ -2652,6 +2652,10 @@ class CircuitBreakerAdapter(SolidWorksAdapter):
     async def insert_components(self, components: list[dict[str, Any]]) -> AdapterResult[dict[str, Any]]:
         return await self._execute_with_circuit_breaker("insert_components", lambda: self.adapter.insert_components(components))
 
+    async def mechanism(self, request: dict[str, Any]) -> AdapterResult[dict[str, Any]]:
+        return await self._execute_with_circuit_breaker(
+            "mechanism", lambda: self.adapter.mechanism(request), input_dict=request)
+
     async def add_mate(
         self,
         component_a: str | ComponentReference,
@@ -2664,6 +2668,7 @@ class CircuitBreakerAdapter(SolidWorksAdapter):
         angle: float = 0.0,
         face_a: list[float] | None = None,
         face_b: list[float] | None = None,
+        mechanical: dict[str, Any] | None = None,
     ) -> AdapterResult[dict[str, Any]]:
         """Add mate through circuit breaker.
 
@@ -2698,6 +2703,7 @@ class CircuitBreakerAdapter(SolidWorksAdapter):
                 angle,
                 face_a,
                 face_b,
+                **({"mechanical": mechanical} if mechanical else {}),
             ),
             input_dict={
                 "component_a": component_a,

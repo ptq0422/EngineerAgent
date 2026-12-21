@@ -10,7 +10,7 @@ _METHODS = {"geometry": "尺寸与空间关系", "bores": "孔槽与贯通", "ge
 _REVIEW = {
     "configuration": ("配置不匹配", "读取零件活动配置与实例引用配置，在同一配置下重新取证。"),
     "component_state": ("组件状态", "核对实例抑制状态、未保存修改和引用文件。"),
-    "motion_state": ("缺少姿态证据", "分别取得指定姿态的配置、组件变换和几何读数，再逐态判定。"),
+    "motion_state": ("缺少姿态证据", "检查原生配合、驱动自由度、到位读数与采样范围。"),
     "assembly_scope": ("装配绑定", "核对装配清单、组成员及测项对应的零件和基准。"),
     "interface": ("接口定位", "核对两侧实例、局部轴和对应的圆柱面或端面。"),
     "version": ("文件版本", "对变化的文件和关联装配重新取证。"),
@@ -42,7 +42,7 @@ def requires_pose(row):
 
 def method(row):
     rule = row.get("rule") or {}
-    if requires_pose(row):
+    if requires_pose(row) or (row.get("rule") or {}).get("motion"):
         return "scope"
     if row.get("frame") == "assembly" or rule.get("interface") or rule.get("op") in {
             "component_group_count", "component_count", "mate_count", "interference"}:

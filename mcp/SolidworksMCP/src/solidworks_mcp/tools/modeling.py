@@ -4,6 +4,7 @@ Provides tools for creating and manipulating SolidWorks models, including parts,
 assemblies, drawings, and features like extrusions, revolves, etc.
 """
 
+import math
 import re
 from typing import Any, Literal, cast
 
@@ -1055,7 +1056,7 @@ class AddMateInput(CompatInput):
         default="coincident",
         description=(
             "coincident, concentric, perpendicular, parallel, tangent, "
-            "distance or angle"
+            "distance, angle, limit_distance, limit_angle, gear, screw or rack_pinion (rack first)"
         ),
     )
     alignment: str = Field(
@@ -1071,8 +1072,37 @@ class AddMateInput(CompatInput):
         default=0.0, description="Distance in millimetres, for a distance mate"
     )
     angle: float = Field(default=0.0, description="Angle in degrees, for an angle mate")
+    minimum: float | None = Field(None, description="Limit lower bound in mm or degrees, inclusive")
+    maximum: float | None = Field(None, description="Limit upper bound in mm or degrees, inclusive")
+    numerator: float | None = Field(None, description="Native gear ratio numerator")
+    denominator: float | None = Field(None, description="Native gear ratio denominator")
+    travel_per_rev_mm: float | None = Field(None, description="Screw or rack travel per revolution in mm")
+    reverse: bool = False
+
+    def mechanical(self):
+        kind = self.mate_type.strip().lower()
+        params = {k: getattr(self, k) for k in ("minimum", "maximum", "numerator", "denominator", "travel_per_rev_mm")
+                  if getattr(self, k) is not None}
+        if not all(math.isfinite(x) for x in (*params.values(), self.angle, self.distance)):
+            raise ValueError("Mate values must be finite")
+        fields = {"gear": {"numerator", "denominator"}, "screw": {"travel_per_rev_mm"},
+                  "rack_pinion": {"travel_per_rev_mm"}, "limit_distance": {"minimum", "maximum"},
+                  "limit_angle": {"minimum", "maximum"}}
+        if set(params) != fields.get(kind, set()):
+            raise ValueError(f"Wrong parameter set for {kind}, expected {sorted(fields.get(kind, set()))}")
+        if kind in ("limit_distance", "limit_angle"):
+            initial = self.distance if kind == "limit_distance" else self.angle
+            if not (0 <= params["minimum"] <= initial <= params["maximum"] and params["minimum"] < params["maximum"]):
+                raise ValueError("Require 0 <= minimum <= initial <= maximum and nonzero travel")
+            params["initial"] = initial
+        elif any(v <= 0 for v in params.values()):
+            raise ValueError("Ratio and travel must be positive")
+        if not params and self.reverse:
+            raise ValueError("reverse requires a mechanical mate")
+        return {**params, "reverse": self.reverse} if params else None
 
     def model_post_init(self, __context: Any) -> None:
+        self.mechanical()
         if any(isinstance(reference, str) and not reference.strip()
                for reference in (self.component_a, self.component_b)):
             raise ValueError("component_a and component_b are required")
@@ -1085,6 +1115,24 @@ class AddMateInput(CompatInput):
                 raise ValueError(f"give entity_{side} or face_{side}, not both")
             if face is not None and len(face) != 3:
                 raise ValueError(f"face_{side} must be [x, y, z] in millimetres")
+
+
+class ReadMateInput(BaseModel):
+    name: str = Field(min_length=1)
+
+
+class ComponentDofInput(BaseModel):
+    component: str = Field(min_length=1, description="Exact assembly instance name")
+
+
+class ClearanceInput(ComponentDofInput):
+    other: str = Field(min_length=1, description="Second exact instance name")
+    assembly_path: str = Field(min_length=1)
+
+
+class SolvePoseInput(ComponentDofInput):
+    assembly_path: str = Field(min_length=1, description="Expected active assembly full path")
+    transform: list[float] = Field(min_length=16, max_length=16, description="Absolute MathTransform ArrayData, translation in m")
 
 
 class SetComponentStateInput(CompatInput):
@@ -2626,9 +2674,41 @@ async def register_modeling_tools(
         return {"status": "success" if ok else "error", **data,
                 "message": "Inserted and verified all components" if ok else "Some component insertions could not be confirmed"}
 
+    async def mechanism(action, data=None):
+        result = await adapter.mechanism({"action": action, **(data.model_dump() if data else {})})
+        require_success(result, context=action)
+        return {"status": "success", **result.data}
+
+    @mcp.tool()
+    async def list_mates() -> dict[str, Any]:
+        """Read native mate types, referenced instances, limits, ratios and suppression from the active assembly."""
+        return await mechanism("list_mates")
+
+    @mcp.tool()
+    async def inspect_mate(input_data: ReadMateInput) -> dict[str, Any]:
+        """Read one native mate by its feature name."""
+        return await mechanism("inspect_mate", input_data)
+
+    @mcp.tool()
+    async def get_component_dof(input_data: ComponentDofInput) -> dict[str, Any]:
+        """Read constraint status and remaining translation and rotation directions when exposed by SolidWorks."""
+        return await mechanism("get_component_dof", input_data)
+
+    @mcp.tool()
+    async def component_clearance(input_data: ClearanceInput) -> dict[str, Any]:
+        """Native closest surface distance and closest points of two distinct assembly instances in mm."""
+        return await mechanism("component_clearance", input_data)
+
+    @mcp.tool()
+    async def set_component_pose(input_data: SolvePoseInput) -> dict[str, Any]:
+        """Move a floating component using the native assembly solver. Returns solved placement. Does not save."""
+        return await mechanism("set_component_pose", input_data)
+
     @mcp.tool()
     async def add_mate(input_data: AddMateInput) -> dict[str, Any]:
-        """Mate two components of the active assembly: coincident, concentric, parallel, perpendicular, tangent, distance or angle.
+        """Mate two components of the active assembly: coincident, concentric, parallel, perpendicular, tangent, distance, angle, limit_distance, limit_angle, gear, screw or rack_pinion.
+        Limits need minimum, maximum and initial distance (mm) or angle (degrees). Gear uses numerator/denominator.
+        Screw and rack_pinion use travel_per_rev_mm. For rack_pinion select the rack first.
 
         Each side is a named reference plane or axis (`entity_a`, e.g. "Front Plane"),
         or a face given by a point on it (`face_a`, mm, in that part's own coordinates):
@@ -2658,6 +2738,7 @@ async def register_modeling_tools(
             input_data.angle,
             input_data.face_a,
             input_data.face_b,
+            **({"mechanical": input_data.mechanical()} if input_data.mechanical() else {}),
         )
         require_success(result, context="Failed to add mate")
         data = result.data if isinstance(result.data, dict) else {}

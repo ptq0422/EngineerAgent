@@ -305,7 +305,11 @@ def solidworks_completion_text(task):
         delivery_progress_text(task["plan"], "completed"),
         f"「{title}」已执行 {delivery.get('stepCount', 0)} 个步骤{name}。",
     ])) + "\n```"
-    if "modelRequirements" in task["plan"]:
+    if delivery.get("motionStudies"):
+        summary += "\n\n**机构运动验收** · " + "，".join(
+            f"{study['name']} 已测 {len(study['frames'])}/{study['total']} 个姿态"
+            for study in delivery["motionStudies"]) + "。可在查看验收中回放并核对实测证据。"
+    if "modelRequirements" in task["plan"] or delivery.get("motionStudies"):
         rows = delivery.get("requirementAcceptance", [])
         if rows:
             states = [acceptance_state(row) for row in rows]
@@ -731,7 +735,8 @@ async def execute_task(task):
             result['parameterVersion'] = task['parameterVersion']
             if category == "solidworks" and is_final_delivery_stage(plan):
                 parameters = plan.get("modelRequirements", {}).get("parameters", ())
-                if parameters:
+                motions = ((plan.get("parallelBuild") or {}).get("assembly") or {}).get("motions")
+                if parameters or motions:
                     result["requirementAcceptance"] = unavailable_acceptance(parameters, "模型已保存，参数验收尚未完成。")
                     STORE.checkpoint(task, result, artifact_path)
                     def report_progress(stage, rows=None):
@@ -740,6 +745,8 @@ async def execute_task(task):
                                     "files": result.get("files", []), "primaryFile": result.get("primaryFile"),
                                     "modelSnapshots": result.get("modelSnapshots", {}),
                                     "snapshotDigest": result.get("snapshotDigest")}
+                        if result.get("motionStudies"):
+                            progress["motionStudies"] = result["motionStudies"]
                         STORE.state(task, "verifying", acceptanceProgress=progress)
 
                     report_progress("正在读取成品参数")
@@ -827,12 +834,18 @@ async def verify_solidworks_requirements(task, parameters, result, artifact, app
             parameter_readings=readings, stage_evidence=stage_evidence,
             part_snapshots=snapshots, native_checks=result.get("modelChecks", ()),
             manifest=plan.get("parallelBuild"),
+            motion_runs=result.setdefault("motionStudies", []) if (
+                (plan.get("parallelBuild") or {}).get("assembly") or {}).get("motions") else None,
             evidence_path=artifact.with_suffix(".evidence.json"), on_progress=on_progress,
             conditions=plan.get("modelRequirements", {}).get("conditions", ()),
         )
     except Exception:
         logger.warning("SolidWorks parameter verification failed for task %s", task["id"], exc_info=True)
-        return unavailable_acceptance(parameters, "验收过程未取得可核对的结果。")
+        rows = unavailable_acceptance(parameters, "验收过程未取得可核对的结果。")
+        if ((plan.get("parallelBuild") or {}).get("assembly") or {}).get("motions"):
+            rows.append({"parameter":"机构运动检查","status":"missing","passed":None,
+                         "detail":"运动取证中断，尚未形成完整的姿态验收报告。"})
+        return rows
 
 
 def wps_input_unchanged(plan, path):

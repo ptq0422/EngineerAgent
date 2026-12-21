@@ -2368,6 +2368,9 @@ class ConnectionPoolAdapter(SolidWorksAdapter):
     async def insert_components(self, components: list[dict[str, Any]]) -> AdapterResult[dict[str, Any]]:
         return await self._execute_with_pool("insert_components", lambda adapter: adapter.insert_components(components))
 
+    async def mechanism(self, request: dict[str, Any]) -> AdapterResult[dict[str, Any]]:
+        return await self._execute_with_pool("mechanism", lambda adapter: adapter.mechanism(request))
+
     async def add_mate(
         self,
         component_a: str | ComponentReference,
@@ -2380,6 +2383,7 @@ class ConnectionPoolAdapter(SolidWorksAdapter):
         angle: float = 0.0,
         face_a: list[float] | None = None,
         face_b: list[float] | None = None,
+        mechanical: dict[str, Any] | None = None,
     ) -> AdapterResult[dict[str, Any]]:
         """Add mate using pool.
 
@@ -2414,6 +2418,7 @@ class ConnectionPoolAdapter(SolidWorksAdapter):
                 angle,
                 face_a,
                 face_b,
+                **({"mechanical": mechanical} if mechanical else {}),
             ),
         )
 

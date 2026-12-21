@@ -23,6 +23,7 @@ from solidworks_acceptance_probes import (
 from solidworks_tools import inspect_saved_models, check_inventory_version
 from solidworks_delivery_evidence import bind_features, inventory_request, native_cache, part_targets, required_sections
 from solidworks_assembly_acceptance import bind_assembly, check_component_group, check_interface
+from solidworks_motion import inspect_motion
 from solidworks_inspection_skills import describe_checks, diagnostic_prompt, requires_pose
 
 logger = logging.getLogger(__name__)
@@ -199,8 +200,12 @@ async def diagnose(parameters, inventory, profile, rejected, budget):
 async def accept_required_parameters(parameters, files, service, tool, *, inventory_folder,
                                      profile=None, radial_result=None, radial_path=None, aliases=None,
                                      parameter_readings=None, conditions=(), stage_evidence=(), evidence_path=None, on_progress=None,
-                                     part_snapshots=None, native_checks=(), manifest=None, deterministic_only=False):
-    if not parameters:
+                                     part_snapshots=None, native_checks=(), manifest=None, deterministic_only=False,
+                                     motion_runs=None):
+    studies = ((manifest or {}).get("assembly") or {}).get("motions", ()) if not deterministic_only else ()
+    motion_ids = {c["requirement"] for study in studies for c in study.get("checks", ())}
+    motion_runs = [] if motion_runs is None else motion_runs
+    if not parameters and not studies:
         return []
     with activity_unit("SolidWorks 参数验收"), activity("step", "批量读取模型并比对必要参数"):
         report = unavailable_acceptance(parameters, _UNMATCHED)
@@ -208,6 +213,8 @@ async def accept_required_parameters(parameters, files, service, tool, *, invent
         for index, row in enumerate(parameters):
             if row.get("criteria"):
                 report[index]["detail"] = "用于同组测项的单位或公差。"
+            elif row.get("id") in motion_ids:
+                report[index].update(status="pending", detail="等待独立姿态实测。")
             elif requires_pose(row):
                 report[index].update(reasonCode="motion_state", detail="当前验收未取得指定姿态或运动约束的独立证据。")
             elif reading := (parameter_readings or {}).get(row.get("id")):
@@ -234,7 +241,7 @@ async def accept_required_parameters(parameters, files, service, tool, *, invent
             logger.info("SolidWorks inspection checks=%s diagnosis_turns=%s unresolved=%s", len(trace), turns,
                         [(r["requirement"], r["reasonCode"]) for r in trace if r["status"] == "missing"])
             if evidence_path:
-                payload = {"version": 1, "checks": trace, "diagnosis": diagnosis, "models": models,
+                payload = {"version": 1, "motion": motion_runs, "checks": trace, "diagnosis": diagnosis, "models": models,
                            "batches": batches, "diagnosticTurns": turns, "conditions": list(conditions),
                            "rules": [{"id": r.get("id"), "rule": r.get("rule")} for r in report]}
                 try:
@@ -243,7 +250,7 @@ async def accept_required_parameters(parameters, files, service, tool, *, invent
                     logger.warning("Cannot persist inspection evidence", exc_info=True)
             return report
 
-        if not remaining:
+        if not remaining and not studies:
             return await finish({})
         progress("正在批量读取模型与原生尺寸", remaining)
         native_paths = list(dict.fromkeys(Path(path).resolve() for path in files
@@ -310,6 +317,8 @@ async def accept_required_parameters(parameters, files, service, tool, *, invent
             reference = targets[model]["reference"]
             locators, changes = bind_features(reference, raw, stage_evidence, part_snapshots.get(path))
             entry.update(locators=locators, rebindings=changes)
+            if studies:
+                entry["box"] = (raw.get("geometry") or {}).get("bounding_box_mm")
             if raw.get("topology") or raw.get("planes"):
                 previous[path] = {"topology": dict(raw.get("topology") or {}), "batch": [], "rays": [],
                                   **({"planes": raw["planes"]} if raw.get("planes") else {})}
@@ -385,7 +394,7 @@ async def accept_required_parameters(parameters, files, service, tool, *, invent
         for row in readings:
             register(row, _readings(row, radial_result if Path(row["model_path"]) == radial_path else None,
                                     model_geometry=row.get("geometry")))
-        if not inventory:
+        if not inventory and not studies:
             for key in remaining:
                 report[positions[key]].update(reasonCode="file", detail="未取得可校验的成品文件。")
             return await finish({})
@@ -507,6 +516,21 @@ async def accept_required_parameters(parameters, files, service, tool, *, invent
                 for start in range(0, len(rays), 24):
                     yield MeasurementProbe(model=model, requirements=ids, rays=rays[start:start+24])
 
+        if studies:
+            resolve()
+            compiled = [{**r, "rule": r.get("rule") or compile_rule(r, parameters)}
+                        for r in parameters if not r.get("criteria")]
+            for i, row in enumerate(report):
+                if row.get("id") in motion_ids:
+                    report[i] = {**row, "status": "checking"}
+            updates, summaries = await inspect_motion(
+                manifest, inventory, targets, actuals, compiled, service, tool, inventory_folder, motion_runs, progress)
+            for i, row in enumerate(report):
+                if row.get("id") in motion_ids:
+                    report[i] = updates.get(row["id"]) or {**row, "status": "missing", "reasonCode": "motion_state",
+                                                         "detail": "缺少有效运动读数。"}
+            report.extend(summaries)
+            progress("正在核对运动读数与静态要求")
         try:
             resolve()
             if remaining and not deterministic_only:
@@ -575,6 +599,13 @@ async def accept_required_parameters(parameters, files, service, tool, *, invent
                 await asyncio.to_thread(check_inventory_version, request["reference"])
             except (HTTPException, OSError):
                 inventory[model]["errors"].append("验收期间文件或引用版本变化。")
+                if studies:
+                    for run in motion_runs:
+                        run.update(status="missing", error="验收期间总装或依赖文件变化，运动证据已失效。")
+                    for i, item in enumerate(report):
+                        if item.get("id") in motion_ids or i >= len(parameters):
+                            report[i] = {**item, "status": "missing", "passed": None, "reasonCode": "version",
+                                         "detail": "验收期间总装或依赖文件变化，运动证据已失效。"}
                 for key, index in positions.items():
                     item = report[index]
                     if any(f.get("model") == model for f in item.get("evidence", ())) or (

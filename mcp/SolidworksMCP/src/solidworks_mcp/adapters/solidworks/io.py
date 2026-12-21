@@ -3262,6 +3262,11 @@ class SolidWorksIOMixin:
 
         return cast(AdapterResult[dict[str, Any]], adapter._handle_com_operation("insert_components", _insert_many))
 
+    async def mechanism(self, request: dict[str, Any]) -> AdapterResult[dict[str, Any]]:
+        from .mechanism import execute
+        adapter = self._adapter(self)
+        return adapter._handle_com_operation(request["action"], lambda: execute(adapter, request))
+
     async def add_mate(
         self,
         component_a: str | ComponentReference,
@@ -3274,6 +3279,7 @@ class SolidWorksIOMixin:
         angle: float = 0.0,
         face_a: list[float] | None = None,
         face_b: list[float] | None = None,
+        mechanical: dict[str, Any] | None = None,
     ) -> AdapterResult[dict[str, Any]]:
         """Mate two components together.
 
@@ -3317,7 +3323,10 @@ class SolidWorksIOMixin:
         """
         adapter = self._adapter(self)
         mate_key = str(mate_type).strip().lower()
-        if mate_key not in _MATE_TYPES:
+        from .mechanism import TYPES, create_mechanical, describe_mate
+        if mate_key in TYPES and not mechanical:
+            return AdapterResult(status=AdapterResultStatus.ERROR, error="Missing mechanical mate parameters")
+        if mate_key not in _MATE_TYPES and mate_key not in TYPES:
             return AdapterResult(
                 status=AdapterResultStatus.ERROR,
                 error=(
@@ -3387,33 +3396,52 @@ class SolidWorksIOMixin:
 
             transforms_before = _component_transforms(adapter, assembly)
             status = _byref_int()
-            mate = adapter._attempt(
-                lambda: assembly.AddMate5(
-                    _MATE_TYPES[mate_key],
-                    _MATE_ALIGNMENTS[align_key],
-                    False,  # Flip
-                    distance / 1000.0,  # Distance (m)
-                    distance / 1000.0,  # upper limit
-                    distance / 1000.0,  # lower limit
-                    0.0,  # gear ratio numerator
-                    0.0,  # gear ratio denominator
-                    math.radians(float(angle)),
-                    math.radians(float(angle)),
-                    math.radians(float(angle)),
-                    False,  # ForPositioningOnly
-                    False,  # LockRotation
-                    0,  # WidthMateOption
-                    status,
-                ),
-                default=None,
-            )
-            error_status = getattr(status, "value", None)
+            verified = None
+            if mate_key in TYPES:
+                if mates_before is None:
+                    raise ValueError("Cannot verify existing mates")
+                mate = create_mechanical(assembly, model.SelectionManager, mate_key, _MATE_ALIGNMENTS[align_key], mechanical)
+                error_status = None
+            else:
+                mate = adapter._attempt(
+                    lambda: assembly.AddMate5(
+                        _MATE_TYPES[mate_key],
+                        _MATE_ALIGNMENTS[align_key],
+                        False,  # Flip
+                        distance / 1000.0,  # Distance (m)
+                        distance / 1000.0,  # upper limit
+                        distance / 1000.0,  # lower limit
+                        0.0,  # gear ratio numerator
+                        0.0,  # gear ratio denominator
+                        math.radians(float(angle)),
+                        math.radians(float(angle)),
+                        math.radians(float(angle)),
+                        False,  # ForPositioningOnly
+                        False,  # LockRotation
+                        0,  # WidthMateOption
+                        status,
+                    ),
+                    default=None,
+                )
+                error_status = getattr(status, "value", None)
             model.ClearSelection2(True)
             rejected = mate is None or error_status not in (None, 1)
             rebuilt = (adapter._attempt(lambda: model.EditRebuild3(), default=False)
                        or adapter._attempt(lambda: model.ForceRebuild3(False), default=False)) if not rejected else False
             issues = collect_rebuild_issues(adapter, model) if not rejected else []
             errors = [issue.feature for issue in issues if not issue.is_warning]
+            if mechanical and rebuilt and not rejected:
+                after = _assembly_mate_features(adapter, model) or {}
+                added = set(after) - set(mates_before or {})
+                if len(added) == 1:
+                    label = next(iter(added))
+                    verified = adapter._attempt(lambda: describe_mate(adapter, after[label], label))
+                if (not verified or verified.get("type") != mate_key or verified.get("suppressed") is not False
+                        or set(verified.get("components", [])) != set(names)
+                        or any(k not in verified or not math.isclose(verified[k], v, abs_tol=1e-6)
+                               for k, v in mechanical.items() if k not in {"initial", "reverse"})
+                        or bool(verified.get("reverse")) != mechanical["reverse"]):
+                    errors.append("Native mechanical mate type, references or parameters not verified")
             # swAddMateError_e reports 1 for success on this build (measured:
             # a mate that demonstrably moved a component returned 1).
             if rejected or not rebuilt or errors:
@@ -3450,6 +3478,7 @@ class SolidWorksIOMixin:
             # than as a negative result the caller would read as fact.
             comparable = bool(transforms_before and transforms_after)
             return {
+                "native": verified,
                 "mate_type": mate_key,
                 "alignment": align_key,
                 "components": names,

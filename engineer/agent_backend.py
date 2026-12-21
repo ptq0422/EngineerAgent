@@ -2347,6 +2347,18 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
             return {"error": exc.detail if isinstance(exc, HTTPException) else exc.errors(include_input=False)[0]["msg"]}
         if manifest.get("assembly"):
             ids = {r.get("id") for r in context.get("solidworks_requirements", {}).get("parameters", ())}
+            studies = manifest["assembly"].get("motions", ())
+            bound = {c["requirement"] for study in studies for c in study["checks"]}
+            if bound - ids:
+                return {"error": "运动检查引用了参数表中不存在的 ID。"}
+            motion_rows = [r for r in context.get("solidworks_requirements", {}).get("parameters", ())
+                           if r.get("frame") == "motion" and not r.get("criteria")]
+            unbound = [r["id"] for r in motion_rows if r.get("id") not in bound and re.search(
+                "行程|限位范围|缩回|伸出状态|旋转范围|极限位置", r["parameter"])]
+            if studies and unbound:
+                return {"error": "请在 motions.checks 中绑定指定姿态和运动测项 " + "、".join(unbound)}
+            if not studies and unbound:
+                return {"error": "运动装配须提供 assembly.motions 的驱动、固定参考、范围、初态和姿态测项。不要自行补造运动范围。"}
             for binding in manifest["assembly"].get("interfaces", ()):
                 if any(key and key not in ids for key in (binding["requirement"], binding["left"].get("measurement_id"),
                                                          (binding.get("right") or {}).get("measurement_id"))):

@@ -42,6 +42,7 @@ import useThreadTasks from "../hooks/use-thread-tasks";
 import useDrawingComponentGroups from "../hooks/use-drawing-component-groups";
 import { drawingSourceTask } from "../lib/drawing-components.mjs";
 
+const SolidWorksMotion = dynamic(() => import("./solidworks-motion"), { ssr: false });
 const ModelPreview = dynamic(() => import("./model-preview"), { ssr: false });
 
 
@@ -207,7 +208,7 @@ function Preview({ active, setActive, local, generatedCad, generatedName, partSn
         <div className="asset-title" data-tutorial-target="preview-header">
           <div className="asset-heading">
             <Icon name={partSnapshot ? "block" : empty ? "layers" : isDrawing ? "drawing" : "file"} />
-            {name && <small className="asset-context">{partSnapshot ? "建模快照" : tutorialSample ? "内置教学示例" : isDrawing ? "当前图纸" : "当前文件"}</small>}
+            {name && <small className="asset-context">{partSnapshot?.motion ? "运动实测" : partSnapshot ? "建模快照" : tutorialSample ? "内置教学示例" : isDrawing ? "当前图纸" : "当前文件"}</small>}
             <h2 title={local?.path || name} aria-label={name}>
               <span className="asset-name-start">{nameStart || name || (generatedCad ? "正在加载图纸…" : "成果预览")}</span>
               {nameEnd && <span className="asset-name-end">{nameEnd}</span>}
@@ -257,7 +258,8 @@ function Preview({ active, setActive, local, generatedCad, generatedName, partSn
           </div>
         </section>}
         <div className="viewer" data-tutorial-target={/\.docx$/i.test(local?.name || "") ? "wps-result-preview" : undefined}>
-          {partSnapshot ? <ModelPreview key={sourceKey} url={partSnapshot.url} format="stl" rememberView /> :
+          {partSnapshot?.motion ? <SolidWorksMotion key={sourceKey} task={partSnapshot.motion} compact /> :
+            partSnapshot ? <ModelPreview key={sourceKey} url={partSnapshot.url} format="stl" rememberView /> :
             local ? <LocalFileContent key={sourceKey} entry={local} ModelPreview={ModelPreview} inspector={inspector} displayFilters={cadDisplay} onReference={onReference} /> :
             cad ? (drawingUrl && !remoteFile ? failedUrl === drawingUrl
               ? <EmptyState icon="alert" title={tutorialSample ? "无法加载示例图纸。" : "无法加载生成的图纸。"}
@@ -519,6 +521,11 @@ function Conversation({ threadId, currentThread, restored, selection, setSelecti
     let latest = null;
     for (const task of threadTasks.tasks) {
       if (task.thread !== threadId) continue;
+      const motion = (task.status === "verifying" ? task.acceptanceProgress : task.result)?.motionStudies;
+      if (motion?.some(run => run.frames.length) && (task.status === "verifying" && !previewChoice ||
+          previewChoice?.taskId === task.id && previewChoice.partId === "_assembly")) {
+        return { key: task.id + ":motion", name: task.plan.outputTitle, motion: task };
+      }
       for (const part of liveModelEntries(task)) {
         const preview = task.parallelProgress?.[part.id]?.preview;
         if (!preview?.version) continue;

@@ -1,0 +1,98 @@
+"""FastMCP contract tests. No desktop connection."""
+
+import asyncio
+import unittest
+from types import SimpleNamespace as NS
+from unittest.mock import patch
+
+from fastmcp import FastMCP
+
+from solidworks_mcp.adapters.base import AdapterResult, AdapterResultStatus
+from solidworks_mcp.adapters.solidworks import mechanism as native
+from solidworks_mcp.tools.modeling import AddMateInput, register_modeling_tools
+from solidworks_mcp.tools.tool_boundary import ToolRegistrar
+
+
+class Probe:
+    async def mechanism(self, request):
+        return AdapterResult(status=AdapterResultStatus.SUCCESS, data={"received": request})
+
+    async def add_mate(self, *args, **kw):
+        return AdapterResult(status=AdapterResultStatus.SUCCESS, data={"received": kw})
+
+
+async def main():
+    mcp = FastMCP("probe")
+    await register_modeling_tools(ToolRegistrar.of(mcp), Probe(), NS())
+    tools = {t.name: t for t in await mcp.list_tools()}
+    for t, data in {
+        "list_mates": None,
+        "inspect_mate": {"name": "limit"},
+        "get_component_dof": {"component": "a"},
+        "set_component_pose": {
+            "component": "a",
+            "assembly_path": "a.sldasm",
+            "transform": [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0],
+        },
+        "component_clearance": {"assembly_path": "a.sldasm", "component": "a", "other": "b"},
+    }.items():
+        result = await tools[t].run({"input_data": data} if data else {})
+        assert result.structured_content["received"]["action"] == t
+
+    for kind, args in [
+        ("limit_distance", {"minimum": 0, "maximum": 100, "distance": 25}),
+        ("limit_angle", {"minimum": 0, "maximum": 90, "angle": 10}),
+        ("gear", {"numerator": 2, "denominator": 1}),
+        ("screw", {"travel_per_rev_mm": 5}),
+        ("rack_pinion", {"travel_per_rev_mm": 100}),
+    ]:
+        result = await tools["add_mate"].run(
+            {"input_data": dict(component_a="a", component_b="b", mate_type=kind, **args)}
+        )
+        payload = result.structured_content["mate"]["received"]["mechanical"]
+        assert all(payload["initial" if k in ("distance", "angle") else k] == v for k, v in args.items())
+
+
+class MechanismContract(unittest.TestCase):
+    def test_registered_tools(self):
+        asyncio.run(main())
+
+    @patch.object(native, "dispatch_array", lambda v: v)
+    def test_native_limit_readback(self):
+        sel = NS(GetSelectedObject6=lambda a, b: a)
+        assembly = NS(CreateMateData=lambda n: NS(), CreateMate=lambda m: m)
+        data = native.create_mechanical(
+            assembly,
+            sel,
+            "limit_distance",
+            0,
+            {"minimum": 0, "maximum": 100, "initial": 20, "reverse": False},
+        )
+        assert data.IsAdvancedMate and data.MaximumDistance == 0.1 and data.Distance == 0.02
+        specific = NS(
+            Type=5,
+            Alignment=0,
+            GetMateEntityCount=lambda: 2,
+            MateEntity=lambda i: NS(ReferenceComponent=NS(Name2=["a", "b"][i])),
+        )
+        feature = NS(
+            GetSpecificFeature2=lambda: specific, GetDefinition=lambda: data, IsSuppressed=lambda: False
+        )
+        adapter = NS(_attempt=lambda func, default: func())
+        read = native.describe_mate(adapter, feature, "stroke")
+        assert read["maximum"] == 100 and read["components"] == ["a", "b"] and read["value"] == 20
+        assert not native.rigid([1] * 16)
+
+    def test_reject_ambiguous_or_unbounded_mates(self):
+        for bad in [
+            {"mate_type": "gear", "numerator": 1, "denominator": 0},
+            {"mate_type": "distance", "minimum": 0, "maximum": 100},
+            {"mate_type": "limit_angle", "minimum": 0, "maximum": 45, "angle": 90},
+            {"mate_type": "screw"},
+        ]:
+            with self.assertRaises(ValueError):
+                AddMateInput(component_a="a", component_b="b", **bad)
+
+
+if __name__ == "__main__":
+    unittest.main()

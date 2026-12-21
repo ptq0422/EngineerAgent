@@ -2674,6 +2674,9 @@ class SolidWorksAdapter(ABC):
             error="set_component_state is not implemented by this adapter",
         )
 
+    async def mechanism(self, request: dict[str, Any]) -> AdapterResult[dict[str, Any]]:
+        return AdapterResult(status=AdapterResultStatus.ERROR, error="Native mechanism commands unavailable")
+
     async def add_mate(
         self,
         component_a: str | ComponentReference,
@@ -2686,6 +2689,7 @@ class SolidWorksAdapter(ABC):
         angle: float = 0.0,
         face_a: list[float] | None = None,
         face_b: list[float] | None = None,
+        mechanical: dict[str, Any] | None = None,
     ) -> AdapterResult[dict[str, Any]]:
         """Mate two components together in the active assembly.
 

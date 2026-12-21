@@ -297,6 +297,11 @@ SUPPORT_LEVELS: dict[str, Support] = {
     # modeling
     "add_chamfer": _STABLE,
     "add_fillet": _STABLE,
+    "component_clearance": Support(SupportLevel.BETA, "Closest points between two part components."),
+    "list_mates": Support(SupportLevel.BETA, "Native mate feature data depends on the SolidWorks version."),
+    "inspect_mate": Support(SupportLevel.BETA, "Native mate feature data depends on the SolidWorks version."),
+    "get_component_dof": Support(SupportLevel.BETA, "Some mates have no analytic DOF description."),
+    "set_component_pose": Support(SupportLevel.BETA, "Solver requests require an active assembly."),
     "add_mate": _STABLE,
     "close_model": _STABLE,
     "create_assembly": _STABLE,
