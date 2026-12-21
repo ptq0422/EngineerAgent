@@ -467,6 +467,7 @@ SUPPORT_LEVELS: dict[str, Support] = {
     "add_spline": _STABLE,
     "add_equation_curve": _STABLE,
     "check_sketch_fully_defined": _STABLE,
+    "list_sketch_profiles": Support(SupportLevel.BETA, "Read feature profile endpoints on the active part."),
     "create_sketch": _STABLE,
     "exit_sketch": _STABLE,
     "sketch_circular_pattern": _STABLE,

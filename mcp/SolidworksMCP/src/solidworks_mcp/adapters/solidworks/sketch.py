@@ -148,6 +148,12 @@ class SolidWorksSketchMixin:
     async def add_spline(self, points: list[dict[str, float]], natural_ends: bool = False) -> AdapterResult[str]:
         return _add_spline_impl(self, points, natural_ends)
 
+    async def list_sketch_profiles(self) -> AdapterResult[dict[str, Any]]:
+        from .sketch_profiles import read_profiles
+
+        adapter = self._adapter(self)
+        return adapter._handle_com_operation("list_sketch_profiles", lambda: read_profiles(adapter))
+
     async def add_equation_curve(self, parameters: dict[str, Any]) -> AdapterResult[dict[str, Any]]:
         return _add_equation_curve_impl(self, parameters)
 
@@ -981,8 +987,8 @@ def _add_equation_curve_impl(adapter: Any, parameters: dict[str, Any]) -> Adapte
         return AdapterResult(status=AdapterResultStatus.ERROR, error="No active sketch")
 
     def create() -> dict[str, Any]:
-        import pythoncom
-        from win32com.client import VARIANT, dynamic
+        from win32com.client import dynamic
+        from .sketch_profiles import equation_parameters
 
         sketch = manager.ActiveSketch
         if sketch is None:
@@ -1013,15 +1019,7 @@ def _add_equation_curve_impl(adapter: Any, parameters: dict[str, Any]) -> Adapte
             raise RuntimeError("The equation-driven curve was created but its sketch segment could not be identified.")
 
         try:
-            value_types = (
-                [pythoncom.VT_BSTR] * 3 + [pythoncom.VT_R8] * 2 + [pythoncom.VT_BOOL]
-                + [pythoncom.VT_R8] * 3 + [pythoncom.VT_BOOL] * 2
-            )
-            outputs = [VARIANT(pythoncom.VT_BYREF | kind, "" if kind == pythoncom.VT_BSTR else 0)
-                       for kind in value_types]
-            if not spline.GetEquationParameters2(*outputs):
-                raise RuntimeError("SolidWorks could not read back the equation-driven curve.")
-            x_read, y_read, z_read, start, end, _, _, _, _, lock_start, lock_end = [out.value for out in outputs]
+            x_read, y_read, z_read, start, end, _, _, _, _, lock_start, lock_end = equation_parameters(spline)
             if not y_read or bool(x_read) != bool(x) or bool(z_read) != bool(z) or not start < end:
                 raise RuntimeError("The returned equation or parameter range did not match the requested curve type.")
         except Exception:

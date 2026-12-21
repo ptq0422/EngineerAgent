@@ -540,8 +540,15 @@ async def register_analysis_tools(
         checks: list[dict[str, Any]] = []
         rel = expectations.relative_tolerance
 
-        if expectations.mass_kg is not None:
+        need_volume = expectations.volume_mm3 is not None and summary.get("volume_mm3") is None
+        if expectations.mass_kg is not None or need_volume:
             mass_result = await adapter.get_mass_properties()
+            if need_volume and mass_result.is_success and mass_result.data:
+                volume = getattr(mass_result.data, "volume", None)
+                if isinstance(volume, (int, float)) and volume > 0:
+                    summary["volume_mm3"] = measured["volume_mm3"] = volume
+                    measured["volume_method"] = "mass_properties"
+        if expectations.mass_kg is not None:
             mass = (
                 mass_result.data.mass
                 if mass_result.is_success and mass_result.data

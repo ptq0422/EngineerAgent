@@ -1478,6 +1478,9 @@ class ConnectionPoolAdapter(SolidWorksAdapter):
         options = {"natural_ends": True} if natural_ends else {}
         return await self._execute_with_pool("add_spline", lambda adapter: adapter.add_spline(points, **options))
 
+    async def list_sketch_profiles(self) -> AdapterResult[dict[str, Any]]:
+        return await self._execute_with_pool("list_sketch_profiles", lambda adapter: adapter.list_sketch_profiles())
+
     async def add_equation_curve(self, parameters: dict[str, Any]) -> AdapterResult[dict[str, Any]]:
         return await self._execute_with_pool(
             "add_equation_curve", lambda adapter: adapter.add_equation_curve(parameters)

@@ -34,11 +34,17 @@ def _names(adapter: Any) -> list[str]:
 
 def _active(adapter: Any) -> str | None:
     """The active configuration's name (``IConfiguration.Name`` is a property)."""
-    config = adapter._attempt(
-        lambda: adapter.currentModel.GetActiveConfiguration(), None
-    )
-    name = getattr(config, "Name", None) if config is not None else None
-    return str(name) if name else None
+    model = adapter.currentModel
+    # PyWin32 can expose GetActiveConfiguration as a property or a method.
+    # Never assume the English template name for a localized or renamed configuration.
+    for getter in (lambda: model.ConfigurationManager.ActiveConfiguration.Name,
+                   lambda: model.GetActiveConfiguration.Name,
+                   lambda: model.GetActiveConfiguration().Name):
+        name = adapter._attempt(getter, None)
+        if isinstance(name, str) and name.strip():
+            return name
+    names = _names(adapter)
+    return names[0] if len(names) == 1 and names[0].strip() else None
 
 
 def _require(adapter: Any, name: str) -> list[str]:

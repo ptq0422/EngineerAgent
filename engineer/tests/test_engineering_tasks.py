@@ -192,6 +192,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.patches = [patch.object(self.app, 'STORE', self.store), patch.object(self.runtime, 'STORE', self.store),
                         patch.object(self.app, 'DATA', self.root), patch.object(self.app, 'output_folder', AsyncMock(return_value=None)), patch.object(self.app, 'drawing_unit', AsyncMock(return_value=None)),
                         patch.object(self.app, 'spawn'),
+                        patch('solidworks_requirement_plan.run_react', AsyncMock(return_value='{"parameters":[]}')),
+                        patch.object(self.app, "search_knowledge", AsyncMock(return_value={"hits": []})),
                         patch.object(self.app, 'publish_output', AsyncMock(return_value={'savedPath': 'test-output'}))]
         for item in self.patches:
             item.start()
@@ -2203,6 +2205,107 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(plan['template']['digest'], json.loads(metadata.read_text(encoding='utf-8'))['templateDigest'])
         self.assertEqual(b'original-template', document.read_bytes())
 
+    async def test_solidworks_models_from_the_source_backed_parameter_table(self):
+        template = self.root / "part.prtdot"
+        template.write_bytes(b"part template")
+        requirements_started = asyncio.Event()
+        finish_requirements = asyncio.Event()
+        source_hit = {"kind": "standards", "name": "法兰规范.md", "section": "A 型",
+                      "text": "A 型法兰板厚 5 mm。"}
+
+        async def requirements_model(query, instructions, *tools, **_):
+            self.assertEqual((), tools)
+            context = json.loads(query)
+            self.assertIn("不得换算、推算、套默认值", instructions)
+            requirements_started.set()
+            await finish_requirements.wait()
+            ids = {row["text"]: key for key, row in context["sources"].items()}
+            values = [("法兰外径 2 cm ±0.05 mm", "外径", "2 cm ±0.05 mm"),
+                      ("中心孔 6 mm", "中心孔", "6 mm"),
+                      ("材质 6061-T6", "材质", "6061-T6"),
+                      (source_hit["text"], "板厚", "5 mm"),
+                      ("中心孔 6 mm", "定位孔距", "60 mm"),
+                      ("材质 6061-T6", "材质", "61")]
+            parameters = [
+                {"source_id": ids[quote], "quote": quote, "parameter": name,
+                 "specification": value, "target": "法兰"} for quote, name, value in values
+            ]
+            quote = "定位孔距 | 12 | mm"
+            parameters.append({"source_id": ids[quote], "quote": quote, "parameter": "定位孔距",
+                               "specification": "12", "unit": "mm", "target": "法兰"})
+            for quote, name, value in [("长度单位 mm", "长度单位", "mm"),
+                                       ("默认长度公差 ±0.05 mm", "默认长度公差", "±0.05 mm"),
+                                       ("半径公式 R=外径/2", "半径公式", "R=外径/2"),
+                                       ("轴向厚度 8", "轴向厚度", "8"),
+                                       ("T06 直齿圆柱齿轮", "零件型号及名称", "T06 直齿圆柱齿轮"),
+                                       ("无真实加工根部圆角", "齿根加工圆角要求", "无真实加工根部圆角"),
+                                       ("无修形", "齿廓修形要求", "无修形"),
+                                       ("轴向键槽 +X 侧", "键槽方位", "+X 侧"),
+                                       ("加工圆角 R2", "圆角半径", "R2"),
+                                       ("切口 Y=±4", "切口 Y 向边界", "Y=±4"),
+                                       ("沿 Z 穿透全件", "通孔方向及贯穿范围", "沿 Z 穿透全件")]:
+                parameters.append({"source_id": ids[quote], "quote": quote, "parameter": name,
+                                   "specification": value, "target": "法兰"})
+            return json.dumps({"parameters": parameters})
+
+        parameters_used = None
+
+        async def modeling(query, _instructions, *tools, **_):
+            nonlocal parameters_used
+            self.assertTrue(finish_requirements.is_set())
+            parameters_used = json.loads(query)["solidworks_requirements"]
+            model = next(tool for tool in tools if tool.__name__ == "create_solidworks_part")
+            self.assertEqual("planned", (await model("法兰模型", 20, 5, bore_diameter=6))["status"])
+            return "草稿已提交"
+
+        body = self.app.ChatRequest(user_id=self.owner, thread_id="A", request_id="pre-model-requirements",
+            workspace_path=str(self.root), workspace={"files": [
+                {"path": "法兰规格.txt", "content": "材质 6061-T6"},
+                {"path": "安装接口.xlsx", "content": "定位孔距 | 12 | mm"},
+            ]},
+            messages=[{"role": "user", "content": "中心孔 6 mm。"},
+                      {"role": "user", "content": "请用 SolidWorks 创建 A 型法兰。法兰外径 2 cm ±0.05 mm。"
+                                                  "长度单位 mm。默认长度公差 ±0.05 mm。半径公式 R=外径/2。轴向厚度 8。"
+                                                  "T06 直齿圆柱齿轮。无真实加工根部圆角。无修形。"
+                                                  "轴向键槽 +X 侧。加工圆角 R2。切口 Y=±4。沿 Z 穿透全件。"}])
+        with (patch("solidworks_requirement_plan.run_react", requirements_model),
+              patch.object(self.app, "search_knowledge", AsyncMock(return_value={"hits": [source_hit]})) as search,
+              patch.object(self.app, "run_react", AsyncMock(side_effect=modeling)) as model,
+              patch.object(self.app, "ability", lambda fn, *_: fn),
+              patch.object(self.app, "server_config", return_value=(template, [])),
+              patch.object(self.app, "part_template", return_value=template),
+              patch.object(self.app, "catalog_for", AsyncMock(return_value={}))):
+            chat = asyncio.create_task(self.app.chat(body))
+            try:
+                await asyncio.wait_for(requirements_started.wait(), 3)
+                model.assert_not_awaited()
+                search.assert_awaited_once_with(body.messages[-1].content, "all")
+                self.assertEqual([], self.store.list(self.owner, "A"))
+            finally:
+                finish_requirements.set()
+                response = await asyncio.wait_for(chat, 3)
+        task = response["engineeringTask"]
+        self.assertEqual("awaiting_confirmation", task["status"])
+        self.assertEqual(parameters_used, task["plan"]["modelRequirements"])
+        self.assertNotIn("acceptanceRules", task["plan"])
+        self.assertEqual([("外径", "2 cm ±0.05 mm", "用户对话 · 第 2 条"),
+                          ("中心孔", "6 mm", "用户对话 · 第 1 条"),
+                          ("材质", "6061-T6", "法兰规格.txt"),
+                          ("板厚", "5 mm", "法兰规范.md · A 型"),
+                          ("定位孔距", "12", "安装接口.xlsx")],
+                         [(row["parameter"], row["specification"], row["source"])
+                          for row in parameters_used["parameters"][:5]])
+        rows = parameters_used["parameters"]
+        self.assertEqual("mm", rows[4]["comparison"]["unit"])
+        self.assertEqual(["长度单位", "默认长度公差"],
+                         [row["parameter"] for row in parameters_used["conditions"]])
+        self.assertEqual(("8", "mm", 0.05), (rows[5]["specification"], rows[5]["comparison"]["unit"],
+                                             rows[5]["comparison"]["tolerance"]))
+        self.assertEqual(["键槽方位", "圆角半径", "切口 Y 向边界", "通孔方向及贯穿范围"],
+                         [row["parameter"] for row in rows[6:]])
+        self.assertEqual(0.05, rows[8]["comparison"]["tolerance"])
+        self.assertNotIn("comparison", rows[9])
+
     async def test_solidworks_dwg_reference_reuses_read_only_analysis_and_pins_shared_rule(self):
         source = self.root / "mounting-plate.dwg"
         source.write_bytes(b"AC1032 sample")
@@ -2257,6 +2360,168 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(5, plan["acceptanceRules"][0]["expected"])
         self.assertEqual(digest(source), plan["dwgReferences"][0]["sourceDigest"])
         self.assertEqual(b"AC1032 sample", source.read_bytes())
+
+    async def test_solidworks_final_delivery_batches_acceptance_and_preserves_model_files(self):
+        base = self.root / "底座.sldprt"
+        shell = self.root / "外壳.sldprt"
+        parameters = [
+            {"id": "P001", "target": "底座", "wholeModel": True, "parameter": "X 向总长", "specification": "2 cm ±0.5 mm",
+             "source": "用户对话", "quote": "底座 X 向总长 2 cm ±0.5 mm"},
+            {"id": "P007", "target": "外壳", "parameter": "板厚", "specification": "4–5 mm",
+             "source": "规格表.xlsx", "quote": "外壳板厚 4–5 mm"},
+            {"id": "P010", "target": "外壳", "parameter": "表面处理", "specification": "阳极氧化",
+             "source": "规格表.xlsx", "quote": "表面处理为阳极氧化"},
+            {"id": "P012", "target": "外壳", "parameter": "齿中心角间隔", "specification": "90°"},
+        ]
+        task = self.store.create(self.owner, "A", "verify-parameters", "solidworks_mcp", {
+            "outputTitle": "试件", "outputFolder": str(self.root), "modelRequirements": {"parameters": parameters},
+        }, "queued")
+
+        async def build(_plan, artifact, *_args, **_kwargs):
+            for path in (base, shell):
+                path.write_bytes(b"verified SolidWorks model")
+            artifact.parent.mkdir(parents=True)
+            artifact.write_text("{}", encoding="utf-8")
+            return {"files": [str(base), str(shell)], "modelChecks": [{"result": {"verdict": "pass"}}]}
+
+        async def inspect_batch(requests, *_args, **_kwargs):
+            if len(requests) == 1:
+                self.assertEqual(str(shell), requests[0]["reference"]["path"])
+                self.assertEqual([], requests[0]["sections"])
+                if ("rays", None) not in requests[0]["extra_queries"]:
+                    self.assertIn(("topology", None), requests[0]["extra_queries"])
+                    return [{"model_path": str(shell), "planes": {"faces": []}}]
+                name, arguments, *_ = requests[0]["extra_queries"]["rays", None]
+                self.assertEqual("list_ray_hits_batch", name)
+                ray, = arguments["input_data"]["rays"]
+                edges = [{"point_mm": point, "center_mm": [0, 0, 0], "axis": [0, 0, 1], "radius_mm": 2,
+                          "closed": False, "id": f"E{i}"}
+                         for i, point in enumerate(([2, 0, 0], [0, 2, 0], [-2, 0, 0], [0, -2, 0]), 1)]
+                return [{"model_path": str(shell), "topology": {"edges": {"edges": edges}},
+                         "rays": [{"node": ray["node"], "status": "success", "hits": [
+                             {"distance_mm": 1, "enters": True}, {"distance_mm": 7, "exits": True},
+                         ]}]}]
+            self.assertEqual([str(base), str(shell)], [row["reference"]["path"] for row in requests])
+            self.assertTrue(all(path.is_file() for path in (base, shell)))
+            self.assertTrue(all("dimensions" in row["sections"] for row in requests))
+            return [{"model_path": str(base), "geometry": {"bounding_box_mm": {"size": [20.4, 10, 9]}}},
+                    {"model_path": str(shell), "dimensions": [{"full_name": "D3@齿阵列", "value_deg": 360.0}]}]
+
+        async def acceptance_model(query, _instructions, *_tools, **_kwargs):
+            context = json.loads(query)
+            current = self.store.get(self.owner, task["id"])
+            self.assertEqual("verifying", current["status"])
+            progress = current["acceptanceProgress"]
+            self.assertTrue(progress["saved"])
+            self.assertEqual(20.4, progress["rows"][0]["actual"])
+            self.assertEqual("checking", progress["rows"][1]["status"])
+            self.assertNotIn("P001", [r["id"] for r in context["parameters"]])
+            self.assertEqual(["2"], [entry["model"] for entry in context["inventory"]])
+            observations = context["inventory"][0]["readings"]
+            if not any(row.get("role") == "ray_hits" for row in observations):
+                ray = {"origin": [0, 0, -1], "direction": [0, 0, 1]}
+                return json.dumps({"probes": [
+                    {"model": "2", "requirements": ["P007", "P012"], "sections": ["circular_edges"], "rays": [ray, ray]},
+                ]})
+            thickness = next(row["id"] for row in observations if row.get("label", "").endswith("材料厚度"))
+            return json.dumps({"calculations": [{"requirement": "P007", "operation": "read", "readings": [thickness]}],
+                               "missing": [{"requirement": "P010", "reason": "未取得表面处理记录。"}]})
+
+        with (patch.object(self.runtime, "execute_sequence", build),
+              patch("solidworks_requirement_acceptance.inspect_saved_models", AsyncMock(side_effect=inspect_batch)) as batch,
+              patch("solidworks_requirement_acceptance.run_react", AsyncMock(side_effect=acceptance_model)) as diagnose):
+            await self.runtime.execute_task(task)
+        self.assertEqual(2, diagnose.await_count)
+        self.assertEqual(3, batch.await_count)
+        final = self.store.get(self.owner, task["id"])
+        self.assertEqual("completed", final["status"])
+        rows = final["result"]["requirementAcceptance"]
+        self.assertEqual([True, False, None, True], [row["passed"] for row in rows])
+        self.assertEqual(["passed", "failed", "missing", "passed"], [row["status"] for row in rows])
+        self.assertEqual([20.4, 6, None, 90], [row.get("actual") for row in rows])
+        self.assertIn("未取得", rows[2]["detail"])
+        self.assertEqual(rows, self.store.recovered_result(task)["requirementAcceptance"])
+        self.assertIn("通过 2 项，实测不符 1 项，待复核 1 项", self.runtime.solidworks_completion_text(final))
+
+    async def test_solidworks_acceptance_combines_bore_and_slot_probes(self):
+        from solidworks_requirement_acceptance import accept_required_parameters
+
+        part = self.root / "传动件.sldprt"
+        part.write_bytes(b"solidworks part")
+        parameters = [
+            {"id": "P021", "parameter": "轴向键槽方位", "specification": "+X 侧"},
+            {"id": "P022", "parameter": "孔轴与端面关系", "specification": "垂直"},
+        ]
+        hole = {"id": "F1", "role": "hole", "axis": [0, 0, 1], "axis_point_mm": [0, 0, 0],
+                "radius_mm": 12, "box_mm": [-12, -12, 0, 12, 12, 34]}
+        async def inspect_batch(requests, *_args, **_kwargs):
+            result = {"model_path": str(part)}
+            request, = requests
+            if "geometry" in request["sections"]:
+                return [{**result, "geometry": {"solid_body_count": 1}}]
+            queries = request["extra_queries"]
+            if ("topology", None) in queries:
+                result["topology"] = {"faces": {"faces": [hole]}, "edges": {"edges": [
+                    {"id": "E1", "center_mm": [0, 0, 0], "axis": [0, 0, 1], "radius_mm": 12, "faces": ["F1"]},
+                    {"id": "E2", "center_mm": [0, 0, 34], "axis": [0, 0, 1], "radius_mm": 12, "faces": ["F1"]},
+                ]}}
+                result["planes"] = {"faces": [{"id": "F2", "normal": [0, 0, 1], "point_mm": [0, 0, 0]}]}
+                return [result]
+            rays = queries["rays", None][1]["input_data"]["rays"]
+            result["rays"] = [{"node": ray["node"], "status": "success",
+                               "hits": [{"enters": True, "distance_mm": 15.3 if ray["direction"][0] else 4}]}
+                              for ray in rays]
+            return [result]
+
+        async def assess(query, _prompt, **_kwargs):
+            context = json.loads(query)
+            facts = context["inventory"][0]["readings"]
+            probe = {"model": "1", "requirements": ["P021"], "sections": ["cylinders", "circular_edges"],
+                     "rays": [{"origin": [13.5, 0, 11], "direction": [0, sign, 0]} for sign in (1, -1)]}
+            if any(r.get("role") == "ray_hits" for r in facts):
+                self.assertFalse(any(r.get("role") == "slot_side" for r in facts))
+                probe["rays"].append({"origin": [0, 0, 11], "direction": [1, 0, 0]})
+                return json.dumps({"probes": [probe]})
+            ids = [r["id"] for r in facts if r.get("role") in {"axis", "normal"}]
+            return json.dumps({"probes": [probe], "calculations": [
+                {"requirement": "P022", "operation": "relation", "readings": ids}]})
+
+        with (patch("solidworks_requirement_acceptance.inspect_saved_models", side_effect=inspect_batch) as batch,
+              patch("solidworks_requirement_acceptance.run_react", assess)):
+            rows = await accept_required_parameters(parameters, [part], None, None, inventory_folder=self.root)
+        self.assertEqual(["passed", "passed"], [row["status"] for row in rows])
+        self.assertEqual(2, len(rows[1]["evidence"]))
+        last = batch.await_args.args[0][0]["extra_queries"]
+        self.assertNotIn(("topology", None), last)
+        self.assertEqual(1, len(last["rays", None][1]["input_data"]["rays"]))
+
+    async def test_parallel_delivery_acceptance_includes_parts_and_assembly(self):
+        assembly = self.root / "总装.sldasm"
+        base = self.root / "底座.sldprt"
+        requirement = {"id": "total", "target": "总装", "parameter": "实例数", "specification": "2 个"}
+        part_requirement = {"id": "base", "target": "P1", "parameter": "板厚", "specification": "5 mm"}
+        task = self.store.create(self.owner, "A", "verify-assembly-only", "solidworks_mcp", {
+            "outputTitle": "总装", "outputFolder": str(self.root),
+            "parallelBuild": {"assembly": {"filename": assembly.name}, "parts": [{"id": "P1", "filename": base.name}]},
+            "modelRequirements": {"parameters": [requirement, part_requirement]},
+        }, "queued")
+
+        async def build(_task, artifact, *_args, **_kwargs):
+            for path in (assembly, base):
+                path.write_bytes(b"SolidWorks file")
+            artifact.parent.mkdir(parents=True)
+            artifact.write_text("{}", encoding="utf-8")
+            return {"files": [str(base), str(assembly)]}
+
+        row = {**requirement, "passed": True}
+        with (patch.object(self.runtime, "execute_parallel_build", build),
+              patch.object(self.runtime, "accept_required_parameters", AsyncMock(return_value=[row])) as accept):
+            await self.runtime.execute_task(task)
+        accept.assert_awaited_once()
+        self.assertEqual(([requirement, part_requirement], [str(base), str(assembly)]), accept.await_args.args[:2])
+        saved = self.store.get(self.owner, task["id"])
+        self.assertEqual("completed", saved["status"])
+        self.assertEqual([row], saved["result"]["requirementAcceptance"])
 
     async def test_solidworks_focused_retry_reuses_tool_schemas_and_repairs_plan(self):
         default_tools = set(self.app.DEFAULT_PLANNING_TOOLS)

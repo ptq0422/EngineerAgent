@@ -19,11 +19,13 @@ from agent_react import (
 )
 from engineering_tasks import digest
 from solidworks_background import SolidWorksWorkers, parallel_worker_count
-from solidworks_evidence import SolidWorksAcceptanceBinding, expectation_result
+from solidworks_evidence import SolidWorksAcceptanceBinding
+from solidworks_delivery_evidence import collect_part_snapshot, save_part_snapshot, select_part_rows
+from solidworks_requirement_acceptance import accept_required_parameters
 from solidworks_graph import compile_graph, group_native_calls
 from solidworks_live_preview import LivePartPreview, live_mesh_path
 from solidworks_tools import (
-    CHECKPOINT_FEATURES, COMMON_PART_TOOLS, GUARDED_BODY_TOOLS, LOFT_TERMINAL_GUIDANCE, PLANE_REFERENCE_GUIDANCE,
+    CHECKPOINT_FEATURES, COMMON_PART_TOOLS, ELLIPSE_SECTION_GUIDANCE, GUARDED_BODY_TOOLS, LOFT_TERMINAL_GUIDANCE, PLANE_REFERENCE_GUIDANCE,
     SAVE_TOOLS, SolidWorksOperation, SolidWorksToolQuery,
     catalog_for, capability_index, execute_sequence, is_transport_error, output_name, read_resume, resume_manifest,
     same_document, search_catalog, solidworks_output_folder, solidworks_output_paths, stage_checks_passed, tool_definition,
@@ -52,6 +54,10 @@ class ParallelPart(BaseModel):
     id: str = Field(pattern=r"^[a-zA-Z][a-zA-Z0-9_-]{0,31}$")
     filename: str = Field(description="唯一的 .sldprt 文件名，含扩展名。")
     requirements: str = Field(min_length=1, max_length=8000, description="零件材料、尺寸、公差、基准和必需特征。")
+    targets: list[str] = Field(default_factory=list, max_length=100,
+        description="本零件在必要参数表中的 target 原名，含所属局部特征的目标名。不得填写共享接口或其他零件。")
+    instance_groups: list[str] = Field(default_factory=list, max_length=32,
+        description="按来源列明所属的装配计数组名，例如前盖、后盖均属于端盖。组名不替代零件目标。")
     quantity: int = Field(default=1, ge=1, le=40, description="总装中该零件的用量，同一零件文件只建模一次。")
 
 
@@ -63,7 +69,27 @@ class ParallelDrawingSpec(BaseModel):
     mounting_view: Literal["front", "back", "left", "right", "top", "bottom"] | None = None
 
 
+class InterfaceEntity(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    part: str = Field(description="零件工作单 ID")
+    instance: str | None = Field(default=None, description="同一件多次插入时的确切实例名称，未知时不猜。")
+    selector: Literal["hole", "boss", "axis", "plane_min", "plane_max", "plane_shoulder"]
+    axis: Literal["X", "Y", "Z"] | None = Field(default=None, description="零件局部坐标轴，端面必填")
+    measurement_id: str | None = Field(default=None, description="限定对应特征的零件参数 ID")
+
+
+class InterfaceRule(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    requirement: str = Field(description="原必要参数 ID，每项只绑定一次")
+    operation: Literal["diametral_clearance", "radial_clearance", "coaxial", "coplanar",
+                       "plane_distance", "plane_position", "parallel", "perpendicular"]
+    left: InterfaceEntity
+    right: InterfaceEntity | None = Field(default=None, description="plane_position 仅使用左侧端面，其他关系必须提供两侧。")
+
+
 class ParallelAssembly(BaseModel):
+    interfaces: list[InterfaceRule] = Field(default_factory=list, max_length=200,
+        description="跨零件静态测项。间隙按左孔右轴，端面按局部轴极值。不得用静态结果证明运动或约束自由度。")
     filename: str = Field(description="总装 .sldasm 文件名，含扩展名。")
     requirements: str = Field(min_length=1, max_length=10000, description="基准、方向、位置、配合、验收指标和出图要求。")
     drawing: bool = Field(default=False, description="用户要求装配图时，总装保存后生成原生装配工程图和 PDF。")
@@ -133,6 +159,22 @@ def parallel_plan_manifest(plan):
         filenames.add(filename.casefold())
     if plan.assembly and Path(output_name(plan.assembly.filename)).suffix.casefold() != ".sldasm":
         raise HTTPException(422, "总装文件名须以 .sldasm 结尾。")
+    if plan.assembly:
+        bound = set()
+        for rule in plan.assembly.interfaces:
+            if rule.operation == "plane_position":
+                if rule.right or not rule.left.selector.startswith("plane_"):
+                    raise HTTPException(422, "装配坐标测量只需左侧零件端面。")
+            elif not rule.right:
+                raise HTTPException(422, "跨件测量须绑定两侧。")
+            sides = [side for side in (rule.left, rule.right) if side]
+            if rule.requirement in bound or any(side.part not in {p.id for p in plan.parts} for side in sides):
+                raise HTTPException(422, "跨件验收须使用唯一的测项 ID 和已登记的零件 ID。")
+            bound.add(rule.requirement)
+            if rule.operation.endswith("clearance") and (rule.left.selector, rule.right.selector) != ("hole", "boss"):
+                raise HTTPException(422, "配合间隙需要左侧内孔、右侧外圆。")
+            if any(side.selector.startswith("plane_") and not side.axis for side in sides):
+                raise HTTPException(422, "选取极值端面时需给出局部轴。")
     return plan.model_dump()
 
 
@@ -294,6 +336,7 @@ async def plan_unit(job, manifest, catalog, *, components=(), recovery=None):
 
     context = {"job": job, "shared_requirements": manifest["shared_requirements"],
                "engineering_parameters": manifest.get("engineering_parameters", []),
+               "solidworks_requirements": manifest.get("solidworks_requirements", {}),
                "task_list": task_list, "conversation_message_count": len(conversation),
                 **({"dwg_references": [{"index": index, "source": row["source"], "filters": row.get("filters"),
                                        "unit_code": row["unitCode"], "truncated": row["truncated"]}
@@ -308,6 +351,7 @@ async def plan_unit(job, manifest, catalog, *, components=(), recovery=None):
                "schemas": [tool_definition(scope[name]) for name in sorted(delivered)]}
     instructions = (
         "只完成当前 SolidWorks 工作单。保留已确认的尺寸、材料、基准、接口和单位，长度用毫米。"
+        "按 solidworks_requirements.parameters 中适用于当前零件或总装的规格建模。保留同一接口的共享规格。成品特征节点用 measurement_ids 登记该特征整体对应的测项 ID。"
         "先确定完整模型需要完成的特征，用一次 find_solidworks_tools(names=[...]) 补齐必需工具 schema。"
         "如已提供的定义仍在上下文中，直接使用。只补读会影响当前模型的设计依据。"
         '工具参数提交一个完整 JSON 对象，operations 是有序数组。每个节点填写唯一 id、tool 和符合该工具 schema 的 arguments。'
@@ -316,11 +360,13 @@ async def plan_unit(job, manifest, catalog, *, components=(), recovery=None):
         "需要核对零件接口或总装坐标时，按 task_list 中的 ID 调用 read_global_solidworks_plan。"
         "需要 DWG 实测时，用 read_global_solidworks_plan 的 dwg_reference 读取已固定的二维证据。"
         "需要核对用户原始要求时，调用 read_solidworks_conversation 按需翻页。"
-        + ("只规划、提交并保存 job 指定的当前零件。其他零件各有自己的任务单，禁止为它们生成建模步骤或规划总装和出图。"
+        + ELLIPSE_SECTION_GUIDANCE
+        + ("只规划、提交并保存 job 指定的当前零件。零件和总装由后台统一验收。其他零件各有自己的任务单，禁止为它们生成建模步骤或规划总装和出图。"
            if not components else "")
         + ("总装只规划装配和保存。用 saved_components.part_id 查零件任务单里的局部原点、每个实例的放置坐标和朝向。"
            "共享坐标的零件按已确认的共同原点插入。局部坐标件逐实例放置，insert_components 的 XYZ 就是实例原点。"
-           "配合引用实测实例名。依据缺失时指出具体零件与实例。final_verification 填已确认的验收值。"
+           "配合引用实测实例名。依据缺失时指出具体零件与实例。final_verification 只填总装验收值，"
+           "总装包围盒使用 bounding_box_mm，长度公差使用 length_tolerance_mm。"
            "总装保存后由后台生成选定的工程图和 PDF，无须查询或提交绘图工具。" if components else
            PLANE_REFERENCE_GUIDANCE +
            "实体放样先统一所有截面的世界坐标、同源轮廓、起点、绕向和边段对应，再按高程单调排列。"
@@ -435,11 +481,18 @@ def unit_recovery(plan, report_file, trace, failure, *, use_checkpoint):
     return evidence
 
 
-async def execute_parallel_build(task, artifact, service, tool, phase, update, *, repair_callback=None):
+async def execute_parallel_build(task, artifact, service, tool, phase, update, *, repair_callback=None, on_verification=None):
     manifest = {**task["plan"]["parallelBuild"], "engineering_parameters": task.get("parameters", []),
+                "solidworks_requirements": task["plan"].get("modelRequirements", {}),
                 "planning_conversation": task["plan"].get("planningConversation", []),
                 "dwg_references": task["plan"].get("dwgReferences", [])}
-    acceptance = task["plan"].get("acceptanceRules", [])
+    assembly = manifest.get("assembly")
+    assembly_filename = assembly["filename"].casefold() if assembly else None
+    assembly_rules = [
+        rule for rule in task["plan"].get("acceptanceRules", ())
+        if assembly_filename and not rule.get("manualReview")
+        and (not rule.get("output") or rule["output"].casefold() == assembly_filename)
+    ]
     root = Path(task["plan"]["outputFolder"]).resolve()
     title = artifact_filename(manifest["output_title"], "SolidWorks", "")[:55].rstrip(" .")
     delivery = {"outputFolder": str(root), "outputBatch": f"{title}-{task['id'][:8]}", "organizeOutputs": True}
@@ -478,15 +531,16 @@ async def execute_parallel_build(task, artifact, service, tool, phase, update, *
         async def run_single(unit, draft, worker):
             recovery = None
             previous_steps = None
-            preview = None if components else LivePartPreview(live_mesh_path(artifact, key), tool,
-                                                                lambda mesh: update(key, preview=mesh))
+            preview = LivePartPreview(live_mesh_path(artifact, key), tool,
+                                      lambda mesh: update(key, preview=mesh))
             for attempt in (1, 2):
                 if attempt > 1:
                     update(key, status="repairing", attempt=attempt, error=None)
                     draft = await prepare(unit, recovery=recovery)
-                rules = [row for row in acceptance if (row.get("output") or "").casefold() == unit["filename"].casefold()]
                 plan = {**draft, **delivery, "verifyFinalModel": bool(components),
-                        **({"acceptanceRules": rules} if rules else {})}
+                        "acceptanceRules": assembly_rules if components else []}
+                if components:
+                    plan["assemblyDependencies"] = [item["path"] for item in components]
                 steps = execution_signature(plan)
                 if recovery and not draft.get("inputCheckpoint") and steps == previous_steps:
                     raise HTTPException(422, "续建未修改失败的建模方案。已保留执行记录。")
@@ -534,9 +588,10 @@ async def execute_parallel_build(task, artifact, service, tool, phase, update, *
                         await asyncio.to_thread(verify_saved_files, components)
                     result = await execute_sequence(
                         plan, report_file, partial(service, solidworks_worker=worker), tool,
-                        verification_phase if components or rules else ignore_phase, on_node=on_node,
+                        verification_phase if components else ignore_phase, on_node=on_node,
                         snapshot_artifact=artifact,
-                        **({"on_part_preview": preview.snapshot} if preview else {}),
+                        on_part_preview=preview.snapshot,
+                        **({"on_verification": on_verification} if components and on_verification else {}),
                         **({"propose_repair": propose_repair, "agent_attempts": repair_calls} if propose else {}),
                     )
                 except HTTPException as exc:
@@ -557,17 +612,36 @@ async def execute_parallel_build(task, artifact, service, tool, phase, update, *
             update(key, status="queued")
             async with WORKERS.lease(f"{manifest['output_title']} · {job['filename']}") as worker:
                 output, result, plan, report_file = await run_single(job, draft, worker)
+                parameters = manifest["solidworks_requirements"].get("parameters", ())
+                if not components and parameters:
+                    update(key, status="verifying")
+                    hints = result.get("featureLocators", ())
+                    interfaces = {row["requirement"] for row in (assembly or {}).get("interfaces", ())}
+                    local = select_part_rows(job, parameters, hints, interfaces)
+                    try:
+                        scoped = partial(service, solidworks_worker=worker)
+                        snapshot = await collect_part_snapshot(job, output, local, scoped, tool, report_folder)
+                        rows = await accept_required_parameters(
+                            local, [output["path"]], scoped, tool, inventory_folder=report_folder,
+                            stage_evidence=hints, part_snapshots={output["path"]: snapshot}, deterministic_only=True)
+                        output["inspectionDigest"] = await asyncio.to_thread(save_part_snapshot, report_folder, snapshot, rows)
+                        update(key, inspection={"total": len(rows), "passed": sum(r["passed"] is True for r in rows),
+                                                "failed": sum(r["passed"] is False for r in rows)})
+                    except (HTTPException, OSError, ValueError, TimeoutError, EOFError) as exc:
+                        logger.warning("Part inspection will retry at delivery: %s", exc)
+                        update(key, inspection={"retry": True})
             references = None
             if components:
-                await asyncio.to_thread(verify_saved_files, components)
                 references = await asyncio.to_thread(verify_assembly_references, report_file,
                                                      plan.get("assemblyInventory"), output["path"], components)
                 result["modelChecks"] = [
                     *({**item, "document": job["filename"]} for item in result.get("modelChecks", ())),
-                    {"step": "总装引用检查", "tool": "list_components", "result": references},
+                    {"step": "总装引用检查", "tool": "list_components", "result": references, "document": job["filename"]},
                 ]
                 if job.get("drawing", False):
                     update(key, status="drawing", savedPath=output["path"], digest=output["digest"])
+                    if on_verification:
+                        on_verification("正在生成装配工程图", result["modelChecks"])
                     drawing = await draw(job, output, key, plan["operations"])
                     result["files"] += drawing["files"]
                     result["stepCount"] = result.get("stepCount", 0) + drawing.get("stepCount", 0)
@@ -648,7 +722,6 @@ async def execute_parallel_build(task, artifact, service, tool, phase, update, *
         finally:
             CURRENT_TRACE.reset(token)
 
-    assembly = manifest.get("assembly")
     if assembly:
         update(ASSEMBLY_JOB, status="waiting")
     try:
@@ -656,33 +729,33 @@ async def execute_parallel_build(task, artifact, service, tool, phase, update, *
         parts = await asyncio.gather(*(build(job, job["id"]) for job in manifest["parts"]))
         if None in parts:
             raise HTTPException(422, "部分零件未能完成建模或保存。已保存的零件保留在本次输出目录。")
-        saved_models = list(parts)
         results = [item["result"] for item in parts]
         if assembly:
             finished = await build(assembly, ASSEMBLY_JOB, components=parts)
             if not finished:
                 raise HTTPException(422, "总装任务未能完成。已保存的模型保留在本次输出目录。")
-            saved_models.append(finished)
             results.append(finished["result"])
-        if assembly:
-            await phase("verifying")
-        await asyncio.to_thread(verify_saved_files, saved_models)
+            if on_verification:
+                on_verification("正在核对总装文件", finished["result"]["modelChecks"])
+            else:
+                await phase("verifying")
+            # Component digests protect the inputs before insertion. Assembly saves can update
+            # those references, so the delivery digest here belongs to the assembly.
+            await asyncio.to_thread(verify_saved_files, [finished])
         files = list(dict.fromkeys(file for result in results for file in result["files"]))
-        targets = {Path(item["path"]).name.casefold() for item in saved_models}
-        unassigned = [expectation_result(row, detail="未能将规则匹配到本次保存的目标文件。")
-                      for row in acceptance if (row.get("output") or "").casefold() not in targets]
         report = {"workflow": "solidworks_mcp", "parallel": True, "files": files,
                   "stepCount": sum(result.get("stepCount", 0) for result in results),
-                  "parts": [{"id": job["id"], "path": item["path"], "quantity": item["quantity"]}
+                  "parts": [{"id": job["id"], "path": item["path"], "quantity": item["quantity"],
+                             **({"inspectionDigest": item["inspectionDigest"]} if item.get("inspectionDigest") else {})}
                             for job, item in zip(manifest["parts"], parts, strict=True)],
-                  "modelChecks": [check for result in results for check in result.get("modelChecks", ())],
+                  "modelChecks": finished["result"].get("modelChecks", []) if assembly else [],
                   "drawingChecks": [check for result in results for check in result.get("drawingChecks", ())]}
+        locators = [hint for result in results for hint in result.get("featureLocators", ())]
+        if locators:
+            report["featureLocators"] = locators
         snapshots = {path: checksum for result in results for path, checksum in result.get("modelSnapshots", {}).items()}
         if snapshots:
             report["modelSnapshots"] = snapshots
-        if unassigned:
-            report["modelChecks"].append({"step": "最终验收", "tool": "verify_model",
-                                          "result": {"status": "error", "verdict": "inconclusive", "checks": unassigned}})
         if assembly and finished["verifiedReferences"]:
             report["assemblyReference"] = {"path": finished["path"], "digest": finished["digest"],
                                            "parts": [item["path"] for item in parts]}

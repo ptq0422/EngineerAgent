@@ -1,7 +1,8 @@
 "use client";
 
 import Icon from "./ui-icon";
-import { hasTaskAcceptance } from "./task-acceptance";
+import { SolidWorksLiveButton } from "./solidworks-result";
+import { AcceptanceProgress, hasTaskAcceptance } from "./task-acceptance";
 import { solidWorksReviewSteps } from "../lib/solidworks-review";
 import SolidWorksParallelProgress from "./solidworks-parallel-progress";
 import { designProgress } from "../lib/design-progress";
@@ -123,7 +124,9 @@ export default function TaskTimeline({ task, threadId, afterArtifact }) {
     {unresolved.length > 0 && <p className="task-warning" role="status">
       {unresolved.length} 项验收未通过或待核对。请查看验收详情。
     </p>}
+    <AcceptanceProgress task={task} />
     <footer className="task-timeline-actions">
+      <SolidWorksLiveButton task={task} />
       {showAcceptance && <Button size="sm" data-tutorial-target="acceptance-open"
         aria-haspopup="dialog" onClick={() => openTaskReview(task, threadId, "acceptance")}>查看验收</Button>}
       <Button size="sm" variant={needsReview ? "primary" : "ghost"} data-tutorial-task={task.id} aria-haspopup="dialog"

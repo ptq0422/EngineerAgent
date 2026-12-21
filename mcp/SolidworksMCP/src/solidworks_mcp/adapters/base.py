@@ -1476,6 +1476,10 @@ class SolidWorksAdapter(ABC):
             error="add_spline is not implemented by this adapter",
         )
 
+    async def list_sketch_profiles(self) -> AdapterResult[dict[str, Any]]:
+        return AdapterResult(status=AdapterResultStatus.ERROR,
+                             error="list_sketch_profiles is not implemented by this adapter")
+
     async def add_equation_curve(self, parameters: dict[str, Any]) -> AdapterResult[dict[str, Any]]:
         return AdapterResult(status=AdapterResultStatus.ERROR,
                              error="add_equation_curve is not implemented by this adapter")

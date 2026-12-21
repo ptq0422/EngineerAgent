@@ -56,9 +56,18 @@ function ParallelUnit({ job, state, task, showPlan, onPreview, events = [] }) {
       {state.total > 0 && <progress aria-label={`${job.label || job.filename}建模进度`} max={state.total}
         value={Math.min(state.done || 0, state.total)} />}
       {state.preview && onPreview && <Button size="sm" className="sw-live-preview-button" aria-controls="workbench-preview"
-        aria-label={`${job.label || job.filename}建模预览`} onClick={onPreview}>建模预览</Button>}
+        aria-label={job.previewLabel || (job.label || job.filename) + "建模预览"} onClick={onPreview}>
+          {job.previewLabel || "建模预览"}
+        </Button>}
     </div>}
     {state.total > 0 && <small>{state.done || 0} / {state.total} 步{active && current ? ` · ${current.description || current.tool}` : ""}</small>}
+    {state.inspection?.total > 0 && <small>
+      装配前初检 · {state.inspection.passed} 项通过
+      {state.inspection.failed > 0 && " · " + state.inspection.failed + " 项不符"}
+      {state.inspection.total > state.inspection.passed + state.inspection.failed &&
+        " · " + (state.inspection.total - state.inspection.passed - state.inspection.failed) + " 项待终检"}
+    </small>}
+    {state.inspection?.retry && <small>零件取证未完成，交付时重新测量</small>}
     {state.attempt > 1 && <small>自动续建 · 第 {state.attempt} 次执行</small>}
     {events.length > 0 && <small className="sw-unit-call-summary">
       {[model?.name, calls.length > 0 ? `工具调用 ${calls.length} 次` : null,
@@ -99,6 +108,10 @@ export default function SolidWorksParallelProgress({ task, showPlan = false, bef
       unitEvents.get(event.unit).push(event);
     }
   }
+  const openAssembly = openPartPreview && (() => {
+    beforePreview?.();
+    openPartPreview(task.id, "_assembly");
+  });
   const finished = build.parts.filter(part => progress[part.id]?.status === "completed").length;
   const modeling = build.parts.filter(part => progress[part.id]?.status === "modeling").length;
   const planning = build.parts.filter(part => progress[part.id]?.status === "planning").length;
@@ -120,9 +133,11 @@ export default function SolidWorksParallelProgress({ task, showPlan = false, bef
       {build.assembly && <ParallelUnit job={{ ...build.assembly,
         label: build.assembly.drawing && !progress._drawing ? "总装、装配工程图和 PDF" : "总装",
         dependent: true, icon: "block" }}
-        state={progress._assembly || {}} events={unitEvents.get("_assembly")} task={task} showPlan={showPlan} />}
-      {progress._drawing && <ParallelUnit job={{ label: "装配工程图和 PDF", completedLabel: "已出图", dependent: true, icon: "drawing" }}
-        state={progress._drawing} events={unitEvents.get("_drawing")} task={task} showPlan={showPlan} />}
+        state={progress._assembly || {}} events={unitEvents.get("_assembly")} task={task} showPlan={showPlan}
+        onPreview={openAssembly} />}
+      {progress._drawing && <ParallelUnit job={{ label: "装配工程图和 PDF", previewLabel: "查看源模型", completedLabel: "已出图", dependent: true, icon: "drawing" }}
+        state={{ ...progress._drawing, preview: progress._assembly?.preview }} events={unitEvents.get("_drawing")}
+        task={task} showPlan={showPlan} onPreview={openAssembly} />}
     </ul>
   </section>;
 }

@@ -673,6 +673,17 @@ async def register_sketching_tools(
         require_success(made, context="Failed to make it construction geometry")
 
     @mcp.tool()
+    async def list_sketch_profiles() -> dict[str, Any]:
+        """Read planar profiles of active part features without opening sketches for editing.
+
+        Returns feature and sketch names, line and spline endpoints in part mm and available
+        native spline expressions in sketch coordinates. Check incomplete and truncated flags.
+        """
+        result = await adapter.list_sketch_profiles()
+        require_success(result, context="Failed to read sketch profiles")
+        return {"status": "success", **(result.data or {}), "execution_time": result.execution_time}
+
+    @mcp.tool()
     async def create_sketch(input_data: CreateSketchInput) -> dict[str, Any]:
         """Open a new sketch on a plane or a flat face of the active part, ready for lines, circles and other sketch entities.
 

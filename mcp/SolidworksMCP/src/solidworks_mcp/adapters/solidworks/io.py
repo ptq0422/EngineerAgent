@@ -1749,15 +1749,7 @@ class SolidWorksIOMixin:
             adapter.currentModel = model
             # The configuration SolidWorks opened, or None: never an assumed
             # "Default". IConfiguration.Name is a property, not a method.
-            active_config = adapter._attempt(lambda: model.GetActiveConfiguration())
-            config = (
-                adapter._attempt(
-                    lambda: adapter._get_attr_or_call(active_config, "Name"),
-                    default=None,
-                )
-                if active_config
-                else None
-            )
+            config = _active_configuration(adapter)
 
             return SolidWorksModel(
                 path=resolved_path,
@@ -2605,19 +2597,7 @@ class SolidWorksIOMixin:
 
         def _get_info() -> dict[str, Any]:
             """Get model information."""
-            # With late-bound SolidWorks COM, GetActiveConfiguration is
-            # exposed as an object-valued property even though the API names
-            # it like a method. Calling that COM object raises "member not
-            # found", so read it directly.
-            active_config = getattr(
-                adapter.currentModel, "GetActiveConfiguration", None
-            )
-            # 'Name' on Configuration is a property, not a method.
-            config_name = (
-                getattr(active_config, "Name", "Default")
-                if active_config
-                else "Default"
-            )
+            config_name = _active_configuration(adapter)
             # Try GetSaveFlag (method) first, fallback to property
             is_dirty_raw = adapter._attempt(
                 lambda: adapter._get_attr_or_call(adapter.currentModel, "GetSaveFlag"),
@@ -3610,8 +3590,29 @@ class SolidWorksIOMixin:
         adapter = self._adapter(self)
         def _list() -> dict[str, Any]:
             _, _, identity, inventory = _active_assembly_inventory(adapter)
+            instances = []
+            for name, path, component in inventory:
+                item = {"name": name, "file_path": path or None}
+                if component is not None:
+                    data = adapter._attempt(lambda: component.Transform2.ArrayData, default=None)
+                    if isinstance(data, (list, tuple)) and len(data) == 16 and all(
+                        isinstance(v, (int, float)) and math.isfinite(v) for v in data
+                    ):
+                        item["transform"] = list(data)
+                    config = adapter._attempt(lambda: component.ReferencedConfiguration, default=None)
+                    if isinstance(config, str) and config:
+                        item["configuration"] = config
+                    suppressed = adapter._attempt(lambda: adapter._get_attr_or_call(component, "IsSuppressed"), default=None)
+                    if suppressed is not None:
+                        item["suppressed"] = bool(suppressed)
+                    model = adapter._attempt(lambda: adapter._get_attr_or_call(component, "GetModelDoc2"), default=None)
+                    if model is not None:
+                        dirty = adapter._attempt(lambda: adapter._get_attr_or_call(model, "GetSaveFlag"), default=None)
+                        if dirty is not None:
+                            item["dirty"] = bool(dirty)
+                instances.append(item)
             return {"components": [name for name, _, _ in inventory], "assembly_path": identity,
-                    "instances": [{"name": name, "file_path": path or None} for name, path, _ in inventory]}
+                    "instances": instances}
 
         return cast(
             AdapterResult[dict[str, Any]],

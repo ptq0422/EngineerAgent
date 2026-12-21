@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { drawingOwner, taskStages, taskState, unresolvedRequirements } from "../app/lib/task-progress.mjs";
+import { currentTask, drawingOwner, solidWorksAcceptanceState, solidWorksAssemblyChecks, taskStages, taskState, unresolvedRequirements } from "../app/lib/task-progress.mjs";
 
 const events = (...statuses) => statuses.map(status => ({ status }));
 const drawing = (cadId, kind = "create") => ({ kind, status: "completed", result: { cadId } });
@@ -40,6 +40,48 @@ test("a retry starts its own stage history and does not reuse verification times
   assert.deepEqual(retry.states, ["done", "running", "pending", "pending"]);
   assert.deepEqual(taskStages({ status: "failed", events: history }).states,
     ["done", "failed", "pending", "pending"]);
+});
+
+test("an original modeling message follows a retry through the final saved model and acceptance", () => {
+  const original = { kind: "solidworks_mcp", thread: "thread", id: "original", status: "failed",
+    continuation: { status: "queued", taskId: "retry" } };
+  const retry = { kind: original.kind, thread: original.thread, id: "retry", status: "executing" };
+  const byId = new Map([[original.id, original]]);
+  assert.equal(currentTask(original.id, byId), original);
+  byId.set(retry.id, retry);
+  assert.equal(currentTask(original.id, byId), retry);
+
+  const checked = { kind: original.kind, thread: original.thread, id: "final", status: "completed",
+    result: { primaryFile: "model.sldprt", requirementAcceptance: [{ passed: true }] } };
+  byId.set(retry.id, { ...retry, status: "completed", continuation: { taskId: checked.id } });
+  byId.set(checked.id, checked);
+  assert.equal(currentTask(original.id, byId), checked);
+  assert.equal(currentTask(retry.id, byId), checked);
+  assert.equal(currentTask("unknown", byId), undefined);
+
+  byId.set(checked.id, { ...checked, thread: "other" });
+  assert.equal(currentTask(original.id, byId).id, retry.id);
+  byId.set(checked.id, { ...checked, continuation: { taskId: original.id } });
+  assert.equal(currentTask(original.id, byId).id, checked.id);
+});
+
+test("SolidWorks measurements distinguish mismatch, missing evidence and criteria", () => {
+  assert.equal(solidWorksAcceptanceState({ status: "criteria", passed: null }), "criteria");
+  assert.equal(solidWorksAcceptanceState({ status: "missing", passed: null, actual: 14 }), "missing");
+  assert.equal(solidWorksAcceptanceState({ passed: false, detail: "未取得读数" }), "missing");
+  assert.equal(solidWorksAcceptanceState({ passed: false, actual: 0 }), "failed");
+  assert.equal(solidWorksAcceptanceState({ passed: true, actual: 0 }), "passed");
+});
+
+test("parallel acceptance shows final assembly checks without part checks", () => {
+  const part = { document: "part.sldprt", step: "最终验收" };
+  const assembly = { document: "fixture.SLDASM", step: "最终验收" };
+  const references = { step: "总装引用检查" };
+  const task = { plan: { parallelBuild: { assembly: { filename: "fixture.sldasm" } } },
+    result: { modelChecks: [part, assembly, references] } };
+  assert.deepEqual(solidWorksAssemblyChecks(task), [assembly, references]);
+  task.plan.parallelBuild.assembly = null;
+  assert.deepEqual(solidWorksAssemblyChecks(task), []);
 });
 
 test("a generated file with a save error has no successful export step", () => {

@@ -21,7 +21,7 @@ import EmptyState from "./ui/empty-state";
 import Button from "./ui/button";
 import IconButton from "./ui/icon-button";
 import { LiveActivity, OpenPartPreview, OpenPreview, markThreadRunning } from "../lib/chat-context";
-import { solidWorksResultFiles } from "./solidworks-result";
+import { liveModelEntries, solidWorksResultFiles } from "./solidworks-result";
 import { WorkspaceBrowser, LocalFileContent } from "./workspace-browser";
 import { commitConversationDraft, conversationScope, conversationsKey, conversationTitle, restoreConversations,
   startConversationDraft, updateConversation } from "../lib/conversation-state.mjs";
@@ -519,7 +519,7 @@ function Conversation({ threadId, currentThread, restored, selection, setSelecti
     let latest = null;
     for (const task of threadTasks.tasks) {
       if (task.thread !== threadId) continue;
-      for (const part of task.plan?.parallelBuild?.parts || []) {
+      for (const part of liveModelEntries(task)) {
         const preview = task.parallelProgress?.[part.id]?.preview;
         if (!preview?.version) continue;
         const selected = previewChoice?.taskId === task.id && previewChoice.partId === part.id;
@@ -645,7 +645,7 @@ function Conversation({ threadId, currentThread, restored, selection, setSelecti
       return true;
     }
     if (!["solidworks", "solidworks_mcp", "wps"].includes(task.kind)) return false;
-    if (task.plan?.parallelBuild?.parts.some(part => task.parallelProgress?.[part.id]?.preview?.version)) return false;
+    if (liveModelEntries(task).length) return false;
     if (task.kind.startsWith("solidworks")) {
       const [file] = solidWorksResultFiles(task, threadId);
       if (!file || !/\.(sldprt|sldasm|slddrw|step|stp|pdf)$/i.test(file.name)) return false;

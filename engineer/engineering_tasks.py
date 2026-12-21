@@ -170,6 +170,8 @@ class TaskStore:
             timestamp = now()
             task['updatedAt'] = timestamp
             status = task['status']
+            if status != 'verifying':
+                task.pop('acceptanceProgress', None)
             if status != previous:
                 task['events'].append({'at': timestamp, 'status': status})
                 if status == 'executing':
@@ -252,6 +254,8 @@ class TaskStore:
             row['status'] = 'executing'
             row['attempt'] = row.get('attempt', 0) + 1
             row.pop('nextAttempt', None)
+            for unit in row.get('parallelProgress', {}).values():
+                unit.pop('preview', None)
             claimed = True
         self.change(task['owner'], task['id'], apply)
         return claimed

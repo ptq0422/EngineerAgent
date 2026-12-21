@@ -38,6 +38,35 @@ export function taskState(task) {
   return { label, tone: "neutral" };
 }
 
+export function currentTask(taskId, tasksById) {
+  let task = tasksById.get(taskId);
+  const visited = new Set();
+  while (task?.kind === "solidworks_mcp") {
+    visited.add(task.id);
+    const next = tasksById.get(task.continuation?.taskId);
+    if (!next || next.kind !== task.kind || next.thread !== task.thread || visited.has(next.id)) break;
+    task = next;
+  }
+  return task;
+}
+
+export function solidWorksAcceptanceState(row) {
+  if (row.status) return row.status;
+  if (row.passed === true) return "passed";
+  return row.passed === false && row.actual != null && !row.detail ? "failed" : "missing";
+}
+
+export function solidWorksAssemblyChecks(task) {
+  const name = task.plan?.parallelBuild?.assembly?.filename?.toLowerCase();
+  if (!task.plan?.parallelBuild) {
+    return (task.result?.modelChecks ?? []).filter(({ result }) =>
+      result?.checks?.length || ["fail", "failed", "inconclusive"].includes(result?.verdict));
+  }
+  if (!name) return [];
+  return (task.result?.modelChecks ?? []).filter(entry =>
+    entry.document?.toLowerCase() === name || entry.step === "总装引用检查");
+}
+
 // A retry starts a fresh execution. The plan belongs to the task, not to an attempt.
 export function taskStages({ status, events = [], result }) {
   const latestQueue = events.findLastIndex(event => event.status === "queued");

@@ -293,15 +293,22 @@ def test_service_serializes_only_the_requested_worker(tmp_path):
 
 
 @pytest.mark.parametrize("failure", [None, "part_save", "part_node", "assembly_verification", "missing_verification",
-                                     "assembly_references", "drawing_save", "assembly_only"])
+                                     "assembly_references", "drawing_save", "assembly_only", "references_rewritten", "parts_only"])
 def test_parallel_instances_and_delivery_dependencies(tmp_path, failure):
     asyncio.run(check_parallel_delivery(tmp_path, failure))
 
 
 async def check_parallel_delivery(tmp_path, failure):
     task = {"id": "parallel-test", "plan": {"parallelBuild": manifest(), "outputFolder": str(tmp_path)}}
+    task["plan"]["acceptanceRules"] = [
+        {"rule": "part-thickness", "output": "base.sldprt", "measure": "bbox_z"},
+        {"rule": "assembly-height", "output": "fixture.sldasm", "measure": "bbox_z"},
+        {"rule": "assembly-count", "measure": "component_count"},
+    ]
     if failure == "assembly_only":
         task["plan"]["parallelBuild"]["assembly"]["drawing"] = False
+    if failure == "parts_only":
+        task["plan"]["parallelBuild"]["assembly"] = None
     planning = set()
     started = set()
     planned_both, started_both = asyncio.Event(), asyncio.Event()
@@ -340,6 +347,7 @@ async def check_parallel_delivery(tmp_path, failure):
         bound[report_file.stem] = await service("solidworks")
         if report_file.stem in {"base", "pin"}:
             assert plan["verifyFinalModel"] is False
+            assert not plan["acceptanceRules"]
             assert on_part_preview is not None
             started.add(report_file.stem)
             if len(started) == 2:
@@ -368,6 +376,9 @@ async def check_parallel_delivery(tmp_path, failure):
         result = {"files": [str(file) for file in files]}
         if report_file.stem == "_assembly":
             assert plan["verifyFinalModel"] is True
+            assert [rule["rule"] for rule in plan["acceptanceRules"]] == ["assembly-height", "assembly-count"]
+            if failure == "references_rewritten":
+                Path(updates["base"]["savedPath"]).write_bytes(b"updated by the assembly save")
             await phase("verifying")
             if failure != "missing_verification":
                 result["modelChecks"] = [{"step": "final", "tool": "verify_model", "result": {
@@ -398,6 +409,12 @@ async def check_parallel_delivery(tmp_path, failure):
             assert updates["_assembly"]["status"] == "failed"
             assert Path(updates["_assembly"]["savedPath"]).is_file()
             assert "工程图和 PDF" in updates["_assembly"]["error"]
+        elif failure == "parts_only":
+            result = await pending
+            assert len(result["files"]) == 2
+            assert result["modelChecks"] == []
+            assert "_assembly" not in updates
+            phase.assert_not_awaited()
         else:
             result = await pending
             assert len(result["files"]) == (3 if failure == "assembly_only" else 5)

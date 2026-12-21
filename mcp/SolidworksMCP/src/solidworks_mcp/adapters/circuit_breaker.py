@@ -1708,6 +1708,9 @@ class CircuitBreakerAdapter(SolidWorksAdapter):
             input_dict={"points": points, **options},
         )
 
+    async def list_sketch_profiles(self) -> AdapterResult[dict[str, Any]]:
+        return await self._execute_with_circuit_breaker("list_sketch_profiles", self.adapter.list_sketch_profiles)
+
     async def add_equation_curve(self, parameters: dict[str, Any]) -> AdapterResult[dict[str, Any]]:
         return await self._execute_with_circuit_breaker(
             "add_equation_curve", lambda: self.adapter.add_equation_curve(parameters),

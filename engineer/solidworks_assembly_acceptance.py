@@ -1,0 +1,236 @@
+"""Static interface checks on pinned component versions and measured assembly transforms."""
+import math
+import re
+from collections import Counter
+from pathlib import PureWindowsPath
+
+from solidworks_measurement_engine import _near, _quantify, _reject, measured_acceptance
+
+
+def bind_assembly(raw, reference, models, manifest):
+    rows = (raw.get("assembly") or {}).get("instances") or []
+    expected = {m["part"]: m for m in models.values() if m.get("part")}
+    quantities = {p["id"]: p.get("quantity", 1) for p in manifest.get("parts", ())}
+    dependencies = {PureWindowsPath(item["path"]): item["digest"] for item in reference.get("dependencies", ())}
+    paths = {PureWindowsPath(m["path"]): key for key, m in expected.items()}
+    if not rows or quantities.keys() != expected.keys() or len(paths) != len(expected):
+        return [], "组件清单或零件版本不完整。"
+    instances = []
+    for instance in rows:
+        path = PureWindowsPath(instance.get("file_path") or "")
+        part = paths.get(path)
+        if not part or dependencies.get(path) != expected[part]["snapshot"] or not instance.get("name"):
+            return [], "总装引用的文件与采集版本不一致。"
+        instances.append({**instance, "part": part, "snapshot": dependencies[path]})
+    if Counter(i["part"] for i in instances) != quantities or len({i["name"] for i in instances}) != len(rows):
+        return [], "总装实例名称或数量与零件清单不一致。"
+    return instances, None
+
+
+def check_component_group(row, models, jobs):
+    """Count verified occurrences, never the number of files or planned quantities."""
+    group = re.sub(r"实例(?:总数|数量|数)$", "", row["parameter"]).strip()
+    parts = {key for key, job in jobs.items() if group and group in (
+        *job.get("instance_groups", ()), *job.get("targets", ()), key)}
+    assemblies = [m for m in models.values() if m.get("instances")]
+    if not parts or len(assemblies) != 1:
+        return _reject(row, "assembly_scope", f"未能从装配清单唯一确定「{group}」的成员。")
+    assembly = assemblies[0]
+    members = [i for i in assembly["instances"] if i["part"] in parts]
+    if not members or any(i.get("suppressed") is not False for i in members):
+        return _reject(row, "component_state", "无法核对组内全部实例的抑制状态。")
+    evidence = [{"model": assembly["model"], "snapshot": assembly["snapshot"], "instance": i["name"],
+                 "id": f'{assembly["model"]}:{i["name"]}', "measurement": "装配树成员", "actual": 1,
+                 "unit": "count", "part": i["part"]} for i in members]
+    return measured_acceptance(row, {"document": assembly["document"], "actual": len(members),
+                                     "unit": "count", "measurement": f"按装配树中「{group}」的实例名去重",
+                                     "evidence": evidence})
+
+
+def _shoulder(planes, facts, axis):
+    """Require a unique interior face at the shared rim of two coaxial steps."""
+    cylinders = [f for f in facts if f.get("wall") in {"boss", "hole"} and f.get("axisIndex") == axis
+                 and f.get("rimBounds") and f.get("axisPoint") and not f.get("fitted")]
+    candidates = []
+    for plane in planes:
+        coord = plane["point"][axis]
+        for a in cylinders:
+            if not _near(a["rimBounds"][1], coord, 1e-5):
+                continue
+            for b in cylinders:
+                if (a["wall"] != b["wall"] or not _near(b["rimBounds"][0], coord, 1e-5)
+                        or _near(a["actual"], b["actual"], 1e-5)
+                        or plane.get("feature") not in {a.get("feature"), b.get("feature")}
+                        or not a.get("body") or a["body"] != b.get("body")
+                        or any(abs(a["axisPoint"][j]-b["axisPoint"][j]) > 1e-5 for j in range(3) if j != axis)):
+                    continue
+                candidates.append({**plane, "supportingRims": [a["id"], b["id"]]})
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def _dot(a, b):
+    return sum(x*y for x, y in zip(a, b))
+
+
+def _transform(instance, point, vector):
+    data = instance.get("transform") or []
+    if len(data) != 16 or not all(isinstance(x, (float, int)) and math.isfinite(x) for x in data):
+        return None
+    if not _near(data[12], 1, 1e-8):
+        return None
+    axes = [data[i:i+3] for i in (0, 3, 6)]
+    if any(abs(_dot(a, b)-int(i == j)) > 1e-6 for i, a in enumerate(axes) for j, b in enumerate(axes)):
+        return None
+
+    def rotate(v):
+        return [_dot(v, data[i:9:3]) for i in range(3)]
+
+    direction = rotate(vector)
+    length = math.hypot(*direction)
+    if length < 1e-9:
+        return None
+    return [v + 1000*t for v, t in zip(rotate(point), data[9:12])], [v/length for v in direction]
+
+
+def _entity(side, model, facts):
+    selector = side["selector"]
+    axis = side.get("axis")
+    all_facts = facts
+    if locator := side.get("measurement_id"):
+        names = model["locators"].get(locator, [])
+        facts = [f for f in facts if f.get("feature") in names]
+    if selector.startswith("plane_"):
+        if not model.get("completePlanes") or not axis:
+            return None
+        planes = [f for f in facts if f["role"] == "normal" and f.get("point")
+                  and abs(f["vector"]["XYZ".index(axis)]) > 0.999999]
+        if not planes:
+            return None
+        if selector == "plane_shoulder":
+            return _shoulder(planes, all_facts, "XYZ".index(axis)) if model.get("completeTopology") else None
+        extreme = min if selector == "plane_min" else max
+        return extreme(planes, key=lambda f: f["point"]["XYZ".index(axis)])
+    if not model.get("completeTopology"):
+        return None
+    cylinders = [f for f in facts if f.get("axisPoint") and f.get("wall") in {"hole", "boss"}
+                 and (selector == "axis" or f["wall"] == selector)
+                 and (not axis or abs(f["vector"]["XYZ".index(axis)]) > 0.999999)]
+    if not cylinders:
+        return None
+    first = cylinders[0]
+    for other in cylinders[1:]:
+        if (math.dist(first["axisPoint"], other["axisPoint"]) > 1e-6
+                or abs(_dot(first["vector"], other["vector"])) < 0.99999999
+                or selector != "axis" and abs(first["actual"]-other["actual"]) > 1e-6):
+            return None
+    return first
+
+
+def check_interface(row, binding, actuals, models):
+    op = binding["operation"]
+    rule = row["rule"]
+    evidence, geometry = [], []
+
+    def gap(detail, code="interface"):
+        return _reject(row, code, detail, evidence)
+
+    text = row["parameter"] + row["specification"]
+    if row.get("frame") == "motion" or re.search("滑动|限位|运动|伸出|缩回|自由度|轴向固定|过盈配合|禁止|不得|不重合", text):
+        return gap("静态测量不能独立证明复合约束或运动状态。")
+    patterns = {"plane_position": "坐标|位置|起点|终点|端面", "diametral_clearance": "直径间隙|直径差|孔轴间隙", "radial_clearance": "径向间隙|单边间隙",
+                "coaxial": "同轴|同心|共轴", "coplanar": "齐平|共面|重合|贴合",
+                "plane_distance": "间距|距离|间隙|间隔", "parallel": "平行", "perpendicular": "垂直|正交"}
+    if (not re.search(patterns[op], text) or rule.get("instances") not in (None, 1)
+            or (op == "plane_distance" and re.search("直径间隙|径向间隙|单边间隙|孔轴间隙", text))):
+        return gap("关系类型与原始测项不符，或未覆盖全部实例。")
+    if op == "coaxial":
+        # A single interface must not certify a whole list of distinct part IDs.
+        declared = {m["part"] for m in models.values() if m.get("part")}
+        pair = {binding["left"]["part"], binding["right"]["part"]}
+        for group in re.findall(r"[A-Za-z][\w-]*(?:\s*[/、]\s*[A-Za-z][\w-]*)+", row.get("quote", ""), re.ASCII):
+            ids = set(re.split(r"\s*[/、]\s*", group)) & declared
+            if not (ids & pair and ids - pair):
+                continue
+            named = {m["part"] for m in models.values() if m.get("part") in ids and (
+                re.search(r"(?<!\w)" + re.escape(m["part"]) + r"(?!\w)", row["parameter"], re.ASCII)
+                or any(len(alias) > 1 and alias in row["parameter"] for alias in m.get("targets", ())))}
+            if len(named) != 1 or not named <= pair:
+                return gap("来源中有多个零件，仅绑定其中一对。请拆分每一对同轴关系。", "coverage")
+    assemblies = [m for m in models.values() if m.get("instances")]
+    if len(assemblies) != 1:
+        return gap("无法唯一核对装配引用、数量和零件版本。")
+    assembly = assemblies[0]
+    for side in filter(None, (binding["left"], binding.get("right"))):
+        selected = [m for m in models.values() if m.get("part") == side["part"]]
+        matches = [i for i in assembly["instances"] if i["part"] == side["part"]
+                   and (not side.get("instance") or side["instance"] == i["name"])]
+        if len(selected) != 1 or len(matches) != 1:
+            return gap("需唯一确定零件和装配实例，多个实例须分别绑定。")
+        model, instance = selected[0], matches[0]
+        local, used = model.get("configuration"), instance.get("configuration")
+        if not local or not used or used != local:
+            return gap(f"{instance['name']} 配置未匹配，零件「{local or '未读取'}」，装配引用「{used or '未读取'}」。",
+                       "configuration")
+        if instance.get("suppressed") is not False or instance.get("dirty") is not False:
+            return gap(f"{instance['name']} 的抑制状态为 {instance.get('suppressed')}，未保存标记为 {instance.get('dirty')}。",
+                       "component_state")
+        fact = _entity(side, model, [f for f in actuals.values() if f["model"] == model["model"]])
+        if not fact or model.get("incomplete"):
+            return gap("缺少完整且唯一的圆柱面或端面，请核对局部轴与特征定位。")
+        evidence.append({**fact, "instance": instance["name"], "assemblySnapshot": assembly["snapshot"],
+                         "transform": instance.get("transform")})
+        if not op.endswith("clearance"):
+            transformed = _transform(instance, fact.get("axisPoint") or fact.get("point"), fact["vector"])
+            if not transformed:
+                return gap("无法取得可靠的组件刚体变换。")
+            geometry.append(transformed)
+    if op == "plane_position":
+        axis = rule.get("axis")
+        point, normal = geometry[0]
+        if not axis or abs(normal["XYZ".index(axis)]) < 0.99999999:
+            return gap("端面法向与指定装配坐标轴不一致。")
+        return measured_acceptance(row, {"actual": point["XYZ".index(axis)], "unit": "mm",
+                                        "document": assembly["document"], "evidence": evidence,
+                                        "measurement": f"组件端面变换到总装后的 {axis} 坐标"})
+    left, right = evidence
+    if left["instance"] == right["instance"]:
+        return gap("跨件关系需要两个不同实例。")
+
+    def measured(value, method):
+        reading = {"actual": value, "unit": "mm", "document": assembly["document"],
+                   "measurement": method, "evidence": evidence}
+        return measured_acceptance(row, reading)
+
+    if op.endswith("clearance"):
+        if left.get("wall") != "hole" or right.get("wall") != "boss":
+            return gap("间隙必须取孔径减外径。")
+        clearance = left["actual"] - right["actual"]
+        return (measured(clearance, "内孔直径减外圆直径") if op == "diametral_clearance"
+                else measured(clearance/2, "孔轴直径差的一半"))
+    (p, a), (q, b) = geometry
+    normals = sum(f["role"] == "normal" for f in evidence)
+    angle = math.degrees(math.acos(min(1.0, abs(_dot(a, b)))))
+    delta = [u-v for u, v in zip(p, q)]
+    distance = abs(_dot(delta, a))
+    if op in {"parallel", "perpendicular"}:
+        target = 90 if (op == "perpendicular") != (normals == 1) else 0
+        value, unit, method = abs(angle-target), "deg", "装配坐标系下角度偏差"
+    elif op == "coaxial" and normals == 0:
+        value = math.hypot(*(x-_dot(delta, a)*y for x, y in zip(delta, a)))
+        unit, method = "mm", "装配坐标系下轴线偏距"
+    elif normals == 2 and op in {"coplanar", "plane_distance"}:
+        if op == "plane_distance":
+            if angle > 1e-5:
+                return gap("端面方向不平行，无法按平行基准测距。")
+            return measured(distance, "装配坐标系下两平面法向间距")
+        value, unit, method = distance, "mm", "装配坐标系下端面偏距"
+    else:
+        return gap("几何类型与装配关系不一致。")
+    tol = _quantify(rule.get("tolerance") or 0, rule.get("toleranceUnit") or unit, unit)
+    if tol is None:
+        return gap("装配关系公差量纲无法核对。")
+    if unit == "mm" and angle > 1e-5:
+        value, unit, method, tol = angle, "deg", "装配方向不平行，实测夹角", 1e-5
+    passed = _near(value, 0, tol)
+    return {**row, "status": "passed" if passed else "failed", "passed": passed, "actual": value,
+            "unit": unit, "measurement": method, "document": assembly["document"], "evidence": evidence}

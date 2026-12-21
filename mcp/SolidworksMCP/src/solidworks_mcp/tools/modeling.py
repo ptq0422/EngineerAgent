@@ -8,7 +8,7 @@ import re
 from typing import Any, Literal, cast
 
 from fastmcp import FastMCP
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ..adapters.base import (
     AdapterResult,
@@ -1459,6 +1459,8 @@ class CreateShellInput(CompatInput):
         outward (bool): Add the wall outside the body.
     """
 
+    model_config = ConfigDict(extra="forbid")
+
     thickness: float = Field(gt=0, description="Wall thickness, mm")
     faces: list[list[float]] = Field(
         default_factory=list,
@@ -2766,7 +2768,9 @@ async def register_modeling_tools(
 
         Use it before `add_mate`, which takes these names. Needs: an open, active
         assembly. Returns `components` (instance names) and `instances` (exact names
-        and referenced file paths), together with the current `assembly_path`.
+        and referenced file paths), together with the current assembly_path.
+        When available each instance includes configuration, suppression, dirty state
+        and Transform2.ArrayData (row-vector rotation, translation in metres, scale).
         """
         result = await adapter.list_components()
         require_success(result, context="Failed to list components")

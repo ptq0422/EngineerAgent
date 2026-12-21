@@ -280,6 +280,7 @@ TOOL_HINTS: dict[str, ToolHints] = {
     "add_rectangle": _adds("Add Sketch Rectangle"),
     "exit_sketch": _sets("Exit Sketch"),
     "check_sketch_fully_defined": _reads("Check Sketch Fully Defined"),
+    "list_sketch_profiles": _reads("List Sketch Profiles"),
     "add_arc": _adds("Add Sketch Arc"),
     "add_spline": _adds("Add Sketch Spline"),
     "add_equation_curve": _adds("Add Equation-Driven Sketch Curve"),

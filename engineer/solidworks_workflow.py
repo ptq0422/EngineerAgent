@@ -97,7 +97,7 @@ def measured_profile(plan, faces):
     return profile
 
 
-async def build_radial_part(service, tool, target, plan, template, phase, *, snapshot=False):
+async def build_radial_part(service, tool, target, plan, template, phase, *, snapshot=False, on_part_preview=None):
     target.parent.mkdir(parents=True, exist_ok=True)
     snapshot_digest = None
     with TemporaryDirectory(prefix="sw-", dir=target.parent, ignore_cleanup_errors=True) as folder:
@@ -143,6 +143,8 @@ async def build_radial_part(service, tool, target, plan, template, phase, *, sna
                 with activity("step", "save"):
                     await change("save_file", file_path=str(staged))
                     document = staged
+                    if on_part_preview:
+                        await on_part_preview(client, {"export_stl"}, "save_file", "extrude", str(staged))
                     await change("close_model", save=False)
                     document = None
 

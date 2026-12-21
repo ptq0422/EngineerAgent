@@ -530,6 +530,7 @@ async def list_capabilities() -> dict[str, list[str]]:
         ],
         "sketching": [
             "create_sketch",
+            "list_sketch_profiles",
             "add_line",
             "add_circle",
             "add_rectangle",

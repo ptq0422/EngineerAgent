@@ -3,7 +3,7 @@
 import Badge from "./ui/badge";
 import Button from "./ui/button";
 import { useState } from "react";
-import { reviewed } from "../lib/task-progress.mjs";
+import { reviewed, solidWorksAcceptanceState, solidWorksAssemblyChecks } from "../lib/task-progress.mjs";
 import EmptyState from "./ui/empty-state";
 import { cadDelivery } from "./cad-delivery.mjs";
 
@@ -69,8 +69,11 @@ function checkStatus(kind, result) {
 }
 
 export function hasTaskAcceptance(task) {
-  return ["create", "modify", "solidworks", "solidworks_mcp"].includes(task.kind) &&
-    (task.status === "completed" || validationFailed(task));
+  if (task.kind === "solidworks" || task.kind === "solidworks_mcp") {
+    return task.status === "verifying" || task.status === "completed" &&
+      (Array.isArray(task.result?.requirementAcceptance) || solidWorksAssemblyChecks(task).length > 0);
+  }
+  return ["create", "modify"].includes(task.kind) && (task.status === "completed" || validationFailed(task));
 }
 
 function reportRows(task) {
@@ -300,89 +303,130 @@ function ReviewAction({ task, rows }) {
   </section>;
 }
 
-const modelLabels = {
-  bounding_box_mm: "包围盒", mass_kg: "质量", volume_mm3: "体积", surface_area_mm2: "表面积",
-  feature_count: "特征数量", solid_body_count: "实体数量", component_count: "组件实例数",
-  mate_count: "配合数量", no_interference: "无装配干涉",
-};
-const modelUnits = {
-  bounding_box_mm: "mm", mass_kg: "kg", volume_mm3: "mm³", surface_area_mm2: "mm²",
-  solid_body_count: "个", component_count: "个", feature_count: "个", mate_count: "个",
-  count: "个", components: "个", bodies: "个", features: "个", mates: "个", "mm^3": "mm³", deg: "°",
-};
+function liveRows(task) {
+  return task.acceptanceProgress?.rows ?? (task.plan?.modelRequirements?.parameters || [])
+    .map(row => ({ ...row, status: row.criteria ? "criteria" : "pending" }));
+}
 
-function modelCheckRows(task) {
-  const result = task.result || {};
-  const entries = result.modelChecks?.length ? result.modelChecks : [{ result: {
-    requested: task.plan.finalVerification,
-    ...(task.kind === "solidworks" && result.verified ? { measured: {
-      solid_body_count: result.bodies, volume_mm3: result.volumeMm3,
-      bounding_box_mm: { size: result.boundingBoxMm },
-    }} : {}),
-  }}];
-  return entries.flatMap(({ document, step, result: reading = {} }) => {
-    const checks = reading.checks || [];
-    const measured = reading.measured || {};
-    const requested = Object.entries(reading.requested || {}).flatMap(([name, expected]) =>
-      modelLabels[name] && !checks.some(check => check.name === name) ? [{ name, expected }] : []);
-    const rows = [...checks, ...requested];
-    if (!rows.length) {
-      for (const [name, actual] of Object.entries(measured)) {
-        if (modelLabels[name] && actual != null) rows.push({
-          name, actual: name === "bounding_box_mm" ? actual.size : actual,
-        });
-      }
-    }
-    if (!rows.length && reading.message && (step || reading.verdict)) rows.push({
-      name: step || "模型验收", note: reading.message,
-      passed: reading.verdict === "pass" ? true : reading.verdict === "fail" ? false : null,
-    });
-    return rows.flatMap(row => {
-      const title = row.basis?.label || modelLabels[row.name] || row.name;
-      const unit = modelUnits[row.unit] || row.unit || modelUnits[row.name];
-      const base = { ...row, document: document || task.result?.filename || "模型成果", title, unit,
-        status: typeof row.passed === "boolean" ? checkStatus(null, row) : row.expected == null && row.actual != null ? "observed" : "pending" };
-      if (row.name !== "bounding_box_mm" || (!Array.isArray(row.expected) && !Array.isArray(row.actual))) return [base];
-      return ["X", "Y", "Z"].map((axis, index) => {
-        const expected = row.expected?.[index];
-        const actual = row.actual?.[index];
-        const status = expected == null ? (actual == null ? "pending" : "observed")
-          : actual == null || row.passed == null ? "pending"
-            : Number.isFinite(row.tolerance) ? (Math.abs(actual - expected) <= row.tolerance ? "passed" : "failed")
-              : base.status;
-        return { ...base, title: `${title} ${axis}`, expected, actual, status };
-      });
-    });
-  });
+export function AcceptanceProgress({ task }) {
+  if (task.status !== "verifying" || !["solidworks", "solidworks_mcp"].includes(task.kind)) return null;
+  const rows = liveRows(task).filter(row => row.status !== "criteria");
+  const done = rows.filter(row => !["pending", "checking"].includes(row.status)).length;
+  return <div className="sw-acceptance-progress" role="status">
+    <strong>{task.acceptanceProgress?.stage || "正在核对保存的模型"}</strong>
+    {rows.length > 0 && <span>已核对 {done} / {rows.length} 项参数</span>}
+    <progress aria-label="参数验收进度" max={rows.length || 1} value={rows.length ? done : undefined} />
+  </div>;
 }
 
 function SolidWorksTaskAcceptance({ task }) {
-  const rows = modelCheckRows(task);
-  const labels = { ...statuses, observed: ["仅实测", "neutral"] };
-  const counts = { passed: 0, failed: 0, pending: 0, observed: 0 };
-  for (const row of rows) counts[row.status]++;
-  const value = (reading, unit) => reading == null ? "—" : [taskValue(reading), unit].filter(Boolean).join(" ");
-  return <div className="task-acceptance" aria-label="模型验收">
+  const [filter, setFilter] = useState(null);
+  const live = task.status === "verifying";
+  const checkLabels = {
+    component_count: "总装实例数量", no_interference: "总装无干涉", bounding_box_mm: "包围盒", volume_mm3: "体积", mass_kg: "质量",
+    solid_body_count: "实体数量", mate_count: "配合数量",
+  };
+  const checks = solidWorksAssemblyChecks(live ? { ...task, result: task.acceptanceProgress } : task);
+  const nativeRows = checks.flatMap(({ document, step, result }) => {
+    if (!result) return [];
+    const target = document?.toLowerCase().endsWith(".sldprt") ? "零件" :
+      (task.plan?.parallelBuild || document?.toLowerCase().endsWith(".sldasm") ? "总装" : "模型");
+    if (!result.checks?.length) return [{
+      target, document, parameter: step, detail: result.message,
+      status: result.verdict === "pass" ? "passed" : ["fail", "failed"].includes(result.verdict) ? "failed" : "missing",
+    }];
+    return result.checks.map(check => ({
+      target, document, parameter: check.basis?.label || checkLabels[check.name] || check.name,
+      specification: taskValue(check.expected), actual: check.actual, unit: check.unit,
+      source: check.basis?.source, detail: check.detail || check.note,
+      status: check.passed === true ? "passed" : check.passed === false ? "failed" : "missing",
+    }));
+  });
+  const rows = [...nativeRows, ...(live ? liveRows(task) : task.result?.requirementAcceptance ?? [])];
+  const methods = new Map(), issues = new Map();
+  for (const { inspection } of rows) {
+    if (!inspection) continue;
+    methods.set(inspection.name, (methods.get(inspection.name) ?? 0) + 1);
+    if (inspection.issue) issues.set(inspection.issue, (issues.get(inspection.issue) ?? 0) + 1);
+  }
+  const active = !live && filter?.task === task.id && filter;
+  const subset = active ? rows.filter(row => row.inspection?.[active.field] === active.label) : [];
+  const visible = subset.length ? subset : rows;
+  const verdicts = {
+    passed: ["通过", "success"], failed: ["实测不符", "danger"],
+    missing: ["待复核", "warning"], criteria: ["验收条件", "neutral"],
+    ...(live && { checking: ["核对中", "neutral"], pending: ["待核对", "neutral"] }),
+  };
+  const counts = Object.fromEntries(Object.keys(verdicts).map(key => [key, 0]));
+  for (const row of rows) counts[solidWorksAcceptanceState(row)]++;
+  const formatReading = reading => taskValue(typeof reading === "number" ? Number(reading.toFixed(6)) : reading);
+  return <div className="task-acceptance" aria-label="必要参数验收">
+    <AcceptanceProgress task={task} />
     {rows.length ? <>
-      <div className="task-report-counts" aria-label="验收统计">{Object.entries(labels).map(([key, [label, tone]]) =>
-        (key !== "observed" || counts[key] > 0) && <Badge key={key} tone={tone}>{label} {counts[key]}</Badge>)}</div>
-      <div className="confirmation-scroll model-acceptance-table" tabIndex={0} role="region" aria-label="模型参数对比">
+      <div className="task-report-counts" aria-label="验收统计">
+        {Object.entries(verdicts).filter(([key]) => !live || counts[key]).map(([key, [label, tone]]) => <Badge key={key} tone={tone}>{label} {counts[key]}</Badge>)}
+      </div>
+      {!live && methods.size > 0 && <section className="sw-inspection-methods" aria-label="参数验收分析">
+        {[["name", "验收方法", methods], ["issue", "待复核原因", issues]].map(([field, title, items]) =>
+          items.size > 0 && <div key={field} role="group" aria-label={title}>
+            <strong>{title}</strong>
+            {[...items].sort((a, b) => b[1] - a[1]).map(([label, count]) => {
+              const selected = active?.field === field && active.label === label;
+              return <button key={label} type="button" aria-pressed={!!selected}
+                onClick={() => setFilter(selected ? null : { task: task.id, field, label })}>
+                {label} <b>{count}</b>
+              </button>;
+            })}
+          </div>)}
+        {subset.length > 0 && <div role="status">
+          正在查看 {active.label} · {subset.length} 项
+          <button type="button" onClick={() => setFilter(null)}>显示全部</button>
+        </div>}
+      </section>}
+      <div className="confirmation-scroll model-acceptance-table" tabIndex={0} role="region" aria-label="必要参数对比">
         <table>
-          <thead><tr>{["成果", "参数", "预期", "实测", "容差", "判定", "依据"].map(text =>
+          <thead><tr>{["对象", "必要参数", "要求规格", "模型实测", "判定", "依据"].map(text =>
             <th scope="col" key={text}>{text}</th>)}</tr></thead>
-          <tbody>{rows.map((row, index) => {
-            const [label, tone] = labels[row.status];
-            return <tr key={index}>
-              <td>{row.document}</td><th scope="row">{row.title}{row.dimension && <small>{row.dimension}</small>}</th>
-              <td>{value(row.expected, row.unit)}</td><td>{value(row.actual, row.unit)}</td>
-              <td>{row.tolerance == null ? "—" : `±${value(row.tolerance, row.unit)}`}</td>
-              <td><Badge tone={tone}>{label}</Badge></td>
-              <td>{row.basis?.source || "—"}{(row.detail || row.note) && <small>{row.detail || row.note}</small>}</td>
+          <tbody>{visible.map((row, index) => {
+            const state = solidWorksAcceptanceState(row);
+            const [label, tone] = verdicts[state];
+            return <tr key={row.id ?? index}>
+              <td>{row.target || "—"}{row.document && <small>{row.document}</small>}</td>
+              <th scope="row">{row.parameter}{row.id && <small>{[row.id, row.inspection?.name].filter(Boolean).join(" · ")}</small>}</th>
+              <td>{row.specification}{row.comparison?.unit && <small>
+                单位 {row.comparison.unit === "count" ? "个" : row.comparison.unit}
+              </small>}{row.comparison?.tolerance != null && <small>
+                允许偏差 ±{row.comparison.tolerance} {row.comparison.toleranceUnit ?? row.comparison.unit}
+              </small>}</td>
+              <td>{row.actual == null ? "—" : [formatReading(row.actual), row.unit === "count" ? "个" : row.unit]
+                .filter(Boolean).join(" ")}{row.measurement && <small>{row.measurement}</small>}
+                {row.instancesChecked?.map((item, i) => <small key={i}>
+                  {item.measurement} · {formatReading(item.actual)} · {item.passed == null ? "待复核" : item.passed ? "通过" : "不符"}
+                </small>)}
+                {row.observations && <small>取样 {row.observations.map(formatReading).join("、")}</small>}</td>
+              <td><Badge tone={tone}>{state === "failed" && typeof row.actual === "number" ? "实测超差" : label}</Badge>
+                {row.detail && <small>{row.detail}</small>}
+                {row.inspection?.nextStep && <small>建议补测 · {row.inspection.nextStep}</small>}
+                {row.inspectionErrors?.map((error, i) => <small key={i}>{error}</small>)}</td>
+              <td>{row.source}<small>{row.quote}</small>
+                {row.evidence?.length > 0 && <details>
+                  <summary>查看 {row.evidence.length} 条模型读数</summary>
+                  {row.evidence.map((item, i) => <small key={item.id ?? i}>
+                    {item.id && <strong>#{item.id} · </strong>}
+                    {item.configuration && <span>配置 {item.configuration} · </span>}
+                    {item.instance && <strong>{item.instance} · </strong>}
+                    {item.supportingRims?.length > 0 && <span>相邻柱面 {item.supportingRims.join("、")} · </span>}
+                    {item.measurement} · {formatReading(item.actual)} {item.unit === "count" ? "个" : item.unit}
+                  </small>)}
+                </details>}
+                {[row.comparison?.unitSource, row.comparison?.toleranceSource].map((basis, basisIndex) =>
+                  basis && (basis.source !== row.source || basis.quote !== row.quote) &&
+                    <small key={basisIndex}>{basis.source} · {basis.quote}</small>)}</td>
             </tr>;
           })}</tbody>
         </table>
       </div>
-    </> : <EmptyState icon="task" title="暂无逐项验收记录" description={task.error || undefined} />}
+    </> : !live && <EmptyState icon="task" title="暂无必要参数验收记录" />}
   </div>;
 }
 

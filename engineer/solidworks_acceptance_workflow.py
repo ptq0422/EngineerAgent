@@ -9,9 +9,11 @@ Three passes, in this order:
    copy them, and it cannot invent a parameter the model does not have.
 3. Pure Python compares the two and reports one row per expectation.
 """
+import asyncio
 import json
+from contextlib import asynccontextmanager
+from tempfile import TemporaryDirectory
 import logging
-import re
 from pathlib import Path
 from uuid import UUID
 
@@ -22,14 +24,15 @@ from starlette.exceptions import HTTPException
 from agent_activity import activity
 from agent_knowledge import search as search_knowledge
 from agent_models import DEFAULT_MODEL, REQUEST_MODEL, model_configs
-from engineering_parameters import FACTORS, source_unit
-from file_preview import solidworks_document
+from engineering_parameters import source_unit
+from solidworks_measurement_engine import compare_specification, excluded_requirement
+from engineering_tasks import digest
+from solidworks_tools import active_document, check_result, open_inspection_copy, same_document, verified_checkpoint_path
 
 logger = logging.getLogger(__name__)
 
 COMPONENT_LIMIT = 100
 EXPECTATION_LIMIT = 120
-DEFAULT_RELATIVE_TOLERANCE = 0.005
 MASS_KEYS = {"mass_kg": "kg", "volume_mm3": "mm³", "surface_area_mm2": "mm²"}
 AXES = ("x", "y", "z")
 
@@ -116,12 +119,6 @@ def _actual(data, parameter):
     return None, ""
 
 
-def _number(text):
-    """The first number in an expectation written as text, or None."""
-    match = re.search(r"-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?", str(text).replace(",", ""))
-    return float(match[0]) if match else None
-
-
 def _compare(expectation, data):
     actual, unit = _actual(data, expectation.parameter)
     row = {"component": expectation.component, "parameter": expectation.parameter,
@@ -130,21 +127,27 @@ def _compare(expectation, data):
            "source": expectation.source}
     if actual is None:
         return {**row, "verdict": "unreadable"}
-    wanted = _number(expectation.expected)
-    if isinstance(actual, (int, float)) and wanted is not None:
-        if expectation.unit:
-            expected_unit = source_unit(expectation.unit) or expectation.unit.strip().casefold()
-            actual_unit = source_unit(unit) or unit.strip().casefold()
-            if expected_unit in FACTORS and actual_unit in FACTORS:
-                wanted *= FACTORS[expected_unit] / FACTORS[actual_unit]
-            elif expected_unit != actual_unit:
-                return {**row, "verdict": "unclear"}
-        limit = expectation.tolerance if expectation.tolerance is not None else abs(wanted) * DEFAULT_RELATIVE_TOLERANCE
-        return {**row, "verdict": "pass" if abs(actual - wanted) <= limit else "fail", "applied_tolerance": limit}
-    if isinstance(actual, str):
-        same = actual.strip().casefold() == expectation.expected.strip().casefold()
-        return {**row, "verdict": "pass" if same else "fail"}
-    return {**row, "verdict": "unclear"}
+    actual_unit = source_unit(unit) or unit
+    verdict = compare_specification(expectation.expected, actual, actual_unit,
+                                    specified_unit=expectation.unit or None, tolerance=expectation.tolerance,
+                                    tolerance_unit=actual_unit)
+    return {**row, "verdict": {True: "pass", False: "fail", None: "unclear"}[verdict],
+            "applied_tolerance": expectation.tolerance}
+
+
+@asynccontextmanager
+async def solidworks_document(path, service, tool):
+    reference = {"path": str(path.resolve()), "digest": await asyncio.to_thread(digest, path)}
+    with TemporaryDirectory(prefix="sw-inspection-", ignore_cleanup_errors=True) as folder:
+        async with service("solidworks") as client:
+            async with open_inspection_copy(reference, Path(folder), client, tool,
+                                            cleanup_options={"wait_seconds": 8}) as copy:
+                async def call(name, **params):
+                    if not same_document(await active_document(client, tool, wait_seconds=8), str(copy)):
+                        raise HTTPException(409, "活动文档已离开验收副本。")
+                    return check_result(await tool(client, name, **({"input_data": params} if params else {})))
+                yield call, copy, Path(folder)
+    await asyncio.to_thread(verified_checkpoint_path, reference)
 
 
 async def _measure(path, service, tool):
@@ -192,6 +195,7 @@ async def _expectations(context, inventory):
     system = (
         "你是工程验收助手。根据对话、引用文件和知识库资料，整理出用户明确指定过的参数期望值，逐零部件列出。"
         "reference_documents 是用户导入工作区的外部引用正文，与对话同为一级依据；"
+        "只处理成品可核对的规格，排除完整草图、原生方程、全域误差、全局最小壁厚、消失的几何、设计公式和意图。"
         "只写资料里确有依据的数值或文本，不推测、不补全、不换算成资料未给出的单位。"
         "parameter 必须逐字取自 inventory 中该零部件的 parameters 列表；component 必须是 inventory 里的名字，"
         "整个模型用空字符串。找不到对应参数键就不要写这一条。"
@@ -257,6 +261,8 @@ async def run_acceptance(body: AcceptanceWorkflowRequest, service, tool):
 
     rows = []
     for expectation in expectations:
+        if excluded_requirement(expectation.parameter, expectation.expected):
+            continue
         target = whole if not expectation.component else measured.get(expectation.component)
         if expectation.component and expectation.component not in measured:
             rows.append({"component": expectation.component, "parameter": expectation.parameter,

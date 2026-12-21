@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useId, useRef, useState } from "react";
+import { Fragment, useEffect, useId, useRef, useState } from "react";
 import CadVisualReview from "./cad-visual-review";
 import SolidWorksToolDirectory from "./solidworks-tool-directory";
 import SolidWorksParallelProgress from "./solidworks-parallel-progress";
@@ -8,7 +8,7 @@ import WorkflowStepList from "./workflow-step-list";
 import { WorkbenchPreviewButton } from "./file-preview";
 import { useOpenPreview } from "../lib/chat-context";
 import Icon from "./ui-icon";
-import SolidWorksResult, { SolidWorksFilePreview, solidWorksResultFiles } from "./solidworks-result";
+import SolidWorksResult, { SolidWorksLiveButton, SolidWorksFilePreview, solidWorksResultFiles } from "./solidworks-result";
 import EmptyState from "./ui/empty-state";
 import Button from "./ui/button";
 import IconButton from "./ui/icon-button";
@@ -16,12 +16,12 @@ import ToolCallList from "./tool-call-card";
 import { solidWorksFirstFailure, solidWorksReviewSteps } from "../lib/solidworks-review";
 import useThreadTasks, { activeTaskStatuses, readThreadTasks } from "../hooks/use-thread-tasks";
 import { WebReferences } from "./web-reference";
-import TaskAcceptance, { CadDeliveryStatus, hasTaskAcceptance, TaskVersion, taskValue } from "./task-acceptance";
+import TaskAcceptance, { AcceptanceProgress, CadDeliveryStatus, hasTaskAcceptance, TaskVersion, taskValue } from "./task-acceptance";
 import TaskReviewSummary, { modificationScopes } from "./task-review-summary";
 import { templateProfileSummary } from "../lib/cad-template-profile";
 import { TaskExecutionTime } from "./engineering-time";
 import TaskStatus from "./task-status";
-import { taskLabels } from "../lib/task-progress.mjs";
+import { currentTask, taskLabels } from "../lib/task-progress.mjs";
 const kinds = { create: "生成图纸", modify: "修改图纸", wps: "生成文档", solidworks: "SolidWorks 零件", solidworks_mcp: "SolidWorks MCP", cad_component: "创建项目组件" };
 const propertyNames = { radius: "半径", center: "圆心", start: "起点", end: "终点", insertion_point: "插入点",
   layer: "图层", color_index: "颜色索引", text: "文字", vertices: "顶点", bulges: "凸度", closed: "闭合",
@@ -138,6 +138,34 @@ function AnnotationTable({ geometry }) {
   </table></div>;
 }
 
+function SolidWorksRequirements({ requirements }) {
+  const { parameters, notice } = requirements;
+  return <section aria-label="必要建模参数">
+    <h4>必要建模参数</h4>
+    {notice && <p>{notice}</p>}
+    {requirements.rejected?.map((item, i) => <p key={i}>来源待核对 · {item.parameter} · {item.reason}</p>)}
+    {parameters.length ? <div className="confirmation-scroll" role="region" tabIndex={0} aria-label="必要建模参数表">
+      <table>
+        <thead><tr><th scope="col">对象</th><th scope="col">参数</th><th scope="col">规格</th><th scope="col">来源</th></tr></thead>
+        <tbody>{parameters.map(({ id, target, parameter, specification, source, quote, criteria, comparison, rule }) =>
+          <tr key={id ?? JSON.stringify([target, parameter, specification, source, quote])}>
+            <td>{target || "—"}</td>
+            <th scope="row">{parameter}{id && <small>{id}</small>}</th>
+            <td>{specification}{rule?.instances > 1 && <small>逐一核对 {rule.instances} 处</small>}{criteria && <small>验收条件</small>}
+              {comparison?.unit && <small>单位 {comparison.unit === "count" ? "个" : comparison.unit}</small>}
+              {comparison?.tolerance != null && <small>允许偏差 ±{comparison.tolerance}{" "}
+                {comparison.toleranceUnit ?? comparison.unit}</small>}</td>
+            <td>{source}<small>{quote}</small>
+              {[comparison?.unitSource, comparison?.toleranceSource].map((basis, index) =>
+                basis && (basis.source !== source || basis.quote !== quote) &&
+                  <small key={index}>{basis.source} · {basis.quote}</small>)}</td>
+          </tr>
+        )}</tbody>
+      </table>
+    </div> : <p>本轮资料中未整理出明确的必要参数。</p>}
+  </section>;
+}
+
 function CadPlanTable({ plan, requirements = plan?.requirements ?? [] }) {
   if (!plan) return null;
   const entries = [
@@ -188,6 +216,7 @@ function TaskReviewDialog({ task, threadId, currentVersion, view, setView, refre
   const acceptance = view === "acceptance";
   const canViewAcceptance = hasTaskAcceptance(task);
   const solidworks = task.kind.startsWith("solidworks");
+  const modelFile = solidworks && completed && solidWorksResultFiles(task, threadId)[0];
   const name = task.result?.filename || task.plan.outputTitle || kinds[task.kind];
   const open = useOpenPreview();
   useEffect(() => {
@@ -198,7 +227,7 @@ function TaskReviewDialog({ task, threadId, currentVersion, view, setView, refre
   useEffect(() => {
     heading.current?.focus();
     dialog.current?.querySelector(".task-review-content")?.scrollTo(0, 0);
-  }, [view]);
+  }, [task.id, view]);
 
   return <dialog className={`task-review-dialog engineering-review-dialog${task.plan.parallelBuild ? " engineering-review-dialog--parallel" : ""}`}
     ref={dialog} aria-labelledby={titleId} data-tutorial-task={task.id}
@@ -213,15 +242,16 @@ function TaskReviewDialog({ task, threadId, currentVersion, view, setView, refre
         <IconButton icon="close" label="关闭任务窗口" onClick={() => dialog.current.close()} />
       </header>
       <div className="task-review-content" data-tutorial-target="task-content">
+        {!acceptance && <AcceptanceProgress task={task} />}
         {acceptance ? <>
           <TaskVersion task={task} currentVersion={currentVersion} result={completed} />
           {completed && task.result?.verified && ["create", "modify"].includes(task.kind) &&
             <CadVisualReview task={task} threadId={threadId} refresh={refresh} />}
           <TaskAcceptance task={task} />
-        </> : <Plan key={task.revision} task={task} threadId={threadId} currentVersion={currentVersion} refresh={refresh}
+        </> : <Plan key={`${task.id}:${task.revision}`} task={task} threadId={threadId} currentVersion={currentVersion} refresh={refresh}
           closeReview={() => dialog.current?.close()} />}
       </div>
-      {(canViewAcceptance || acceptance || stopButton) && <footer className="task-review-footer">
+      {(canViewAcceptance || acceptance || modelFile || stopButton || (solidworks && task.parallelProgress?._model?.preview)) && <footer className="task-review-footer">
         {(canViewAcceptance || acceptance) && <Button size="sm" data-tutorial-target={!acceptance ? "acceptance-view" : undefined}
           onClick={() => setView(acceptance ? "plan" : "acceptance")}>
           {acceptance ? "查看任务单" : "查看验收"}
@@ -231,8 +261,8 @@ function TaskReviewDialog({ task, threadId, currentVersion, view, setView, refre
           dialog.current.close();
           open("cad", null, task.result?.cadId || task.id, name);
         }}>打开图纸</Button>}
-        {acceptance && solidworks && completed && solidWorksResultFiles(task, threadId).slice(0, 1).map(file =>
-          <SolidWorksFilePreview key={file.url} file={file} variant="primary" />)}
+        <SolidWorksLiveButton task={task} />
+        {modelFile && <SolidWorksFilePreview file={modelFile} variant="primary" />}
         {acceptance && task.kind === "solidworks_mcp" && completed && <a className="icon-label"
           href={"/api/tasks?" + new URLSearchParams({ thread: threadId, file: task.id, report: "1" })} download>下载执行报告</a>}
         {stopFeedback}{stopButton}
@@ -270,7 +300,8 @@ function ResultRow({ task, threadId, currentVersion, onAcceptance }) {
   if (solidworks || task.kind === "solidworks_mcp") {
     const otherFiles = solidWorksResultFiles(task, threadId).slice(1);
     return <li className="model-result">
-      <SolidWorksResult task={task} threadId={threadId} onAcceptance={() => onAcceptance(task.id)} />
+      <SolidWorksResult task={task} threadId={threadId}
+        onAcceptance={hasTaskAcceptance(task) ? () => onAcceptance(task.id) : undefined} />
       {otherFiles.length > 0 && <details className="task-history">
         <summary>其他成果 ({otherFiles.length})</summary>
         <ul className="result-files" aria-label="其他成果文件">{otherFiles.map(file =>
@@ -424,14 +455,6 @@ function Plan({ task, threadId, refresh, currentVersion, closeReview }) {
       </>}
       {plan.expectedDocument && <p>目标文档 <code>{plan.expectedDocument}</code></p>}
       {plan.outputNames?.length > 0 && <p>工作区输出 {plan.outputNames.join("、")}</p>}
-      {plan.acceptanceRules?.length > 0 && <>
-        <h4>保存副本验收</h4>
-        <ul>{plan.acceptanceRules.map((rule, index) =>
-          <li key={index}>{rule.basis?.label || rule.rule} · {rule.output || "模型成果"} ·{" "}
-            {rule.unresolved || `${rule.expected} ${rule.unit}（允许偏差 ±${rule.tolerance}）`}
-            {rule.basis?.source && <small>{rule.basis.source}</small>}
-          </li>)}</ul>
-      </>}
       {plan.resumeCheckpoint && <p>沿用已保存的前 {plan.resumeCheckpoint.completed} 步。</p>}
       {task.progressCheckpoint && task.status === "failed" &&
         <p>已保存前 {task.progressCheckpoint.completed} 步，最后一步为 <code>{task.progressCheckpoint.lastStep}</code>。</p>}
@@ -447,6 +470,7 @@ function Plan({ task, threadId, refresh, currentVersion, closeReview }) {
     {task.kind === "solidworks" && <section aria-label="SolidWorks 建模参数">
       <h4>SolidWorks 建模参数</h4><PartDimensions part={plan.radialPart} />
     </section>}
+    {plan.modelRequirements && <SolidWorksRequirements requirements={plan.modelRequirements} />}
     {task.kind === "create" && <>{plan.planV2
       ? <CadPlanTable plan={plan.planV2} requirements={plan.requirements} />
       : <><GeometryTable entities={plan.geometry.entities} unit={plan.unit} /><AnnotationTable geometry={plan.geometry} /></>}
@@ -660,7 +684,7 @@ export default function EngineeringPanel({ threadId, kind, refreshKey, onDeliver
   const { tasks, parameters, refresh } = provided ?? local;
   const loaded = Boolean(provided) || local.loaded;
   const errorMessage = error || (provided ?? local).error;
-  const reviewTask = tasks.find(task => task.id === review?.taskId);
+  const reviewTask = review && currentTask(review.taskId, new Map(tasks.map(task => [task.id, task])));
 
   useEffect(() => {
     if (!onDelivered) return;
@@ -761,16 +785,25 @@ export default function EngineeringPanel({ threadId, kind, refreshKey, onDeliver
     <div className="engineering-content">
     <section {...region("tasks")}>
       {!visible.length && <EmptyState icon="task" title="暂无任务" description="在对话里描述工程需求，任务单会显示在这里。" />}
-      {visible.map(task => <button type="button" className="engineering-task task-review-trigger" data-tutorial-task={task.id}
-        aria-haspopup="dialog" key={task.id} onClick={() => setReview({ taskId: task.id, view: "plan" })}>
-        <Icon name={task.kind === "wps" ? "file" : task.kind.startsWith("solidworks") ? "block" : "drawing"} />
-        <span className="task-list-title">
-          <strong title={task.plan.outputTitle || kinds[task.kind]}>{task.plan.outputTitle || kinds[task.kind]}</strong>
-          <TaskExecutionTime task={task} />
-        </span>
-        <TaskStatus task={task} />
-        <Icon name="chevron" />
-      </button>)}
+      {visible.map(task => <Fragment key={task.id}>
+        <button type="button" className="engineering-task task-review-trigger" data-tutorial-task={task.id}
+          aria-haspopup="dialog" onClick={() => setReview({ taskId: task.id, view: "plan" })}>
+          <Icon name={task.kind === "wps" ? "file" : task.kind.startsWith("solidworks") ? "block" : "drawing"} />
+          <span className="task-list-title">
+            <strong title={task.plan.outputTitle || kinds[task.kind]}>{task.plan.outputTitle || kinds[task.kind]}</strong>
+            <TaskExecutionTime task={task} />
+          </span>
+          <TaskStatus task={task} />
+          <Icon name="chevron" />
+        </button>
+        {task.kind.startsWith("solidworks") && (task.status === "verifying" ||
+          (task.status === "executing" && task.parallelProgress?._model?.preview)) &&
+          <div className="sw-task-list-actions">
+            <SolidWorksLiveButton task={task} />
+            {task.status === "verifying" && <Button size="sm" aria-haspopup="dialog"
+              onClick={() => setReview({ taskId: task.id, view: "acceptance" })}>查看验收</Button>}
+          </div>}
+      </Fragment>)}
       {!kind && <SolidWorksToolDirectory />}
     </section>
     <section {...region("parameters")} className="shared-parameters">
@@ -810,8 +843,9 @@ export default function EngineeringPanel({ threadId, kind, refreshKey, onDeliver
     {errorMessage && <p role="alert">{errorMessage}</p>}
     </div>
     </details>
-    {reviewTask && <TaskReviewDialog key={reviewTask.id} task={reviewTask} threadId={threadId} currentVersion={parameters.version}
-      view={review.view} setView={view => setReview(request => ({ ...request, view }))} refresh={refresh} onClose={() => setReview(null)}
+    {reviewTask && <TaskReviewDialog key={review.taskId} task={reviewTask} threadId={threadId} currentVersion={parameters.version}
+      view={review.view === "acceptance" && hasTaskAcceptance(reviewTask) ? "acceptance" : "plan"}
+      setView={view => setReview(request => ({ ...request, view }))} refresh={refresh} onClose={() => setReview(null)}
       stopButton={stopButton} stopFeedback={stopFeedback} />}
   </>;
 }

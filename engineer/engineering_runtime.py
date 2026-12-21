@@ -4,7 +4,7 @@ import json
 import logging
 import re
 import os
-from contextlib import contextmanager, nullcontext
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from functools import partial
 from uuid import UUID, uuid4
 from typing import Annotated
@@ -22,9 +22,12 @@ from wps_document_workflow import execute_new_document, execute_source_report, e
 from solidworks_workflow import RadialPart, build_radial_part
 from solidworks_tools import execute_sequence, is_final_delivery_stage, primary_solidworks_file, read_resume, resume_manifest, verified_feature_reference
 from solidworks_trace import CURRENT_TRACE, SolidWorksTrace
-from solidworks_parallel import execute_parallel_build
+from solidworks_parallel import WORKERS, execute_parallel_build
+from solidworks_delivery_evidence import load_part_snapshots
+from solidworks_requirement_acceptance import accept_required_parameters, acceptance_state, unavailable_acceptance
+from solidworks_shell_acceptance import inspect_shell_parameters
 from solidworks_background import solidworks_task
-from solidworks_live_preview import MAX_LIVE_MESH_BYTES, live_mesh_path
+from solidworks_live_preview import MAX_LIVE_MESH_BYTES, LivePartPreview, live_mesh_path
 from solidworks_snapshot import has_model_snapshot, model_snapshot_path
 from cad_request_evidence import assess_request
 from cad_resources import verify_resources
@@ -88,7 +91,7 @@ class TaskRequest(BaseModel):
     model_profile: str | None = Field(default=None, max_length=100)
     preview_page: int | None = Field(default=None, ge=0)
     preview_model: int | None = Field(default=None, ge=0)
-    preview_part: str | None = Field(default=None, pattern=r"^[a-zA-Z][a-zA-Z0-9_-]{0,31}$")
+    preview_part: str | None = Field(default=None, pattern=r"^(?:_model|_assembly|[a-zA-Z][a-zA-Z0-9_-]{0,31})$")
     user_id: str
     thread_id: str = Field(default='initial', min_length=1, max_length=100)
     action: str = 'list'
@@ -302,6 +305,13 @@ def solidworks_completion_text(task):
         delivery_progress_text(task["plan"], "completed"),
         f"「{title}」已执行 {delivery.get('stepCount', 0)} 个步骤{name}。",
     ])) + "\n```"
+    if "modelRequirements" in task["plan"]:
+        rows = delivery.get("requirementAcceptance", [])
+        if rows:
+            states = [acceptance_state(row) for row in rows]
+            passed, failed, missing = (states.count(state) for state in ("passed", "failed", "missing"))
+            return f"{summary}\n\n**必要参数验收** · 通过 {passed} 项，实测不符 {failed} 项，待复核 {missing} 项。"
+        return summary
     if ((not is_final_delivery_stage(task["plan"]) or delivery.get("parallel")) and not delivery.get("modelChecks")):
         return summary
     messages = [summary, "### 验收结果"]
@@ -586,8 +596,23 @@ async def execute_task(task):
                 return
             started = True
 
+            def update_parallel(key, **values):
+                def update(row):
+                    row.setdefault("parallelProgress", {}).setdefault(key, {}).update(values)
+                STORE.change(task["owner"], task["id"], update)
+
+            def native_progress(stage, checks):
+                STORE.state(task, "verifying", acceptanceProgress={"stage": stage, "modelChecks": checks})
+
             async def phase(status):
-                STORE.state(task, status)
+                if category == "solidworks" and status == "verifying":
+                    native_progress("正在核对保存的模型", [])
+                else:
+                    STORE.state(task, status)
+
+            if category == "solidworks" and not plan.get("parallelBuild"):
+                preview = LivePartPreview(live_mesh_path(artifact_path, "_model"), app.tool,
+                                          lambda mesh: update_parallel("_model", preview=mesh))
 
             project_library = library_for(plan.get("projectRoot")) if category == "cad" else None
 
@@ -643,13 +668,9 @@ async def execute_task(task):
                                                    edits, plan['calls'], app.UNITS, artifact_id=task['id'], phase=phase,
                                                    repair_dimension_layout=plan.get('repairDimensionLayout', False))
             elif task['kind'] == 'solidworks_mcp' and plan.get("parallelBuild"):
-                def update_parallel(key, **values):
-                    def update(row):
-                        row.setdefault("parallelProgress", {}).setdefault(key, {}).update(values)
-                    STORE.change(task["owner"], task["id"], update)
-
                 result = await execute_parallel_build(task, artifact_path, app.service, app.tool, phase, update_parallel,
-                                                     repair_callback=app.solidworks_repair_callback)
+                                                     repair_callback=app.solidworks_repair_callback,
+                                                     on_verification=native_progress)
             elif task['kind'] == 'solidworks_mcp':
                 trace = SolidWorksTrace(artifact_path.with_suffix(".trace"))
                 def on_node(step, status, detail):
@@ -686,13 +707,14 @@ async def execute_task(task):
                     mode = app.configured_mode(app.DATA / "solidworks")
                     task_service = partial(app.service, solidworks_mode=mode)
                     result = await execute_sequence(plan, artifact_path, task_service, app.tool, phase, on_node=on_node,
+                                                    on_part_preview=preview.snapshot, on_verification=native_progress,
                                                     propose_repair=app.solidworks_repair_callback(plan.get("repairProfile"), trace))
                 finally:
                     CURRENT_TRACE.reset(trace_token)
             elif task['kind'] == 'solidworks':
                 result = await build_radial_part(app.service, app.tool, artifact_path,
                                                  RadialPart.model_validate(plan['radialPart']), Path(template['snapshot']), phase,
-                                                 snapshot=True)
+                                                 snapshot=True, on_part_preview=preview.snapshot)
             else:
                 if "reportRows" in plan:
                     result = await execute_source_report(plan, artifact_path, app.service, app.tool, phase)
@@ -707,6 +729,24 @@ async def execute_task(task):
                 result["projectComponents"] = components
             result['templateVersion'] = template['digest'] if template else None
             result['parameterVersion'] = task['parameterVersion']
+            if category == "solidworks" and is_final_delivery_stage(plan):
+                parameters = plan.get("modelRequirements", {}).get("parameters", ())
+                if parameters:
+                    result["requirementAcceptance"] = unavailable_acceptance(parameters, "模型已保存，参数验收尚未完成。")
+                    STORE.checkpoint(task, result, artifact_path)
+                    def report_progress(stage, rows=None):
+                        progress = {"stage": stage, "saved": True, "rows": rows,
+                                    "modelChecks": result.get("modelChecks", []),
+                                    "files": result.get("files", []), "primaryFile": result.get("primaryFile"),
+                                    "modelSnapshots": result.get("modelSnapshots", {}),
+                                    "snapshotDigest": result.get("snapshotDigest")}
+                        STORE.state(task, "verifying", acceptanceProgress=progress)
+
+                    report_progress("正在读取成品参数")
+                    result["requirementAcceptance"] = await verify_solidworks_requirements(
+                        task, parameters, result, artifact_path, app, on_progress=report_progress,
+                    )
+                    report_progress("正在汇总验收报告", result["requirementAcceptance"])
             STORE.checkpoint(task, result, artifact_path)
             # Delivery is separate from successful execution: recovery never repeats desktop writes.
             with activity("step", "deliver"):
@@ -728,6 +768,71 @@ async def execute_task(task):
             raise
         except Exception as exc:
             await handle_failure(STORE.get(task["owner"], task["id"]), exc, artifact_path, started)
+
+
+async def verify_solidworks_requirements(task, parameters, result, artifact, app, *, on_progress=None):
+    plan = task["plan"]
+    radial = task["kind"] == "solidworks"
+    files = [str(artifact)] if radial else list(result.get("files", ()))
+    stage_evidence = list(result.get("featureLocators", ()))
+    previous_id = None if plan.get("parallelBuild") else plan.get("continuationFrom")
+    visited = {task["id"]}
+    while previous_id and previous_id not in visited:
+        visited.add(previous_id)
+        try:
+            previous = STORE.get(task["owner"], previous_id)
+        except HTTPException:
+            break
+        if previous["thread"] != task["thread"] or previous["kind"] != "solidworks_mcp":
+            break
+        if previous["status"] == "completed":
+            files.extend((previous.get("result") or {}).get("files", ()))
+            stage_evidence.extend((previous.get("result") or {}).get("featureLocators", ()))
+        previous_id = previous["plan"].get("continuationFrom")
+
+    try:
+        mode = app.configured_mode(app.DATA / "solidworks")
+        @asynccontextmanager
+        async def service(name):
+            if plan.get("parallelBuild"):
+                async with WORKERS.lease("SolidWorks 成品验收") as worker:
+                    async with app.service(name, solidworks_worker=worker) as client:
+                        yield client
+            else:
+                async with app.service(name, solidworks_mode=mode) as client:
+                    yield client
+
+        snapshots = await asyncio.to_thread(load_part_snapshots, artifact, result.get("parts", ()))
+        readings = {}
+        if (shell_plan := plan.get("shellMeasurementPlan")) and (path := primary_solidworks_file(result.get("files", []))):
+            files = [str(path)]
+            report = json.loads(artifact.read_text(encoding="utf-8"))
+            steps = {row["id"]: row for row in report["steps"]}
+            pre_cut = {}
+            for station, node in shell_plan.get("preCutCrownNodes", {}).items():
+                rays = steps.get(node, {}).get("result", {}).get("rays", [])
+                hits = rays[0].get("hits", []) if len(rays) == 1 and rays[0].get("status") == "success" else []
+                if hits and hits[0].get("enters"):
+                    pre_cut[station] = hits[0]["point_mm"][2]
+            try:
+                readings = await inspect_shell_parameters(path, shell_plan, service, app.tool, artifact.parent,
+                                                         pre_cut_crowns=pre_cut)
+            except (HTTPException, OSError, ValueError, TimeoutError):
+                logger.warning("SolidWorks shell batch inspection failed for %s", task["id"], exc_info=True)
+        return await accept_required_parameters(
+            parameters, files, service, app.tool,
+            inventory_folder=artifact.parent, profile=plan.get("repairProfile"),
+            radial_result=result if radial else None, radial_path=artifact.resolve() if radial else None,
+            aliases={str(Path(row["path"]).resolve()): row["id"] for row in result.get("parts", ())},
+            parameter_readings=readings, stage_evidence=stage_evidence,
+            part_snapshots=snapshots, native_checks=result.get("modelChecks", ()),
+            manifest=plan.get("parallelBuild"),
+            evidence_path=artifact.with_suffix(".evidence.json"), on_progress=on_progress,
+            conditions=plan.get("modelRequirements", {}).get("conditions", ()),
+        )
+    except Exception:
+        logger.warning("SolidWorks parameter verification failed for task %s", task["id"], exc_info=True)
+        return unavailable_acceptance(parameters, "验收过程未取得可核对的结果。")
 
 
 def wps_input_unchanged(plan, path):
@@ -1106,7 +1211,13 @@ async def file_request(request):
         raise HTTPException(404, '任务不属于当前对话。')
     if body.action == "live_model":
         parts = (task["plan"].get("parallelBuild") or {}).get("parts", ())
-        if not body.preview_part or not any(part["id"] == body.preview_part for part in parts):
+        allowed = {part["id"] for part in parts}
+        if task["kind"] in {"solidworks", "solidworks_mcp"}:
+            if not parts:
+                allowed.add("_model")
+            elif task["plan"]["parallelBuild"].get("assembly"):
+                allowed.add("_assembly")
+        if not body.preview_part or body.preview_part not in allowed:
             raise HTTPException(404, "找不到该任务中的零件。")
         path = live_mesh_path(task_artifact(task, app.DATA), body.preview_part)
         if (path.is_symlink() or path.parent.is_symlink() or not path.is_file()
@@ -1147,7 +1258,9 @@ async def file_request(request):
         path = Path(task['plan']['sourcePath'])
         if digest(path) != task['plan']['sourceDigest']:
             raise HTTPException(409, '来源已变化，请重新核对。')
-    elif task['status'] == 'completed':
+    elif (task['status'] == 'completed' or
+          (task['status'] == 'verifying' and task["kind"] in {"solidworks", "solidworks_mcp"}
+           and (task.get("acceptanceProgress") or {}).get("saved") and (preview or model_snapshot))):
         verified_result = STORE.recovered_result(task)
         if verified_result is None:
             raise HTTPException(409, '成果缺少完整校验记录，请先核对。')

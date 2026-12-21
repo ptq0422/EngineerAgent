@@ -5,7 +5,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from starlette.exceptions import HTTPException
 
@@ -34,6 +34,63 @@ def call(step, tool, **arguments):
 
 
 class SolidWorksToolTests(unittest.IsolatedAsyncioTestCase):
+    def test_shell_does_not_silently_ignore_an_unregistered_face_selector(self):
+        catalog = {"create_shell": {"name": "create_shell", "schema": {"type": "object"}}}
+        bad = call("shell", "create_shell", input_data={"thickness": 2.4, "face_points": [[0, 0, 0]]})
+        with self.assertRaisesRegex(HTTPException, "face_points.*用 faces"):
+            validate_sequence([bad], catalog)
+        good = call("shell", "create_shell", input_data={"thickness": 2.4, "faces": [[0, 0, 0]]})
+        self.assertEqual([], validate_sequence([good], catalog))
+
+    def test_shell_probe_uses_measured_hole_diameter_and_distinguishes_missing_readings(self):
+        from solidworks_requirement_acceptance import measured_acceptance
+        from solidworks_shell_acceptance import evaluate_shell
+
+        plan = {"openingZ": 0, "stations": [], "thicknessSamples": [], "thickness": 2.4,
+                "openingSamples": [[0, 0]], "holeSearchRadius": 5, "holes": [{"id": "J1", "x": 10, "y": 0}]}
+        plane = {"id": "base", "type": "plane", "normal": [0, 0, -1], "point_mm": [0, 0, 0]}
+        hole = {"id": "hole", "type": "cylinder", "role": "hole", "axis": [0, 0, 1],
+                "axis_point_mm": [10.1, 0, 20], "radius_mm": 11.5, "box_mm": [0, 0, 19, 20, 10, 22]}
+        rays = {"SH.OPEN.1": [{"id": "base", "point_mm": [0, 0, 0]}]}
+        readings = evaluate_shell(plan, [plane, hole], rays, {})
+        self.assertFalse(readings["SH.OPEN"]["actual"])
+        self.assertNotIn("J1.THROUGH", readings)
+        self.assertEqual("failed", measured_acceptance({"specification": "24 mm"}, readings["J1.D"])["status"])
+        self.assertEqual("passed", measured_acceptance(
+            {"specification": "10", "comparison": {"unit": "mm", "tolerance": 0.2}}, readings["J1.X"])["status"])
+
+    async def test_half_ellipse_trim_recipe_is_rejected_before_touching_the_model(self):
+        operations = [
+            call("part", "create_part"), call("sk3", "create_sketch", plane="Top"),
+            call("el3", "add_ellipse", major_axis=170, minor_axis=56),
+            call("ln3", "add_line", x1=-87, y1=0, x2=87, y2=0),
+            call("trim3", "sketch_trim", point=[0, 28]),
+            call("left3", "sketch_trim", point=[-86, 0]),
+            call("right3", "sketch_trim", point=[86, 0]),
+            call("exit3", "exit_sketch"),
+        ]
+        catalog = {name: {"name": name, "schema": {"type": "object"}} for name in
+                   {*(row["tool"] for row in operations), "add_equation_curve"}}
+        with self.assertRaisesRegex(HTTPException, r"trim3.*add_equation_curve"):
+            validate_sequence(operations, catalog)
+        # A previously queued plan is checked before the executor opens a native session.
+        service, tool, phase = AsyncMock(), AsyncMock(), AsyncMock()
+        plan = {"operations": operations}
+        update = Mock()
+        with self.assertRaisesRegex(HTTPException, r"trim3.*add_equation_curve"):
+            await execute_sequence(plan, Path("unused.json"), service, tool, phase, on_node=update)
+        service.assert_not_called()
+        tool.assert_not_called()
+        update.assert_called_once()
+        self.assertEqual(("trim3", "failed"), update.call_args.args[:2])
+        repaired = operations[:2] + [
+            call("el3", "add_equation_curve", x_expression="85*cos(t)", y_expression="-28*sin(t)",
+                 range_start=0, range_end="pi"),
+            call("ln3", "add_line", x1=-85, y1=0, x2=85, y2=0),
+        ] + operations[-1:]
+        self.assertEqual([], validate_sequence(repaired, catalog))
+        self.assertEqual([], validate_sequence(operations[:5] + operations[-1:], catalog))
+
     def test_plan_validates_known_fields_with_nested_result_references(self):
         catalog = {
             "list_components": {"name": "list_components", "schema": {"type": "object"}},

@@ -176,6 +176,17 @@ def workspace_visuals(folder, paths, limit=VISUAL_LIMIT, start=1):
     return images, notices
 
 
+def workspace_document_chunks(folder, relative):
+    root = Path(folder).resolve()
+    try:
+        path = scoped_path(root, relative)
+        if path.suffix.casefold() in DOCUMENT_SUFFIXES and path.stat().st_size <= VISUAL_FILE_LIMIT:
+            return file_chunks(path, cell_addresses=True)
+    except Exception as exc:
+        logger.info("Could not read workspace document (%s)", type(exc).__name__)
+    return []
+
+
 def prepare_attachment(body, data_dir):
     name = body.name
     suffix = Path(name).suffix.lower()

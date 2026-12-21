@@ -2,7 +2,7 @@
 
 import { Fragment } from "react";
 import { MessagePrimitive, useAuiState } from "@assistant-ui/react";
-import { drawingOwner } from "../../lib/task-progress.mjs";
+import { currentTask, drawingOwner } from "../../lib/task-progress.mjs";
 import { fileReference, ReferenceChip } from "../reference-chip";
 import Icon from "../ui-icon";
 import { WebReferences } from "../web-reference";
@@ -12,6 +12,7 @@ import ToolCallList from "../tool-call-card";
 import TaskTimeline, { openTaskReview } from "../task-timeline";
 import ArtifactCard from "../artifact-card";
 import SolidWorksResult from "../solidworks-result";
+import { hasTaskAcceptance } from "../task-acceptance";
 import { WorkbenchPreviewButton } from "../file-preview";
 import WorkflowConfirmation from "./workflow-confirmation";
 import { markdownParts } from "./markdown-text";
@@ -44,7 +45,7 @@ function DrawingOutput({ task, threadId, drawingId, savedPath, verification, cur
 function FileOutput({ task, threadId }) {
   const { kind, plan, result } = task;
   if (kind.startsWith("solidworks")) return <SolidWorksResult task={task} threadId={threadId}
-    onAcceptance={() => openTaskReview(task, threadId, "acceptance")} />;
+    onAcceptance={hasTaskAcceptance(task) ? () => openTaskReview(task, threadId, "acceptance") : undefined} />;
   const name = result?.filename || plan?.outputTitle || "WPS 文档";
   const url = "/api/tasks?" + new URLSearchParams({ thread: threadId || task.thread, file: task.id });
   return <ArtifactCard kind="docx" name={name} downloadHref={url} meta="WPS 文档">
@@ -76,7 +77,8 @@ export default function AgentMessage() {
 
   // 任务优先按 id 关联；历史消息没有 id 时退回用产物 id 匹配。
   const ids = engineeringTaskIds?.length ? engineeringTaskIds : engineeringTaskId ? [engineeringTaskId] : [];
-  const messageTasks = ids.length ? ids.map(taskId => tasks.find(item => item.id === taskId)).filter(Boolean)
+  const byId = new Map(tasks.map(task => [task.id, task]));
+  const messageTasks = ids.length ? [...new Set(ids.map(taskId => currentTask(taskId, byId)).filter(Boolean))]
     : cadId ? tasks.filter(item => item.result?.cadId === cadId) : [];
   const allTasksCompleted = messageTasks.length > 0 && (!ids.length || messageTasks.length === ids.length) &&
     messageTasks.every(item => item.status === "completed");
