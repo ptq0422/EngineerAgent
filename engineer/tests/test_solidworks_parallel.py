@@ -390,7 +390,10 @@ async def check_parallel_delivery(tmp_path, failure):
         updates.setdefault(key, {}).update(values)
 
     with (patch.object(parallel, "plan_unit", plan_unit), patch.object(parallel, "execute_sequence", execute),
-          patch.object(parallel, "catalog_for", AsyncMock(return_value={"open_model": {}, "generate_drawing_package": {}})),
+          patch.object(parallel, "catalog_for", AsyncMock(return_value={
+              "open_model": {}, "close_model": {}, "list_components": {}, "verify_model": {},
+              "check_interference": {}, "generate_drawing_package": {},
+          })),
           patch.object(parallel, "validate_sequence"), patch.object(parallel, "verify_assembly_references", return_value={
               "verdict": "fail" if failure == "assembly_references" else "pass", "message": "reference check",
           }),
@@ -403,6 +406,13 @@ async def check_parallel_delivery(tmp_path, failure):
             assert Path(updates["base"]["savedPath"]).parent == tmp_path / "02_零件" / batch
             assert updates["pin"]["status"] == "failed"
             assert updates["_assembly"]["status"] == "waiting"
+        elif failure in {"assembly_references", "references_rewritten"}:
+            with pytest.raises(HTTPException, match="总装任务未能完成"):
+                await pending
+            assert updates["_assembly"]["status"] == "failed"
+            assert "_drawing" not in bound and not updates["_assembly"].get("verifiedReferences")
+            expected = "reference check" if failure == "assembly_references" else "文件发生变化"
+            assert expected in updates["_assembly"]["error"]
         elif failure == "drawing_save":
             with pytest.raises(HTTPException, match="总装任务未能完成"):
                 await pending
@@ -422,12 +432,10 @@ async def check_parallel_delivery(tmp_path, failure):
             assert Path(updates["_assembly"]["savedPath"]).parent == tmp_path / "03_装配" / batch
             assert updates["_assembly"]["status"] == "completed"
             assert updates["_assembly"]["done"] == updates["_assembly"]["total"]
-            assert ("assemblyReference" in result) == (failure != "assembly_references")
+            assert "assemblyReference" in result
             if failure == "assembly_verification":
                 assert result["modelChecks"][0]["result"]["verdict"] == "fail"
                 assert result["modelChecks"][0]["document"] == "fixture.sldasm"
-            if failure == "assembly_references":
-                assert result["modelChecks"][-1]["result"]["verdict"] == "fail"
             if failure == "part_node":
                 assert recovery_requests == [("pin", "nativeStep", "草图轮廓需要修复")]
                 assert "pin.retry" in bound and "base.retry" not in bound

@@ -1137,7 +1137,16 @@ class LimitDriveInput(BaseModel):
     value: float = Field(allow_inf_nan=False, description="Absolute mate value in mm or degrees, including datum offset")
 
 
+class AngularDriveInput(BaseModel):
+    follower_limit: str | None = Field(default=None, min_length=1, description="Unique native follower limit to re-engage before pose readback")
+    axis: Literal["X", "Y", "Z"]
+    reference: str = Field(min_length=1, description="Stationary reference component")
+    mate: str = Field(min_length=1, description="Existing unsuppressed mechanical mate")
+    follower: str = Field(min_length=1, description="Observed only, never driven")
+
+
 class SolvePoseInput(ComponentDofInput):
+    angular_drive: AngularDriveInput | None = Field(default=None, description="Transient native angle drive for transmission tests on disposable assemblies")
     draft_probe: bool = Field(default=False, description="Pre-save probe of a new unsaved assembly only")
     limit_drive: LimitDriveInput | None = Field(default=None, description="Drive an existing mate dimension on a read-only inspection copy or new assembly probe")
     assembly_path: str = Field(min_length=1, description="Expected active assembly full path")

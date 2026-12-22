@@ -33,6 +33,14 @@ function operationSteps(state, status) {
   });
 }
 
+const motionMethods = {
+  position: "驱动读数", size: "整机长度", bounds: "整机边界", travel: "驱动行程", limits: "原生限位",
+  driver_angle: "累计转角", follower_travel: "从动行程", lead: "每转位移", ratio: "传动比",
+  interference: "总装干涉", clearance: "最近表面距离", plane_position: "总装端面坐标",
+  plane_distance: "端面距离", diametral_clearance: "直径间隙", radial_clearance: "径向间隙",
+  coaxial: "同轴", coplanar: "共面", parallel: "平行", perpendicular: "垂直",
+};
+
 function ProjectProgress({ task, build, progress, finished }) {
   const project = task.plan.mechanicalProject || {};
   const assembly = progress._assembly || {};
@@ -47,21 +55,28 @@ function ProjectProgress({ task, build, progress, finished }) {
   const total = motions.reduce((n, m, i) => n + (runs[i]?.total ?? m.samples), 0);
   const blocked = ["failed", "interrupted"].includes(task.status);
   const saved = finished === build.parts.length;
-  const checked = assembly.verifiedReferences || task.result?.assemblyReference;
+  const checked = assembly.verifiedReferences || receipt.assemblyReference;
+  const delivered = receipt.modelDelivery?.status === "delivered" || !!receipt.assemblyReference;
+  const staticOnly = receipt.modelDelivery?.staticOnly || assembly.assemblyPlacement?.staticOnly;
+  const motionState = receipt.motionAcceptance?.status || (runs.some(r => r.status === "failed") ? "failed"
+    : runs.length && runs.length === motions.length && runs.every(r => r.status === "passed") ? "passed"
+    : task.status === "completed" || staticOnly ? "incomplete" : runs.length ? "active" : "waiting");
   const active = ["executing", "verifying"].includes(task.status);
   const terminal = acceptance?.status || (task.status === "completed" ? "incomplete" : null);
   const state = (done, ready) => done ? "passed" : !ready ? "waiting" : blocked ? "failed" : active ? "active" : "waiting";
+  const motionTask = task.plan.motionTask;
+  const isStatic = task.plan.stageKind === "static";
   const stages = [
-    ["零件", state(saved, true)],
-    ["总装", state(checked, saved)],
-    ...(motions.length ? [["运动预检", state(assembly.preflight?.status === "passed",
-      saved && !!assembly.preflight)], ["姿态采样", state(total > 0 && reached === total, !!checked)]] : []),
-    ["工程验收", terminal || state(false, !!checked && (!motions.length || reached === total))],
+    [motionTask ? "复用零件" : "零件", state(saved, true)],
+    [motionTask ? "运动总装" : isStatic ? "静态总装" : "总装", state(checked, saved)],
+    ["3D 交付", state(delivered, !!checked)],
+    ...(motions.length ? [["运动验收", motionState]] : []),
+    [isStatic ? "静态验收" : motionTask ? "结果汇总" : "工程验收", terminal || state(false, delivered)],
   ];
   const faults = [...(project.failures || []), ...(assembly.faults || [])];
   const history = project.history || [];
   const status = { passed: "通过", failed: "未通过", active: "执行中", incomplete: "待复核", waiting: "等待" };
-  const mode = { resume: "工程续建", inspect: "总装复测", revise: "设计变更", build: "机械工程" };
+  const mode = { motion: "运动任务", resume: "工程续建", inspect: "总装复测", revise: "设计变更", build: isStatic ? "静态建模" : "机械工程" };
   return <div className="sw-project">
     <div className="sw-project-title">
       <strong>{mode[project.mode] || "机械工程"} · 第 {project.generation || 1} 次</strong>
@@ -74,6 +89,12 @@ function ProjectProgress({ task, build, progress, finished }) {
         <span aria-hidden="true" />{title}<small>{status[value]}</small>
       </li>)}
     </ol>
+    {delivered && <div className="sw-delivery-note" role="status">
+      <strong>{motionTask ? "运动总装" : isStatic ? "静态总装" : "3D 总装"}已交付</strong>
+      <span>{staticOnly ? "固定布局 · 需补建运动配合" :
+        motions.length && ["failed", "incomplete"].includes(motionState)
+          ? "运动验收需复核，已保存的总装可独立打开和复测" : "已核对总装文件与零件引用"}</span>
+    </div>}
     <div className="sw-project-metrics" role="status">
       <span>零件 <b>{finished} / {build.parts.length}</b></span>
       {reused > 0 && <span>复用 <b>{reused}</b></span>}
@@ -108,17 +129,26 @@ function ProbeProgress({ probe, diagnosing }) {
   const state = diagnosing ? "checking" : probe.status;
   return <div className="sw-probe" data-state={state}>
     <div className="sw-motion-heading" role="status">
-      <strong>装配预检 · {diagnosing ? "正在诊断配合" : probe.phase}</strong>
+      <strong>历史装配预检 · {diagnosing ? "正在诊断配合" : probe.phase}</strong>
       {probe.total > 0 && <span>{state === "passed" ? "已复位" : probe.step + " / " + probe.total}</span>}
     </div>
     {probe.study && <span>{probe.study}{probe.target != null && " · 目标 " + Number(probe.target.toFixed(5)) + " " + probe.unit}</span>}
     {!!probe.steps?.length && <details>
       <summary>试驱动 {probe.steps.length} 次 · 最近实测 {last.actual} {last.unit}</summary>
-      {probe.steps.map((s,i) => <div key={i} data-state={s.reached && !s.interference ? "passed" : "failed"}>
-        {s.study} · {Number(s.target.toFixed(5))} → {s.actual} {s.unit} · {s.interference || (s.reached ? "到位" : "偏离")}
+      {probe.steps.map((s,i) => <div key={i} data-state={s.reached && !s.interference && s.transmission?.passed !== false ? "passed" : "failed"}>
+        {s.study} · {Number(s.target.toFixed(5))} → {s.actual} {s.unit} · {s.interference || (s.reached ? "主动到位" : "偏离")}
+        {s.transmission && <small> · 从动 {s.transmission.actual} {s.transmission.unit}
+          {s.transmission.passed ? " · 随动一致" : " · 随动异常"}</small>}
+        {s.drive?.angular?.passiveLimit?.restored && <small> · 已恢复限位</small>}
       </div>)}
     </details>}
-    {probe.capabilities?.map((c, i) => <small key={i}>{c.study} · {c.mode === "solver" ? "求解器驱动" : "配合参数驱动"} · {c.method}</small>)}
+    {probe.transmissions?.map((plan,i) => <div className="sw-transmission" key={i}>
+      <strong>{plan.input} → {plan.output}</strong>
+      <small>{plan.mate} · 预计行程 {Number(plan.requiredSpan.toFixed(5))} {plan.outputUnit}</small>
+      {plan.passiveLimit && <small>分步求解 · 恢复 {plan.passiveLimit.name} 后取证</small>}
+    </div>)}
+    {probe.capabilities?.map((c, i) => <small key={i}>{c.study} · {c.method === "temporary_angle" ? "临时角度驱动" :
+      c.mode === "solver" ? "求解器驱动" : "配合参数驱动"}</small>)}
     {probe.detail && <span>{probe.detail}</span>}
     {probe.repairs?.length > 0 && <details><summary>装配修复记录 · {probe.repairs.length}</summary>
       {probe.repairs.map(item => <p key={item.attempt}>第 {item.attempt} 次 · {item.detail} {item.action}</p>)}
@@ -220,13 +250,43 @@ export default function SolidWorksParallelProgress({ task, showPlan = false, bef
       ].filter(Boolean).join(" · ")}</span>}
     </div>
     {showPlan && <details><summary>共享设计要求</summary><p>{build.shared_requirements}</p></details>}
-    {build.assembly?.motions?.length > 0 && <details className="sw-motion-plan">
-      <summary>机构运动计划 · {build.assembly.motions.length} 项</summary>
-      {build.assembly.motions.map((m, i) => <p key={i}>{m.name} · {m.driver} 相对 {m.reference} · {m.direction < 0 ? "−" : "+"}{m.axis} 轴
-        {m.kind === "linear" ? "平移" : "旋转"} {m.start} ～ {m.end} {m.kind === "linear" ? "mm" : "°"}
-        {m.limit ? " · 原生限位" : " · 指定采样范围"} · 至少 {m.samples} 个姿态
-        {m.rigid_group?.length > 0 && " · 刚性随动 " + m.rigid_group.join("、")}
-        {m.stationary?.length > 0 && " · 静止 " + m.stationary.join("、")}</p>)}
+    {showPlan && task.plan.stageKind === "static" && <details className="sw-motion-plan">
+      <summary>本次仅验收静态模型 · 交付后可选运动任务</summary>
+      {task.plan.motionIntent?.parameters?.map(row => <p key={row.id}>{row.id} · {row.parameter}　{row.specification}</p>)}
+      <p>运动要求仅作为设计依据，不计入本次验收。</p>
+    </details>}
+    {build.assembly?.motions?.length > 0 && <details className="sw-motion-plan" open={showPlan && !!task.plan.motionTask}>
+      <summary>运动任务单 · {build.assembly.motions.length} 个工况</summary>
+      {task.plan.motionTask && <p>源总装　{task.plan.motionTask.sourceAssembly.split(/[\\/]/).at(-1)} · 复用 {build.parts.length} 种零件
+        {task.plan.motionTask.note && <><br />补充要求　{task.plan.motionTask.note}</>}</p>}
+      {build.assembly.motions.map((m, i) => {
+        const unit = m.kind === "linear" ? "mm" : "°";
+        return <article className="sw-motion-case" key={i}>
+          <strong>{i + 1}　{m.name}</strong>
+          <p>{m.instance || m.driver} 相对 {m.reference_instance || m.reference} · {m.direction < 0 ? "−" : "+"}{m.axis} 轴
+            {m.kind === "linear" ? "平移" : "旋转"}</p>
+          <div className="sw-project-metrics">
+            <span>范围 <b>{m.start} ～ {m.end} {unit}</b></span>
+            <span>初态 <b>{m.initial} {unit}</b></span>
+            <span>{m.limit ? "原生限位" : "采样范围"} · 至少 {m.samples} 个姿态</span>
+          </div>
+          {!!m.rigid_group?.length && <p>刚性随动　{m.rigid_group.join("、")}</p>}
+          {!!m.stationary?.length && <p>保持静止　{m.stationary.join("、")}</p>}
+          {m.follower && <p>从动件　{m.follower} · {m.follower_axis} 轴</p>}
+          {m.checks?.map(c => {
+            const row = task.plan.modelRequirements?.parameters?.find(r => r.id === c.requirement);
+            const binding = build.assembly.interfaces?.find(item => item.requirement === c.requirement);
+            const method = motionMethods[binding?.operation || c.operation] || "装配接口";
+            const pair = [binding?.left, binding?.right].filter(Boolean).map(s => s.instance || s.part);
+            return <div className="sw-motion-binding" key={c.requirement}>
+              <span>{c.requirement} · {row?.parameter || method}　{row?.specification}
+                <small>{method}{pair.length > 0 && " · " + pair.join(" / ")}{row?.axis && " · " + row.axis + " 轴"}</small>
+              </span>
+              <b>{c.at?.length ? "驱动值 " + c.at.join("、") + " " + unit : "全工况"}</b>
+            </div>;
+          })}
+        </article>;
+      })}
     </details>}
     <ul className="sw-parallel-units">
       {build.parts.map(part => <ParallelUnit key={part.id} job={{ ...part, icon: "block" }}

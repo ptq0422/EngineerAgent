@@ -22,7 +22,7 @@ from wps_document_workflow import execute_new_document, execute_source_report, e
 from solidworks_workflow import RadialPart, build_radial_part
 from solidworks_tools import execute_sequence, is_final_delivery_stage, primary_solidworks_file, read_resume, resume_manifest, verified_feature_reference
 from solidworks_trace import CURRENT_TRACE, SolidWorksTrace
-from solidworks_project import acceptance_summary, blocked_project, recovery_plan, require_delivery, verify_receipts
+from solidworks_project import acceptance_summary, motion_summary, blocked_project, recovery_plan, require_delivery, verify_receipts
 from solidworks_parallel import WORKERS, execute_parallel_build
 from solidworks_delivery_evidence import load_part_snapshots
 from solidworks_requirement_acceptance import accept_required_parameters, acceptance_state, unavailable_acceptance
@@ -84,6 +84,8 @@ PlotCoordinate = Annotated[float, Field(ge=0, le=1, allow_inf_nan=False)]
 
 
 class TaskRequest(BaseModel):
+    motion_note: str = Field(default="", max_length=2000)
+    mesh_version: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     review_snapshot: str | None = Field(default=None, max_length=64)
     plot_focus: tuple[PlotCoordinate, PlotCoordinate] | None = None
     review_attachment: UUID | None = None
@@ -308,6 +310,13 @@ def solidworks_completion_text(task):
         delivery_progress_text(task["plan"], "completed"),
         f"「{title}」已执行 {delivery.get('stepCount', 0)} 个步骤{name}。",
     ])) + "\n```"
+    if delivery.get("modelDelivery"):
+        summary += ("\n\n**3D 总装已交付** · 固定布局版本，运动配合未完成。" if delivery["modelDelivery"].get("staticOnly")
+                    else "\n\n**3D 总装已交付** · 已核对总装文件与零件引用。")
+        if task["plan"].get("stageKind") == "static":
+            summary += "\n\n本次验收仅覆盖静态模型。如需验证运动，可在成果中选择“生成运动任务单”，核对工况后单独执行。"
+        if delivery.get("motionAcceptance") and not delivery.get("motionStudies"):
+            summary += "\n\n机构运动尚未完成验收，可在现有总装上复测。"
     if delivery.get("motionStudies"):
         lines = []
         for study in delivery["motionStudies"]:
@@ -507,6 +516,16 @@ def remember_failure_note(task, events=()):
     note_id = current_failure_note_id(task)
     if existing := task.get("failureNotes", {}).get(note_id):
         return existing if existing["status"] == "pending" else None
+    block = task.get("projectBlock") or {}
+    if block.get("stage") == "acceptance" and task.get("parallelProgress", {}).get("_assembly", {}).get("savedPath"):
+        text = (f"「{task['plan'].get('outputTitle') or '总装'}」交付或验收中断。{task['error']}\n\n"
+                f"已记录 {len(block.get('parts', []))} 个零件及总装的保存路径，"
+                "总装引用检查已通过。可核对文件版本后复测。")
+        note = {"id": note_id, "taskId": task["id"], "attempt": task.get("attempt", 0),
+                "createdAt": now(), "status": "ready", "text": text, "model": None}
+        STORE.change(task["owner"], task["id"],
+                     lambda row: row.setdefault("failureNotes", {}).setdefault(note_id, note))
+        return None
     progress = task.get("progressCheckpoint") or {}
     partial = task.get("partialResult") or {}
     repairs = [
@@ -592,7 +611,7 @@ async def execute_task(task):
         artifact_path = task_artifact(task, app.DATA)
         started = False
         try:
-            recovered = STORE.recovered_result(task)
+            recovered = await recovered_delivery(task)
             if recovered:
                 STORE.state(task, 'completed', result=recovered, error='已有校验完成的成果，可直接下载。')
                 return
@@ -755,9 +774,12 @@ async def execute_task(task):
             if category == "solidworks" and is_final_delivery_stage(plan):
                 parameters = plan.get("modelRequirements", {}).get("parameters", ())
                 motions = ((plan.get("parallelBuild") or {}).get("assembly") or {}).get("motions")
-                if parameters or motions:
+                if parameters or motions or result.get("assemblyReference"):
                     result["requirementAcceptance"] = unavailable_acceptance(parameters, "模型已保存，参数验收尚未完成。")
-                    if not plan.get("mechanicalProject"):
+                    if result.get("assemblyReference"):
+                        # Commit the versioned 3D delivery before opening any inspection copy.
+                        await checkpoint_assembly(task, result, artifact_path)
+                    else:
                         STORE.checkpoint(task, result, artifact_path)
                     def report_progress(stage, rows=None):
                         progress = {"stage": stage, "saved": True, "rows": rows,
@@ -765,14 +787,20 @@ async def execute_task(task):
                                     "files": result.get("files", []), "primaryFile": result.get("primaryFile"),
                                     "modelSnapshots": result.get("modelSnapshots", {}),
                                     "snapshotDigest": result.get("snapshotDigest")}
+                        if result.get("modelDelivery"):
+                            progress["modelDelivery"] = result["modelDelivery"]
                         if result.get("motionStudies"):
                             progress["motionStudies"] = result["motionStudies"]
                         STORE.state(task, "verifying", acceptanceProgress=progress)
 
-                    report_progress("正在读取成品参数")
-                    result["requirementAcceptance"] = await verify_solidworks_requirements(
-                        task, parameters, result, artifact_path, app, on_progress=report_progress,
-                    )
+                    if parameters or motions:
+                        report_progress("运动总装已保存，正在核对组件和初态" if plan.get("motionTask") else
+                                        "3D 总装已交付，正在核对成品参数" if result.get("modelDelivery") else "正在读取成品参数")
+                        result["requirementAcceptance"] = await verify_solidworks_requirements(
+                            task, parameters, result, artifact_path, app, on_progress=report_progress,
+                        )
+                    if motions:
+                        result["motionAcceptance"] = motion_summary(plan, result)
                     report_progress("正在汇总验收报告", result["requirementAcceptance"])
             if plan.get("mechanicalProject"):
                 await asyncio.to_thread(verify_receipts, plan, result, digest)
@@ -785,7 +813,7 @@ async def execute_task(task):
             task = STORE.get(task['owner'], task['id'])
             manual_stop = task.get('stopRequestedAt')
             try:
-                result = STORE.recovered_result(task)
+                result = await recovered_delivery(task)
             except Exception:
                 result = None
             if result:
@@ -800,11 +828,44 @@ async def execute_task(task):
             await handle_failure(STORE.get(task["owner"], task["id"]), exc, artifact_path, started)
 
 
+async def recovered_delivery(task):
+    result = STORE.recovered_result(task)
+    if result and result.get("modelDelivery"):
+        await asyncio.to_thread(verify_receipts, task["plan"], result, digest)
+    return result
+
+
+async def checkpoint_assembly(task, result, artifact_path):
+    plan = task["plan"]
+    require_delivery(plan, result)
+    await asyncio.to_thread(verify_receipts, plan, result, digest)
+    ref = result["assemblyReference"]
+    primary = Path(ref["path"])
+    result.update(await asyncio.to_thread(register_saved_output, primary))
+    result.update(primaryFile=str(primary), filename=primary.name,
+                  modelDelivery={"status":"delivered", "digest":ref["digest"],
+                                 "staticOnly":bool((result.get("assemblyPlacement") or {}).get("staticOnly"))},
+                  projectAcceptance=acceptance_summary(plan, result))
+    if motion := motion_summary(plan, result):
+        result["motionAcceptance"] = motion
+    STORE.checkpoint(task, result, artifact_path)
+
+
 async def verify_solidworks_requirements(task, parameters, result, artifact, app, *, on_progress=None):
     plan = task["plan"]
     radial = task["kind"] == "solidworks"
     files = [str(artifact)] if radial else list(result.get("files", ()))
     stage_evidence = list(result.get("featureLocators", ()))
+    static_rows = None
+
+    async def retain_static(rows):
+        nonlocal static_rows
+        await asyncio.to_thread(verify_receipts, plan, result, digest)
+        snapshot = {**result, "requirementAcceptance": rows}
+        snapshot["projectAcceptance"] = acceptance_summary(plan, snapshot)
+        STORE.checkpoint(task, snapshot, artifact)
+        static_rows = rows
+
     previous_id = None if plan.get("parallelBuild") else plan.get("continuationFrom")
     visited = {task["id"]}
     while previous_id and previous_id not in visited:
@@ -850,14 +911,11 @@ async def verify_solidworks_requirements(task, parameters, result, artifact, app
             except (HTTPException, OSError, ValueError, TimeoutError):
                 logger.warning("SolidWorks shell batch inspection failed for %s", task["id"], exc_info=True)
         manifest = plan.get("parallelBuild")
-        probe = result.get("mechanismPreflight") or {}
-        if (
-            probe.get("status") == "passed"
-            and probe.get("initialOrigins")
-            and manifest
-            and manifest.get("assembly")
-        ):
-            manifest = {**manifest,"assembly":{**manifest["assembly"],"verifiedOrigins":probe["initialOrigins"]}}
+        if manifest and manifest.get("assembly"):
+            placement = result.get("assemblyPlacement") or {}
+            manifest = {**manifest, "assembly": {**manifest["assembly"],
+                "plannedOrigins": placement.get("origins", []), "staticOnly": placement.get("staticOnly", False),
+                "unavailableMotionTools": result.get("unavailableMotionTools", [])}}
         return await accept_required_parameters(
             parameters, files, service, app.tool,
             inventory_folder=artifact.parent, profile=plan.get("repairProfile"),
@@ -869,13 +927,15 @@ async def verify_solidworks_requirements(task, parameters, result, artifact, app
             motion_runs=result.setdefault("motionStudies", []) if (
                 (plan.get("parallelBuild") or {}).get("assembly") or {}).get("motions") else None,
             evidence_path=artifact.with_suffix(".evidence.json"), on_progress=on_progress,
+            on_static_complete=retain_static if result.get("modelDelivery") else None,
             conditions=plan.get("modelRequirements", {}).get("conditions", ()),
         )
     except Exception:
         logger.warning("SolidWorks parameter verification failed for task %s", task["id"], exc_info=True)
-        rows = unavailable_acceptance(parameters, "验收过程未取得可核对的结果。")
+        rows = static_rows if static_rows is not None else unavailable_acceptance(parameters, "验收过程未取得可核对的结果。")
         if ((plan.get("parallelBuild") or {}).get("assembly") or {}).get("motions"):
-            rows.append({"parameter":"机构运动检查","status":"missing","passed":None,
+            rows.append({"parameter":"机构运动检查", "specification":"按计划逐姿态实测", "frame":"motion",
+                                          "status":"missing","passed":None,
                          "detail":"运动取证中断，尚未形成完整的姿态验收报告。"})
         return rows
 
@@ -945,9 +1005,11 @@ async def finish_partial_solidworks(task, snapshot, error, *, auto_continue=Fals
 async def handle_failure(task, exc, artifact_path, started):
     from cad_create_workflow import DrawingCreationUncertain
     try:
-        recovered = STORE.recovered_result(task)
+        recovered = await recovered_delivery(task)
         if recovered:
-            STORE.state(task, 'completed', result=recovered, error='执行已完成，交付目录写入失败，可从任务成果下载。')
+            message = ("3D 总装已交付，后续验收中断，可直接复测。" if recovered.get("modelDelivery")
+                       else "执行已完成，交付目录写入失败，可从任务成果下载。")
+            STORE.state(task, 'completed', result=recovered, error=message)
             return
         artifact_unchanged = (
             wps_input_unchanged(task['plan'], artifact_path) if task['kind'] == 'wps' else not artifact_path.exists()
@@ -1019,7 +1081,7 @@ async def deliver(task, result):
     elif task['kind'] == 'solidworks_mcp':
         primary = primary_solidworks_file(result.get("files", []))
         if primary:
-            delivery = await asyncio.to_thread(register_saved_output, primary)
+            delivery = {} if result.get("modelDelivery") else await asyncio.to_thread(register_saved_output, primary)
             result = {**result, **delivery, "primaryFile": str(primary), "filename": primary.name}
         else:
             result = {**result, "filename": "SolidWorks 执行报告.json"}
@@ -1053,7 +1115,7 @@ async def recover():
         if (job := JOBS.get(task['id'])) is not None and not job.done():
             continue
         try:
-            result = STORE.recovered_result(task)
+            result = await recovered_delivery(task)
             if result:
                 # Return the existing artifact. Do not republish a file with an uncertain delivery status.
                 STORE.state(task, 'completed', result=result, error='服务恢复：已核对现有成果，可下载；未重复执行。')
@@ -1187,6 +1249,29 @@ async def request(body: TaskRequest):
             with STORE.connect() as db:
                 task['reportOutdated'] = source['taskId'] in STORE.revision_parents(db, task['owner'], task['thread'])
         return task
+    if body.action == "plan_motion":
+        import agent_backend as app
+        from solidworks_motion_task import plan_motion
+        from solidworks_project import fingerprint
+        if (task["kind"] != "solidworks_mcp" or not (task["plan"].get("parallelBuild") or {}).get("assembly")
+                or task["status"] != "completed" or task["plan"].get("motionTask")
+                or task["revision"] != body.revision or not (task.get("result") or {}).get("assemblyReference")):
+            raise HTTPException(409, "请刷新并选择已交付的总装。")
+        params = STORE.parameters(body.user_id, body.thread_id)
+        if params["version"] != task["parameterVersion"] or params["rows"] != task["parameters"]:
+            raise HTTPException(409, "参数版本发生变化，请选择对应的最新总装。")
+        note = body.motion_note.strip()
+        generation = len(task.get("motionChildren", []))
+        for child_id in reversed(task.get("motionChildren", [])):
+            child = STORE.get(body.user_id, child_id)
+            if (child["status"] == "awaiting_confirmation" and child["parameterVersion"] == params["version"]
+                    and child["plan"]["motionTask"]["note"] == note):
+                return child
+        plan = await plan_motion(task, params, task_artifact(task, app.DATA), note)
+        if STORE.parameters(body.user_id, body.thread_id) != params:
+            raise HTTPException(409, "生成期间工程参数已发生变化，请重新核对。")
+        key = f"solidworks:motion:{task['id']}:{generation}:{fingerprint(note)}"
+        return STORE.create_batch(body.user_id, body.thread_id, [(key, "solidworks_mcp", plan, None)], params)[0]
     if body.action in {"resume_project", "inspect_project"}:
         if (task["kind"] != "solidworks_mcp" or not (task["plan"].get("parallelBuild") or {}).get("assembly")
                 or task["revision"] != body.revision):
@@ -1274,6 +1359,24 @@ async def file_request(request):
     task = STORE.get(body.user_id, body.task_id)
     if task['thread'] != body.thread_id:
         raise HTTPException(404, '任务不属于当前对话。')
+    if body.action == "motion_model":
+        from solidworks_live_preview import finished_mesh
+        key = body.preview_part
+        receipt = task.get("acceptanceProgress") if task["status"] == "verifying" else task.get("result")
+        geometry = next((g for run in (receipt or {}).get("motionStudies", [])
+                         if (g := (run.get("geometry") or {}).get(key)) and g.get("snapshot") == body.mesh_version
+                         and not run.get("invalidVersion")), None)
+        state = task.get("parallelProgress", {}).get(key, {})
+        if (task["kind"] != "solidworks_mcp" or not geometry or not geometry.get("configuration")
+                or not body.mesh_version or state.get("digest") != body.mesh_version or not state.get("savedPath")):
+            raise HTTPException(409, "未找到该版本的运动零件。")
+        source = Path(state["savedPath"])
+        if (source.is_symlink() or source.suffix.casefold() != ".sldprt"
+                or not source.resolve().is_relative_to(Path(task["plan"]["outputFolder"]).resolve())):
+            raise HTTPException(409, "运动零件来源异常。")
+        path = await finished_mesh(task_artifact(task, app.DATA), {"path": str(source), "digest": state["digest"]},
+                                   geometry["configuration"], WORKERS, app.service, app.tool)
+        return FileResponse(path, media_type="model/stl", headers={"Cache-Control": "no-store"})
     if body.action == "live_model":
         parts = (task["plan"].get("parallelBuild") or {}).get("parts", ())
         allowed = {part["id"] for part in parts}
@@ -1325,8 +1428,9 @@ async def file_request(request):
             raise HTTPException(409, '来源已变化，请重新核对。')
     elif (task['status'] == 'completed' or
           (task['status'] == 'verifying' and task["kind"] in {"solidworks", "solidworks_mcp"}
-           and (task.get("acceptanceProgress") or {}).get("saved") and (preview or model_snapshot))):
-        verified_result = STORE.recovered_result(task)
+           and (task.get("acceptanceProgress") or {}).get("saved")
+           and (preview or model_snapshot or (task.get("acceptanceProgress") or {}).get("modelDelivery")))):
+        verified_result = await recovered_delivery(task)
         if verified_result is None:
             raise HTTPException(409, '成果缺少完整校验记录，请先核对。')
         path = task_artifact(task, app.DATA)

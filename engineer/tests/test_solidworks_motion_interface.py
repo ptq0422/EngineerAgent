@@ -32,7 +32,8 @@ def test_rotation_about_external_pivot_and_unwrapped_turn():
 
 
 @pytest.mark.parametrize(
-    "failure", ["", "blocked", "middle", "fully", "fixed", "limit_changed", "collision", "drift", "gap"]
+    "failure", ["", "blocked", "middle", "fully", "fixed", "limit_changed", "collision", "drift", "gap",
+                "wrong_origin", "group_lag", "wrong_datum"]
 )
 def test_sample_receipts_use_solver_return_and_discard_copy(tmp_path, failure):
     @asynccontextmanager
@@ -43,7 +44,8 @@ def test_sample_receipts_use_solver_return_and_discard_copy(tmp_path, failure):
     assembly.write_text("original")
     reference = {"path": str(assembly), "digest": digest(assembly), "dependencies": []}
     instances, models = [], {}
-    for part in ("slide", "base"):
+    parts = ["slide", "base", "jaw"] if failure == "group_lag" else ["slide", "base"]
+    for part in parts:
         path = tmp_path / (part + ".sldprt")
         path.write_text(part)
         reference["dependencies"].append({"path": str(path), "digest": digest(path)})
@@ -85,6 +87,8 @@ def test_sample_receipts_use_solver_return_and_discard_copy(tmp_path, failure):
         samples=3,
         limit=True,
         datum_offset=10,
+        initial_origins_mm={"slide": [0, 0, 20]} if failure == "wrong_origin" else {},
+        rigid_group=["jaw"] if failure == "group_lag" else [],
         checks=[
             {"requirement": "stroke", "operation": "travel"},
             {"requirement": "extended", "operation": "size", "at": [100]},
@@ -92,7 +96,7 @@ def test_sample_receipts_use_solver_return_and_discard_copy(tmp_path, failure):
             {"requirement": "nohit", "operation": "interference"},
         ],
     )
-    manifest = {"parts": [{"id": "slide"}, {"id": "base"}], "assembly": {"motions": [study.model_dump()]}}
+    manifest = {"parts": [{"id": p} for p in parts], "assembly": {"motions": [study.model_dump()]}}
     params = []
     for key, name, spec in [
         ("stroke", "有效行程", "100 mm"),
@@ -124,7 +128,7 @@ def test_sample_receipts_use_solver_return_and_discard_copy(tmp_path, failure):
         if name == "list_components":
             return {
                 "assembly_path": active,
-                "instances": [{**i, "transform": t.copy()} for i, t in zip(instances, [slide, fixed])],
+                "instances": [{**i, "transform": t.copy()} for i, t in zip(instances, [slide, fixed, IDENTITY])],
             }
         if name == "get_component_dof":
             return {"status": "fully" if failure == "fully" else "under", "fixed": failure == "fixed"}
@@ -137,7 +141,7 @@ def test_sample_receipts_use_solver_return_and_discard_copy(tmp_path, failure):
                         "name": "stroke",
                         "minimum": 10,
                         "maximum": 110,
-                        "value": 10,
+                        "value": 15 if failure == "wrong_datum" else 10,
                         "suppressed": False,
                         "components": ["slide-1", "base-1"],
                     }
@@ -193,7 +197,23 @@ def test_sample_receipts_use_solver_return_and_discard_copy(tmp_path, failure):
     )
     assert active is None and digest(assembly) == reference["digest"]
     assert not list(tmp_path.glob("~acceptance-*"))
-    if failure == "drift":
+    if failure == "wrong_origin":
+        assert summary[0]["status"] == "failed"
+        assert runs[0]["initialErrors"] and runs[0]["rejectedInitialTransforms"]["slide-1"] == IDENTITY
+        assert runs[0]["frames"] == [] and runs[0]["coverage"]["unmeasured"] == 3
+        assert updates["limits"]["passed"] is True
+        assert all(updates[key]["passed"] is None for key in ("nohit", "stroke", "extended"))
+    elif failure == "wrong_datum":
+        assert runs[0]["unverifiedDatum"] and runs[0]["coverage"]["reached"] == 0
+        assert summary[0]["status"] == "missing" and updates["limits"]["passed"] is True
+        assert updates["nohit"]["passed"] is None and "零点" in updates["nohit"]["detail"]
+    elif failure == "group_lag":
+        assert summary[0]["status"] == "failed"
+        assert runs[0]["coverage"]["reached"] == 1
+        assert all(f["driverReached"] and not f["reached"] for f in runs[0]["frames"][1:])
+        assert updates["extended"]["passed"] is None and "jaw-1" in updates["extended"]["detail"]
+        assert updates["nohit"]["passed"] is None
+    elif failure == "drift":
         assert summary[0]["status"] == "missing"
     elif failure == "gap":
         assert summary[0]["status"] == "missing"

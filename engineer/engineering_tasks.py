@@ -91,6 +91,9 @@ class TaskStore:
         if kind == 'solidworks_mcp':
             from solidworks_project import attach_project
             attach_project(task, params)
+            project = task["plan"].get("mechanicalProject")
+            if project and project["mode"] == "motion":
+                project["id"] = task["id"]
         task['events'].append({'at': now(), 'status': status})
         if conversation_intro:
             task['conversationIntro'] = conversation_intro
@@ -111,7 +114,10 @@ class TaskStore:
             source = json.loads(parent["document"])
             if project["mode"] in {"resume", "inspect"} and source.get("projectSuccessor"):
                 raise HTTPException(409, "已有后续工程任务，请在最新任务单上继续。")
-            source["projectSuccessor"] = task["id"]
+            if project["mode"] == "motion":
+                source.setdefault("motionChildren", []).append(task["id"])
+            else:
+                source["projectSuccessor"] = task["id"]
             source["updatedAt"] = now()
             db.execute("UPDATE tasks SET document=? WHERE id=?",
                        (json.dumps(source, ensure_ascii=False), source["id"]))

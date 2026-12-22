@@ -11,7 +11,7 @@ from agent_activity import activity, activity_unit
 from agent_react import TEXT_STREAM, run_react
 from cad_request_contract import capture_request
 from engineering_parameters import FACTORS, source_unit
-from solidworks_inspection_skills import guidance
+from solidworks_inspection_skills import guidance, requires_pose
 from solidworks_measurement_engine import compile_rule, excluded_requirement
 
 REFERENCE_MARKER = "\n\n引用（文件路径与图元句柄）："
@@ -46,7 +46,8 @@ PROMPT = (
     "为同一组对象填写相同的 group，如安装孔、前耳顶角。按作用范围区分不同孔组和子组。"
     "多实例共用规格时填 instances 和 count_basis，逐字引用明确的数量依据，如四个或数量列。"
     "单排单列测项只统计该排或列的实例。不要把表中的数量/范围解释成新增的间隙等虚构对象。"
-    "装配中的独立几何关系分项列出，例如同轴与轴向固定分别列项，静态间隙与滑动自由度分开。"
+    "装配中的独立几何关系分项列出，同轴、轴向固定、端面贴合分别列项，均属 assembly，轴向固定给出有依据的装配轴 axis。"
+    "静态间隙与滑动自由度分开。行程、传动、限位、指定运动姿态的端面坐标、包络或干涉仅登记为 motion 意图，暂不规划驱动或采样。"
     "frame 指明零件自身坐标 part、装配坐标 assembly 或需多位置验证的 motion。多件共享原点仍须区分所属坐标系。"
     "坐标或边界用 axis 填 X/Y/Z。dimension_name 只填原文明示的完整原生尺寸名。"
     "指定整模包围盒时才填 whole_model=true。将两两组合单列为孔位组合，不能遗漏。"
@@ -122,7 +123,7 @@ def normalized_unit(value):
 
 
 _RELATION = re.compile(
-    r"贯穿|贯通|穿透|沿\s*[XYZ]\s*穿|两两组合|同轴|共轴|同心|平行|垂直|相切|对称|齐平|重合|共面|干涉|相交|合并为一体|"
+    r"贯穿|贯通|穿透|沿\s*[XYZ]\s*穿|两两组合|同轴|共轴|同心|平行|垂直|相切|对称|齐平|重合|共面|贴合|轴向固定|轴向锁定|干涉|相交|合并为一体|"
     r"through\s*all|coaxial|concentric|parallel|perpendicular|interference", re.I)
 _DIRECTION = re.compile(r"(?:沿|向|朝)?\s*[+＋−-]?\s*[XYZ]\s*(?:轴|方向|侧|向|正向|负向)?", re.I)
 _PROPERTY = re.compile(r"材料|材质|牌号|标准件型号|material|grade", re.I)
@@ -148,8 +149,89 @@ def measurable_parameter(name, specification, target=""):
         return False
     if _DIRECTION.fullmatch(value):
         return bool(re.search(r"槽|孔|轴线|轴向|基准轴|keyway|bore|axis", target + name, re.I))
-    return bool(_PROPERTY.search(name) or _RELATION.search(value) or re.search(r"\d", specification)
+    return bool(_PROPERTY.search(name) or re.search("轴向固定|轴向锁定|端面贴合", name) or _RELATION.search(value) or re.search(r"\d", specification)
                 or (_COUNT_LABEL.search(name) and count_number(value)))
+
+
+def split_constraints(table):
+    """Keep the original quote and independent IDs for contact and axial restraint."""
+    rows = []
+    used = {row["id"] for row in table["parameters"]}
+    index = len(used) + 1
+    for row in table["parameters"]:
+        if row.get("criteria"):
+            rows.append(row)
+            continue
+        label = row["parameter"]
+        if (re.search("轴向固定|轴向锁定", label) and re.search("贴合|重合|共面", label)
+                and row.get("frame") != "part" and not re.search("全程|运动中|滑动时|伸出|缩回|极限位置", label)):
+            while f"P{index:03d}" in used:
+                index += 1
+            extra = f"P{index:03d}"
+            used.add(extra)
+            contact = re.sub("轴向(?:固定|锁定)(?:并且|并|与|和|、)?", "", label)
+            fixed = re.sub("(?:并且|并|与|和|、)?(?:贴合|重合|共面)", "", label)
+            for key, parameter, kind in [(row["id"], contact, "contact"), (extra, fixed, "axial_fixed")]:
+                item = {**row, "id": key, "parameter": parameter, "frame": "assembly", "constraint": kind,
+                        "constraintGroup": row["id"]}
+                item["rule"] = compile_rule(item, table["parameters"])
+                rows.append(item)
+        elif row.get("frame") == "assembly" and re.search("端面贴合|端面重合|端面共面", label) and not requires_pose(row):
+            rows.append({**row, "constraint": "contact"})
+        elif row.get("frame") != "part" and re.search("轴向固定|轴向锁定", label) and not requires_pose(row):
+            rows.append({**row, "frame": "assembly", "constraint": "axial_fixed"})
+        else:
+            rows.append(row)
+    return {**table, "parameters": rows}
+
+
+def partition_requirements(table):
+    deferred, current = [], []
+    for row in table.get("parameters", []):
+        (deferred if not row.get("criteria") and requires_pose(row) else current).append(row)
+    return {**table, "parameters": current}, {"parameters": deferred}
+
+
+def prepare_static(plan):
+    from solidworks_assembly_acceptance import interface_problem
+
+    assembly = plan["parallelBuild"]["assembly"]
+    if assembly.get("motions"):
+        raise ValueError("请只提交静态总装。运动任务在交付后由用户发起。")
+    assembly.pop("motions", None)
+    table = plan["modelRequirements"]
+    current = table["parameters"]
+    bindings = {i["requirement"]: i for i in assembly["interfaces"]}
+    for row in current:
+        if not row.get("constraint") or row.get("criteria"):
+            continue
+        key = row["id"]
+        item = bindings.get(key)
+        if not item and row.get("constraintGroup"):
+            item = next((bindings[r["id"]] for r in current if r.get("constraintGroup") == row["constraintGroup"]
+                         and r["id"] in bindings), None)
+        if not item or not item.get("right") or any(not item[s].get("axis") or
+                not item[s]["selector"].startswith("plane_") for s in ("left", "right")):
+            raise ValueError(f"{key} 需要绑定两个零件的端面和局部轴，贴合用 coplanar，轴向固定用 axial_fixed。")
+        bindings[key] = {**item, "requirement": key,
+                         "operation": "coplanar" if row["constraint"] == "contact" else "axial_fixed"}
+
+    def endpoints(i):
+        return {(i[s]["part"], i[s].get("instance"), i[s].get("axis")) for s in ("left", "right")}
+
+    for row in current:
+        if row["id"] in bindings:
+            problem = interface_problem(row, bindings[row["id"]])
+            if problem:
+                raise ValueError(f"{row['id']} {problem}")
+        if row.get("criteria") or not row.get("constraintGroup"):
+            continue
+        pair = bindings[row["id"]]
+        other = bindings[row["constraintGroup"]]
+        if endpoints(pair) != endpoints(other):
+            raise ValueError(f"{row['id']} 贴合与轴向固定须绑定同一实例对和方向。")
+    assembly["interfaces"] = list(bindings.values())
+    plan["stageKind"] = "static"
 
 
 def measurement_table(requirements):

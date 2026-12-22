@@ -13,12 +13,13 @@ export async function GET(request) {
     const result = await fetch(new URL("/task-file", agent), {
       method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${process.env.AGENT_API_KEY}` },
       body: JSON.stringify({ user_id: user.id, thread_id, task_id: query.get("file"),
-        action: query.has("livePart") ? "live_model" : query.get("verification") === "1" ? (query.get("preview") === "1" ? "verification_preview" : "verification")
+        action: query.has("motionPart") ? "motion_model" : query.has("livePart") ? "live_model" : query.get("verification") === "1" ? (query.get("preview") === "1" ? "verification_preview" : "verification")
           : query.get("partial") === "1" ? "partial" : query.get("report") === "1" ? "report"
             : query.get("snapshot") === "1" ? "model_snapshot"
             : query.get("preview") === "1" ? "preview" : "download",
         preview_model: query.has("model") ? Number(query.get("model")) : undefined,
-        preview_part: query.get("livePart") || undefined,
+        preview_part: query.get("motionPart") || query.get("livePart") || undefined,
+        mesh_version: query.has("motionPart") ? query.get("v") : undefined,
         preview_page: query.has("page") ? Number(query.get("page")) : undefined }),
       signal: request.signal,
     });

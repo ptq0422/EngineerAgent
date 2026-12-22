@@ -201,7 +201,7 @@ async def accept_required_parameters(parameters, files, service, tool, *, invent
                                      profile=None, radial_result=None, radial_path=None, aliases=None,
                                      parameter_readings=None, conditions=(), stage_evidence=(), evidence_path=None, on_progress=None,
                                      part_snapshots=None, native_checks=(), manifest=None, deterministic_only=False,
-                                     motion_runs=None):
+                                     motion_runs=None, on_static_complete=None):
     studies = ((manifest or {}).get("assembly") or {}).get("motions", ()) if not deterministic_only else ()
     motion_ids = {c["requirement"] for study in studies for c in study.get("checks", ())}
     motion_runs = [] if motion_runs is None else motion_runs
@@ -287,6 +287,8 @@ async def accept_required_parameters(parameters, files, service, tool, *, invent
             old = part_snapshots.get(key)
             request = inventory_request(reference, sections, full_part=bool(entry["part"]),
                                         components=bool(assembly and jobs))
+            if assembly and any(i["operation"] == "axial_fixed" for i in interfaces.values()):
+                request["extra_queries"]["mates", None] = ("list_mates", {}, (), None)
             targets[model] = request
             if (old and old["digest"] == entry["snapshot"] and not old["raw"].get("error")
                     and (deterministic_only or (not old["raw"].get("errors") and set(sections) <= set(old["sections"])))):
@@ -325,6 +327,7 @@ async def accept_required_parameters(parameters, files, service, tool, *, invent
             if jobs and path.lower().endswith(".sldasm"):
                 instances, error = bind_assembly(raw, reference, inventory, manifest)
                 entry["instances"] = instances
+                entry["mates"] = (raw.get("mates") or {}).get("mates") or []
                 if error:
                     entry["errors"].append(error)
 
@@ -516,21 +519,6 @@ async def accept_required_parameters(parameters, files, service, tool, *, invent
                 for start in range(0, len(rays), 24):
                     yield MeasurementProbe(model=model, requirements=ids, rays=rays[start:start+24])
 
-        if studies:
-            resolve()
-            compiled = [{**r, "rule": r.get("rule") or compile_rule(r, parameters)}
-                        for r in parameters if not r.get("criteria")]
-            for i, row in enumerate(report):
-                if row.get("id") in motion_ids:
-                    report[i] = {**row, "status": "checking"}
-            updates, summaries = await inspect_motion(
-                manifest, inventory, targets, actuals, compiled, service, tool, inventory_folder, motion_runs, progress)
-            for i, row in enumerate(report):
-                if row.get("id") in motion_ids:
-                    report[i] = updates.get(row["id"]) or {**row, "status": "missing", "reasonCode": "motion_state",
-                                                         "detail": "缺少有效运动读数。"}
-            report.extend(summaries)
-            progress("正在核对运动读数与静态要求")
         try:
             resolve()
             if remaining and not deterministic_only:
@@ -593,6 +581,47 @@ async def accept_required_parameters(parameters, files, service, tool, *, invent
             if not item.get("reasonCode"):
                 item.update(reasonCode="inspection" if errors else "unresolved",
                             detail=errors[0] if errors else "未能唯一定位测量对象或确认完整范围。")
+        if studies:
+            # Motion operates on its own inspection copies, after the static evidence has been resolved.
+            if on_static_complete:
+                await on_static_complete([
+                    {**r, "status": "missing", "passed": None, "detail": "尚未取得运动实测结果。"}
+                    if r.get("id") in motion_ids else r for r in report
+                ])
+            if on_progress:
+                on_progress("3D 总装已交付，正在核对运动初态", list(report))
+            try:
+                compiled = [{**r, "rule": r.get("rule") or compile_rule(r, parameters)}
+                            for r in parameters if (r.get("id") in motion_ids or r.get("id") in interfaces)
+                            and not r.get("criteria")]
+                for i, row in enumerate(report):
+                    if row.get("id") in motion_ids:
+                        report[i] = {**row, "status": "checking"}
+
+                def motion_progress(stage):
+                    if on_progress:
+                        on_progress(stage, list(report))
+
+                updates, summaries = await inspect_motion(
+                    manifest, inventory, targets, actuals, compiled, service, tool, inventory_folder,
+                    motion_runs, motion_progress)
+                reason = "缺少有效运动读数。"
+            except Exception as exc:
+                logger.warning("Motion inspection stopped after static delivery", exc_info=True)
+                reason = "运动验收中断，静态结果已保留。" + str(getattr(exc, "detail", exc))[:220]
+                for run in motion_runs:
+                    if run.get("status") == "checking":
+                        run.update(status="missing", error=reason)
+                updates, summaries = {}, [{"parameter":"机构运动检查", "specification":"按计划逐姿态实测", "frame":"motion",
+                                          "status":"missing","passed":None,
+                                          "reasonCode":"motion_state","detail":reason}]
+            for i, row in enumerate(report):
+                if row.get("id") in motion_ids:
+                    report[i] = updates.get(row["id"]) or {**row, "status": "missing", "passed": None,
+                                                          "reasonCode": "motion_state", "detail": reason}
+            report.extend(summaries)
+            if on_progress:
+                on_progress("正在汇总运动验收结果", list(report))
         # An external edit during diagnosis invalidates dependent conclusions, not unrelated parts.
         for model, request in targets.items():
             try:

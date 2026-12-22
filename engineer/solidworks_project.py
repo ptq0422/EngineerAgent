@@ -3,7 +3,7 @@
 from copy import deepcopy
 import hashlib
 import json
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 
 from starlette.exceptions import HTTPException
@@ -18,6 +18,8 @@ def revision(plan, params):
     return fingerprint(
         [
             params,
+            *([plan.get("stageKind"), plan.get("motionIntent"), plan.get("motionTask")]
+              if plan.get("motionIntent") is not None or plan.get("motionTask") else []),
             *(
                 plan.get(k)
                 for k in (
@@ -62,6 +64,8 @@ def project_source(tasks):
         if row.get("kind") != "solidworks_mcp":
             return None
         plan = row["plan"]
+        if plan.get("motionTask"):
+            continue
         if manifest := plan.get("parallelBuild"):
             return row if manifest.get("assembly") else None
         if any(op.get("tool") == "create_part" for op in plan.get("operations", ())):
@@ -123,7 +127,7 @@ def pin(state, job, root, checksum):
             "inspection",
             "inspectionDigest",
             "featureLocators",
-            "preflight",
+            "assemblyPlacement",
             "verification",
         ):
             if k in state:
@@ -169,13 +173,15 @@ def recovery_plan(source, params, mode, checksum):
     unit = states.get("_assembly", {})
     saved = pin(unit, assembly, root, checksum)
     dependencies = {k: v["digest"] for k, v in inputs.items()}
+    if plan.get("motionTask") and (len(inputs) != len(manifest["parts"]) or any(v["changed"] for v in inputs.values())):
+        raise HTTPException(409, "运动任务引用的零件版本已改变，请从重新核验的静态总装生成任务单。")
     if (
         saved
         and not saved["changed"]
+        and not (mode == "resume" and (saved.get("assemblyPlacement") or {}).get("staticOnly"))
         and unit.get("verifiedReferences")
         and dependencies == unit.get("componentDigests")
         and len(inputs) == len(manifest["parts"])
-        and (not assembly.get("motions") or (saved.get("preflight") or {}).get("status") == "passed")
     ):
         inputs["_assembly"] = saved
     if mode == "inspect" and "_assembly" not in inputs:
@@ -221,6 +227,8 @@ def fault_record(operation, detail, parts, probe=None, operations=()):
             structured = parsed
     except (IndexError, ValueError):
         pass
+    if probe and probe.get("failure"):
+        structured = probe["failure"]
     code = structured.get("code") or ("MOTION_PROBE" if probe else "ASSEMBLY_OPERATION")
     inputs = operation.get("arguments", {}).get("input_data", operation.get("arguments", {}))
     # A changed mate upstream can make the same downstream operation feasible.
@@ -275,8 +283,6 @@ def require_delivery(plan, result):
     expected = plan.get("outputNames") or []
     if assembly:
         expected = [assembly["filename"]]
-        if assembly.get("motions") and (result.get("mechanismPreflight") or {}).get("status") != "passed":
-            raise HTTPException(409, "缺少通过的机构运动预检，已阻止总装交付。")
         if not result.get("assemblyReference"):
             raise HTTPException(409, "总装尚未核实零件来源和数量，不能交付。")
     names = {Path(f).name.casefold() for f in files}
@@ -296,12 +302,18 @@ def verify_receipts(plan, result, checksum):
     if (
         {p["id"] for p in parts} != {j["id"] for j in jobs}
         or len(parts) != len(jobs)
-        or set(ref.get("parts", [])) != {p["path"] for p in parts}
-        or ref.get("path") not in result.get("files", [])
+        # SolidWorks can capitalize native extensions in its saved-document readback.
+        or {PureWindowsPath(path) for path in ref.get("parts", [])} != {PureWindowsPath(p["path"]) for p in parts}
+        or not ref.get("path")
+        or PureWindowsPath(ref["path"]) not in {PureWindowsPath(path) for path in result.get("files", [])}
     ):
         raise HTTPException(409, "交付引用清单不完整，无法核对工程版本。")
     root = Path(plan["outputFolder"]).resolve()
     receipts = [(ref["path"], ref.get("digest")), *((p["path"], versions.get(p["id"])) for p in parts)]
+    if motion := plan.get("motionTask"):
+        if motion["componentVersions"] != versions:
+            raise HTTPException(409, "运动总装的零件版本与静态交付不一致。")
+        receipts.append((motion["sourceAssembly"], motion["digest"]))
     for name, version in receipts:
         path = Path(name)
         if (
@@ -313,6 +325,26 @@ def verify_receipts(plan, result, checksum):
             or checksum(path) != version
         ):
             raise HTTPException(409, f"{path.name} 已变化，请重新核验工程。")
+
+
+def motion_summary(plan, result):
+    studies = ((plan.get("parallelBuild") or {}).get("assembly") or {}).get("motions", [])
+    if not studies:
+        return None
+    runs = result.get("motionStudies", [])
+    failed = any(run.get("status") == "failed" for run in runs)
+    complete = len(runs) == len(studies) and all(
+        run.get("status") == "passed"
+        and len(run.get("frames", [])) == run.get("total")
+        and run.get("total", 0) > 0
+        and all(f.get("reached") for f in run["frames"])
+        for run in runs
+    )
+    return {
+        "status": "failed" if failed else "passed" if complete else "incomplete",
+        "studies": len(studies),
+        "recorded": len(runs),
+    }
 
 
 def acceptance_summary(plan, result):
@@ -385,7 +417,7 @@ def blocked_project(task, artifact=None):
                 }
             )
     rows = []
-    if artifact:
+    if artifact and not task["plan"].get("motionTask"):
         from solidworks_delivery_evidence import load_part_snapshots
         from engineering_tasks import digest
 

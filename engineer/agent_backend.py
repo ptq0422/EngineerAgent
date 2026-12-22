@@ -95,7 +95,7 @@ from solidworks_workflow import RadialPart, part_template, server_config
 from solidworks_background import (SolidWorksMode, background_pid, configured_mode, instance_limit, managed_pids, managed_workers,
                                   save_mode, watch_session, worker_state)
 from solidworks_instances import SolidWorksInstanceRequest, SolidWorksInstances
-from solidworks_parallel import WORKERS, SolidWorksParallelPlan, parallel_plan_manifest
+from solidworks_parallel import WORKERS, StaticBuildPlan, parallel_plan_manifest
 from solidworks_tools import (DEFAULT_PLANNING_TOOLS, ELLIPSE_SECTION_GUIDANCE, EXPLICIT_DOCUMENT_START, GUARDED_BODY_TOOLS, MAX_TOOL_QUERY, PLANE_REFERENCE_GUIDANCE, SKETCH_REFERENCE_GUIDANCE, SolidWorksOperation, SolidWorksSequence, SolidWorksToolQuery, active_document, capability_index, catalog_for, is_transport_error,
                               SolidWorksPlanError, inspect_saved_model, inspect_saved_models, planning_tool_names,
                               search_catalog, stage_body_evidence,
@@ -107,7 +107,8 @@ from solidworks_acceptance import SolidWorksAcceptanceRequest, run_operation
 from solidworks_acceptance_workflow import AcceptanceWorkflowRequest, run_acceptance
 from solidworks_evidence import acceptance_sources, pin_acceptance
 from solidworks_inspection_skills import guidance as inspection_guidance
-from solidworks_requirement_plan import file_references, measurement_table, plan_solidworks_requirements
+from solidworks_requirement_plan import (file_references, measurement_table, partition_requirements,
+                                         plan_solidworks_requirements, prepare_static, split_constraints)
 from context_budget import compact_capability_index
 from workflow_intent import (
     WORKFLOW_NAMES, catalog_assembly_request, existing_cad_edit, separate_catalog_assembly,
@@ -1654,7 +1655,23 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
         allow_resume = False
     else:
         allow_resume = bool(project)
+    motion_request = re.fullmatch(
+        r"(?:请|帮我|请帮我)?(?:为(?:当前|本次|这个|该)(?:模型|装配|总装))?(?:生成|创建|新建|规划|添加)(?:一个|一份)?"
+        r"(?:机构)?运动任务单(?:[，,：:\n]\s*(.{1,2000}))?[。！!]?", latest_request.strip(), re.S)
+    if project and motion_request:
+        audit.start("solidworks")
+        child = await task_request(TaskRequest(user_id=str(body.user_id), thread_id=body.thread_id,
+                                   action="plan_motion", task_id=project["id"], revision=project["revision"],
+                                   motion_note=motion_request.group(1) or ""))
+        return {"text": "运动任务单已生成。请核对驱动件、参考件、初态、范围和验收测项，确认后将另建运动总装。",
+                "sources": [], "engineeringTasks": [child], "engineeringTask": child}
     if allow_resume and (intent := resume_intent(latest_request)):
+        if re.search("运动|行程", latest_request):
+            branch = next((t for t in previous_tasks if (t["plan"].get("motionTask") or {}).get("sourceId") == project["id"]), None)
+            if not branch:
+                return {"text": "当前总装没有独立运动任务。请在已交付成果中选择“生成运动任务单”，核对工况后再执行。",
+                        "sources": []}
+            project = branch
         audit.start("solidworks")
         params = STORE.parameters(body.user_id, body.thread_id)
         payload = await asyncio.to_thread(recovery_plan, project, params, intent, saved_file_digest)
@@ -1671,7 +1688,7 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
     if allow_resume:
         context["mechanical_project"] = {
             "task_id": project["id"], "title": project["plan"]["outputTitle"], "status": project["status"],
-            "actions": "延续原规格修复、总装或复验时调用 resume_solidworks_project，保留所有验收和运动绑定。新设计或规格变更需另行规划。",
+            "actions": "延续原规格修复、总装或复验时调用 resume_solidworks_project，仅恢复对应阶段。运动工况在交付后由用户从成果中生成独立任务单。新设计或规格变更需另行规划。",
         }
     if native_drawing:
         context["solidworks_native_drawing_requested"] = True
@@ -1974,6 +1991,15 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
             payload["requestEvidence"] = assess_request(payload)
         if family == "solidworks":
             payload["modelRequirements"] = context["solidworks_requirements"]
+            if (payload.get("parallelBuild") or {}).get("assembly") and not payload.get("mechanicalProject"):
+                payload["motionIntent"] = context.get("solidworks_motion_intent", {"parameters": []})
+                try:
+                    prepare_static(payload)
+                except ValueError as exc:
+                    return {"error": str(exc)}
+            elif context.get("solidworks_motion_intent", {}).get("parameters"):
+                payload["modelRequirements"] = {**payload["modelRequirements"], "parameters": [
+                    *payload["modelRequirements"]["parameters"], *context["solidworks_motion_intent"]["parameters"]]}
             if isinstance(profile := REQUEST_MODEL.get(), str):
                 payload.setdefault("repairProfile", profile)
         planned_tasks[family] = {"kind": kind, "plan": payload}
@@ -2373,7 +2399,7 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
         if guard := plan_guard("solidworks"):
             return guard
         try:
-            manifest = parallel_plan_manifest(SolidWorksParallelPlan.model_validate({
+            manifest = parallel_plan_manifest(StaticBuildPlan.model_validate({
                 "output_title": output_title, "parts": parts, "shared_requirements": shared_requirements,
                 "assembly": assembly, "acceptance_bindings": acceptance_bindings or [],
             }))
@@ -2381,18 +2407,6 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
             return {"error": exc.detail if isinstance(exc, HTTPException) else exc.errors(include_input=False)[0]["msg"]}
         if manifest.get("assembly"):
             ids = {r.get("id") for r in context.get("solidworks_requirements", {}).get("parameters", ())}
-            studies = manifest["assembly"].get("motions", ())
-            bound = {c["requirement"] for study in studies for c in study["checks"]}
-            if bound - ids:
-                return {"error": "运动检查引用了参数表中不存在的 ID。"}
-            motion_rows = [r for r in context.get("solidworks_requirements", {}).get("parameters", ())
-                           if r.get("frame") == "motion" and not r.get("criteria")]
-            unbound = [r["id"] for r in motion_rows if r.get("id") not in bound and re.search(
-                "行程|限位范围|缩回|伸出状态|旋转范围|极限位置|导程|每转|传动比|从动位移", r["parameter"])]
-            if studies and unbound:
-                return {"error": "请在 motions.checks 中绑定指定姿态和运动测项 " + "、".join(unbound)}
-            if not studies and unbound:
-                return {"error": "运动装配须提供 assembly.motions 的驱动、固定参考、范围、初态和姿态测项。不要自行补造运动范围。"}
             for binding in manifest["assembly"].get("interfaces", ()):
                 if any(key and key not in ids for key in (binding["requirement"], binding["left"].get("measurement_id"),
                                                          (binding.get("right") or {}).get("measurement_id"))):
@@ -2426,6 +2440,10 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
         try:
             sequence = SolidWorksSequence.model_validate(solidworks_draft)
             operations = [operation.model_dump(exclude_none=True) for operation in sequence.operations]
+            if not continuation and any(row["tool"] == "create_assembly" for row in operations) and (
+                    context.get("solidworks_motion_intent", {}).get("parameters")
+                    or sum(row["tool"] == "create_part" for row in operations) > 1):
+                return {"error": "多零件总装请使用 plan_solidworks_parallel 提交静态建模，交付后由用户生成运动任务单。"}
             if not native_drawing:
                 for row in operations:
                     if row["tool"] in DRAWING_WRITE_TOOLS:
@@ -3062,10 +3080,11 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
         async def lookup(query):
             return await standards(StandardsQuery(query=query, kind="all"))
 
-        context["solidworks_requirements"] = await plan_solidworks_requirements(
+        table = split_constraints(await plan_solidworks_requirements(
             latest_request, [row["content"] for row in history if row["role"] == "user"],
             references=references, search_standards=lookup,
-        )
+        ))
+        context["solidworks_requirements"], context["solidworks_motion_intent"] = partition_requirements(table)
 
     async def search_components(query="", library=None, offset=0, spec="", queries=None):
         request = ComponentSearch(query=query, spec=spec, library=library, offset=offset, queries=queries or [])
@@ -3275,7 +3294,7 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
 
     solidworks_tools = (
         solidworks_tool,
-        *((ability(plan_solidworks_parallel, "提交从零创建多个独立零件的任务。写明各零件尺寸和共享接口，可选总装和出图。各零件并行建模，保存后分别核对零件与总装。运动 checks 以 driver_angle 绑定驱动转角，follower_travel 绑定从动行程，lead 绑定实测整转导程，ratio 绑定从动转角/主动转角，limits 绑定区间，position 的 at 指定姿态。acceptance_bindings 的目标文件填总装文件名或省略。", SolidWorksParallelPlan),) if not continuation else ()),
+        *((ability(plan_solidworks_parallel, "提交零件及静态总装。保留运动所需几何、间隙、初态与接口，运动任务由用户在交付后独立发起。静态关系逐项绑定。", StaticBuildPlan),) if not continuation else ()),
         ability(find_solidworks_tools, f"根据已提供的工具名称和用途补查细节。一次最多指定 {MAX_TOOL_QUERY} 个工具名，返回 MCP 参数结构及已整理的返回字段。already_provided 表示本轮已有定义。", SolidWorksToolQuery),
         ability(plan_solidworks_operations, "提交 SolidWorks 设计任务图。用 depends_on 或 $result 表示依赖。已明确的最终验收指标放入 final_verification，由后台自动核对并回报。", SolidWorksSequence),
         ability(revise_solidworks_operations, "修订本轮任务单并重新校验。可替换节点、在节点前插入操作，或用 operations=[] 删除节点并同步调整依赖。", SolidWorksPlanRevision),
@@ -3460,6 +3479,8 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
         "尺寸用 inputs.view 与 parameters.points，圆的直径尺寸可通过 feature_refs 引用唯一圆，数值由几何测得。"
     )
     solidworks_instructions = (
+        "装配轴向固定用 axial_fixed，端面贴合用 coplanar，分别绑定两侧 plane_min/plane_max/plane_shoulder 与局部轴。"
+        "solidworks_motion_intent 只保留设计意图，无须绑定、提交工况或追问仅运动阶段需要的数据。"
         "先读取 solidworks_requirements.parameters，将表中适用于当前任务的明确参数原样落实到几何、材料、接口或约束。"
         "参数表只列可核对的测项与条件，原始需求中的工艺限制和建模方式仍须遵守。"
         "specification 和 quote 保留原文，comparison 记录明确的单位和公差，conditions 保存单位和公差依据。"
@@ -3528,6 +3549,8 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
         "逐件记录规格、用量及建模原点。若要求总装，在 assembly 中明确装配坐标系和放置依据：哪些零件使用共同原点，局部坐标件每个实例原点的 XYZ 毫米坐标及朝向。"
         "用 parts 列表里的零件 ID 关联放置说明。区分实例原点与模型包围盒极值。后台分别执行各零件，在最后一项任务内保存总装并生成装配工程图和 PDF。"
         f"\n{inspection_guidance('assembly')}\n"
+        "多件机构先交付静态总装，使用 plan_solidworks_parallel。行程和传动只作为几何设计依据，保留设计初态和活动空间。"
+        "不在本轮安排驱动、运动配合、采样或运动续建。交付后用户可独立生成运动任务单。"
         "使用 plan_solidworks_parallel 时，每个零件只登记一次，并由后台一次提交该零件的完整建模和保存操作。"
         "模型验收结果随成果报告。修改已有模型或依赖前件未保存几何时，使用原任务图。"
         "工具 verification 说明实机已验证的范围。未登记表示缺少验证记录。已暂停的工具应改用满足同一要求的可用方法或明确报告阻塞。"
@@ -3791,6 +3814,7 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
             remaining_context.pop("solidworks_tool_schemas", None)
             remaining_context.pop("solidworks_capabilities", None)
             remaining_context.pop("solidworks_requirements", None)
+            remaining_context.pop("solidworks_motion_intent", None)
         if family == "solidworks" and solidworks_plan_error:
             remaining_context["solidworks_plan_error"] = solidworks_plan_error
         if family == "solidworks" and rejected_solidworks_node:

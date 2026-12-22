@@ -4,6 +4,7 @@ import re
 from collections import Counter
 from pathlib import PureWindowsPath
 
+from solidworks_inspection_skills import requires_pose
 from solidworks_measurement_engine import _near, _quantify, _reject, measured_acceptance
 
 
@@ -144,6 +145,37 @@ def _named_parts(parameter, models, ids):
     return named
 
 
+def interface_problem(row, binding, *, at_pose=False):
+    """Use the same measurement semantics at planning time and on actual saved geometry."""
+    op = binding["operation"]
+    rule = row["rule"]
+    text = row["parameter"] if row.get("constraint") else row["parameter"] + row["specification"]
+    if (re.search("过盈配合|禁止|不得|不重合|不贴合", row["parameter"] + row["specification"])
+            or re.search("自由度", text)
+            or (op != "axial_fixed" and re.search("轴向固定|轴向锁定", row["parameter"]))
+            or (not at_pose and requires_pose(row))):
+        return "静态测量不能独立证明复合约束或运动状态。"
+    patterns = {"axial_fixed": "轴向固定|轴向锁定", "plane_position": "坐标|位置|起点|终点|端面|轴肩|台肩|杆端|末端", "diametral_clearance": "直径间隙|直径差|孔轴间隙", "radial_clearance": "径向间隙|单边间隙",
+                "coaxial": "同轴|同心|共轴", "coplanar": "齐平|共面|重合|贴合",
+                "plane_distance": "间距|距离|间隙|间隔", "parallel": "平行", "perpendicular": "垂直|正交"}
+    if (not re.search(patterns[op], text) or rule.get("instances") not in (None, 1)
+            or (op == "plane_distance" and re.search("直径间隙|径向间隙|单边间隙|孔轴间隙", text))):
+        return "关系类型与原始测项不符，或未覆盖全部实例。"
+    sides = [s for s in (binding["left"], binding.get("right")) if s]
+    if op in {"plane_position", "coplanar", "axial_fixed", "plane_distance"} and any(
+            not side.get("axis") or not side["selector"].startswith("plane_") for side in sides):
+        return "端面关系需要绑定平面和局部轴。"
+    if op == "coaxial" and any(side["selector"].startswith("plane_") for side in sides):
+        return "同轴关系需要两侧的轴线或圆柱面。"
+    if op == "plane_position" and not rule.get("axis"):
+        return "端面绝对坐标需要装配坐标轴。"
+    if len(sides) == 2 and sides[0]["part"] == sides[1]["part"] and (
+            not sides[0].get("instance") or not sides[1].get("instance")
+            or sides[0]["instance"] == sides[1]["instance"]):
+        return "同一零件的跨实例关系需要两个不同的实例名。"
+    return None
+
+
 def check_interface(row, binding, actuals, models, *, at_pose=False):
     op = binding["operation"]
     rule = row["rule"]
@@ -152,16 +184,8 @@ def check_interface(row, binding, actuals, models, *, at_pose=False):
     def gap(detail, code="interface"):
         return _reject(row, code, detail, evidence)
 
-    text = row["parameter"] + row["specification"]
-    if (re.search("自由度|轴向固定|过盈配合|禁止|不得|不重合", text)
-            or not at_pose and (row.get("frame") == "motion" or re.search("滑动|限位|运动|伸出|缩回", text))):
-        return gap("静态测量不能独立证明复合约束或运动状态。")
-    patterns = {"plane_position": "坐标|位置|起点|终点|端面", "diametral_clearance": "直径间隙|直径差|孔轴间隙", "radial_clearance": "径向间隙|单边间隙",
-                "coaxial": "同轴|同心|共轴", "coplanar": "齐平|共面|重合|贴合",
-                "plane_distance": "间距|距离|间隙|间隔", "parallel": "平行", "perpendicular": "垂直|正交"}
-    if (not re.search(patterns[op], text) or rule.get("instances") not in (None, 1)
-            or (op == "plane_distance" and re.search("直径间隙|径向间隙|单边间隙|孔轴间隙", text))):
-        return gap("关系类型与原始测项不符，或未覆盖全部实例。")
+    if problem := interface_problem(row, binding, at_pose=at_pose):
+        return gap(problem)
     if op == "coaxial":
         # A single interface must not certify a whole list of distinct part IDs.
         declared = {m["part"] for m in models.values() if m.get("part")}
@@ -177,6 +201,7 @@ def check_interface(row, binding, actuals, models, *, at_pose=False):
     if len(assemblies) != 1:
         return gap("无法唯一核对装配引用、数量和零件版本。")
     assembly = assemblies[0]
+    restrained = {}
     for side in filter(None, (binding["left"], binding.get("right"))):
         selected = [m for m in models.values() if m.get("part") == side["part"]]
         matches = [i for i in assembly["instances"] if i["part"] == side["part"]
@@ -191,6 +216,14 @@ def check_interface(row, binding, actuals, models, *, at_pose=False):
         if instance.get("suppressed") is not False or instance.get("dirty") is not False:
             return gap(f"{instance['name']} 的抑制状态为 {instance.get('suppressed')}，未保存标记为 {instance.get('dirty')}。",
                        "component_state")
+        if op == "axial_fixed":
+            local_axis = side.get("axis")
+            vector = [int(k == local_axis) for k in "XYZ"]
+            transformed = _transform(instance, (0, 0, 0), vector)
+            if not transformed:
+                return gap("无法将端面方向转换为总装坐标。", "axial_fixed")
+            restrained[instance["name"]] = transformed[1]
+            continue
         fact = _entity(side, model, [f for f in actuals.values() if f["model"] == model["model"]])
         if not fact or model.get("incomplete"):
             return gap("缺少完整且唯一的圆柱面或端面，请核对局部轴与特征定位。")
@@ -201,6 +234,26 @@ def check_interface(row, binding, actuals, models, *, at_pose=False):
             if not transformed:
                 return gap("无法取得可靠的组件刚体变换。")
             geometry.append(transformed)
+    if op == "axial_fixed":
+        if len(restrained) != 2:
+            return gap("轴向固定必须绑定两个不同实例。", "axial_fixed")
+        axis = row.get("axis") or rule.get("axis")
+        expected = [int(k == axis) for k in "XYZ"] if axis else next(iter(restrained.values()))
+        if any(abs(_dot(expected, normal)) < 0.99999999 for normal in restrained.values()):
+            return gap("两实例的局部端面方向与装配轴不一致。", "axial_fixed")
+        for mate in assembly.get("mates", []):
+            normals = mate.get("planeNormals") or []
+            if (mate.get("type") != "coincident" or mate.get("suppressed") is not False
+                    or mate.get("error") or set(mate.get("components", [])) != set(restrained)
+                    or len(normals) != 2 or not all(n and len(n) == 3 and
+                    math.isclose(abs(_dot(expected, n)), 1, abs_tol=1e-8) for n in normals)):
+                continue
+            reading = {"id": f'{assembly["model"]}:mate:{mate["name"]}', "model": assembly["model"],
+                       "snapshot": assembly["snapshot"], "measurement": "原生端面重合配合约束轴向平移",
+                       "actual": mate["name"], "unit": "", "mate": mate, "axis": expected}
+            return {**row, **{k: reading[k] for k in ("measurement", "actual", "unit")},
+                    "document": assembly["document"], "status": "passed", "passed": True, "evidence": [reading]}
+        return gap("未读到这两个实例沿指定轴生效的端面重合配合。仅端面贴合不能证明轴向固定。", "axial_fixed")
     if op == "plane_position":
         axis = rule.get("axis")
         point, normal = geometry[0]

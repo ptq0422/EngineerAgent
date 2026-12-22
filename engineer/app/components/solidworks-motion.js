@@ -22,7 +22,7 @@ function pose(values) {
   );
 }
 
-function localMesh(bytes, box) {
+function localMesh(bytes, box, part) {
   const geometry = new STLLoader().parse(bytes);
   geometry.computeBoundingBox();
   const meshBox = geometry.boundingBox;
@@ -32,7 +32,7 @@ function localMesh(bytes, box) {
     Math.abs(k * s - box.size[i]) <= Math.max(.15, .015 * box.size[i])));
   if (!scale) {
     geometry.dispose();
-    throw new Error("预览网格与成品外包不匹配");
+    throw new Error(`${part} 成品网格与实测外包不一致，已暂停三维显示。请查看下方实测数据。`);
   }
   const center = meshBox.getCenter(new THREE.Vector3());
   geometry.scale(scale, scale, scale);
@@ -49,7 +49,7 @@ function AssemblyScene({ task, run, frame, ghost }) {
   const frameRef = useRef(frame);
   const ghostRef = useRef(ghost);
   const source = JSON.stringify(run.instances.map(item => ({
-    ...item, version: task.parallelProgress?.[item.part]?.preview?.version,
+    ...item, version: run.geometry?.[item.part]?.snapshot,
     geometry: run.geometry?.[item.part],
   })));
   const taskId = task.id, thread = task.thread, driver = run.driver;
@@ -70,14 +70,15 @@ function AssemblyScene({ task, run, frame, ghost }) {
     async function build() {
       const instances = JSON.parse(source);
       for (const { part, geometry, configuration, version } of instances) {
+        if (!version || !configuration || !geometry?.box || geometry.configuration !== configuration)
+          throw new Error(part + " 的成品版本、配置或局部坐标尚未核实");
         if (geometries.has(part)) continue;
-        if (!geometry?.box || geometry.configuration !== configuration) throw new Error("组件配置或局部坐标尚未核实");
-        const query = new URLSearchParams({ file: taskId, thread, livePart: part, v: version || "" });
+        const query = new URLSearchParams({ file: taskId, thread, motionPart: part, v: version || "" });
         const response = await fetch("/api/tasks?" + query, { signal: abort.signal });
-        if (!response.ok) throw new Error("组件网格不可用");
+        if (!response.ok) throw new Error(`${part} 成品网格不可用，实测数据仍可查看。`);
         const bytes = await response.arrayBuffer();
         if (abort.signal.aborted) return;
-        geometries.set(part, localMesh(bytes, geometry.box));
+        geometries.set(part, localMesh(bytes, geometry.box, part));
       }
       if (abort.signal.aborted) return;
       const scene = new THREE.Scene();
@@ -175,7 +176,7 @@ function AssemblyScene({ task, run, frame, ghost }) {
   }, [taskId, thread, source, driver, travel]);
   return <div className="sw-motion-canvas">
     <div ref={host} role="img" aria-label="按实测组件变换重建的装配姿态" />
-    {!ready && <span>{error ? error + "，可继续查看实测记录。" : "正在读取零件网格…"}</span>}
+    {!ready && <span>{error || "正在读取已验收版本的成品网格…"}</span>}
   </div>;
 }
 
@@ -222,6 +223,16 @@ function Study({ run, task, compact }) {
     </div>
     {run.strategy && <small>{driveLabel(run.strategy)} · 已采样 {frames.length} · 未到位 {frames.length - valid.length} · 测项不符 {run.coverage?.mismatched ?? "—"} · 未采样 {Math.max(0, run.total - frames.length)}
       {run.strategy === "limit" || run.strategy === "dimension" ? " · 配合驱动结果不证明可自由移动" : ""}</small>}
+    {run.transmissionPlan && <div className="sw-transmission">
+      <strong>{run.driver} → {run.follower} · {run.transmissionPlan.mate}</strong>
+      <small>{run.transmissionPlan.inputMode === "temporary_angle" ? "临时角度驱动" : "原生角度驱动"}
+        {run.transmissionPlan.passiveLimit ? " · 求解期间暂时释放从动限位，恢复后取证" : ""}
+        {" · 仅验证离散姿态，不证明自由运动"}</small>
+      {frame?.drive?.angular?.passiveLimit?.restored && <small>限位已恢复 · {frame.drive.angular.passiveLimit.name}
+        {" · "}{num(frame.drive.angular.passiveLimit.value)} {run.transmissionPlan.outputUnit}</small>}
+      {frame?.transmission && <small>预计{frame.transmission.expectedSigned == null ? "幅值" : ""} {num(frame.transmission.expectedSigned ?? frame.transmission.expectedMagnitude)}
+        {" · "}实测 {num(frame.transmission.actual)} {frame.transmission.unit} · {frame.transmission.passed ? "随动一致" : "随动异常"}</small>}
+    </div>}
     <div className="sw-pose-track" aria-label="各目标姿态">
       {positions.map((p, i) => {
         const j = byIndex.get(i + 1), f = frames[j];
@@ -271,7 +282,7 @@ function Study({ run, task, compact }) {
             <thead><tr>{["姿态", "目标", "回读", "外包尺寸 (mm)", "最近距离 (mm)", "干涉数"].map(x => <th key={x}>{x}</th>)}</tr></thead>
             <tbody>{frames.map((f,i) => <tr key={i} aria-current={i === index}>
               <td><button type="button" disabled={!f.reached} onClick={() => select(i)}>#{f.index}</button></td>
-              <td>{num(f.target)}</td><td>{num(f.actual)}{!f.reached && " 未到位"}</td>
+              <td>{num(f.target)}</td><td>{num(f.actual)}{!f.reached && (f.driverReached ? " 主动到位，随动异常" : " 未到位")}</td>
               <td>{sizes(f)}</td><td>{num(distance(f))}</td><td>{num(f.interferences)}</td>
             </tr>)}</tbody>
           </table></div>

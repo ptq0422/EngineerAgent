@@ -1,4 +1,4 @@
-"""Before saving an assembly, challenge the native solver and return to the starting pose."""
+"""Static layout checks for publication and separate, isolated solver diagnostics."""
 
 import math
 from collections import Counter
@@ -14,6 +14,8 @@ from solidworks_motion import (
     _measure_pose,
     _rigid,
     _transmission,
+    transmission_failure,
+    verify_follower_limit,
     constraint_blocker,
     group_readings,
     initial_errors,
@@ -32,7 +34,11 @@ def probe_positions(spec, ratio=1):
     for goal in (current + sign * step, spec.start, spec.end, spec.initial):
         if abs(goal - current) < 1e-9:
             continue
-        count = 1 if spec.kind == "linear" else max(1, math.ceil(abs(goal - current) * max(1, ratio) / 120))
+        count = (
+            1
+            if spec.kind == "linear"
+            else max(1, math.ceil(abs(goal - current) * max(1, ratio) / (60 if spec.coupling else 120)))
+        )
         if count + len(targets) > 128:
             raise ValueError("旋转预检跨度过大，不能可靠追踪从动转角。")
         targets.extend(current + (goal - current) * i / count for i in range(1, count + 1))
@@ -68,6 +74,27 @@ def identify(raw, path, files):
     return rows
 
 
+async def initial_layout_failure(config, path, invoke):
+    """Read the final solved draft without driving it or changing mate settings."""
+    inventory = await invoke("list_components", {}, document_expected=path)
+    try:
+        rows = identify(inventory, path, config["parts"])
+        for raw in config["studies"]:
+            study = MechanismSpec.model_validate(raw)
+            errors = initial_errors(study, rows)
+            if errors:
+                return dict(code="INITIAL_POSE_MISMATCH", field="initial_pose", study=study.name,
+                            reason="，".join(errors))
+    except (ValueError, KeyError, TypeError) as exc:
+        return dict(code="INITIAL_POSE_UNVERIFIED", field="instances", reason=str(exc))
+    if config["verification"].get("no_interference"):
+        result = await invoke("check_interference", {"input_data": {"include_hidden": True}},
+                              document_expected=path)
+        if problem := interference_problem(result.get("data") or {}):
+            return dict(code="INITIAL_INTERFERENCE_CHECK", field="interference", reason=problem)
+    return None
+
+
 async def inspect_draft(config, path, call, publish):
     """Caller owns this unsaved document. Any failed probe discards the entire draft."""
     state = {"status": "checking", "steps": [], "phase": "核实总装引用和初态"}
@@ -98,6 +125,8 @@ async def inspect_draft(config, path, call, publish):
         state["initialInterferences"] = 0
     for raw in config["studies"]:
         spec = MechanismSpec.model_validate(raw)
+        for key in ("target", "step", "total", "constraint"):
+            state.pop(key, None)
         progress(
             "识别运动副和驱动方式",
             study=spec.name,
@@ -108,7 +137,10 @@ async def inspect_draft(config, path, call, publish):
         if not same_document(mates.get("assembly_path"), path):
             raise ValueError("配合清单与当前装配不一致。")
         run = {}
-        driver, fixed, lead = _binding(spec, original, mates["mates"], run)
+        driver, fixed, lead = _binding(spec, original, mates["mates"], run, config["studies"])
+        if run.get("transmissionPlan"):
+            state.setdefault("transmissions", []).append({"study": spec.name, **run["transmissionPlan"]})
+            progress("核对主动输入、传动副及从动限位", strategy=run["strategy"])
         dof = await call("get_component_dof", component=driver["name"])
         if problem := constraint_blocker(dof):
             raise ValueError(problem)
@@ -145,7 +177,22 @@ async def inspect_draft(config, path, call, publish):
                 constraint=dof.get("status"),
             )
             expected = target_pose(spec, base, target, lead)
-            drive = await _drive_pose(call, path, run, expected, target, draft=True)
+            try:
+                drive = await _drive_pose(call, path, run, expected, target, draft=True)
+            except Exception as exc:
+                reason = str(getattr(exc, "detail", exc))[:400]
+                if spec.coupling and any(
+                    term in reason for term in ("丢弃", "清理", "恢复", "释放驱动", "移除临时", "发生变化")
+                ):
+                    state["failure"] = {
+                        "code": "DRIVE_RESTORE_FAILED",
+                        "mate": spec.coupling,
+                        "target": target,
+                        "components": [run["driver"], run["follower"]],
+                        "rollback": "unverified",
+                    }
+                progress("试驱动中断", status="failed", detail=reason)
+                raise
             rows = await inventory()
             if identity(rows) != identity(original):
                 raise ValueError("试驱动期间实例或配置发生变化。")
@@ -174,8 +221,31 @@ async def inspect_draft(config, path, call, publish):
                 follower_before, angle, item["transmission"] = _transmission(
                     spec, run, original, rows, actual, follower_before, angle
                 )
+                verify_follower_limit(run, drive, item["transmission"])
                 if not item["transmission"]["passed"]:
-                    errors.append("从动量与传动比或方向不符")
+                    reading = item["transmission"]
+                    errors.append(transmission_failure(reading))
+                    state["failure"] = {
+                        "code": reading["code"],
+                        "field": "follower",
+                        "mate": spec.coupling,
+                        "components": [run["driver"], run["follower"]],
+                        "actual": reading["actual"],
+                        "expected": reading["expectedSigned"]
+                        if reading["expectedSigned"] is not None
+                        else reading["expectedMagnitude"],
+                        "unit": reading["unit"],
+                        "method": drive["method"],
+                        "target": target,
+                    }
+                    if (
+                        not index
+                        and reached
+                        and reading["code"] == "TRANSMISSION_REVERSED"
+                        and len(errors) == 1
+                        and all(g["passed"] for g in observations)
+                    ):
+                        state["reverseMate"] = run["coupling"]["name"]
             if not reached:
                 errors.append(f"目标 {target:g}，实测 {actual:g} {state['unit']}，驱动位姿未到位")
                 if (
@@ -198,12 +268,16 @@ async def inspect_draft(config, path, call, publish):
                 state.setdefault("capabilities", []).append(
                     {
                         "study": spec.name,
-                        "strategy": spec.strategy,
+                        "strategy": run["strategy"],
                         "method": drive["method"],
                         "constraint": dof.get("status"),
                         "target": target,
                         "actual": actual,
-                        "mode": "parameter" if spec.strategy in ("dimension", "limit") else "solver",
+                        "mode": "transmission"
+                        if drive.get("angular")
+                        else "parameter"
+                        if spec.strategy in ("dimension", "limit")
+                        else "solver",
                     }
                 )
         restored = await inventory()

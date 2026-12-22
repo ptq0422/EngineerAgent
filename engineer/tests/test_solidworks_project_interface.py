@@ -63,8 +63,11 @@ def test_project_version_and_cache(tmp_path):
         "digest": digest(asm),
         "verifiedReferences": True,
         "componentDigests": {"d": digest(model)},
-        "preflight": {"status": "passed"},
+        "preflight": {"status": "failed"},
     }
+    assert "_assembly" in recovery_plan(task, params, "inspect", digest)["mechanicalProject"]["inputs"]
+    task["parallelProgress"]["_assembly"]["assemblyPlacement"] = {"staticOnly": True}
+    assert "_assembly" not in recovery_plan(task, params, "resume", digest)["mechanicalProject"]["inputs"]
     assert "_assembly" in recovery_plan(task, params, "inspect", digest)["mechanicalProject"]["inputs"]
     model.write_bytes(b"version 2")
     changed = recovery_plan(task, params, "resume", digest)["mechanicalProject"]["inputs"]
@@ -218,6 +221,11 @@ def test_saved_receipt_versions(tmp_path):
         "assemblyReference": {"path": str(a), "digest": digest(a), "parts": [str(p)]},
     }
     verify_receipts(plan, result, digest)
+    result["files"] = [str(a.with_suffix(".sldasm")), str(p.with_suffix(".sldprt"))]
+    result["assemblyReference"]["parts"] = [str(p.with_suffix(".sldprt"))]
+    verify_receipts(plan, result, digest)
+    with pytest.raises(HTTPException, match="引用清单"):
+        verify_receipts(plan, {**result, "files": [str(tmp_path / "other" / a.name)]}, digest)
     p.write_bytes(b"edited")
     with pytest.raises(HTTPException):
         verify_receipts(plan, result, digest)
@@ -235,3 +243,154 @@ def test_component_pointer_and_repair_identity():
         fault_record(step, "", [], operations=[step])["signature"]
         != fault_record(step, "", [], operations=[changed, step])["signature"]
     )
+
+
+def test_checkpoint_before_motion_survives_failure(tmp_path, monkeypatch):
+    import asyncio
+    import engineering_runtime as runtime
+    from solidworks_project import motion_summary
+
+    store = TaskStore(tmp_path / "tasks")
+    monkeypatch.setattr(runtime, "STORE", store)
+    monkeypatch.setattr(runtime, "register_saved_output", lambda path: dict(savedPath=str(path)))
+    asm, part, artifact = tmp_path / "machine.SLDASM", tmp_path / "pin.SLDPRT", tmp_path / "build.json"
+    asm.write_bytes(b"assembly")
+    part.write_bytes(b"part")
+    artifact.write_bytes(b"{}")
+    plan = {
+        "mechanicalProject": {"mode": "build"},
+        "outputFolder": str(tmp_path),
+        "parallelBuild": {
+            "parts": [{"id": "pin"}],
+            "assembly": {"filename": asm.name, "motions": [{"samples": 5}]},
+        },
+    }
+    task = {"id": "sample", "plan": plan}
+    result = {
+        "files": [str(part), str(asm)],
+        "parts": [{"id": "pin", "path": str(part)}],
+        "componentVersions": {"pin": digest(part)},
+        "assemblyReference": {"path": str(asm), "digest": digest(asm), "parts": [str(part)]},
+    }
+    asyncio.run(runtime.checkpoint_assembly(task, result, artifact))
+    result["motionStudies"] = [{"frames": [], "status": "failed", "total": 5}]
+    assert motion_summary(plan, result)["status"] == "failed"
+    require_delivery(plan, result)
+    recovered = asyncio.run(runtime.recovered_delivery(task))
+    assert recovered["primaryFile"] == str(asm)
+    assert recovered["modelDelivery"]["status"] == "delivered"
+    assert recovered["motionAcceptance"]["status"] == "incomplete"
+    assert "motionStudies" not in recovered
+    with pytest.raises(HTTPException):
+        require_delivery(plan, {"files": [str(asm)]})
+    part.write_bytes(b"edited")
+    with pytest.raises(HTTPException):
+        asyncio.run(runtime.recovered_delivery(task))
+
+
+@pytest.mark.parametrize("blocker", ["staticOnly", "unavailableMotionTools"])
+def test_motion_refusal_is_local_to_saved_model(blocker):
+    import asyncio
+    from solidworks_motion import inspect_motion
+
+    spec = dict(
+        name="slide", kind="linear", axis="Z", start=0, initial=0, end=10, driver="rod", reference="base"
+    )
+    manifest = {"assembly": {"motions": [spec], blocker: True if blocker == "staticOnly" else ["list_mates"]}}
+    runs = []
+    updates, summaries = asyncio.run(
+        inspect_motion(manifest, {}, {}, {}, [], None, None, None, runs, lambda stage: None)
+    )
+    assert not updates and summaries[0]["status"] == "missing" and not runs[0]["frames"]
+    assert ("固定布局" if blocker == "staticOnly" else "list_mates") in runs[0]["error"]
+
+
+def test_mirrored_distance_requires_exact_initial_origin_and_single_axis():
+    from solidworks_mechanism import mirrored_limit
+
+    mate = dict(
+        native={"type": "limit_distance", "value": 40, "suppressed": False},
+        components=["base", "moving"],
+        component_paths=["A", "B"],
+        placement_mm={"moving": {"before": [3, 60, 2], "after": [3, -20, 2]}},
+    )
+    targets = {"b": {"origin": [3, 60, 2], "axis": 1}}
+    assert mirrored_limit(mate, targets)["code"] == "LIMIT_SIDE_MIRRORED"
+    assert mirrored_limit(mate, {}) is None
+    mate["placement_mm"]["moving"]["after"] = [3, -20, 4]
+    assert mirrored_limit(mate, targets) is None
+
+
+def test_layout_fallback_keeps_all_references_and_one_save():
+    from solidworks_parallel import static_assembly_draft, unavailable_motion_tools
+
+    rows = [
+        ("asm", "create_assembly", {"name": "machine"}),
+        (
+            "insert",
+            "insert_components",
+            {"components": [{"file_path": "pin.sldprt", "x": 4}, {"file_path": "pin.sldprt", "x": 8}]},
+        ),
+        ("joint", "add_mate", {"mate_type": "gear"}),
+        ("save", "save_file", {"file_path": {"$output": "machine.sldasm"}}),
+        ("inventory", "list_components", {}),
+    ]
+    catalog = {
+        name: dict(name=name, schema={"type": "object"})
+        for name in [r[1] for r in rows] + ["set_component_states"]
+    }
+    draft = {
+        "assemblyInventory": "inventory",
+        "operations": [
+            dict(id=k, tool=name, arguments={"input_data": args} if args else {}) for k, name, args in rows
+        ],
+    }
+    fixed = static_assembly_draft(draft, catalog)
+    assert fixed["staticOnly"] and [row["tool"] for row in fixed["operations"]] == [
+        "create_assembly",
+        "insert_components",
+        "set_component_states",
+        "save_file",
+        "list_components",
+    ]
+    states = fixed["operations"][2]["arguments"]["input_data"]["components"]
+    assert states == [
+        {"component": {"$result": f"insert#/components/{i}/component"}, "fixed": True} for i in (0, 1)
+    ]
+    assert draft["operations"][2]["tool"] == "add_mate"
+    assert "set_component_pose" in unavailable_motion_tools(catalog, [{"coupling": "gear"}])
+
+
+def test_static_rows_survive_an_unexpected_motion_error(monkeypatch, tmp_path):
+    import asyncio
+    import solidworks_requirement_acceptance as acceptance
+
+    events = []
+
+    async def checkpoint(rows):
+        events.append(("static", rows))
+
+    async def fail(*args):
+        events.append(("motion", None))
+        raise RuntimeError("test interruption")
+
+    monkeypatch.setattr(acceptance, "inspect_motion", fail)
+    manifest = {"assembly": {"motions": [{"checks": [{"requirement": "M1"}]}]}}
+    parameters = [
+        dict(id="S1", parameter="单位", criteria=True),
+        dict(id="M1", parameter="行程", specification="10 mm", rule={"op": "travel"}),
+    ]
+    result = asyncio.run(
+        acceptance.accept_required_parameters(
+            parameters,
+            [],
+            None,
+            None,
+            inventory_folder=tmp_path,
+            manifest=manifest,
+            on_static_complete=checkpoint,
+        )
+    )
+    assert [key for key, _ in events] == ["static", "motion"]
+    assert result[0] == events[0][1][0] and result[0]["status"] == "criteria"
+    assert result[1]["status"] == "missing" and "test interruption" in result[1]["detail"]

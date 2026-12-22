@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { motionReport } from "../app/lib/motion-report.mjs";
 import { currentTask, drawingOwner, solidWorksAcceptanceState, solidWorksAssemblyChecks, taskStages, taskState, unresolvedRequirements } from "../app/lib/task-progress.mjs";
 
 const events = (...statuses) => statuses.map(status => ({ status }));
@@ -133,4 +134,19 @@ test("legacy IDs and verification data can be linked to a single unambiguous dra
   assert.equal(drawingOwner([current]), current);
   assert.equal(drawingOwner([legacy, current], "other"), undefined);
   assert.equal(drawingOwner([legacy, drawing()], "plate"), undefined);
+});
+
+test("transmission evidence can be exported during preflight and after pose sampling", () => {
+  const drive = { method: "temporary_angle", angular: { removed: true, passiveLimit: { restored: true, value: 25 } } };
+  const transmission = { actual: 2, unit: "mm", expectedSigned: 2, passed: true };
+  const step = { study: "input", target: 45, actual: 45, reached: true, unit: "deg", drive, transmission };
+  const task = { id: "demo", plan: {}, parallelProgress: { _assembly: { preflight: { steps: [step] } } } };
+  assert.match(motionReport(task, []), /已恢复/);
+  const html = motionReport(task, [{
+    name: "drive", frames: [{ ...step, index: 1 }], total: 1,
+    transmissionPlan: { inputMode: "temporary_angle", passiveLimit: { name: "stop" } },
+  }]);
+  assert.match(html, /已移除/);
+  assert.match(html, /限位恢复后读数/);
+  assert.match(html, /<td>25<\/td>/);
 });

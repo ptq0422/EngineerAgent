@@ -1,11 +1,15 @@
 """Publish bounded mesh snapshots from the instance building the part or assembly."""
 
 import logging
+import asyncio
+import hashlib
 from pathlib import Path
 from time import monotonic, time_ns
 from uuid import uuid4
 
-from solidworks_tools import CHECKPOINT_FEATURES, SAVE_TOOLS, active_document, check_result, same_document
+from starlette.exceptions import HTTPException
+from solidworks_tools import (CHECKPOINT_FEATURES, SAVE_TOOLS, active_document, check_result, same_document,
+                              open_inspection_copy, verified_checkpoint_path)
 
 logger = logging.getLogger(__name__)
 MAX_LIVE_MESH_BYTES = 16 * 1024 * 1024
@@ -34,6 +38,40 @@ def _has_mesh(path):
             or header.lstrip().startswith(b"solid") and b"facet" in header)
 
 
+async def finished_mesh(artifact, reference, configuration, workers, service, tool):
+    """A motion mesh belongs to saved bytes and a configuration, never to a live feature."""
+    folder = artifact.with_suffix(".motion-mesh")
+    if folder.is_symlink():
+        raise HTTPException(409, "成品网格目录异常。")
+    folder.mkdir(exist_ok=True)
+    key = hashlib.sha256((reference["digest"] + "\0" + configuration).encode()).hexdigest()
+    target = folder / (key + ".stl")
+    await asyncio.to_thread(verified_checkpoint_path, reference)
+    if _has_mesh(target):
+        return target
+    pending = folder / (uuid4().hex + ".stl")
+    try:
+        async with workers.lease("生成成品运动网格") as worker:
+            if _has_mesh(target):
+                return target
+            async with service("solidworks", solidworks_worker=worker) as client:
+                async with open_inspection_copy(reference, folder, client, tool,
+                                                cleanup_options={"wait_seconds": 10}) as copy:
+                    info = check_result(await tool(client, "get_model_info")).get("model_info") or {}
+                    if info.get("configuration") != configuration or not same_document(
+                            await active_document(client, tool), str(copy)):
+                        raise HTTPException(409, "运动网格与零件验收配置不一致。")
+                    check_result(await tool(client, "export_stl", wait_seconds=45,
+                                            input_data={"file_path": str(pending)}))
+        await asyncio.to_thread(verified_checkpoint_path, reference)
+        if not _has_mesh(pending):
+            raise HTTPException(409, "成品网格为空、格式错误或超出预览大小。")
+        pending.replace(target)
+        return target
+    finally:
+        pending.unlink(missing_ok=True)
+
+
 class LivePartPreview:
     def __init__(self, path, tool, publish):
         self.path = path
@@ -52,7 +90,7 @@ class LivePartPreview:
             self.sketch_open = True
         elif operation == "exit_sketch":
             self.sketch_open = False
-        if operation in MESH_OPERATIONS or (operation in SAVE_TOOLS and not self.published):
+        if operation in MESH_OPERATIONS or operation in SAVE_TOOLS:
             self.changed = True
         if (not expected or not self.changed or self.sketch_open or "export_stl" not in catalog
                 or operation not in MESH_OPERATIONS | SAVE_TOOLS):

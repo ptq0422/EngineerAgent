@@ -43,7 +43,7 @@ export function SolidWorksLiveButton({ task }) {
   const progress = task.acceptanceProgress;
   const units = liveModelEntries(task);
   const primary = units.find(unit => unit.id === "_assembly" || unit.id === "_model");
-  if (checking && progress?.saved && (!primary || !open)) {
+  if (checking && progress?.saved && (progress.modelDelivery || !primary || !open)) {
     const [file] = solidWorksResultFiles({ ...task, result: progress });
     if (file) return <SolidWorksFilePreview file={file} label="打开模型" variant="primary" />;
   }
@@ -72,10 +72,18 @@ export default function SolidWorksResult({ task, threadId, onAcceptance }) {
   states.push(...solidWorksAssemblyChecks(task).map(({ result }) =>
     result?.verdict === "pass" ? "passed" : ["fail", "failed"].includes(result?.verdict) ? "failed" : "missing"));
   const object = task.plan?.parallelBuild ? "模型" : "必要参数";
-  const status = states.includes("failed") ? `${object}验收未通过`
+  const delivered = task.plan.motionTask ? "运动总装已交付" : task.plan.stageKind === "static" ? "静态总装已交付" : "3D 总装已交付";
+  const status = task.result?.modelDelivery ? delivered : states.includes("failed") ? `${object}验收未通过`
     : states.includes("missing") ? `${object}验收待复核`
     : states.includes("passed") ? `${object}验收通过` : undefined;
-  const meta = files.length > 1 ? `共 ${files.length} 个文件` : undefined;
+  const motion = task.result?.motionAcceptance?.status;
+  const staticStatus = task.plan.stageKind === "static" && task.result?.projectAcceptance?.status;
+  const meta = [files.length > 1 && "共 " + files.length + " 个文件",
+    task.result?.modelDelivery?.staticOnly ? "固定布局 · 运动配合待补建" :
+      motion && ({ passed: "运动验收通过", failed: "运动验收未通过", incomplete: "运动待复核" })[motion],
+    staticStatus && ({ passed: "静态验收通过", failed: "静态验收未通过", incomplete: "静态验收待复核" })[staticStatus],
+    !staticStatus && !motion && task.result?.modelDelivery && states.includes("failed") && "有验收项未通过"
+  ].filter(Boolean).join(" · ") || undefined;
   return <ArtifactCard name={primary?.name || task.plan.outputTitle || "SolidWorks 执行报告"}
     kind={primary?.kind || "file"} meta={meta} status={status} downloadHref={primary?.url}
     openAction={primary && <SolidWorksFilePreview file={primary} variant="primary" />}

@@ -24,6 +24,9 @@ tr{break-inside:avoid}small{color:#456477}@media print{body{font-size:10px}}</st
 <body><small>SolidWorks · 机构运动验收</small><h1>${escape(task.plan.outputTitle)}</h1>
 <p>任务 ${escape(task.id)} · 长度 mm · 角度 °</p>
 <p>检查范围为原生装配求解后的离散姿态。相邻采样点之间未做连续碰撞判定。本报告不包含载荷、应力或动力学结论。</p>`];
+  if (task.result?.modelDelivery) parts.push("<p>3D 总装已交付 · " +
+    (task.result.modelDelivery.staticOnly ? "固定布局，运动配合待补建" : "已核对文件和零件引用") +
+    " · 机构运动验收" + status(task.result.motionAcceptance?.status) + "</p>");
   const project = task.plan?.mechanicalProject;
   if (project) parts.push("<p>工程 " + escape(project.id) + " · 第 " + escape(project.generation) +
     " 次 · 设计版本 " + escape(project.revision) + "</p>");
@@ -33,8 +36,11 @@ tr{break-inside:avoid}small{color:#456477}@media print{body{font-size:10px}}</st
     transmissions.map(row => [row.parameter,row.driverAngle,row.followerDelta,row.signedActual,row.unit,status(row.status)])));
   const probe = task.result?.mechanismPreflight || task.parallelProgress?._assembly?.preflight;
   if (probe?.steps?.length) {
-    parts.push("<h2>保存前运动预检</h2>", table(["工况","目标","实测","单位","到位","干涉数"],
-      probe.steps.map(s => [s.study,s.target,s.actual,s.unit,s.reached ? "是" : "否",s.interferences])));
+    parts.push("<h2>保存前运动预检</h2>", table(["工况","目标","实测","单位","主动到位","从动实测","随动","限位复核","干涉数"],
+      probe.steps.map(s => [s.study, s.target, s.actual, s.unit, s.reached ? "是" : "否",
+        s.transmission ? fmt(s.transmission.actual) + " " + s.transmission.unit : null,
+        s.transmission ? (s.transmission.passed ? "一致" : "异常") : null,
+        s.drive?.angular?.passiveLimit?.restored ? "已恢复" : null, s.interferences])));
     for (const r of probe.repairs || []) parts.push("<p>" + escape(r.detail) + " · " + escape(r.action) + "</p>");
   }
   for (const run of studies) {
@@ -43,6 +49,15 @@ tr{break-inside:avoid}small{color:#456477}@media print{body{font-size:10px}}</st
 <p>驱动件 ${escape(run.driver)} · 固定参考 ${escape(run.reference)} · ${run.direction === -1 ? "−" : run.direction === 1 ? "+" : ""}${escape(run.axis)} 轴 · ${escape(run.start)} ～ ${escape(run.end)} ${escape(run.unit)} · 到位 ${run.frames.filter(f => f.reached).length} / ${run.total} · 已采样 ${run.frames.length}</p>
 <p>最近表面距离取 ${escape(run.clearancePair?.join(" 与 "))}。传动项记录从动件转角或相对位移。</p>
 <p>总装 SHA-256 · ${escape(run.snapshot)}</p>`);
+    if (run.transmissionPlan) {
+      parts.push("<p>传动求解 · " + escape(run.transmissionPlan.inputMode === "temporary_angle" ? "临时角度驱动" : "原生角度驱动") +
+        (run.transmissionPlan.passiveLimit ? " · 试驱期间暂时释放从动限位，仅在限位恢复、原配合及组件姿态核对通过后采信。" : "") +
+        "仅验证离散姿态，不能证明自由运动或连续限位。</p>");
+      parts.push(table(["姿态","输入方式","预期随动","实测随动","单位","限位恢复后读数","临时配合清理","随动"],
+        run.frames.map(f => [f.index, f.drive?.method, f.transmission?.expectedSigned ?? (f.transmission ? "幅值 " + fmt(f.transmission.expectedMagnitude) : null),
+          f.transmission?.actual, f.transmission?.unit, f.drive?.angular?.passiveLimit?.value,
+          f.drive?.angular?.removed ? "已移除" : "—", f.transmission ? (f.transmission.passed ? "一致" : "异常") : "未测"])));
+    }
     if (run.coverage) parts.push("<p>未到位 " + escape(run.coverage.unreached) + " · 未测 " +
       escape(run.coverage.unmeasured) + " · 测项不符 " + escape(run.coverage.mismatched) + "</p>");
     if (run.error || run.detail) parts.push("<p>" + escape(run.error || run.detail) + "</p>");
@@ -59,7 +74,7 @@ tr{break-inside:avoid}small{color:#456477}@media print{body{font-size:10px}}</st
       run.instances.map(i => [i.name, i.configuration, run.geometry?.[i.part]?.snapshot])));
   }
   parts.push("<h2>参数判定与取证依据</h2>", table(["编号", "要求", "规格", "实测", "判定", "取证或待复核原因"],
-    task.result.requirementAcceptance.map(row => [row.id, row.parameter, row.specification,
+    (task.result?.requirementAcceptance || []).map(row => [row.id, row.parameter, row.specification,
       fmt(row.actual) + " " + (row.unit || ""), status(row.status), row.detail || row.measurement])),
     "</body></html>");
   return parts.join("\n");

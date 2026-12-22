@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import math
 import ntpath
 from typing import Any
@@ -68,6 +69,20 @@ def describe_mate(adapter, feature, name):
         result["components"].append(
             adapter._attempt(lambda ent=entity: str(ent.ReferenceComponent.Name2), None)
         )
+        if kind == "coincident":
+            # Require an actual planar face. A point or a line can also be coincident.
+            def plane_normal(ent=entity):
+                face = sw_type_info.flagged(ent.Reference, "IFace2")
+                surface = sw_type_info.flagged(face.GetSurface(), "ISurface")
+                if not surface.IsPlane():
+                    return None
+                vector = [float(v) for v in ent.EntityParams[3:6]]
+                length = math.hypot(*vector)
+                if len(vector) == 3 and math.isfinite(length) and length > 1e-9:
+                    return [x / length for x in vector]
+                return None
+
+            result.setdefault("planeNormals", []).append(adapter._attempt(plane_normal, None))
     if number in INTERFACES:
         data = sw_type_info.flagged(feature.GetDefinition(), "I" + INTERFACES[number] + "MateFeatureData")
         if number in (5, 6):
@@ -307,6 +322,243 @@ def _verify_limit(before, after, target):
         raise ValueError(f"{before['name']} 限位目标 {target:g}，重建后回读 {after['value']:g}。")
 
 
+def angular_planes(reference, current, target, axis):
+    """Pick a well-conditioned pair of native principal planes for one small angular step."""
+    labels = ("Right Plane", "Top Plane", "Front Plane")
+    axis = "XYZ".index(axis)
+
+    def normal(matrix, index):
+        return matrix[index * 3 : index * 3 + 3]
+
+    def angle(a, b):
+        return math.degrees(math.acos(max(-1.0, min(1.0, sum(x * y for x, y in zip(a, b))))))
+
+    choices = []
+    for i, label in enumerate(labels):
+        fixed = normal(reference, i)
+        if abs(fixed[axis]) > 1e-6:
+            continue
+        for j, moving in enumerate(labels):
+            start, end = normal(current, j), normal(target, j)
+            if max(abs(start[axis]), abs(end[axis])) > 1e-6:
+                continue
+            a, b = angle(fixed, start), angle(fixed, end)
+            step = angle(start, end)
+            # Unsigned plane angles fold at 0 and 180. Never cross that branch.
+            if not 1e-7 < step <= 60.000001 or abs(abs(b - a) - step) > 1e-5:
+                continue
+            margin = min(a, b, 180 - a, 180 - b)
+            if margin > 5:
+                choices.append((round(margin, 6), label, moving, a, b))
+    if not choices:
+        raise ValueError(
+            "未找到可安全驱动的正交基准面，请核实旋转轴与零件局部基准，并将单步转角限制在 60° 内。"
+        )
+    return max(choices)[1:]
+
+
+def _unchanged_pose(before, after):
+    return set(before) == set(after) and all(
+        math.dist(after[k][:12], v[:12]) <= 1e-7 for k, v in before.items()
+    )
+
+
+def _verify_passive_limit(original, observed):
+    value = observed.get("value", math.nan)
+    _verify_limit(original, observed, value)
+    if (
+        observed.get("suppressed") is not False
+        or not math.isfinite(value)
+        or not original["minimum"] - 1e-6 <= value <= original["maximum"] + 1e-6
+    ):
+        raise ValueError("从动件超出原生限位，或限位尚未恢复。")
+
+
+@contextmanager
+def _passive_limit(adapter, model, assembly, parts, before, request, coupling):
+    """Release only the specified redundant follower bound during a discrete input solve.
+    Restore it WHILE the input is held, then compare the entire solved assembly.
+    """
+    from .io import _assembly_mate_features, _component_transforms
+    import pythoncom
+    from win32com.client import VARIANT
+
+    cfg = request["angular_drive"]
+    name = cfg.get("follower_limit")
+    if not name:
+        yield None
+        return
+
+    def get_feature():
+        feature = (_assembly_mate_features(adapter, model) or {}).get(name)
+        if feature is None:
+            raise ValueError("从动限位已丢失，必须丢弃该副本。")
+        return sw_type_info.flagged(feature, "IFeature")
+
+    def switch(suppressed):
+        if not get_feature().SetSuppression2(0 if suppressed else 1, 1, VARIANT(pythoncom.VT_EMPTY, None)):
+            raise ValueError("不能切换从动限位，必须丢弃该副本。")
+        if not model.EditRebuild3() or get_feature().IsSuppressed() != suppressed:
+            raise ValueError("无法确认从动限位状态，必须丢弃该副本。")
+
+    original = describe_mate(adapter, get_feature(), name)
+    follower = cfg["follower"]
+    peers = set(original["components"]) - {follower}
+    kind = "limit_angle" if coupling["type"] == "gear" else "limit_distance"
+    if (
+        original["type"] != kind
+        or original["suppressed"] is not False
+        or len(peers) != 1
+        or follower not in original["components"]
+        or request["component"] in peers
+        or follower == cfg["reference"]
+        or follower == request["component"]
+    ):
+        raise ValueError("限位不属于独立的从动件与固定端。")
+    ground = next(iter(peers))
+    if ground not in parts or not sw_type_info.flagged(parts[ground], "IComponent2").IsFixed():
+        raise ValueError("无法确认从动限位的固定端。")
+    _verify_passive_limit(original, original)
+    receipt = {"name": name, "type": kind, "ground": ground, "restored": False}
+    try:
+        switch(True)
+        if not _unchanged_pose(before, _component_transforms(adapter, assembly)):
+            raise ValueError("分离从动限位后初态变化，拒绝取证。")
+        yield receipt
+        solved = _component_transforms(adapter, assembly)
+    finally:
+        if get_feature().IsSuppressed():
+            switch(False)
+        observed = describe_mate(adapter, get_feature(), name)
+        _verify_passive_limit(original, observed)
+    if not _unchanged_pose(solved, _component_transforms(adapter, assembly)):
+        raise ValueError("恢复限位后机构偏离求解姿态，拒绝取证。")
+    receipt.update(
+        restored=True, minimum=original["minimum"], maximum=original["maximum"], value=observed["value"]
+    )
+
+
+def _angular_drive(adapter, model, assembly, inventory, before, request):
+    """Drive ONE rotor via a transient native angle. Never write follower coordinates."""
+    from .io import (
+        _assembly_mate_features,
+        _remove_rejected_mate,
+        _component_transforms,
+        _as_com,
+        _byref_int,
+        default_entities,
+        selection_count,
+    )
+
+    cfg = request["angular_drive"]
+    component = request["component"]
+    reference = cfg["reference"]
+    draft = request.get("draft_probe", False)
+    sw_type_info.flag_members(model, "GetPathName", "IsOpenedReadOnly")
+    if model.GetPathName() != "" if draft else not model.IsOpenedReadOnly():
+        raise ValueError("临时角度驱动仅允许在未保存的装配预检或只读验收副本中执行。")
+    parts = {name: obj for name, _, obj in inventory}
+    if component == reference or reference not in parts:
+        raise ValueError("旋转驱动需要独立的静止基准。")
+    initial = _assembly_mate_features(adapter, model)
+    if not initial or cfg["mate"] not in initial:
+        raise ValueError("未取得原生传动配合。")
+    coupling = describe_mate(adapter, initial[cfg["mate"]], cfg["mate"])
+    if (
+        coupling["type"] not in ("screw", "gear", "rack_pinion")
+        or coupling["suppressed"] is not False
+        or set(coupling["components"]) != {component, cfg["follower"]}
+    ):
+        raise ValueError("传动配合的类型、组件或抑制状态不匹配。")
+    native_drive = request.get("limit_drive")
+    if native_drive and (
+        native_drive["reference"] != reference or native_drive["kind"] not in {"angle", "limit_angle"}
+    ):
+        raise ValueError("传动输入必须使用同一转轴的原生角度配合。")
+    if not native_drive:
+        fixed, moving, start, end = angular_planes(
+            before[reference], before[component], request["transform"], cfg["axis"]
+        )
+    model.ClearSelection2(True)
+    try:
+        with _passive_limit(adapter, model, assembly, parts, before, request, coupling) as passive:
+            if native_drive:
+                drive = native_drive
+                name = drive["name"]
+                end = drive["value"]
+            else:
+                for is_second, (name, plane) in enumerate(((reference, fixed), (component, moving))):
+                    obj = parts[name]
+                    label = default_entities.entity_name(adapter, plane, owner=obj)
+                    feature = _as_com(adapter, obj.FeatureByName(label), "IFeature")
+                    if feature is None or not feature.Select2(bool(is_second), 0):
+                        raise ValueError(f"无法选择 {name} 的 {plane}。")
+                if selection_count(adapter, model) != 2:
+                    raise ValueError("角度驱动基准选择不唯一。")
+                status = _byref_int()
+                rad = math.radians(start)
+                mate = assembly.AddMate5(
+                    6, 0, False, 0.0, 0.0, 0.0, 0.0, 0.0, rad, rad, rad, False, False, 0, status
+                )
+                model.ClearSelection2(True)
+                if mate is None or status.value != 1 or not model.EditRebuild3():
+                    raise ValueError(f"临时角度驱动创建失败，求解状态 {status.value}。")
+                active = _assembly_mate_features(adapter, model) or {}
+                added = set(active) - set(initial)
+                if len(added) != 1 or not set(initial) <= set(active):
+                    raise ValueError("无法唯一定位临时角度配合。")
+                name = added.pop()
+                mounted = _component_transforms(adapter, assembly)
+                if not _unchanged_pose(before, mounted):
+                    raise ValueError("临时配合改变了起始姿态，拒绝取证。")
+                drive = {"kind": "angle", "name": name, "reference": reference, "value": end}
+            original = _drive_limit(adapter, model, component, drive, draft)
+            if not model.EditRebuild3() or any(
+                not issue.is_warning for issue in collect_rebuild_issues(adapter, model)
+            ):
+                raise ValueError("角度驱动未完成求解。")
+            result = describe_mate(adapter, _assembly_mate_features(adapter, model)[name], name)
+            _verify_limit(original, result, end)
+            solved = _component_transforms(adapter, assembly)
+    finally:
+        model.ClearSelection2(True)
+        current = _assembly_mate_features(adapter, model)
+        added = set(current or {}) - set(initial)
+        if added:
+            if native_drive or len(added) != 1:
+                raise ValueError("临时驱动清理时发现意外配合，必须丢弃该副本。")
+            transient = added.pop()
+            info = describe_mate(adapter, current[transient], transient)
+            if info["type"] != "angle" or set(info["components"]) != {component, reference}:
+                raise ValueError("临时驱动配合无法确认，必须丢弃该副本。")
+        if (
+            current is None
+            or not _remove_rejected_mate(adapter, model, initial, current)
+            or not model.EditRebuild3()
+        ):
+            raise ValueError("临时驱动清理失败，必须丢弃该副本。")
+    restored = _assembly_mate_features(adapter, model)
+    if (
+        not restored
+        or set(restored) != set(initial)
+        or describe_mate(adapter, restored[cfg["mate"]], cfg["mate"]) != coupling
+    ):
+        raise ValueError("临时驱动结束后原有传动关系发生变化。")
+    released = _component_transforms(adapter, assembly)
+    if not _unchanged_pose(solved, released):
+        raise ValueError("移除临时驱动后机构未保持求解姿态。")
+    if passive:
+        final_limit = describe_mate(adapter, restored[passive["name"]], passive["name"])
+        if final_limit["suppressed"] is not False or any(
+            abs(final_limit[k] - passive[k]) > 1e-6 for k in ("minimum", "maximum", "value")
+        ):
+            raise ValueError("释放驱动后限位状态发生变化。")
+    receipt = {"mate": cfg["mate"], "restored": True, "passiveLimit": passive}
+    if not native_drive:
+        receipt.update(referencePlane=fixed, driverPlane=moving, start=start, end=end, removed=True)
+    return receipt
+
+
 def execute(adapter: Any, request: dict):
     from .io import (
         _active_assembly_inventory,
@@ -365,7 +617,14 @@ def execute(adapter: Any, request: dict):
         raise ValueError("Cannot drive a suppressed or fixed component")
     before = _component_transforms(adapter, assembly)
     drive = request.get("limit_drive")
-    if drive:
+    angular = request.get("angular_drive")
+    if angular and drive:
+        original = describe_mate(
+            adapter, _assembly_mate_features(adapter, model)[drive["name"]], drive["name"]
+        )
+    if angular:
+        angle_receipt = _angular_drive(adapter, model, assembly, inventory, before, request)
+    elif drive:
         original = _drive_limit(adapter, model, name, drive, request.get("draft_probe", False))
     else:
         sw_type_info.flag_members(adapter.swApp, "GetMathUtility")
@@ -375,7 +634,7 @@ def execute(adapter: Any, request: dict):
             raise ValueError("SetTransformAndSolve3 failed")
     if not model.EditRebuild3() or any(not x.is_warning for x in collect_rebuild_issues(adapter, model)):
         raise ValueError("Unsolved assembly after pose change")
-    receipt = {}
+    receipt = {"angular": angle_receipt} if angular else {}
     if drive:
         feature = (_assembly_mate_features(adapter, model) or {}).get(drive["name"])
         if feature is None:
@@ -392,6 +651,8 @@ def execute(adapter: Any, request: dict):
         **receipt,
         "method": ("limit_mate" if drive["kind"].startswith("limit_") else "dimension")
         if drive
+        else "temporary_angle"
+        if angular
         else "SetTransformAndSolve3",
         "translationErrorMm": math.dist(after[name][9:12], request["transform"][9:12]) * 1000,
         "rotationMatrixError": math.dist(after[name][:9], request["transform"][:9]),

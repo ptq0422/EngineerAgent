@@ -199,6 +199,19 @@ def validate_motion_plan(studies, parts, interfaces):
             if k
         ):
             raise ValueError("运动计划须引用已登记的零件 ID。")
+        if study.coupling and study.follower != study.reference:
+            for other in studies:
+                if (
+                    not other.limit
+                    or other.driver != study.follower
+                    or other.instance != study.follower_instance
+                ):
+                    continue
+                expected_kind = "rotary" if study.coupling == "gear" else "linear"
+                if other.kind != expected_kind:
+                    continue
+                if other.reference == study.driver or other.axis != (study.follower_axis or study.axis):
+                    raise ValueError("传动从动端与其限位工况必须轴向一致，并使用独立的固定基准。")
         for check in study.checks:
             if check.requirement in seen:
                 raise ValueError("一个运动测项只允许绑定一次，多个位置写入同一 at 数组。")

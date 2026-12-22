@@ -452,6 +452,10 @@ def search_catalog(catalog, query="", names=None, queries=None, *, delivered=Non
     }
 
 
+class AssemblyDraftDiscarded(HTTPException):
+    """A failed unpublished assembly was closed without saving in the owning session."""
+
+
 class SolidWorksPlanError(HTTPException):
     def __init__(self, step, tool_name, detail):
         super().__init__(422, f"步骤 {step}（{tool_name}）：{detail}")
@@ -1976,6 +1980,15 @@ def intersecting_sketch_contours(operations):
     return False
 
 
+def verify_saved_files(files, *, phase=None):
+    """Compare against the original receipts, including when a save reports success."""
+    for item in files:
+        path = Path(item["path"])
+        if path.is_symlink() or not path.is_file() or digest(path) != item["digest"]:
+            where = f"{phase}，" if phase else ""
+            raise HTTPException(409, f"{where}已保存的 SolidWorks 文件发生变化：{path.name}。")
+
+
 def verified_checkpoint_path(checkpoint):
     source = Path(checkpoint["path"])
     if not source.is_file() or digest(source) != checkpoint["digest"]:
@@ -2086,7 +2099,7 @@ async def read_checkpoint_section(client, tool, copy, section, query, *, wait_se
         wait_seconds = 90
     options = {"wait_seconds": wait_seconds} if wait_seconds else {}
     data = check_result(await tool(client, name, **options, **params))
-    if section == "assembly" and not same_document(data.get("assembly_path"), str(copy)):
+    if section in {"assembly", "mates"} and not same_document(data.get("assembly_path"), str(copy)):
         raise HTTPException(409, "组件清单来自其他装配文档。")
     value = next((data[field] for field in fields if data.get(field) is not None), None) if fields else data
     mapping = not fields or section in {"geometry", "properties", "material", "mass", "interference"}
@@ -2609,6 +2622,13 @@ async def close_stage_parts(client, tool, initial_paths, stage_paths):
 async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_node=None, ask_repair=None,
                                    on_part_preview=None, snapshot_artifact=None, on_verification=None):
     operations = plan["operations"]
+    dependencies = []
+    pins = plan.get("assemblyDependencyDigests")
+    if pins is not None:
+        paths = plan["assemblyDependencies"]
+        if set(paths) != set(pins):
+            raise HTTPException(409, "总装引用清单与零件版本记录不一致。")
+        dependencies = [{"path": path, "digest": pins[path]} for path in paths]
     results = {}
     repairs = []
     created_planes = {}
@@ -2891,7 +2911,6 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
             save_digest = None
             saved_model = None
             arguments = operation["arguments"]
-            probe_failed = False
             document_verified = False
             write_started = False
             source_arguments = operation["arguments"]
@@ -2911,40 +2930,6 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
                         if not same_document(actual, expected):
                             raise HTTPException(409, "SolidWorks 活动文档已切换，无法恢复并核实任务目标。")
                 document_verified = True
-                if name in SAVE_TOOLS and plan.get("mechanismProbe"):
-                    from solidworks_mechanism_probe import inspect_draft
-
-                    probe_failed = True
-                    if (
-                        not expected
-                        or document_key not in assembly_documents
-                        or PureWindowsPath(expected).is_absolute()
-                        or written_outputs
-                    ):
-                        raise HTTPException(409, "装配预检只允许尚未发布的本次新建装配。")
-
-                    async def measure(op, **inputs):
-                        args = {"input_data": inputs} if inputs or op == "verify_model" else {}
-                        return check_result(await tool(client, op, **args))
-
-                    def publish_probe(state):
-                        if state.get("reverseMate"):
-                            nodes = [
-                                key
-                                for key, value in results.items()
-                                if isinstance(value, dict)
-                                and ((value.get("mate") or {}).get("native") or {}).get("name")
-                                == state["reverseMate"]
-                            ]
-                            if len(nodes) == 1:
-                                state = {**state, "reverseNode": nodes[0]}
-                        if on_node:
-                            on_node(step, "preflight", state)
-
-                    await inspect_draft(plan["mechanismProbe"], expected, measure, publish_probe)
-                    if not same_document(await inspect_document(), expected):
-                        raise HTTPException(409, "预检后活动文档发生变化。")
-                    probe_failed = False
                 if name in ROUNDING_REPAIR_TOOLS:
                     queries = {op["id"]: op["arguments"] for op in operations[:index] if op["tool"] == "list_edges"}
                     producer = rounding_edge_reference(source_arguments, queries, legacy=True)
@@ -3067,8 +3052,22 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
                             if name == "save_file" and expected and "expected_document" in tool_input_properties(catalog, name):
                                 arguments = {**arguments, "input_data": {**inputs, "expected_document": expected}}
                                 validate_arguments(catalog[name], arguments)
+                            if name in SAVE_TOOLS and plan.get("initialLayout") and not written_outputs:
+                                from solidworks_mechanism_probe import initial_layout_failure
+                                with activity("step", "_verify_initial_layout"):
+                                    issue = await initial_layout_failure(plan["initialLayout"], expected, invoke)
+                                    if issue:
+                                        raise HTTPException(409, "MATE_FAILURE " + json.dumps(issue, ensure_ascii=False))
+                            if name in SAVE_TOOLS and plan.get("assemblyDependencies") and not dependencies:
+                                # Legacy plans only contain paths. Capture their versions before writing.
+                                dependencies = [{"path": p, "digest": await asyncio.to_thread(digest, Path(p))}
+                                                for p in plan["assemblyDependencies"]]
+                            if dependencies and name in SAVE_TOOLS:
+                                await asyncio.to_thread(verify_saved_files, dependencies, phase="总装保存前")
                             write_started = write_started or name not in READ_ONLY
                             result = await invoke(name, arguments, document_expected=expected)
+                            if dependencies and name in SAVE_TOOLS:
+                                await asyncio.to_thread(verify_saved_files, dependencies, phase="总装保存后")
                             if save_path:
                                 saved_file = Path(save_path)
                                 if saved_file.is_symlink() or not saved_file.is_file() or not saved_file.stat().st_size:
@@ -3105,6 +3104,13 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
                             else:
                                 after = await read_bodies()
                             result["body_verification"] = verify_body_change(name, inputs, targets, before, after)
+                if name == "add_mate" and plan.get("assemblyDependencies") and not written_outputs:
+                    from solidworks_mechanism import inserted_paths, mirrored_limit
+                    mismatch = mirrored_limit(result.get("mate") or {}, plan.get("placementTargets", {}),
+                                              inserted_paths(operations[:index], results))
+                    if mismatch:
+                        raise HTTPException(409, "MATE_FAILURE " + json.dumps(mismatch, ensure_ascii=False)
+                                            + " 距离限位将组件移到了设计初态的另一侧。")
                 verify_feature_change(operation, result, operations[index+1:])
                 if normalized_edges:
                     repairs.append({"step": step, "summary": "从已限定实体或面的完整边查询中提取了选择器字符串。"})
@@ -3269,7 +3275,7 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
                         "verifiedResultReference": verified_feature_reference(exc.spec, operations, results)}
                        if isinstance(exc, ResultReferenceError) else {}),
                 }
-                if ask_repair and not probe_failed and not (plan.get("assemblyDependencies") and name == "add_mate"):
+                if ask_repair and not (plan.get("assemblyDependencies") and (name == "add_mate" or name in SAVE_TOOLS)):
                     can_retry_live = known_no_write and not is_transport_error(exc)
                     with activity("step", "_agent_repair_attempt") as event:
                         try:
@@ -3324,19 +3330,24 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
                         except (HTTPException, ValueError, TypeError) as error:
                             message += f" 修复建议未能执行：{getattr(error, 'detail', str(error))}"
                             event.update(status="failed", detail=message)
+                discarded_assembly = False
                 if (geometry_guard and private_document and expected) or (
-                        (probe_failed or plan.get("assemblyDependencies")) and expected and document_key in assembly_documents
+                        plan.get("assemblyDependencies") and expected and document_key in assembly_documents
                         and not PureWindowsPath(expected).is_absolute()):
                     try:
                         with activity("step", "_discard_unverified_model"):
                             if not same_document(await read_active_document(wait_seconds=8), expected):
                                 raise HTTPException(409, "活动文档已切换。")
                             check_result(await tool(client, "close_model", wait_seconds=8, input_data={"save": False}))
+                        discarded_assembly = bool(plan.get("assemblyDependencies") and document_key in assembly_documents
+                                                  and not written_outputs and not PureWindowsPath(expected).is_absolute())
                         message += "未验收的工作副本已关闭。"
                     except Exception:
                         message += "未验收的工作副本未发布。SolidWorks 窗口可能仍有该副本，请勿保存。"
                 if on_node:
                     on_node(step, "failed", message)
+                if discarded_assembly:
+                    raise AssemblyDraftDiscarded(status, message) from exc
                 raise HTTPException(status, message) from exc
         files = list(dict.fromkeys([str(path) for path in output_paths.values() if path.exists()] + generated_drawings))
         missing = [name for name, path in output_paths.items() if not path.exists()]
@@ -3368,6 +3379,21 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
                   if Path(path).suffix.casefold() in {".sldprt", ".sldasm"}}
         assemblies = [path for path in models if Path(path).suffix.casefold() == ".sldasm"]
         primary = next(reversed(assemblies or list(models)), None)
+        inventory = results.get(plan.get("assemblyInventory"), {})
+        if (dependencies and primary in assemblies and
+                any(item.get("dirty") for item in inventory.get("instances", []))):
+            # A silent assembly save intentionally leaves modified in-memory components unsaved.
+            # Release only our new assembly so the inspection copy resolves parts from disk.
+            if (document_key not in assembly_documents or primary.casefold() not in written_outputs
+                    or written_outputs[primary.casefold()][0] != document_key
+                    or not same_document(inventory.get("assembly_path"), primary)
+                    or not same_document(await inspect_document(), primary)):
+                raise HTTPException(409, "无法确认本次新建的总装，已停止释放引用。")
+            await asyncio.to_thread(verify_saved_files, [{"path": primary, "digest": models[primary]}, *dependencies])
+            check_result(await tool(client, "close_model", input_data={"save": False}, wait_seconds=30))
+            if same_document(await inspect_document(), primary):
+                raise HTTPException(409, "总装仍在占用未保存的零件，无法从磁盘核验。")
+            inventory["requiresDiskCheck"] = True
         aliases = {name.casefold(): str(path) for name, path in output_paths.items() if str(path) in models}
         aliases.update((Path(path).name.casefold(), path) for path in models)
         targets = {primary: []} if verify_final else {}
@@ -3398,9 +3424,9 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
                     if not {"open_model", "close_model", "list_open_documents"} <= catalog.keys():
                         raise HTTPException(503, "当前 SolidWorks 连接无法独立打开并关闭验收副本。")
                     previous = await inspect_document()
-                    if target in assemblies and plan.get("assemblyDependencies"):
-                        evidence["dependencies"] = [{"path": str(Path(path).resolve()), "digest": await asyncio.to_thread(digest, Path(path))}
-                                                    for path in plan["assemblyDependencies"]]
+                    if target in assemblies and dependencies:
+                        evidence["dependencies"] = dependencies
+                        await asyncio.to_thread(check_inventory_version, evidence)
                     try:
                         async with checkpoint_copy(evidence, artifact.parent, client, tool, read_only=True,
                                                    close_detached=True, current_client=lambda: client) as copy:
@@ -3414,6 +3440,11 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
                                     raise HTTPException(409, "验收期间活动文档已离开成果副本。")
                                 return result
 
+                            if target == primary and inventory.get("requiresDiskCheck"):
+                                disk = await read_copy("list_components", {})
+                                if not same_document(disk.get("assembly_path"), str(copy)):
+                                    raise HTTPException(409, "引用回读的文档与只读总装副本不一致。")
+                                inventory["diskInstances"] = disk.get("instances", [])
                             if target in snapshot_targets:
                                 async def export_snapshot(inputs):
                                     if not same_document(await read_active_document(wait_seconds=5), str(copy)):

@@ -93,7 +93,83 @@ def _mate(mates, kind, names):
     return found[0]
 
 
-def _binding(study, instances, mates, run):
+def _transmission_plan(study, instances, mates, run, studies):
+    """Bind the input, output and a possible shared stop by native instance, not by task order."""
+    coupling = run["coupling"]
+    follower = run["follower"]
+    if study.coupling == "gear":
+        num, den = coupling.get("numerator"), coupling.get("denominator")
+        if not all(type(v) in (int, float) and math.isfinite(v) and v > 0 for v in (num, den)):
+            raise ValueError("原生齿轮副传动比无效。")
+        gain = num / den if coupling["components"][0] == run["driver"] else den / num
+        limit_type, kind = "limit_angle", "rotary"
+    else:
+        lead = coupling.get("travel_per_rev_mm")
+        if not isinstance(lead, (int, float)) or not math.isfinite(lead) or lead <= 0:
+            raise ValueError("传动副没有有效的每转位移。")
+        gain = lead / 360
+        limit_type, kind = "limit_distance", "linear"
+    plan = {
+        "input": run["driver"],
+        "output": follower,
+        "mate": coupling["name"],
+        "inputMode": "native_angle" if run.get("limit") or run.get("dimension") else "temporary_angle",
+        "requiredSpan": (study.end - study.start) * gain,
+        "outputUnit": "deg" if kind == "rotary" else "mm",
+    }
+    if follower == run["reference"] or study.follower in study.stationary:
+        if study.coupling != "screw":
+            raise ValueError("从动件与静止件角色冲突。")
+        return plan
+    candidates = [
+        m
+        for m in mates
+        if m.get("type") == limit_type
+        and follower in m.get("components", ())
+        and m.get("suppressed") is not True
+    ]
+    if len(candidates) > 1 or (candidates and candidates[0].get("suppressed") is not False):
+        raise ValueError("从动限位存在多个候选或抑制状态不明，不能自动切换。")
+    matches = []
+    for raw in studies:
+        if raw.get("limit") and raw.get("driver") == study.follower and raw.get("kind") == kind:
+            other = MotionStudy.model_validate(raw)
+            output = _instance(instances, other.driver, other.instance)["name"]
+            anchor = _instance(instances, other.reference, other.reference_instance)["name"]
+            if output == follower:
+                matches.append((other, anchor))
+    if not candidates:
+        if matches:
+            raise ValueError("已登记的从动端限位缺失或被抑制，不能直接驱动传动副。")
+        return plan
+    bound = candidates[0]
+    if len(matches) != 1 or set(bound["components"]) != {follower, matches[0][1]}:
+        raise ValueError("请为从动端的原生限位登记唯一的独立行程工况和固定基准。")
+    other, anchor = matches[0]
+    if anchor == run["driver"] or other.axis != (study.follower_axis or study.axis):
+        raise ValueError("从动限位的基准或轴向与传动定义冲突。")
+    for key, value in (("minimum", other.start), ("maximum", other.end), ("value", other.initial)):
+        if not math.isclose(bound.get(key, math.nan), value + other.datum_offset, rel_tol=0, abs_tol=1e-6):
+            raise ValueError(f"从动限位 {bound['name']} 的 {key} 与行程计划不一致。")
+    low, high = other.start, other.end
+    if plan["requiredSpan"] > high - low + 1e-6:
+        raise ValueError("传动要求的从动行程超过原生限位跨度。")
+
+    def within_limits(sign):
+        endpoints = [
+            other.initial + (v - study.initial) * gain * sign * other.direction
+            for v in (study.start, study.end)
+        ]
+        return min(endpoints) >= low - 1e-6 and max(endpoints) <= high + 1e-6
+
+    signs = (study.follower_direction,) if study.follower_direction else (1, -1)
+    if not any(within_limits(sign) for sign in signs):
+        raise ValueError("传动目标超出从动限位，请核对传动比、方向及保存初态。")
+    plan.update(passiveLimit=bound, ground=anchor, limitStudy=other.name, limitDirection=other.direction)
+    return plan
+
+
+def _binding(study, instances, mates, run, studies=()):
     driver = _instance(instances, study.driver, study.instance)
     fixed = _instance(instances, study.reference, study.reference_instance)
     run.update(driver=driver["name"], reference=fixed["name"])
@@ -124,8 +200,14 @@ def _binding(study, instances, mates, run):
     if study.coupling:
         follower = _instance(instances, study.follower, study.follower_instance)
         mate = _mate(mates, study.coupling, (driver["name"], follower["name"]))
-        run.update(coupling=mate, follower=follower["name"])
-        if study.coupling == "screw" and follower["name"] == fixed["name"]:
+        run.update(coupling=mate, follower=follower["name"], axis=study.axis)
+        run["transmissionPlan"] = _transmission_plan(study, instances, mates, run, studies)
+        run.update(requestedStrategy=study.strategy, strategy="transmission")
+        if study.drive_mode == "free":
+            run["constraintWarning"] = "传动试驱已使用角度输入，无法据此认定自由运动。"
+        if study.coupling == "screw" and (
+            follower["name"] == fixed["name"] or study.follower in study.stationary
+        ):
             lead = mate["travel_per_rev_mm"] * (-1 if mate["reverse"] else 1)
     return driver, fixed, lead
 
@@ -153,18 +235,61 @@ def _transmission(study, run, before, rows, actual, previous, angle):
             observed -= 1000 * (driver[9 + axis] - start[9 + axis])
         expected = (actual - study.initial) * coupling["travel_per_rev_mm"] / 360
         unit, eps = "mm", MM_EPS
+    wanted = expected * study.follower_direction if study.follower_direction else None
+    same_magnitude = abs(abs(observed) - abs(expected)) <= eps
+    passed = same_magnitude and (wanted is None or abs(observed - wanted) <= eps)
+    reason = None
+    if not passed:
+        if abs(observed) <= eps and abs(expected) > eps:
+            reason = "FOLLOWER_STALLED"
+        elif same_magnitude and wanted is not None and observed * wanted < 0:
+            reason = "TRANSMISSION_REVERSED"
+        else:
+            reason = "TRANSMISSION_RATIO"
     return (
         current,
         observed,
         {
             "actual": round(observed, 9),
             "expectedMagnitude": abs(expected),
+            "expectedSigned": wanted,
             "unit": unit,
-            "passed": abs(abs(observed) - abs(expected)) <= eps
-            and (
-                study.follower_direction is None or abs(observed - expected * study.follower_direction) <= eps
-            ),
+            "passed": passed,
+            "code": reason,
+            "follower": name,
+            "mate": coupling.get("name"),
         },
+    )
+
+
+def verify_follower_limit(run, drive, reading):
+    """A re-engaged bound must agree with the independently measured follower transform."""
+    policy = run.get("transmissionPlan") or {}
+    limit = policy.get("passiveLimit")
+    if not limit or drive.get("method") == "initial":
+        return
+    restored = drive["angular"]["passiveLimit"]
+    delta = (restored["value"] - limit["value"]) * policy["limitDirection"]
+    reading["limitDelta"] = delta
+    if not math.isclose(
+        delta, reading["actual"], rel_tol=0, abs_tol=MM_EPS if reading["unit"] == "mm" else DEG_EPS
+    ):
+        reading.update(passed=False, code="LIMIT_POSE_MISMATCH")
+
+
+def transmission_failure(reading):
+    if reading.get("code") == "LIMIT_POSE_MISMATCH":
+        return f"从动限位变化 {reading['limitDelta']:.6g} {reading['unit']}，与组件实测 {reading['actual']:.6g} {reading['unit']} 不一致。"
+    label = {
+        "FOLLOWER_STALLED": "从动件未响应",
+        "TRANSMISSION_REVERSED": "从动方向相反",
+        "TRANSMISSION_RATIO": "从动量与传动比不符",
+    }.get(reading.get("code"), "传动异常")
+    value = reading.get("expectedSigned")
+    expected = f"{value:+.6g}" if value is not None else f"幅值 {reading['expectedMagnitude']:.6g}"
+    return (
+        f"{label}，{reading['follower']} 应为 {expected} {reading['unit']}，"
+        f"实测 {reading['actual']:.6g} {reading['unit']}。"
     )
 
 
@@ -174,6 +299,13 @@ def _report_gap(row, detail):
 
 def _check(row, check, run, frames, assembly, study):
     op = check.operation
+    if op == "driver_angle" and re.search("初始|初态|起始|零位", row["parameter"]):
+        op = "position"
+        check = check.model_copy(update={"operation": "position", "at": [study.initial]})
+        row = {
+            **row,
+            "rule": {**row["rule"], "motion": {**(row["rule"].get("motion") or {}), **check.model_dump()}},
+        }
     if (
         op == "travel"
         and study.coupling in {"screw", "rack_pinion"}
@@ -243,7 +375,12 @@ def _check(row, check, run, frames, assembly, study):
     picked = [f for f in frames if not check.at or any(abs(f["target"] - p) < 1e-8 for p in check.at)]
     required = sorted(set(check.at)) if check.at else study.positions()
     missing = [v for v in required if not any(abs(f["target"] - v) < 1e-8 for f in picked)]
-    missed = [f for f in picked if not f["reached"]]
+    # A failed follower is measured evidence for a transmission check. It cannot
+    # certify the requested pose for clearance, interference or dimension checks.
+    checking_link = op in {"lead", "ratio", "follower_travel"}
+    missed = [
+        f for f in picked if not (f.get("driverReached", f["reached"]) if checking_link else f["reached"])
+    ]
     if missing or missed:
         reasons = [f"本项到位 {len(picked) - len(missed)}/{len(required)}"]
         if missed:
@@ -259,6 +396,8 @@ def _check(row, check, run, frames, assembly, study):
         run.get("unverifiedDatum") or run.get("initialErrors")
     ):
         return _report_gap(row, "未核实运动坐标零点，不能以计划值代替实测位移。")
+    if run.get("transmissionPlan") and re.search("自由转动|自由旋转|自由滑动|不受约束", name):
+        return _report_gap(row, "该工况由角度配合驱动，仅能验证采样姿态和随动，不能证明自由运动。")
     if op == "travel" and re.search("限位|最大允许|机械极限", name) and not run.get("limit"):
         return _report_gap(row, "采样跨度无法证明原生机械限位。")
     if op in {"lead", "ratio", "follower_travel"}:
@@ -332,7 +471,7 @@ def _check(row, check, run, frames, assembly, study):
             result.update(passed=False, status="failed", detail="传动方向或中间姿态的随动量与原生配合不符。")
         return result
     if op in ("travel", "driver_angle"):
-        if not re.search("行程|位移|转角|旋转角|移动距离", name):
+        if not re.search("行程|位移|转角|旋转角|转动角|移动距离", name):
             return _report_gap(row, "测项与行程含义不符。")
         actual = abs(picked[-1]["actual"] - picked[0]["actual"])
         evidence = [item(f, f["actual"], unit, "驱动件位姿回读") for f in (picked[0], picked[-1])]
@@ -459,6 +598,12 @@ def _measure_pose(study, rows, base, driver, fixed, expected, previous, actual):
 
 
 def _miss_detail(frame, unit):
+    if frame.get("driverReached") and (frame.get("transmission") or {}).get("passed") is False:
+        return f"第 {frame['index']} 个姿态主动件到位，" + transmission_failure(frame["transmission"])
+    if frame.get("driverReached"):
+        for group in frame.get("groups", ()):
+            if not group["passed"]:
+                return f"第 {frame['index']} 个姿态主动件到位，{group['instance']} 未满足固定或刚性随动约束"
     return (
         f"第 {frame['index']} 个姿态目标 {frame['target']:g} {unit}，"
         f"实测 {frame['actual']:g} {unit}，未满足位姿公差"
@@ -541,10 +686,48 @@ async def _drive_pose(call, path, run, expected, target, *, draft=False):
             "reference": run["reference"],
             "value": target + limit["datumOffset"],
         }
+    policy = run.get("transmissionPlan")
+    if policy:
+        angular = {
+            "axis": run["axis"],
+            "reference": run["reference"],
+            "mate": policy["mate"],
+            "follower": policy["output"],
+        }
+        if bound := policy.get("passiveLimit"):
+            angular["follower_limit"] = bound["name"]
+        inputs["angular_drive"] = angular
     if draft:
         inputs["draft_probe"] = True
     receipt = await call("set_component_pose", **inputs)
     drive = {"method": receipt.get("method", "SetTransformAndSolve3")}
+    if policy:
+        proof = receipt.get("angular") or {}
+        if (
+            proof.get("restored") is not True
+            or proof.get("mate") != policy["mate"]
+            or receipt.get("component") != run["driver"]
+            or not same_document(receipt.get("assembly_path"), str(path))
+            or (limit and drive["method"] != ("limit_mate" if run.get("limit") else "dimension"))
+            or (not limit and (drive["method"] != "temporary_angle" or proof.get("removed") is not True))
+        ):
+            raise ValueError("传动输入、原生配合或临时驱动清理缺少独立回读。请核对 MCP 版本。")
+        if bound := policy.get("passiveLimit"):
+            restored = proof.get("passiveLimit") or {}
+            if (
+                restored.get("restored") is not True
+                or restored.get("ground") != policy["ground"]
+                or any(restored.get(k) != bound[k] for k in ("name", "type"))
+                or any(
+                    not math.isclose(restored.get(k, math.nan), bound[k], rel_tol=0, abs_tol=1e-6)
+                    for k in ("minimum", "maximum")
+                )
+                or not bound["minimum"] - 1e-6 <= restored.get("value", math.nan) <= bound["maximum"] + 1e-6
+            ):
+                raise ValueError("从动限位缺少恢复证据，当前姿态不可用于验收。")
+        elif proof.get("passiveLimit"):
+            raise ValueError("未授权切换从动限位。")
+        drive["angular"] = proof
     if limit:
         observed = receipt.get("limit") or {}
         for key in ("name", "type", "components", "suppressed", "alignment", "reverse"):
@@ -598,7 +781,9 @@ async def _sample(study, run, manifest, reference, models, actuals, params, serv
                 if not same_document(native.get("assembly_path"), str(path)):
                     raise ValueError("配合清单属于其他装配。")
                 run["mates"] = native["mates"]
-                driver, fixed, lead = _binding(study, before, run["mates"], run)
+                driver, fixed, lead = _binding(
+                    study, before, run["mates"], run, manifest["assembly"]["motions"]
+                )
             except Exception as exc:
                 lead = 0
                 blocker = str(getattr(exc, "detail", exc))[:250] or "无法确认原生配合。"
@@ -659,7 +844,11 @@ async def _sample(study, run, manifest, reference, models, actuals, params, serv
             # Reach the start in small solved steps, including when a rotary study is saved mid-turn.
             warmup = sorted((p for p in positions if study.start < p < study.initial), reverse=True)
             sequence = [(None, p) for p in warmup] + list(enumerate(positions, 1))
-            if blocker:
+            if errors or run.get("unverifiedDatum"):
+                # A transform relative to a wrong baseline would always report zero travel at initial.
+                run["rejectedInitialTransforms"] = {i["name"]: i["transform"] for i in before}
+                sequence = []
+            elif blocker:
                 sequence = [(i, p) for i, p in enumerate(positions, 1) if abs(p - study.initial) < 1e-8]
             for index, target in sequence:
                 expected = target_pose(study, base, target, lead)
@@ -703,16 +892,20 @@ async def _sample(study, run, manifest, reference, models, actuals, params, serv
                     follower_before, follower_angle, transmission = _transmission(
                         study, run, before, rows, actual, follower_before, follower_angle
                     )
+                    verify_follower_limit(run, drive, transmission)
                 if index is None:
                     if not reached:
                         raise ValueError("无法从保存姿态返回采样起点。")
+                    if transmission and not transmission["passed"]:
+                        raise ValueError(transmission_failure(transmission))
                     continue
                 matrices = {i["name"]: i["transform"] for i in rows}
                 frame = {
                     "index": index,
                     "target": target,
                     "actual": round(actual, 9),
-                    "reached": reached,
+                    "driverReached": reached,
+                    "reached": reached and (transmission is None or transmission["passed"]),
                     "drive": drive,
                     "transforms": matrices,
                     "checks": {},
@@ -723,9 +916,14 @@ async def _sample(study, run, manifest, reference, models, actuals, params, serv
                     "errors": [],
                     "clearance": {},
                 }
+                if transmission and not transmission["passed"]:
+                    frame["errors"].append(
+                        _miss_detail(frame, run["unit"]) if reached else transmission_failure(transmission)
+                    )
                 frame["groups"] = group_readings(study, before, rows, actual, lead)
                 for item in frame["groups"]:
                     if not item["passed"]:
+                        frame["reached"] = False
                         frame["errors"].append(
                             f"{item['part']} 不满足固定或刚性随动约束，偏差 {item['errorMm']:g} mm / {item['rotationErrorDeg']:g}°"
                         )
@@ -843,7 +1041,11 @@ def _summary(run, assembly):
         or (f"{group_errors[0]['part']} 的固定或刚性随动关系不符合要求。" if group_errors else None)
         or (f"{len(misses)} 个姿态未到位。{_miss_detail(misses[0], run['unit'])}。" if misses else None)
         or (
-            "从动件实测行程或转角幅值不符合传动副参数。"
+            transmission_failure(
+                next(
+                    f["transmission"] for f in frames if (f.get("transmission") or {}).get("passed") is False
+                )
+            )
             if transmission_error
             else "原生限位与运动计划不一致。"
             if mismatch
@@ -890,7 +1092,7 @@ async def inspect_motion(
     assembly = assemblies[0] if len(assemblies) == 1 else {}
     updates, summaries = {}, []
     for i, spec in enumerate(manifest["assembly"]["motions"], 1):
-        origins = manifest["assembly"].get("verifiedOrigins", [])
+        origins = manifest["assembly"].get("plannedOrigins", [])
         if i <= len(origins):
             spec = {**spec, "initial_origins_mm": {**origins[i - 1], **spec.get("initial_origins_mm", {})}}
         study = MotionStudy.model_validate(spec)
@@ -915,6 +1117,13 @@ async def inspect_motion(
         runs.append(run)
         publish(f"核实 {study.name} 的初态、原生配合和约束")
         try:
+            if manifest["assembly"].get("staticOnly"):
+                raise ValueError("已交付固定布局总装，需补建运动配合后再验收。")
+            missing = manifest["assembly"].get("unavailableMotionTools", [])
+            if not study.coupling:
+                missing = [name for name in missing if name != "set_component_pose.angular_drive"]
+            if missing:
+                raise ValueError("运动接口缺失，请更新 MCP 后复测：" + "、".join(missing))
             if not assembly:
                 raise ValueError("运动验收需要唯一的已保存总装。")
             await _sample(

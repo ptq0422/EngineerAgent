@@ -1,6 +1,7 @@
 """Typed assembly intent and native joint compilation shared by build and inspection."""
 
 from collections import defaultdict
+import math
 from pathlib import PureWindowsPath
 from typing import Literal
 
@@ -306,8 +307,8 @@ def compile_joints(draft, components, studies):
     validate_motion_build(studies, [o.model_dump() for o in draft.operations])
 
 
-def probe_spec(studies, operations, components, verification):
-    files = [{k: c[k] for k in ("part_id", "path", "quantity")} for c in components]
+def placement_spec(studies, operations, components):
+    """Compile expected static origins. They are targets, never measured evidence."""
     origins = defaultdict(list)
     for op in operations:
         if op["tool"] not in ("insert_components", "insert_component"):
@@ -317,18 +318,104 @@ def probe_spec(studies, operations, components, verification):
             origins[str(PureWindowsPath(item["file_path"])).casefold()].append(
                 [item.get(k, 0) for k in "xyz"]
             )
-    compiled = []
-    for raw in studies:
-        spec = MechanismSpec.model_validate(raw)
-        for part in files:
-            positions = origins[str(PureWindowsPath(part["path"])).casefold()]
-            if len(positions) == 1 and part["part_id"] in (
-                spec.driver,
-                spec.reference,
-                spec.follower,
-                *spec.rigid_group,
-                *spec.stationary,
-            ):
-                spec.initial_origins_mm.setdefault(part["part_id"], tuple(positions[0]))
-        compiled.append(spec.model_dump())
+    paths = {c["part_id"]: str(PureWindowsPath(c["path"])).casefold() for c in components}
+    known, targets = [], defaultdict(list)
+    for study in studies:
+        expected = dict(study.get("initial_origins_mm") or {})
+        members = {study.get(k) for k in ("driver", "reference", "follower")}
+        members.update(study.get("rigid_group", []))
+        members.update(study.get("stationary", []))
+        for key, path in paths.items():
+            if key in members and len(origins[path]) == 1:
+                expected.setdefault(key, origins[path][0])
+        known.append(expected)
+        driver, reference = study.get("driver"), study.get("reference")
+        group = study.get("rigid_group", [])
+        if (study.get("limit") and study.get("kind") == "linear" and study.get("axis") in ("X", "Y", "Z")
+                and all(p in paths and len(origins[paths[p]]) == 1 for p in [driver, reference, *group])):
+            targets[paths[driver]].append(dict(
+                origin=expected[driver], axis="XYZ".index(study["axis"]), reference=paths[reference],
+                rigidOrigins={paths[p]: expected[p] for p in group},
+            ))
+    return {"origins": known, "targets": {k: v[0] for k, v in targets.items() if len(v) == 1}}
+
+
+def probe_spec(studies, operations, components, verification, *, placement=None):
+    """Shared pose contract for static publication checks and isolated diagnostic probes."""
+    files = [{k: c[k] for k in ("part_id", "path", "quantity")} for c in components]
+    origins = (placement or placement_spec(studies, operations, components))["origins"]
+    compiled = [
+        MechanismSpec.model_validate({**raw, "initial_origins_mm": origin}).model_dump()
+        for raw, origin in zip(studies, origins)
+    ]
     return dict(studies=compiled, parts=files, verification=verification)
+
+
+def inserted_paths(operations, results):
+    """Bind solver instance names to files using only native insertion receipts."""
+    paths = {}
+    for op in operations:
+        if op["tool"] not in ("insert_component", "insert_components"):
+            continue
+        result = results.get(op["id"], {})
+        for item in result.get("components", [result.get("component")]):
+            if isinstance(item, dict) and item.get("component") and item.get("file_path"):
+                name = item["component"]
+                paths[name] = None if name in paths else str(PureWindowsPath(item["file_path"])).casefold()
+    return paths
+
+
+def mirrored_limit(mate, targets, instances=None):
+    """Detect a distance sign flip from static placement evidence, without driving a component."""
+    native = mate.get("native") or {}
+    if native.get("type") != "limit_distance" or native.get("suppressed") is not False:
+        return None
+    names, paths = mate.get("components", []), mate.get("component_paths", [])
+    placements = mate.get("placement_mm", {})
+    if len(names) != 2 or len(paths) != 2 or not placements:
+        return None
+    moved = set(names).intersection(placements)
+    if len(moved) != 1:
+        return None
+    name = moved.pop()
+    paths = [str(PureWindowsPath(path)).casefold() for path in paths]
+    idx = names.index(name)
+    target = targets.get(paths[idx])
+    if not target or target.get("reference", paths[1-idx]) != paths[1-idx]:
+        return None
+    group = target.get("rigidOrigins", {})
+    extra = set(placements) - {name}
+    instances = instances or {}
+    if len(extra) != len(group) or {instances.get(n) for n in extra} != set(group):
+        return None
+    origins = {name: target["origin"], **{n: group[instances[n]] for n in extra}}
+    axis = target["axis"]
+    distance = native.get("value")
+    if type(distance) not in (float, int) or not math.isfinite(distance) or distance <= 0.01:
+        return None
+    # Every declared member must start at its own datum and make the same axial jump.
+    jump = None
+    for member, origin in origins.items():
+        change = placements[member]
+        before, after = change.get("before"), change.get("after")
+        if not all(isinstance(v, (list, tuple)) and len(v) == 3 and
+                   all(type(x) in (int, float) and math.isfinite(x) for x in v) for v in (before, after)):
+            return None
+        if jump is None:
+            jump = after[axis] - before[axis]
+            if abs(abs(jump) - 2 * distance) > 0.001:
+                return None
+        delta = [a - b for a, b in zip(after, before)]
+        delta[axis] -= jump
+        if math.dist(before, origin) > 0.001 or math.hypot(*delta) > 0.001:
+            return None
+    return dict(
+        code="LIMIT_SIDE_MIRRORED",
+        field="initial_origin",
+        components=names,
+        axis="XYZ"[axis],
+        expected=placements[name]["before"][axis],
+        actual=placements[name]["after"][axis],
+        moved=sorted(placements),
+        unit="mm",
+    )

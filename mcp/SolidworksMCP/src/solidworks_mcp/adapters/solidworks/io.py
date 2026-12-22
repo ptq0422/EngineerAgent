@@ -18,7 +18,7 @@ from .. import sw_type_info as _sw_type_info
 from ..base import AdapterResult, AdapterResultStatus, MassProperties, SolidWorksModel
 from ..component_identity import ComponentReference, is_full_path, resolve_component
 from . import default_entities
-from .com_utils import SAVE_AS_COPY, SAVE_AS_CURRENT_VERSION, double_array, selection_count, string_array
+from .com_utils import SAVE_AS_COPY, SAVE_AS_CURRENT_VERSION, SAVE_AS_SILENT, double_array, selection_count, string_array
 from .configurations import (
     SPECIFY_CONFIGURATION,
     THIS_CONFIGURATION,
@@ -2413,17 +2413,20 @@ class SolidWorksIOMixin:
             if not file_path and not before_path:
                 raise ValueError("An unsaved document needs a target file path.")
             target = os.path.abspath(file_path or before_path)
+            # A rebuild can mark referenced documents dirty. For a native assembly,
+            # use Silent alone, never SaveReferenced or the interactive Save fallback.
+            assembly = target.casefold().endswith(".sldasm")
             if _same_document_path(before_path, target):
                 prepare_drawing_output(adapter, model)
-                result = adapter._attempt(lambda: model.Save3(1, _byref_int(), _byref_int()))
-                if result is None and callable(getattr(model, "Save", None)):
+                result = adapter._attempt(lambda: model.Save3(SAVE_AS_SILENT, _byref_int(), _byref_int()))
+                if result is None and not assembly and callable(getattr(model, "Save", None)):
                     result = model.Save()
             else:
                 if any(_same_document_path(doc["path"], target) for doc in _open_documents(adapter)):
                     raise ValueError(f"Another open document already uses the target path: {target}")
                 os.makedirs(os.path.dirname(target), exist_ok=True)
                 prepare_drawing_output(adapter, model)
-                result = model.SaveAs3(target, SAVE_AS_CURRENT_VERSION, 0)
+                result = model.SaveAs3(target, SAVE_AS_CURRENT_VERSION, SAVE_AS_SILENT if assembly else 0)
             if not self._is_success(result):
                 raise RuntimeError(f"SolidWorks did not confirm saving to {target} (returned {result!r}).")
             after = adapter._get_attr_or_call(model, "GetPathName")
@@ -3506,6 +3509,11 @@ class SolidWorksIOMixin:
                 "distance": distance or None,
                 "angle": angle or None,
                 "moved_components": moved,
+                **({"placement_mm": {
+                    key: {"before": [v * 1000 for v in transforms_before[key][9:12]],
+                          "after": [v * 1000 for v in transforms_after[key][9:12]]}
+                    for key in moved
+                }} if mate_key == "limit_distance" else {}),
                 "geometry_moved": bool(moved) if comparable else None,
             }
 

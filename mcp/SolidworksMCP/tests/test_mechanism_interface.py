@@ -47,6 +47,16 @@ async def main():
         if t == "set_component_pose":
             assert result.structured_content["received"]["limit_drive"] == data["limit_drive"]
 
+    angular = dict(reference="base", mate="drive", axis="Y", follower="out", follower_limit="stop")
+    pose = dict(
+        component="shaft",
+        assembly_path="a.sldasm",
+        angular_drive=angular,
+        transform=[1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0],
+    )
+    solved = await tools["set_component_pose"].run({"input_data": pose})
+    assert solved.structured_content["received"]["angular_drive"] == angular
+
     failure = await tools["add_mate"].run(
         {"input_data": dict(component_a="reject", component_b="b", mate_type="screw", travel_per_rev_mm=5)}
     )
@@ -82,6 +92,52 @@ class MechanismContract(unittest.TestCase):
         self.assertEqual(
             native.mate_difference("screw", ["a", "b"], expected, None)["code"], "MATE_READBACK_FAILED"
         )
+
+    def test_angular_planes_all_axes(self):
+        import math
+
+        identity = [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]
+        for index, axis in enumerate("XYZ"):
+
+            def rotated(deg):
+                a, b = (index + 1) % 3, (index + 2) % 3
+                c, s = math.cos(math.radians(deg)), math.sin(math.radians(deg))
+                v = identity.copy()
+                v[4 * a] = v[4 * b] = c
+                v[3 * a + b], v[3 * b + a] = s, -s
+                return v
+
+            for pos in range(0, 360, 15):
+                for delta in (5, 45, 60, -60):
+                    _, _, start, end = native.angular_planes(
+                        identity, rotated(pos), rotated(pos + delta), axis
+                    )
+                    self.assertAlmostEqual(abs(end - start), abs(delta), places=6)
+                    self.assertTrue(5 < start < 175 and 5 < end < 175)
+            with self.assertRaises(ValueError):
+                native.angular_planes(identity, identity, rotated(180), axis)
+
+    def test_reengaged_limit_must_be_identical_and_in_range(self):
+        limit = dict(
+            type="limit_distance",
+            name="limit",
+            minimum=0,
+            maximum=20,
+            value=12,
+            components=["fixed", "out"],
+            suppressed=False,
+            reverse=False,
+        )
+        native._verify_passive_limit(limit, {**limit, "value": 17})
+        for change in (
+            {"value": 21},
+            {"maximum": 25},
+            {"reverse": True},
+            {"suppressed": True},
+            {"value": float("nan")},
+        ):
+            with self.assertRaises(ValueError):
+                native._verify_passive_limit(limit, {**limit, **change})
 
     def test_registered_tools(self):
         asyncio.run(main())
