@@ -45,8 +45,23 @@ def wait_for(url, processes, *, as_json=False, timeout=90):
 
 
 def stop_children(processes):
-    for process in reversed(tuple(processes.values())):
-        if process.poll() is None:
+    for name, process in reversed(tuple(processes.items())):
+        if process.poll() is not None:
+            continue
+        if name == "agent":
+            # Windows venv python.exe may forward to a second Python process.
+            # Never terminate the backend tree: it can own interactive CAD sessions.
+            query = (
+                f"Get-CimInstance Win32_Process -Filter 'ParentProcessId={process.pid}' "
+                "| Where-Object { $_.Name -eq 'python.exe' -and "
+                "$_.CommandLine -match ' -m uvicorn agent_backend:app ' } "
+                "| ForEach-Object { Stop-Process -Id $_.ProcessId -ErrorAction SilentlyContinue }"
+            )
+            subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", query],
+                           creationflags=subprocess.CREATE_NO_WINDOW, capture_output=True, check=False)
+            if process.poll() is None:
+                process.terminate()
+        elif name == "web":
             # Next dev starts a separate server process.
             subprocess.run(["taskkill.exe", "/PID", str(process.pid), "/T", "/F"],
                            creationflags=subprocess.CREATE_NO_WINDOW, capture_output=True, check=False)

@@ -79,7 +79,7 @@ def update_count_labels(plan, movement):
     movement["textChanges"] = [{"before": a, "after": b} for a, b in changes.items()]
 
 
-def _extend(model, group, pattern, holes, xs, bounds, old_hi, pitch, rule):
+def _extend(model, group, pattern, holes, xs, bounds, old_hi, pitch):
     """Keep member identities, extend each row at the positive end of the axis."""
     lo, hi = bounds
     interval = solve_interval(start=xs[0], end=hi - (old_hi - xs[-1]))
@@ -116,11 +116,6 @@ def _extend(model, group, pattern, holes, xs, bounds, old_hi, pitch, rule):
             if edge.intersection(anchors):
                 inputs["anchors"] = [f"{added[a[:-7]]}:center" if a.endswith(":center") and a[:-7] in added
                                      else a for a in anchors]
-    for view in model["views"]:
-        if view.get("section") and view.get("parent_view") == rule["view"]:
-            a, b = view["section"]["cutting_line"]
-            if a[1] == b[1] and sorted([a[0], b[0]]) == [lo, old_hi]:
-                (a if a[0] == old_hi else b)[0] = hi
     return list(added.values())
 
 
@@ -169,7 +164,7 @@ def apply_pitch(model, rule, change, datum, original=None):
         old_hi = max(p[0] for p in prior["geometry"]["points"])
     added = []
     if datum == "extend":
-        added = _extend(model, group, pattern, holes, xs, (lo, hi), old_hi, pitch, rule)
+        added = _extend(model, group, pattern, holes, xs, (lo, hi), old_hi, pitch)
         new = [xs[0] + i * pitch for i in range(len(xs) + 1)]
     else:
         new = solve_columns(xs, pitch, datum, (lo, hi), model["unit"])

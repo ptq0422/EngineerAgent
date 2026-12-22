@@ -1,6 +1,7 @@
 "use client";
 
 import Icon from "./ui-icon";
+import { TaskExecutionTime } from "./engineering-time";
 import { SolidWorksLiveButton } from "./solidworks-result";
 import { AcceptanceProgress, hasTaskAcceptance } from "./task-acceptance";
 import { solidWorksReviewSteps } from "../lib/solidworks-review";
@@ -19,9 +20,16 @@ const steps = [
   { key: "export", title: "导出文件" },
 ];
 
+const stepStatuses = {
+  analyze: ["awaiting_confirmation", "awaiting_input"],
+  generate: ["queued", "executing"],
+  verify: ["verifying"],
+  export: ["completed"],
+};
+
 // 阶段状态只由真实事件推导：没发生过的阶段保持 pending，不做乐观填充。
 export function buildTaskSteps(task) {
-  const { states } = taskStages(task);
+  const { states, attemptEvents } = taskStages(task);
   const plan = task.plan ?? {};
   const geometry = plan.geometry ?? {};
   const stages = geometry.stages ?? [];
@@ -62,7 +70,17 @@ export function buildTaskSteps(task) {
       : step.key === "verify" && nativeTools ? "核对输出" : step.title,
     status: states[index],
     detail: details[step.key],
+    time: ["create", "modify"].includes(task.kind)
+      ? stepTime(step.key === "analyze" ? task.events ?? [] : attemptEvents, step.key) : null,
   }));
+}
+
+// 每个阶段真实发生的时间，来自 events 里对应状态的时间戳。
+function stepTime(events, key) {
+  const event = events.findLast(item => stepStatuses[key].includes(item.status));
+  if (!event?.at) return null;
+  const date = new Date(event.at);
+  return Number.isNaN(date.getTime()) ? null : date.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" });
 }
 
 export function openTaskReview(task, threadId, view = "plan") {
@@ -78,6 +96,7 @@ export default function TaskTimeline({ task, threadId, afterArtifact }) {
   const completed = task.status === "completed";
   const unresolved = unresolvedRequirements(task);
   const progress = task.kind === "solidworks_mcp" && task.plan?.operations?.length ? designProgress(task) : null;
+  const cad = ["create", "modify"].includes(task.kind);
   const belowCompletedArtifact = completed && afterArtifact;
   const current = items.find(item => item.status === "failed" || item.status === "running");
   const needsReview = !task.reportOutdated && task.status === "awaiting_confirmation";
@@ -96,8 +115,22 @@ export default function TaskTimeline({ task, threadId, afterArtifact }) {
           <strong>{item.title}</strong>
           <p>{item.detail}</p>
         </div>
+        {item.time && <time className="task-step-time">{item.time}</time>}
       </li>)}
     </ol>;
+  if (belowCompletedArtifact && cad) {
+    return <section className="task-timeline task-timeline--after-artifact cad-result-history" aria-label="图纸交付记录">
+      {task.result?.saveError && <p role="status" className="task-timeline-error">{task.result.saveError}</p>}
+      {task.error && !task.failureNoteInChat && <p className="task-timeline-error">{task.error}</p>}
+      <details className="task-timeline-details">
+        <summary><Icon name="chevron" />执行记录 <TaskStatus task={task} /></summary>
+        {timeline}
+        <TaskExecutionTime task={task} details />
+      </details>
+      <Button variant="ghost" size="sm" data-tutorial-task={task.id} aria-haspopup="dialog"
+        onClick={() => openTaskReview(task, threadId)}>任务单<Icon name="chevron" /></Button>
+    </section>;
+  }
   return <section className={`task-timeline${belowCompletedArtifact ? " task-timeline--after-artifact" : ""}`}
     aria-label={completed ? "工程任务执行记录" : "工程任务进度"}>
     <header className="task-timeline-head">
@@ -119,8 +152,12 @@ export default function TaskTimeline({ task, threadId, afterArtifact }) {
         <span>{progress?.percent != null ? `${progress.done} / ${progress.total} 项 · ${progress.percent}%` : `${done} / ${items.length} 步完成`}</span>
       </summary>
       {timeline}
+      {cad && <TaskExecutionTime task={task} details />}
     </details>
     </>}
+    {cad && task.error && !task.failureNoteInChat && <p className="task-timeline-error" role="status">{task.error}</p>}
+    {cad && task.result?.saveError && task.result.saveError !== task.error &&
+      <p className="task-timeline-error" role="status">{task.result.saveError}</p>}
     {unresolved.length > 0 && <p className="task-warning" role="status">
       {unresolved.length} 项验收未通过或待核对。请查看验收详情。
     </p>}

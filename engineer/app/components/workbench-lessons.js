@@ -28,7 +28,7 @@ const componentLesson = [
   { title: "筛选和搜索组件", targets: componentEntry, dialogTargets: [...componentSearch, "components-open"],
     description: "按来源筛选内置、用户或当前项目组件。可用名称、规格或组件 ID 搜索，结果较多时可在底部翻页。" },
   { title: "复制指定组件的引用", targets: componentEntry, dialogTargets: ["components-copy", ...componentSearch, "components-open"],
-    description: "核对名称、规格和来源后，点击「复制引用」。遇到同名组件时，用 ID 确认你选的是哪一个。" },
+    description: "点击缩略图查看大图，可用方向键切换本页组件。核对名称、规格和来源后，点击「复制引用」。遇到同名组件时，用 ID 确认你选的是哪一个。" },
   { title: "在对话中使用组件", targets: ["input", "chat-toggle", ...componentEntry],
     dialogTargets: ["components-close", "workspace-drawer-close"],
     description: "关闭组件库并回到对话，粘贴引用，再说明组件要放在哪里、如何使用。准备好后由你发送。" },

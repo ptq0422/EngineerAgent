@@ -52,11 +52,35 @@ def _ordinary_replacement(plan, path, item):
     return path, previous, current, changed, {}
 
 
+_SELECTED = r"(?:更新|同步|修订|修改|刷新)(?:一下)?(?:刚才|当前|已)?选中的?(?P<target>[\u4e00-\u9fff]{1,20})"
+
+
+def check_excel_target(text, title):
+    """A named selection cannot redirect a replacement to another drawing."""
+    match = re.search(_SELECTED, re.sub(r"\s+", "", text))
+    if match and match["target"] not in {"图纸", "图形", "工程图", "零件", "零件图"}:
+        if match["target"] not in (title or ""):
+            raise ValueError("请核对选中图纸的名称，或选中原图后发送“按新版 Excel 更新当前图纸”。")
+
+
 def excel_revision_mode(text):
     """Only a standalone instruction may replace the approved source."""
     text = re.sub(r"\s+", "", text)
     source = r"(?:Excel|xlsx|验收表|参数表)(?:验收表|参数表|表格|表)?"
     action = r"(?:更新|同步|修订|修改|刷新)(?:一下)?(?:当前|这张|现有|原有|这份)?(?:的)?(?:CAD)?(?:图纸|图形|工程图|DWG)"
+    # Permit a reference to the selected drawing and review-only clauses.
+    # Extra design edits must never disappear into a workbook replacement.
+    prefix = rf"(?:请)?(?:帮我)?(?:按|按照|根据|使用|用)(?:附件中?的?|这份)?(?:新版|最新的?|新)?(?:同名)?{source}[，,]?"
+    request = re.fullmatch(prefix + rf"(?:{action}|{_SELECTED})(?:[。！!，,](?P<details>.+))?", text.rstrip("。！!"), re.I)
+    if request:
+        details = re.split(r"[。！!，,]", request["details"]) if request["details"] else []
+        review = (r"(?:请)?(?:先)?(?:列出|说明|核对)(?:变化|变更|受影响|对应|全部|的|单元格|孔|原生|标注|尺寸|、|及|和)+"
+                  r"|核对其余几何保持不变|(?:请)?(?:先)?(?:给我|展示|生成)(?:修订)?任务单"
+                  r"|确认后另存新版|保留原图")
+        if all(re.fullmatch(review, part) for part in details):
+            return "direct"
+        if request["target"]:
+            raise ValueError("请将其他要求分开发送。表格联动请单独发送“按新版 Excel 更新当前图纸”。")
     if not (re.search(source, text, re.I) and re.search(action, text, re.I)):
         return None
     modes = {**POSITION_MODES, "固定两端": "both",
@@ -68,7 +92,7 @@ def excel_revision_mode(text):
         if text.endswith("，" + suffix):
             mode, text = value, text.removesuffix("，" + suffix)
             break
-    if not re.fullmatch(rf"(?:请)?(?:帮我)?(?:按|按照|根据|使用|用)(?:附件中?的?)?(?:新版|最新的?|新)?{source}[，,]?{action}[。！!]?", text, re.I):
+    if not re.fullmatch(prefix + action + r"[。！!]?", text, re.I):
         raise ValueError("请将其他要求分开发送。表格联动请单独发送“按新版 Excel 更新当前图纸”。")
     return mode or "direct"
 
@@ -139,6 +163,37 @@ def _resize(index, keys, path, value):
                 geo["points"][i][axis] = geo["origin"][axis] + value
         else:
             raise ValueError(f"{path} 暂不支持表格直接修改，请核对几何定义。")
+
+
+def _resize_full_sections(model, changes):
+    """Keep a full section attached to the linked plate, including any overrun."""
+    sizes = {(key, row["path"].split(".")[-1]): (row["before"], row["after"])
+             for row in changes if row["path"].endswith((".geometry.width", ".geometry.height"))
+             for key in row["members"]}
+    if not sizes:
+        return
+    index = _index(model)
+    views = {v["id"]: v for v in model["views"]}
+    updated = set()
+    for op in model["operations"]:
+        if op["kind"] != "plate_section_view":
+            continue
+        edge = index["operations"][op["inputs"]["source"]]
+        outline = edge["inputs"]["outline"]
+        view = views[op["inputs"]["view"]]
+        if view["kind"] != "section" or view["id"] in updated:
+            continue
+        section = view["section"]
+        axis = 0 if section["viewing_direction"] in ("up", "down") else 1
+        size = sizes.get((outline, ("width", "height")[axis]))
+        if not size:
+            continue
+        before, after = size
+        origin = index["features"][outline]["geometry"]["origin"][axis]
+        first, last = sorted(section["cutting_line"], key=lambda p: p[axis])
+        if first[axis] <= origin + 1e-7 and last[axis] >= origin + before - 1e-7:
+            last[axis] += after - before
+            updated.add(view["id"])
 
 
 def _propagate_sizes(original, model, changes):
@@ -212,20 +267,33 @@ def _update_diameter_notes(plan, changes):
     features = _index(model)["features"]
     hole_changes = [row for row in changes if row["path"].endswith(".geometry.diameter")
                     and all(features[key]["kind"] == "hole" for key in row["members"])]
+    # Keep each binding in the audit trail, but resolve callouts and
+    # projections once for the full set driven by the same worksheet cell.
+    groups = {}
     for row in hole_changes:
-        members = [features[key] for key in row["members"]]
+        key = (row["cell"], row["before"], row["after"])
+        groups.setdefault(key, []).append(row)
+    hole_changes = [rows[0] for rows in groups.values()]
+    for rows in groups.values():
+        row = rows[0]
+        member_ids = dict.fromkeys(key for change in rows for key in change["members"])
+        members = [features[key] for key in member_ids]
         old, new = row["before"], row["after"]
         if any(other is not row and (other["before"] == old or other["after"] == old)
                for other in hole_changes):
             raise ValueError("多个孔组的变更直径重合，无法核对说明归属，请重新规划。")
-        ambiguous = any(f["id"] not in row["members"] and f["kind"] in ("circle", "hole")
+        ambiguous = any(f["id"] not in member_ids and f["kind"] in ("circle", "hole")
                         and math.isclose(f["geometry"].get("radius", -1)*2, old)
                         for f in features.values())
         if ambiguous and any(op["kind"] == "hidden_lines" for op in model["operations"]):
             raise ValueError("存在同径对象，无法确定投影归属，请重新规划。")
         row["projectionChanges"] = _project_holes(model, members, old, new)
-        # Only explicit multiplicity × diameter callouts, never bare numbers.
-        token = re.compile(r"(?<![\d.])(" + str(len(members)) + r"\s*[×xX]\s*[ØøΦφ⌀∅]\s*)(\d+(?:\.\d+)?)(?![\d.])")
+        # Only explicit group counts paired with a diameter, never bare numbers.
+        count = str(len(members))
+        if len(members) <= 10:
+            count = f"(?:{count}|{'一二三四五六七八九十'[len(members)-1]})"
+        token = re.compile(r"(?<![\d.一二三四五六七八九十百])(" + count
+                           + r"\s*(?:[×xX]|个(?:安装|定位|连接|通)?孔均为)\s*[ØøΦφ⌀∅]\s*)(\d+(?:\.\d+)?)(?![\d.])")
         def replace(match):
             if not math.isclose(float(match[2]), old, abs_tol=1e-8):
                 return match[0]
@@ -285,6 +353,7 @@ def _plan_excel_revision(base_task, base, attachments, mode):
             record["sha256"] = current
     pitch_cell = None
     pitch_checks = []
+    pitch_bindings = set()
     if mode != "direct":
         candidates = [cell for cell in (rows if mode == "extend" else changed) if rows[cell]["kind"] == "linear_dimension_relation"
                       and rows[cell]["expected"].get("axis") == "x"]
@@ -338,6 +407,14 @@ def _plan_excel_revision(base_task, base, attachments, mode):
                     raise ValueError(f"{cell} 与原绑定 {target} 不一致。")
                 value = after * FACTORS[unit] / FACTORS[dest]
                 section, key, field = binding_target(target)
+                if section == "hole_patterns" and field == "pitch_x":
+                    if cell != pitch_cell:
+                        raise UnboundChange([cell], f"{cell} 修改横向孔距需要指定阵列定位基准。")
+                    # apply_pitch resolves the actual group from the measured
+                    # anchors, then verifies the original spacing and margins.
+                    pitch_bindings.add(target)
+                    binding["value"] = value
+                    continue
                 if cell == pitch_cell and section == "requirements" and field == "expected.value":
                     # An acceptance value follows the pitch. Only apply_pitch may move holes.
                     check = index[section][key]
@@ -352,6 +429,7 @@ def _plan_excel_revision(base_task, base, attachments, mode):
                 changes.append(dict(cell=cell, label=fact["label"], path=target, members=targets[target],
                                     before=binding["value"], after=value, unit=dest))
                 binding["value"] = value
+    _resize_full_sections(plan["planV2"], changes)
     if pitch_cell:
         if any(row["cell"] == pitch_cell for row in changes):
             raise ValueError("该孔距已有直接绑定，请核对原参数驱动方式。")
@@ -359,6 +437,8 @@ def _plan_excel_revision(base_task, base, attachments, mode):
         expected = rule["expected"]
         delta = changed.get(pitch_cell, (expected["value"], expected["value"], expected["unit"]))
         movement = apply_pitch(plan["planV2"], rule, delta, mode, original["planV2"])
+        if pitch_bindings and pitch_bindings != {movement["path"]}:
+            raise ValueError("孔距的参数绑定与验收孔心所属阵列不一致。")
         centers = {key + ":center": index["features"][key]["geometry"]["center"]
                    for key in movement["members"] if key in index["features"]}
         for target, check, value in pitch_checks:

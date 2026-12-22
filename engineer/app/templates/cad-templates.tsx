@@ -17,7 +17,7 @@ type CadTemplate = {
 type Catalog = { files: string[]; profiles: Map<string, CadTemplate>; profileError: boolean };
 const defaultName = "AutoCAD 默认空白图纸";
 const format = (name: string) => name.slice(-3).toUpperCase();
-const profileText = (value: unknown) => typeof value === "string" && value.trim() ? value : "—";
+const profileText = (value: unknown) => typeof value === "string" && value.trim() ? value : "未登记";
 
 async function readCatalog(): Promise<Catalog> {
   const [files, resource] = await Promise.all([
@@ -130,6 +130,7 @@ export default function CadTemplates({ thread, bind }: { thread: TemplateThread 
           }}>上传模板</Button>
         </div>
         <div className="template-search">
+          <Icon name="search" />
           <input type="search" aria-label="搜索 CAD 模板" data-tutorial-target="template-search"
             placeholder="按名称、图幅或单位搜索" value={query} onChange={event => setQuery(event.target.value)} />
           {catalog && <span>{visible.length} 个文件</span>}
@@ -141,7 +142,7 @@ export default function CadTemplates({ thread, bind }: { thread: TemplateThread 
         <ul className="resource-file-list">
           {!term && <li><button type="button" className="template-file" aria-pressed={inspected === ""} onClick={() => browse("")}>
             <span className="resource-file-icon"><Icon name="drawing" /></span>
-            <span className="resource-file-title"><strong>{defaultName}</strong><small>使用 AutoCAD 默认图纸</small></span>
+            <span className="resource-file-title"><strong>{defaultName}</strong><small>不使用自定义模板</small></span>
             {thread && !selected && <Badge tone="brand">当前选用</Badge>}
           </button></li>}
           {visible.map(name => {
@@ -174,6 +175,7 @@ export default function CadTemplates({ thread, bind }: { thread: TemplateThread 
             {inspected && <Badge tone={item?.profileComplete && !item.profileErrors.length ? "success" : "neutral"}>{missing ? "原件缺失" : profileState(item)}</Badge>}
           </div>
           <h3>{inspected || defaultName}</h3>
+          {thread && inspected !== selected && <p className="resource-muted">正在查看详情，尚未更改本对话的模板。</p>}
           {inspected ? <>
             {missing ? <p className="resource-feedback">文件已移出模板库。请选择其他模板或恢复默认。</p> : <>
               <dl className="resource-facts">
@@ -202,9 +204,9 @@ export default function CadTemplates({ thread, bind }: { thread: TemplateThread 
           <div className="resource-actions">
             <Button variant="primary" icon="check" data-tutorial-target="template-bind"
               disabled={!thread || uploading || missing || selected === inspected || Boolean(inspected && !catalog)}
-              onClick={() => choose(inspected)}>{thread && selected === inspected ? "当前对话已选用" : inspected ? "选用于当前对话" : "恢复默认模板"}</Button>
+              onClick={() => choose(inspected)}>{!thread ? "打开对话后可选用" : selected === inspected ? "当前对话已选用" : inspected ? "选用于当前对话" : "恢复默认模板"}</Button>
             {inspected && catalog?.files.includes(inspected) && <a href={"/api/engineering?" + new URLSearchParams({ kind: "cad-templates", name: inspected })} download>下载模板</a>}
-            {inspected && catalog?.files.includes(inspected) && <ResourceLink href={`/settings?${new URLSearchParams({ template: inspected })}#cad-template-profiles`}>管理档案</ResourceLink>}
+            {inspected && catalog?.files.includes(inspected) && <ResourceLink href={`/settings?${new URLSearchParams({ template: inspected, ...(thread ? { thread: thread.id } : {}) })}#cad-template-profiles`}>管理档案</ResourceLink>}
           </div>
         </div>
       </aside>

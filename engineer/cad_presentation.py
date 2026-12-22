@@ -357,18 +357,22 @@ def _outside_leaders(calls, outputs, placements, movable, size):
                           "diameter_layout": "outside_shared_center" if shared else "outside"}
 
 
-def _place_diameter_labels(calls, dimensions, size, labels, levels, footprints):
+def _place_round_labels(calls, dimensions, size, labels, levels, footprints):
     """Reserve leader text before placing linear dimensions. Keep manual anchors fixed."""
     for index in sorted(dimensions, key=lambda i: "text_position" not in calls[i][1]):
         name, args = calls[index]
-        if args["kind"] != "diametric":
+        radial = args["kind"] == "radial"
+        if not radial and args["kind"] != "diametric":
             continue
         first, second = args["points"]
+        if radial:
+            # Radius points are centre, then rim. Extend the leader outwards only.
+            first, second = second, first
         diameter = math.dist(first, second)
         if not diameter:
             continue
         value = diameter * args.get("measurement_scale", 1)
-        width, height = _label_size(f"Ø{value:.8g}", size)
+        width, height = _label_size(("R" if radial else "Ø") + f"{value:.8g}", size)
         width += size
         dx, dy = ((a - b) / diameter for a, b in zip(first, second))
         half_x = (abs(dx) * width + abs(dy) * height) / 2
@@ -379,6 +383,17 @@ def _place_diameter_labels(calls, dimensions, size, labels, levels, footprints):
 
         if "text_position" in args:
             area = box(*args["text_position"])
+        elif radial:
+            reach = width / 2 + 2 * size + args.get("leader_length", 0)
+            for lane in range(len(labels) + 1):
+                distance = reach + lane * (width + size)
+                point = [first[0] + dx * distance, first[1] + dy * distance]
+                area = box(*point)
+                if not any(_boxes_intersect(area, other, size * 0.25) for other in labels):
+                    calls[index] = (name, {**args, "text_position": point})
+                    break
+            else:
+                continue
         else:
             # AutoCAD normally puts the label beyond the first diameter point.
             reach = width / 2 + 2 * size + args.get("leader_length", 0)
@@ -407,19 +422,132 @@ def circle_intersections(circles, axis, level, span, clearance):
                < c["radius"] + clearance for c in circles)
 
 
-def _arrange_dimensions(calls, indexes, bounds, size, gap, *, move, footprints=None):
+def _cuts(line, edge):
+    """Strict interior crossing. Shared corners and witness origins are legal."""
+    (a, b), (c, d) = line, edge
+    def straddles(p, q, r, s):
+        dx, dy = q[0]-p[0], q[1]-p[1]
+        eps = 1e-7 * max(abs(dx), abs(dy))
+        u = dx*(r[1]-p[1]) - dy*(r[0]-p[0])
+        v = dx*(s[1]-p[1]) - dy*(s[0]-p[0])
+        return (u < -eps and v > eps) or (v < -eps and u > eps)
+    return straddles(a, b, c, d) and straddles(c, d, a, b)
+
+
+def _lane_segments(footprint):
+    axis, level, _, arrows, extensions = footprint
+    ends = [(x, level) if axis else (level, x) for x in arrows]
+    return [ends, *((box[:2], box[2:]) for box in extensions)]
+
+
+def _pair_cost(one, two, size):
+    axis, level, label, arrows, extensions = one
+    other_axis, other_level, other_label, other_arrows, other_extensions = two
+    hits = int(_boxes_intersect(label, other_label, size * .12))
+    hits += sum(_boxes_intersect(segment, other_label, size * .12) for segment in extensions)
+    hits += sum(_boxes_intersect(segment, label, size * .12) for segment in other_extensions)
+    if axis == other_axis and abs(level - other_level) < size:
+        hits += min(arrows[1], other_arrows[1]) - max(arrows[0], other_arrows[0]) > 1e-7
+    a, b = _lane_segments(one), _lane_segments(two)
+    hits += _line_crosses_label(a[0], other_label) + _line_crosses_label(b[0], label)
+    return hits, sum(_cuts(x, y) for x in a for y in b)
+
+
+def _choose_lane(options, neighbors, size):
+    # Pair penalties are nonnegative, so each partial score is a lower bound.
+    best = (math.inf, math.inf)
+    winner = None
+    for hits, cost, footprint in options:
+        for other in neighbors:
+            if (hits, cost) >= best:
+                break
+            clash, crosses = _pair_cost(footprint, other, size)
+            hits += clash
+            cost += 2 * crosses
+        if (hits, cost) < best:
+            winner, best = footprint, (hits, cost)
+    return winner
+
+
+def saved_lane_warnings(calls, outputs, geometry):
+    """Review actual native lines, never infer a pass from the proposed layout."""
+    edges = [edge for key, (name, _) in zip(outputs, calls)
+             for edge in straight_edges(name, geometry.get(key, {}))]
+    warnings = []
+    lanes = []
+    for key, (name, args) in zip(outputs, calls):
+        if name != "dimension_create" or args.get("kind") not in ("aligned", "rotated"):
+            continue
+        shape = geometry.get(key, {})
+        lines = shape.get("annotation_lines", [])
+        if not lines:
+            warnings.append({"output": key, "message": "缺少原生标注线回读，需人工核对"})
+            continue
+        size = (args.get("annotation_scale") or 1) * 2.5
+        # Only compare the dimension shafts, not shared extension lines.
+        axis = {"x": 0, "y": 1}.get(shape.get("axis"))
+        point = shape.get("dimension_point")
+        if axis is not None and point:
+            level = point[1-axis]
+            for a, b in lines:
+                if max(abs(p[1-axis] - level) for p in (a,b)) > 1e-6:
+                    continue
+                lo, hi = sorted((a[axis], b[axis]))
+                for k, direction, offset, start, end in lanes:
+                    if (k != key and direction == axis and abs(offset-level) < 1e-6
+                            and min(end,hi) - max(start,lo) > 1e-6):
+                        warnings.append({"output":key, "message":f"与 {k} 的尺寸线共线重叠", "conflict":True})
+                        break
+                lanes.append((key, axis, level, lo, hi))
+        for line in lines:
+            if math.dist(*line) < 5 * size:
+                continue
+            count = sum(_cuts(line, edge) for edge in edges)
+            if count >= 3:
+                warnings.append({"output": key, "message": f"一条标注线穿过 {count} 段图形边线，请核对可读性"})
+                break
+    return warnings
+
+
+def _oblique_ends(args):
+    if args["kind"] != "aligned" or len(args["points"]) != 3:
+        return None
+    a, b, point = args["points"]
+    dx, dy = b[0]-a[0], b[1]-a[1]
+    length = math.hypot(dx, dy)
+    if min(abs(dx), abs(dy)) <= length * 1e-9:
+        return None
+    normal = (-dy / length, dx / length)
+    offset = sum((point[i]-a[i])*normal[i] for i in (0, 1))
+    return [[p[i]+offset*normal[i] for i in (0, 1)] for p in (a, b)]
+
+
+def _measured_span(args):
+    first, second = args["points"][:2]
+    dx, dy = second[0]-first[0], second[1]-first[1]
+    if args["kind"] == "rotated":
+        angle = args["rotation"]
+        return abs(dx * math.cos(angle) + dy * math.sin(angle))
+    return math.hypot(dx, dy)
+
+
+def _arrange_dimensions(calls, indexes, bounds, size, gap, *, move, footprints=None, placements=None):
     left, bottom, right, top = bounds
     edges = {"left": left, "right": right, "bottom": bottom, "top": top}
     levels = edges.copy()
     placed = []
+    alternatives = []
+    edges_in_view = [edge for i in indexes for edge in straight_edges(*calls[i])] if move else []
     labels = [_text_box(args) for index in indexes for name, args in [calls[index]]
               if name == "text_create" and _text_layer((name, args)) not in LAYOUT_TEXT_LAYERS]
     circles = [calls[index][1] for index in indexes if calls[index][0] == "draw_circle"]
     dimensions = [index for index in indexes if calls[index][0] == "dimension_create"]
     if move:
-        _place_diameter_labels(calls, dimensions, size, labels, levels, footprints)
-        # Keep shorter measurements inside the overall dimensions on each side.
-        dimensions.sort(key=lambda index: math.dist(*calls[index][1]["points"][:2]))
+        _place_round_labels(calls, dimensions, size, labels, levels, footprints)
+        # Reserve exact coordinates first. A rotated dimension measures its
+        # projection, not the diagonal between two staggered witnesses.
+        dimensions.sort(key=lambda index: ((placements or {}).get(index) != "fixed",
+                                           _measured_span(calls[index][1])))
     for index in dimensions:
         name, args = calls[index]
         if size is not None:
@@ -438,43 +566,92 @@ def _arrange_dimensions(calls, indexes, bounds, size, gap, *, move, footprints=N
                 sign = -1 if side == low else 1
                 levels_to_try = [edges[side] + sign * gap * i for i in range(1, len(placed) + 2)]
                 # Overall dimensions belong outside the view even if a nearby
-                # note occupies the first lane. Try the far side before going inside.
+                # note occupies the first lane. Keep the specified side.
                 overall = (min(first[1-axis],second[1-axis]) <= bounds[1-axis]+1e-7 and
                            max(first[1-axis],second[1-axis]) >= bounds[3-axis]-1e-7)
                 if overall:
-                    levels_to_try.extend([edges[side]+sign*gap*(len(placed)+2),
-                                          edges[other]-sign*gap,edges[other]-2*sign*gap])
+                    levels_to_try.append(edges[side]+sign*gap*(len(placed)+2))
                 else:
                     levels_to_try.extend((min(first[axis], second[axis]) - gap,
                                       max(first[axis], second[axis]) + gap) if sign > 0 else
                                      (max(first[axis], second[axis]) + gap,
                                       min(first[axis], second[axis]) - gap))
-                levels_to_try.extend(edges[other] - sign * gap * i for i in range(1, len(placed) + 2))
+                    levels_to_try.extend(edges[other] - sign * gap * i for i in range(1, len(placed) + 2))
+                # Interior features can use nearby free space on either side.
+                # Hole pitch belongs outside the feature field. A datum-to-hole
+                # projection may also use a clear lane next to the datum.
+                centers = [any(math.dist(p[:2], circle["center"][:2]) < 1e-7 for circle in circles)
+                           for p in (first, second)]
+                interior = (not overall and not any(centers)
+                            and min(first[axis], second[axis]) > edges[low] + gap
+                            and max(first[axis], second[axis]) < edges[high] - gap)
+                if interior:
+                    levels_to_try.extend(base + direction * gap * factor
+                                         for factor in (.62, .8, 1.2, 1.55, 2, 2.5)
+                                         for base, direction in ((min(first[axis], second[axis]), -1),
+                                                                  (max(first[axis], second[axis]), 1)))
+                placement = (placements or {}).get(index)
+                if placement == "fixed":
+                    levels_to_try = [point[axis]]
+                elif placement:
+                    direction = -1 if placement == low else 1
+                    levels_to_try = [edges[placement] + direction * gap * i for i in range(1, len(placed)+2)]
                 candidates = []
                 for level in dict.fromkeys(levels_to_try):
+                    if all(centers) and not placement and edges[low] < level < edges[high]:
+                        continue
+                    if (interior and not placement
+                            and min(abs(level - p[axis]) for p in (first, second)) > 5 * gap):
+                        continue
                     position = list(point)
                     position[axis] = level
                     candidate = {**args, "points": [first, second, position]}
                     label, arrows = _dimension_footprint(candidate, axis, size)
                     extensions = list(_extension_boxes(first, second, axis, level))
                     hits = sum(_boxes_intersect(segment, box, size * 0.12) for segment in [label, *extensions] for box in labels)
-                    for saved_axis, saved_level, saved_label, saved_arrows, saved_extensions in placed:
-                        hits += _boxes_intersect(label, saved_label, size * 0.12)
-                        hits += sum(_boxes_intersect(segment, saved_label, size * 0.12) for segment in extensions)
-                        hits += sum(_boxes_intersect(segment, label, size * 0.12) for segment in saved_extensions)
-                        if axis == saved_axis and abs(level - saved_level) < size:
-                            hits += min(arrows[1], saved_arrows[1]) - max(arrows[0], saved_arrows[0]) > 1e-7
-                    # Keep the dimension line and arrowheads clear of circular features.
+                    footprint = (axis, level, label, arrows, extensions)
+                    segments = _lane_segments(footprint)
                     hits += circle_intersections(circles, axis, level, arrows, size * 0.25)
-                    candidates.append((hits, candidate, (axis, level, label, arrows, extensions)))
-                    if hits == 0:
+                    hits += sum(_line_crosses_label(segments[0], box) for box in labels)
+                    hits += sum(_line_crosses_label(edge, label) for edge in edges_in_view)
+                    travel = sum(abs(level - p[axis]) for p in (first, second)) / gap
+                    crossings = sum(_cuts(line, edge) for line in segments for edge in edges_in_view)
+                    cost = travel + 3 * crossings
+                    # A preferred side breaks ties for a free chain. Explicit
+                    # sides are constrained by levels_to_try above.
+                    if not interior:
+                        cost = .5 * travel + 3 * crossings + (1 if sign * (level - edges[side]) < 0 else 0)
+                    candidates.append((hits, cost, footprint))
+                    # A clear first exterior lane cannot be improved by going farther out.
+                    if not interior and not hits and cost <= 1.000001 and not any(
+                            any(_pair_cost(footprint, other_lane, size)) for other_lane in placed):
                         break
-                _, args, footprint = min(candidates, key=lambda item: item[0])
-                placed.append(footprint)
-                _extend_levels(levels, footprint[2])
+                placed.append(_choose_lane(candidates, placed, size))
+                alternatives.append((index, candidates, not overall and not placement))
+        calls[index] = (name, args)
+
+    # Revisit free lanes against the complete chain. Explicit sides, exact
+    # coordinates and overall lanes stay put during this refinement.
+    for n in reversed(range(len(placed))):
+        index, candidates, adjustable = alternatives[n]
+        if adjustable and len(candidates) > 1:
+            placed[n] = _choose_lane(candidates, placed[:n] + placed[n+1:], size)
+        axis, level, label, _, _ = placed[n]
+        name, args = calls[index]
+        first, second, point = args["points"]
+        position = list(point)
+        position[axis] = level
+        calls[index] = (name, {**args, "points": [first, second, position]})
+        _extend_levels(levels, label)
+    for index in dimensions:
+        args = calls[index][1]
+        # AutoCAD projects the placement point onto both extension lines.
+        # Reserve the actual ends even for fixed oblique dimensions.
+        if size:
+            for x, y in _oblique_ends(args) or []:
+                _extend_levels(levels, (x-size, y-size, x+size, y+size))
         for x, y in [*args["points"][2:], *([args["text_position"]] if "text_position" in args else [])]:
             _extend_levels(levels, (x, y, x, y))
-        calls[index] = (name, args)
     return levels
 
 
@@ -564,7 +741,7 @@ def _sheet_notes(calls, notes, occupied, views, title_top, gap, size, sheet_area
 
 
 def _place_multiview_text(calls, groups, bounds, size, gap, *, sheet_area=None, generated_indexes=None,
-                         allow_note_columns=True, footprints=None):
+                         allow_note_columns=True, footprints=None, fit_dimensions=False, placements=None):
     left, bottom, right, top = bounds
     safe_width = (sheet_area[2] - sheet_area[0]) if sheet_area else (right - left)
     note_width = safe_width - 2 * gap if sheet_area else max(safe_width - 2 * gap, size * 8)
@@ -577,7 +754,7 @@ def _place_multiview_text(calls, groups, bounds, size, gap, *, sheet_area=None, 
         geometry = geometry_bounds(calls[i] for i in indexes)
         view_bounds = geometry or bounds
         edges = _arrange_dimensions(calls, indexes, view_bounds, size if auto else None, gap,
-                                    move=auto and not sheet_area, footprints=footprints)
+                                    move=auto and (not sheet_area or fit_dimensions), footprints=footprints, placements=placements)
         fixed = (index for index in indexes
                  if (not auto and index not in generated_indexes)
                  or _text_layer(calls[index]) not in LAYOUT_TEXT_LAYERS
@@ -593,7 +770,7 @@ def _place_multiview_text(calls, groups, bounds, size, gap, *, sheet_area=None, 
                 calls[index] = (name, {**args, "height": size, "insertion_point": [middle, cursor], "alignment": "center"})
                 _extend_levels(edges, _text_box(calls[index][1]))
                 cursor -= 1.5 * size
-        if auto and view_id:
+        if auto and view_id and geometry:
             local_width = max(view_bounds[2] - view_bounds[0], size * 8)
             for index in indexes:
                 name, args = calls[index]
@@ -669,6 +846,8 @@ def annotated_view_footprints(compiled, views):
             first, second, *locations = args["points"]
             rectangles[view_id].extend((x - size, y - size, x + size, y + size)
                                        for x, y, *_ in locations)
+            for x, y in _oblique_ends(args) or []:
+                rectangles[view_id].append((x-size, y-size, x+size, y+size))
             if index in footprints:
                 rectangles[view_id].append(footprints[index])
             elif text := args.get("text_position"):
@@ -707,7 +886,7 @@ def sheet_fit_scale(compiled, text_size):
 
 def arrange_annotations(compiled, *, multiple_views=False, sheet_area=None, sheet_layout=False,
                         generated_only=None, text_size=None, repair_saved_dimensions=False, allow_note_columns=True,
-                        footprints=None):
+                        footprints=None, fit_dimensions=False):
     calls = compiled["calls"]
     bounds = geometry_bounds(calls)
     if bounds is None or not _has_annotations(calls):
@@ -728,10 +907,12 @@ def arrange_annotations(compiled, *, multiple_views=False, sheet_area=None, shee
         indexes = None if generated_only is None else {index for index, output in enumerate(compiled["call_outputs"])
                                                        if output in generated_only}
         _place_multiview_text(calls, groups, bounds, size, gap, sheet_area=sheet_area, generated_indexes=indexes,
-                             allow_note_columns=allow_note_columns, footprints=footprints)
+                             allow_note_columns=allow_note_columns, footprints=footprints, fit_dimensions=fit_dimensions,
+                             placements=compiled.get("dimension_placements"))
         _add_layout_requirement(compiled, repair_saved_dimensions, auto_diameters)
         return
-    levels = _arrange_dimensions(calls, range(len(calls)), bounds, size, gap, move=True)
+    levels = _arrange_dimensions(calls, range(len(calls)), bounds, size, gap, move=True,
+                                 placements=compiled.get("dimension_placements"))
     _reserve_fixed_text(calls, (i for i, call in enumerate(calls) if _text_layer(call) not in LAYOUT_TEXT_LAYERS), levels)
     middle = (left + right) / 2
     lower = levels["bottom"] - gap
@@ -754,12 +935,16 @@ def arrange_annotations(compiled, *, multiple_views=False, sheet_area=None, shee
 
 def _add_layout_requirement(compiled, repair_saved_dimensions, auto_diameters):
     compiled["requirements"].append({
-        "id": "__auto_layout", "kind": "annotation_check", "source": "空白图标注与文字布局",
+        "id": "__auto_layout", "kind": "annotation_check", "source": "标注与文字布局",
         "severity": "warning", "expected": {"layout": "文字与尺寸标注留有独立空间，尺寸有可读字号"},
     })
     if repair_saved_dimensions:
         settings = compiled["requirements"][-1]["expected"]
         settings["repair_saved_dimensions"] = True
+        if compiled.get("dimension_placements"):
+            settings["fixed_dimensions"] = [compiled["call_outputs"][i] for i in compiled["dimension_placements"]]
+            settings["side_dimensions"] = [compiled["call_outputs"][i] for i, placement
+                                           in compiled["dimension_placements"].items() if placement != "fixed"]
         if auto_diameters:
             settings["auto_diameters"] = auto_diameters
 
@@ -869,6 +1054,17 @@ def check_saved_annotations(calls, outputs, inspected_by_output, geometry_by_out
                 continue
             a, b = entity["bounds"]
             if all(min(upper[i], b[i]) - max(lower[i], a[i]) > 1e-7 for i in (0, 1)):
+                # An oblique dimension's bounds include large empty corners.
+                # Keep the conservative check if native graphics are incomplete.
+                shape = geometry_by_output.get(other, {})
+                lines = shape.get("annotation_lines")
+                boxes = shape.get("label_boxes")
+                if (shape.get("axis") == "aligned" and lines and boxes
+                        and any(abs(a[0]-b[0]) > 1e-7 and abs(a[1]-b[1]) > 1e-7 for a, b in lines)):
+                    box = (*lower[:2], *upper[:2])
+                    if not (any(_boxes_intersect(box, area) for area in boxes)
+                            or any(_line_crosses_label(line, box) for line in lines)):
+                        continue
                 notes.append(f"{output} 与 {other} 的范围重叠")
     for index, (output, box) in enumerate(labels):
         for other, area in labels[index + 1:]:

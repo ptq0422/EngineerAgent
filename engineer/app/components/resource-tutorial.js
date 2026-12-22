@@ -13,7 +13,7 @@ const tutorials = {
       { title: "检索资料正文", targets: ["knowledge-submit", "knowledge-query"],
         description: "输入要查的条款、选型条件或设计问题，然后点击「检索正文」。" },
       { title: "阅读命中片段", targets: ["knowledge-hit", "knowledge-results", "knowledge-files"],
-        description: "正文检索结果会显示命中片段，部分结果还会显示章节。可从结果或文件列表下载原文核对。" },
+        description: "命中片段可展开，匹配词会高亮。未找到原词的片段会单独提示。可从结果或文件列表下载原文核对。" },
     ] }, { id: "files", title: "上传和删除", icon: "upload", lesson: [
       { title: "上传到当前资料库", targets: ["knowledge-libraries", "knowledge-upload"],
         description: "先选规范库或设计知识库，把文件拖进右侧上传区，也可点「选择文件」。可一次选多份，每份最多 20 MB。" },

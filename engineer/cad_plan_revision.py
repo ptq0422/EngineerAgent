@@ -195,8 +195,12 @@ def _recompile_revision(original, base, plan, title, *, previous=None, **changes
     geometry = deepcopy(original["geometry"])
     template = original.get("template") or {}
     profile = template.get("profile", {})
+    if template and not profile.get("model_area") and not profile.get("inferred"):
+        from cad_sheet import infer_template_profile
+        profile = {**profile, **infer_template_profile(template)}
+        template = {**template, "profile": profile}
     v2, compiled = normalize_plan(None, CadPlanV2.model_validate(plan),
-                                  layout_annotations=not template or geometry.get("sheet") is not None,
+                                  layout_annotations=not template or geometry.get("sheet") is not None or bool(profile.get("model_area")),
                                   sheet_layout=geometry.get("sheet") is not None,
                                   template_profile=profile if template else None,
                                   sheet_area=profile.get("model_area"))
@@ -204,6 +208,8 @@ def _recompile_revision(original, base, plan, title, *, previous=None, **changes
     geometry.update(plan=v2.model_dump(mode="json"), stages=compiled["stages"], output_title=title)
     payload = {key: value for key, value in original.items()
                if key not in {"dependsOn", "projectComponents", "openingChanges", "slotChanges", "holeChanges", "featureRevision", "excelRevision"}}
+    if template:
+        payload["template"] = template
     payload.update(calls=compiled["calls"], callOutputs=compiled["call_outputs"], callViews=compiled["call_views"],
                    runtimeOperations=compiled["runtime_operations"], requirements=compiled["requirements"],
                    viewOutputs=compiled["view_outputs"], viewFrames=compiled["view_frames"], planV2=v2.model_dump(mode="json"), geometry=geometry,

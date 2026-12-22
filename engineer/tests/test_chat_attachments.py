@@ -90,6 +90,18 @@ class ChatAttachmentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({"规格": {"E4": "mm", "E5": "count"}}, manifest["cell_units"])
         self.assertEqual(([], []), load_visuals(self.data, self.owner, [attachment_id]))
 
+    async def test_units_in_value_headers_are_scoped(self):
+        workbook = Workbook()
+        for row in [("数值 (mm)", "备注"), (10, 12), ("数值（厘米）", None), (2, None),
+                    ("数值", None), (4, None), ("数值(mm)", "单位"), (8, "cm")]:
+            workbook.active.append(row)
+        buffer = io.BytesIO()
+        workbook.save(buffer)
+        result = await self.upload("尺寸.xlsx", buffer.getvalue())
+        sources = load_parameter_sources(self.data, self.owner, [UUID(result["attachmentId"])])
+        manifest, = sources["上传/尺寸.xlsx"].values()
+        self.assertEqual(manifest["cell_units"], {"Sheet": {"A2": "mm", "A4": "cm"}})
+
     async def test_scan_without_text_can_be_sent_for_visual_reading(self):
         buffer = io.BytesIO()
         Image.new("RGB", (100, 120), "white").save(buffer, format="PDF")

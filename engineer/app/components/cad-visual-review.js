@@ -62,11 +62,11 @@ export default function CadVisualReview({ task, threadId, refresh }) {
   return <section className="cad-request-trace" aria-label="归档图面复核">
     <div className="task-report-heading">
       <strong>归档图面复核</strong>
-      <Button size="sm" disabled={!!busy} onClick={() => run("cad_plot")}>
+      <Button size="sm" icon="eye" disabled={!!busy} onClick={() => run("cad_plot")}>
         {busy === "cad_plot" ? "正在打印副本…" : plot ? "重新预览" : "预览归档图"}
       </Button>
     </div>
-    <p>按 A3 横向打印归档 DWG 模型空间。工作区另行修改的内容不会显示。</p>
+    <p>预览归档 DWG 的 A3 横向打印效果，不含工作区后续修改。</p>
     {plot && <>
       <details open>
         <summary>模型将看到的全图</summary>

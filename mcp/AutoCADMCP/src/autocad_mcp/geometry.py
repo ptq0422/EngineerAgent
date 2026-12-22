@@ -87,7 +87,7 @@ def _inspect_info(doc, entity, reference_counts=None):
     result = _info(entity)
     result["editable_model_space"] = int(entity.OwnerID) == int(doc.ModelSpace.ObjectID)
     try:
-        lower, upper = entity.GetBoundingBox()
+        lower, upper = cad.retry_busy(cad.lookup_member(entity, "GetBoundingBox"))
         result["bounds"] = [list(lower), list(upper)]
     except (AttributeError, cad.pywintypes.com_error):
         pass
@@ -424,7 +424,10 @@ def dimension_set_witnesses(handle: str, first: Point, second: Point, dimension_
     substitutions = " ".join(f'(setq ed (subst (list {code} {" ".join(format(n, ".17f") for n in point)}) (assoc {code} ed) ed))'
                              for code, point in points.items())
     status = "USERI5"
-    original = int(doc.GetVariable(status))
+    read = cad.lookup_member(doc, "GetVariable")
+    write = cad.lookup_member(doc, "SetVariable")
+    send = cad.lookup_member(doc, "SendCommand")
+    original = int(cad.retry_busy(read, status))
     command = (f'((lambda (/ en ed dn) (setq en (handent "{handle}")) '
                f'(setvar "{status}" -1) '
                '(if (and en (setq ed (entget en)) (assoc 10 ed) (assoc 13 ed) (assoc 14 ed) '
@@ -433,15 +436,15 @@ def dimension_set_witnesses(handle: str, first: Point, second: Point, dimension_
                '(not (and (setq dn (cdr (assoc 360 ed))) (dictsearch dn "ACAD_DIMASSOC")))) '
                f'(progn {substitutions} (if (entmod ed) (progn (entupd en) (setvar "{status}" -2))))) (princ)))\n')
     try:
-        doc.SetVariable(status, cad.VARIANT(cad.pythoncom.VT_I2, 0))
-        doc.SendCommand(command)
-        if doc.GetVariable(status) != -2:
+        cad.retry_busy(write, status, cad.VARIANT(cad.pythoncom.VT_I2, 0))
+        send(command)
+        if cad.retry_busy(read, status) != -2:
             raise CadError(f"尺寸 #{handle} 有外部关联，或 AutoCAD 未确认测量点更新。")
         if text_override is not None:
             cad.retry_busy(cad.set_property, entity, "TextOverride", text_override)
-        cad.retry_busy(doc.Regen, 0)
+        cad.retry_busy(cad.lookup_member(doc, "Regen"), 0)
     finally:
-        cad.retry_busy(doc.SetVariable, status, cad.VARIANT(cad.pythoncom.VT_I2, original))
+        cad.retry_busy(write, status, cad.VARIANT(cad.pythoncom.VT_I2, original))
     return _info(entity)
 
 
@@ -600,7 +603,7 @@ def dimension_create(kind: Literal["aligned", "rotated", "angular", "radial", "d
                      layer: str | None = None, drawing: str | None = None, rotation: float = 0,
                      annotation_scale: float | None = None, text_position: Point | None = None,
                      measurement_scale: float | None = None,
-                     diameter_prefix: bool = False,
+                     diameter_prefix: bool = False, nominal_only: bool = False,
                      diameter_layout: Literal["outside", "outside_shared_center"] | None = None) -> dict:
     """创建尺寸。diameter_layout 可外置直径标注或共用同心标记。annotation_scale 调整文字和箭头；measurement_scale 换算放大视图的长度、直径或半径显示值。"""
     method, count = {"aligned": ("AddDimAligned", 3), "rotated": ("AddDimRotated", 3), "angular": ("AddDimAngular", 4),
@@ -629,6 +632,19 @@ def dimension_create(kind: Literal["aligned", "rotated", "angular", "radial", "d
         raise CadError("仅直径标注可设置外置尺寸线。")
 
     def configure_dimension(entity):
+        if nominal_only:
+            # Override only this new entity. Preserve the source drawing's named styles.
+            cad.retry_busy(cad.set_property, entity, "ToleranceDisplay", 0)
+            if cad.retry_busy(lambda: entity.ToleranceDisplay) != 0:
+                raise CadError("模板尺寸公差未能关闭。")
+            if annotation_scale is not None:
+                for prop, value in (("TextStyle", "ENGINEER_CN"), ("TextHeight", 2.5),
+                                    ("ArrowheadSize", 2.5), ("ScaleFactor", 1.0)):
+                    cad.retry_busy(cad.set_property, entity, prop, value)
+            if kind != "angular":
+                cad.retry_busy(cad.set_property, entity, "LinearScaleFactor", measurement_scale or 1.0)
+                cad.retry_busy(cad.set_property, entity, "PrimaryUnitsPrecision", 4)
+                cad.retry_busy(cad.set_property, entity, "SuppressTrailingZeros", True)
         if diameter_prefix:
             cad.retry_busy(cad.set_property, entity, "TextPrefix", "%%c")
         if diameter_layout:
@@ -647,6 +663,6 @@ def dimension_create(kind: Literal["aligned", "rotated", "angular", "radial", "d
         cad.retry_busy(lambda: entity.Update())
 
     return cad.add_entity(_doc(drawing), layer, method, *args,
-                          configure=configure_dimension if diameter_prefix or diameter_layout or any(value is not None for value in
+                          configure=configure_dimension if nominal_only or diameter_prefix or diameter_layout or any(value is not None for value in
                               (annotation_scale, text_position, measurement_scale)) else None)
 

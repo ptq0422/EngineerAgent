@@ -1,4 +1,4 @@
-"""Default drafting style for new drawings without a registered template."""
+"""Default lineweights for blank drawings and Unicode text for new labels."""
 
 # AutoCAD stores physical lineweight in hundredths of a millimetre.
 DEFAULT_LINEWEIGHTS = {

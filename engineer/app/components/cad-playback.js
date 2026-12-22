@@ -28,6 +28,7 @@ function nativeFrames(task, drawing, prefix) {
   if (!handles) return null;
   const svg = drawing.svgSource.cloneNode(true);
   svg.setAttribute("preserveAspectRatio","xMidYMid meet");
+  if (drawing.sheetBox) svg.setAttribute("viewBox",drawing.sheetBox);
   for (const node of svg.querySelectorAll("[id]")) node.id = prefix + node.id;
   for (const use of svg.querySelectorAll("use[href]"))
     use.setAttribute("href","#" + prefix + use.getAttribute("href").slice(1));
@@ -42,11 +43,11 @@ function nativeFrames(task, drawing, prefix) {
   }
   if (handles.some(h => !groups.has(h))) return null;
   const frames = handles.map(h => groups.get(h));
+  const byHandle = new Map(drawing.allEntities.map(e => [e.handle?.toUpperCase(), e]));
   frames.forEach((nodes,i) => {
-    const entity = drawing.allEntities[i];
+    const entity = byHandle.get(handles[i]);
     for (const node of nodes) {
       node.style.display = "none";
-      if (entity.type === "DIMENSION") node.style.setProperty("--dwg-dimension-color","var(--brand-strong)");
       if (!["LINE","LWPOLYLINE","CIRCLE"].includes(entity.type)) continue;
       node.classList.add("cad-contour");
       if (!node.querySelector("[stroke-dasharray]") && !node.hasAttribute("stroke-dasharray")) {
@@ -84,7 +85,8 @@ function Sheet({ native, cursor }) {
     }
     previous.current = cursor;
   }, [native,cursor]);
-  return <div ref={host} className="dwg-vector-preview cad-sheet" />;
+  const [, ,w,h] = native.svg.getAttribute("viewBox").trim().split(/\s+/).map(Number);
+  return <div ref={host} style={{"--paper-ratio": w/h}} className="dwg-vector-preview cad-sheet" />;
 }
 
 const Stroke = memo(function Stroke({ shape, prefix }) {
@@ -149,6 +151,10 @@ export default function CadPlayback({ sequence, close, drawing }) {
   const [paused, setPaused] = useState(false);
   const [speed, setSpeed] = useState(1);
   const panel = useRef(null);
+  const action = task.plan.calls[cursor-1]?.[0];
+  const step = ({draw_circle:"圆",draw_line:"直线",draw_polyline:"轮廓",text_create:"文字",
+    component_insert:"插入图块",dimension_create:"标注尺寸"})[action] ||
+    (cursor > task.plan.calls.length ? "剖面填充" : "准备绘图");
   useEffect(() => {
     if (!live) panel.current.focus({preventScroll:true});
   }, [live]);
@@ -170,7 +176,7 @@ export default function CadPlayback({ sequence, close, drawing }) {
 
   return <section className={"cad-playback" + (live ? " is-live" : "")} aria-label="绘图过程" tabIndex={-1} ref={panel}
     onKeyDown={e => {
-      if (e.key === "Escape") close();
+      if (e.key === "Escape") { e.stopPropagation(); close(); }
       if (live || e.target.tagName === "INPUT") return;
       if (e.code === "Space" && e.target === panel.current) { e.preventDefault(); toggle(); }
       if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
@@ -181,11 +187,11 @@ export default function CadPlayback({ sequence, close, drawing }) {
     <header>
       <strong>{live ? task.status === "verifying" ? "正在校验" : end ? "正在收尾" : "绘制中" : "绘图回放"}</strong>
       <span>{task.result?.filename || task.plan.outputTitle || "二维图纸"}</span>
-      {live && <small>{Math.round(cursor*100/total)}%</small>}
+      <small className="cad-step">{step} · {cursor} / {total}</small>
       <Control label={live ? "收起" : "返回图纸"} icon={live ? "collapse" : "close"} onClick={close} />
     </header>
     {live && <div className="cad-progress" style={bar} />}
-    <div className="cad-stage">
+    <div className="cad-stage" data-native={native ? "true" : undefined}>
       {native ? <Sheet native={native} cursor={cursor} /> : draft ?
         <Sketch drawing={draft} cursor={cursor} prefix={prefix} /> : null}
       {!cursor && <span>{live ? "正在准备绘图…" : "绘图起点"}</span>}
@@ -196,9 +202,9 @@ export default function CadPlayback({ sequence, close, drawing }) {
         onClick={toggle} primary />
       <Control label="上一步" icon="previous" disabled={!cursor} onClick={() => seek(cursor-1)} />
       <Control label="下一步" icon="next" disabled={end} onClick={() => seek(cursor+1)} />
-      <input type="range" aria-label="绘制步数" min={0} max={count} value={cursor} style={bar}
+      <input type="range" aria-label="绘制步数" aria-valuetext={`第 ${cursor} 步，共 ${total} 步，${step}`} min={0} max={count} value={cursor} style={bar}
         onChange={e => seek(Number(e.target.value))} />
-      <span>{cursor} <small>/ {total}</small></span>
+      <span>{end ? "已结束" : paused ? "已暂停" : "播放中"}</span>
       <button type="button" title="播放速度" onClick={() => setSpeed(speed === 4 ? 0.5 : speed*2)}>{speed}×</button>
     </footer>}
   </section>;

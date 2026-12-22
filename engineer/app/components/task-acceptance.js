@@ -1,6 +1,7 @@
 "use client";
 
 import dynamic from "next/dynamic";
+import Icon from "./ui-icon";
 import Badge from "./ui/badge";
 import Button from "./ui/button";
 import { useState } from "react";
@@ -220,7 +221,7 @@ export function RequestTrace({ task, rows }) {
   </section>;
 }
 
-export function TaskVersion({ task, currentVersion, result = false }) {
+export function TaskVersion({ task, currentVersion, result = false, showDesktop = false }) {
   const parameterVersion = (result ? task.result?.parameterVersion : undefined) ?? task.parameterVersion;
   const revision = (result ? task.confirmedRevision : undefined) ?? task.revision;
   const outdated = parameterVersion != null && currentVersion != null
@@ -228,6 +229,7 @@ export function TaskVersion({ task, currentVersion, result = false }) {
   return <div className="task-version">
     <span>任务版本 {revision ?? "—"}</span>
     <span>{result ? "成果参数版本" : "参数版本"} {parameterVersion ?? "—"}</span>
+    {showDesktop && task.result?.desktopOpened && <span>已在 AutoCAD 中打开</span>}
     {outdated && <Badge tone="warning">旧参数版本{currentVersion != null ? ` · 当前 ${currentVersion}` : ""}</Badge>}
   </div>;
 }
@@ -249,9 +251,12 @@ export function RevisionComparison({ check, result }) {
     </div>)}
     {result?.status === "partial" && <p className="task-warning">仅完成部分对照，请人工核对缺证据或移除项。</p>}
     <details><summary>可比几何明细（含排版引起的坐标变化）</summary>
-      {changed.map(([id, fields]) => <div key={id}>{id} · {result
-        ? Object.entries(fields).map(([key, pair]) => key + " " + pair.map(format).join(" → ")).join("、")
-        : fields.join("、")}</div>)}
+      {result && changed.length > 0 ? <div className="cad-revision-data" tabIndex={0} aria-label="两版几何对照">
+        <table><thead><tr><th>图元 · 属性</th><th>修订前</th><th>修订后</th></tr></thead>
+          <tbody>{changed.flatMap(([id, fields]) => Object.entries(fields).map(([key, pair]) =>
+            <tr key={JSON.stringify([id,key])}><th scope="row">{id} · {names[key] || key}</th>
+              <td>{format(pair[0])}</td><td>{format(pair[1])}</td></tr>))}</tbody></table>
+      </div> : changed.map(([id, fields]) => <div key={id}>{id} · {fields.join("、")}</div>)}
       {kept.length > 0 && <div>保持 · {kept.join("、")}</div>}
       {added.length > 0 && <div>新增 · {added.join("、")}</div>}
       {check.remove.length > 0 && <div>移除待核对 · {check.remove.join("、")}</div>}
@@ -261,24 +266,39 @@ export function RevisionComparison({ check, result }) {
   </section>;
 }
 
-export function CadDeliveryStatus({ task, compact = false }) {
-  const state = cadDelivery(task, reportRows(task));
+export function CadDeliveryStatus({ task, compact = false, rows = reportRows(task) }) {
+  const state = cadDelivery(task, rows);
   if (!state) return null;
-  if (compact) return <small className="task-warning">{state.title} · 排版 {state.layout}</small>;
-  return <section className="task-review-checks" role="status">
-    <strong>{state.title}</strong>
-    <p>{task.result?.verified ? "DWG 已保存并回读" : "DWG 回读未确认"} · 排版 {state.layout}</p>
-    <p>自动检查 {state.failed} 项未通过，{state.pending} 项未判定。{state.total
-      ? `需求记录中有 ${state.open} 条缺少完整证据。` : "未记录逐条需求证据。"}</p>
+  const warning = state.conflict || !task.result?.verified || task.result?.saveError;
+  const tone = warning ? "warning" : reviewed(task) ? "brand" : state.incomplete ? "neutral" : "success";
+  const status = <Badge tone={tone} icon={<Icon name={warning ? "alert" : tone === "neutral" ? "clock" : "check"} />}>
+    {task.result?.saveError ? "保存异常" : state.title}
+  </Badge>;
+  const layout = <span className="cad-layout-verdict" data-issue={state.layoutIssues.length > 0}>排版{state.layout === "无记录" ? "暂无记录" : state.layoutIssues.length ? "冲突 " + state.layoutIssues.length + " 条" : state.layout}</span>;
+  if (compact) return <div className="cad-result-status">{status}{layout}</div>;
+  return <section className="task-review-checks cad-verdict">
+    <div className="cad-result-status" role="status">{status}{layout}
+      <span>{task.result?.verified ? "DWG 已保存并回读" : "DWG 回读未确认"}</span>
+    </div>
+    {task.result?.template && task.kind === "create" && <p>
+      {task.result.sheetAreaVerified ? "新增图元已核对模板绘图区" : "未核实模板绘图区，请检查图框和标题栏。"}
+      {task.result.nominalDimensionsVerified ? " · 已核对新增标注无附加公差" :
+        task.plan.calls?.some(([name]) => name === "dimension_create") && " · 请核对模板是否附加了公差。"}
+    </p>}
+    <p>{state.failed || state.pending ? [state.failed && `${state.failed} 项检查未通过`, state.pending && `${state.pending} 项尚未判定`].filter(Boolean).join("，") + "。" :
+      rows.length ? `${rows.length} 项自动检查均通过。` : "暂无自动检查记录。"}
+      {state.total ? state.open ? `仍有 ${state.open} 条需求缺少完整证据。` : "暂无待补证的需求。" : "未记录逐条需求证据。"}</p>
     {state.layoutIssues.length > 0 && <details><summary>查看排版冲突</summary>
       <ul>{state.layoutIssues.map((text, i) => <li key={i}>{taskValue(text)}</li>)}</ul></details>}
+    {state.layoutPending.length > 0 && <details><summary>待核对的标注（{state.layoutPending.length} 条）</summary>
+      <ul>{state.layoutPending.map((text, i) => <li key={i}>{taskValue(text)}</li>)}</ul></details>}
+    <ReviewAction task={task} rows={rows} state={state} />
   </section>;
 }
 
-function ReviewAction({ task, rows }) {
+function ReviewAction({ task, rows, state }) {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
-  const state = cadDelivery(task, rows);
   if (!state || !task.result?.verified || !task.result.cadId || task.result.saveError) return null;
   const done = reviewed(task);
   async function save() {
@@ -297,13 +317,21 @@ function ReviewAction({ task, rows }) {
       setSaving(false);
     }
   }
-  return <section className="task-review-checks">
-    {!done && rows.some(row => row.status !== "passed") && <ul>{rows.filter(row => row.status !== "passed").map((row, i) =>
-      <li key={i}>{row.subject || row.title} · {taskValue(row.actual ?? row.expected)}</li>)}</ul>}
-    <p>{done ? "本版复核时间 " + new Date(task.cadReviewReceipt.at).toLocaleString() :
-      "核对下方记录后，可关闭本版提醒。原始检查结果保留，修订版需单独复核。"}</p>
-    <Button size="sm" disabled={saving} variant={done ? "secondary" : "primary"} onClick={save}>
-      {saving ? "保存中…" : done ? "撤销复核" : state.conflict ? "已知悉问题，关闭提醒" : "确认已复核"}</Button>
+  const issues = rows.filter(row => row.status !== "passed");
+  return <section className="cad-review-action">
+    {!done && issues.length > 0 && <details>
+      <summary>待核对的检查项（{issues.length}）</summary>
+      <ul>{issues.map((row, i) => <li key={i}>{row.subject || row.title} · {taskValue(row.actual ?? row.expected)}</li>)}</ul>
+    </details>}
+    <div className="cad-review-controls">
+      {done ? <p><Icon name="clock" />复核时间 <time dateTime={task.cadReviewReceipt.at}>
+        {new Date(task.cadReviewReceipt.at).toLocaleString("zh-CN", { hour12: false })}</time></p> :
+        <p>请先核对下方记录。确认仅关闭本版提醒，原始检查结果会保留。</p>}
+      <Button icon={saving ? "clock" : done ? "undo" : "check"} disabled={saving}
+        variant={done ? "secondary" : "primary"} onClick={save}>
+        {saving ? "保存中…" : done ? "撤销复核" : state.conflict ? "已知悉问题，关闭提醒" : "确认已复核"}
+      </Button>
+    </div>
     {error && <p role="alert">{error}</p>}
   </section>;
 }
@@ -441,13 +469,19 @@ function SolidWorksTaskAcceptance({ task }) {
 
 export default function TaskAcceptance({ task }) {
   if (task.kind === "solidworks" || task.kind === "solidworks_mcp") return <SolidWorksTaskAcceptance task={task} />;
+  return <DrawingTaskAcceptance task={task} />;
+}
+
+function DrawingTaskAcceptance({ task }) {
   const rows = reportRows(task);
+  const [filter,setFilter] = useState("");
+  const cad = ["create","modify"].includes(task.kind);
   const failed = validationFailed(task);
   const counts = { passed: 0, failed: 0, pending: 0 };
   for (const row of rows) counts[row.status]++;
+  const activeFilter = cad && counts[filter] ? filter : "";
   return <div className="task-acceptance" data-tutorial-target="acceptance-report">
-    <CadDeliveryStatus task={task} />
-    <ReviewAction task={task} rows={rows} />
+    <CadDeliveryStatus task={task} rows={rows} />
     {task.plan.revisionCheck && <RevisionComparison check={task.plan.revisionCheck} result={task.result?.revisionComparison} />}
     <RequestTrace task={task} rows={rows} />
     {failed && <div className="task-review-error" role="status">
@@ -457,10 +491,15 @@ export default function TaskAcceptance({ task }) {
     </div>}
     {rows.length ? <>
       <div className="task-report-counts" aria-label="验收统计" data-tutorial-target="acceptance-counts">{Object.entries(statuses).map(([key, [label, tone]]) =>
-        <Badge key={key} tone={tone}>{label} {counts[key]}</Badge>)}</div>
+        cad ? <button key={key} type="button" disabled={!counts[key]} aria-pressed={activeFilter === key}
+          title={activeFilter === key ? "显示全部验收项" : "只看" + label} onClick={() => setFilter(activeFilter === key ? "" : key)}>
+          <span className="cad-count-dot" data-status={key} />{label} <strong>{counts[key]}</strong></button> :
+          <Badge key={key} tone={tone}>{label} {counts[key]}</Badge>)}
+          {activeFilter && <button type="button" onClick={() => setFilter("")}>显示全部</button>}</div>
       <ul className="task-report-list" aria-label="验收项目">{rows.map((row, index) => {
+        if (activeFilter && row.status !== activeFilter) return null;
         const [label, tone] = statuses[row.status];
-        return <li key={index} className="task-report-item" data-tutorial-target="acceptance-item">
+        return <li key={index} data-status={row.status} className="task-report-item" data-tutorial-target="acceptance-item">
           <div className="task-report-heading"><div><strong>{row.title}</strong>{row.subject && <small>{row.subject}</small>}</div>
             <Badge tone={tone}>{label}</Badge></div>
           <dl className="task-report-values">

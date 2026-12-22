@@ -1,4 +1,5 @@
 import "./style.css";
+import "./cad-studio.css";
 import { layoutBootstrap } from "./lib/workbench-layout.mjs";
 
 export const metadata = { title: "EngineerAgent · 工程成果工作台" };

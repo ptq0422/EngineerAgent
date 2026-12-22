@@ -4,9 +4,9 @@ import { useId, useState } from "react";
 import Button from "./ui/button";
 
 // Isometric drafting view. An ellipse's apparent minor axis is half its major axis.
-function Collar({ y, radius, height, bore, holes = false, seal = false, hatch }) {
+function Collar({ y, radius, height, bore, holes = false, seal = false, top = false, hatch }) {
   const side = `M${-radius} 0a${radius} ${radius / 2} 0 0 0 ${radius * 2} 0v${height}a${radius} ${radius / 2} 0 0 1 ${-radius * 2} 0Z`;
-  return <g transform={`translate(0 ${y})`}>
+  return <g className={seal ? "draft-seal" : top ? "draft-top" : undefined} transform={`translate(0 ${y})`}>
     <path d={side} fill={seal ? "var(--draft-accent)" : "var(--draft-side)"} />
     <path d={side} fill={hatch} stroke="none" />
     <ellipse rx={radius} ry={radius / 2} fill={seal ? "var(--draft-mint)" : "var(--draft-face)"} />
@@ -21,7 +21,7 @@ function Collar({ y, radius, height, bore, holes = false, seal = false, hatch })
 }
 
 function Fastener({ x, y }) {
-  return <g transform={`translate(${x} ${y})`}>
+  return <g className="draft-bolt" transform={`translate(${x} ${y})`}>
     <path d="M-6 4v32q6 6 12 0V4" fill="var(--draft-side)" />
     {[18, 21, 24, 27, 30, 33].map(offset =>
       <path key={offset} d={`M-6 ${offset}q6 5 12-1`} strokeWidth=".85" />)}
@@ -71,8 +71,8 @@ function Assembly() {
     <Fastener x={-97} y={105} />
     <Fastener x={97} y={135} />
     <Collar y={114} radius={42} height={6} bore={31} hatch={hatch} seal />
-    <Collar y={66} radius={62} height={13} bore={31} holes hatch={hatch} />
-    <Collar y={48} radius={40} height={18} bore={31} hatch={hatch} />
+    <Collar top y={66} radius={62} height={13} bore={31} holes hatch={hatch} />
+    <Collar top y={48} radius={40} height={18} bore={31} hatch={hatch} />
     <g className="draft-guides">
       <path d="M0 5v229M-77 66H77m-115 48H115" strokeDasharray="16 4 2 4" />
       <path d="m25 39 45-22h46M-108 105l-34-31h-34m216 37 49-36h51" />
@@ -111,9 +111,12 @@ export default function DrawingStart({ openDrawing, openSample, onImport, busy }
       void onImport(files[0]);
     }}>
     <div className="drawing-start-content">
-      <Assembly />
+      <div className="cad-hero">
+        <Assembly />
+        <span className="cad-register" aria-hidden="true" />
+      </div>
       <h3>{dragging ? "松开以打开图纸" : "打开一张图纸"}</h3>
-      <p>拖入 DWG 文件，或从工程文件中选择</p>
+      <p>将 DWG 拖到此处，或从工程文件中选择</p>
       <div className="drawing-start-actions">
         {openDrawing}
         <Button icon="drawing" onClick={openSample}>查看示例</Button>

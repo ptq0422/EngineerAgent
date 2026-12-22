@@ -1,6 +1,7 @@
 "use client";
 
 import { RevisionComparison, RequestTrace, TaskVersion, measurementSummary, taskRequirements, taskValue } from "./task-acceptance";
+import { measurementParts } from "../lib/engineering-measures.mjs";
 import { templateProfileSummary } from "../lib/cad-template-profile";
 
 export const modificationScopes = {
@@ -104,8 +105,25 @@ export default function TaskReviewSummary({ task, currentVersion, children }) {
     ? stages.reduce((count, stage) => count + (stage.entity_count ?? 0), 0) : plan.geometry?.entities?.length;
   const viewCount = plan.planV2?.views?.length;
   const template = plan.template;
+  const design = [...new Set([...(plan.planV2?.assumptions ?? []), ...(plan.geometry?.assumptions ?? [])])]
+    .filter(note => typeof note === "string" && note.trim());
+  const views = (plan.planV2?.views ?? []).map(view => view.name).filter(Boolean);
+  const pending = task.status === "awaiting_confirmation";
+  const unresolved = (plan.requestEvidence?.rows ?? []).filter(row => ["冲突","待核对"].includes(row.status));
   const editCount = modifying ? (task.result?.entities ?? new Set(plan.rows.map(row => row.handle)).size) : 0;
   return <section className="task-review-summary" aria-label="任务核对摘要">
+    {task.kind === "create" && <section className="cad-proposal">
+      <h4>{plan.revisionBase ? "修订方案" : "绘制方案"}</h4>
+      <p>{views.length ? views.join("、") : plan.outputTitle} · 输出可编辑 DWG</p>
+      {design.length > 0 && <><h4>设计说明与假设</h4>
+        <ul>{design.map(note => <li key={note}>{measurementParts(note).map((part,i) =>
+          typeof part === "string" ? part : <strong className="engineering-measure" key={i}>{part.value}</strong>)}</li>)}</ul></>}
+      {pending && <div className="cad-decision">
+        <strong>请你确认</strong>
+        <p>{design.length ? "以上设计取值和假设是否符合你的要求？" : "请核对图纸范围、单位和关键参数。"}如需调整，请先返回对话说明修改要求。</p>
+        {unresolved.length > 0 && <p>另有 {unresolved.length} 条需求需要核对，请展开下方需求追踪。</p>}
+      </div>}
+    </section>}
     <TaskVersion task={task} currentVersion={currentVersion} />
     <dl className="task-review-facts" aria-label="任务概况">
       {plan.unit && <div><dt>图纸单位</dt><dd>{plan.unit}</dd></div>}
@@ -120,6 +138,9 @@ export default function TaskReviewSummary({ task, currentVersion, children }) {
         {entityCount > 0 && <div><dt>计划图元</dt><dd>{entityCount} 个</dd></div>}
       </>}
       {task.kind === "create" && <div><dt>图纸模板</dt><dd>{template?.name || "AutoCAD 默认空白图纸"}</dd></div>}
+      {task.kind === "create" && template?.profile?.model_area && <div>
+        <dt>模板绘图区</dt><dd>{template.profile.inferred ? "自动识别" : "已登记"} · {template.profile.model_area.map(x => Number(x.toFixed(2))).join("，")}（左下、右上）</dd>
+      </div>}
       {plan.revisionBase && <div><dt>来源图纸</dt><dd>{(plan.revisionBase.published || plan.revisionBase.archive).split(/[\\/]/).at(-1)}</dd></div>}
       {plan.assemblySource && <div><dt>装配依据</dt><dd>{plan.assemblySource.title}</dd></div>}
       {templateProfileSummary(template?.profile).map(([label, value]) =>
@@ -135,17 +156,19 @@ export default function TaskReviewSummary({ task, currentVersion, children }) {
     </div>}
     {(criteria.length > 0 || requirements.length > 0 || plan.geometry?.assumptions?.length > 0) &&
       <div className="task-review-checks">
-        <h4>待核对项</h4>
-        {(criteria.length > 0 || plan.geometry?.assumptions?.length > 0) && <ul>
+        <h4>验收范围</h4>
+        {(criteria.length > 0 || (modifying && plan.geometry?.assumptions?.length > 0)) && <ul>
           {criteria.slice(0, 3).map(item => <li key={item.id}>{item.source}</li>)}
-          {plan.geometry?.assumptions?.slice(0, 2).map((value, index) => <li key={`assumption-${index}`}>{value}</li>)}
+          {modifying && plan.geometry?.assumptions?.slice(0, 2).map((value, index) => <li key={`assumption-${index}`}>{value}</li>)}
         </ul>}
         <p>{requirements.length > 0 ? `计划验收 ${requirements.length} 项` : criteria.length > 0 ? `需求 ${criteria.length} 项` : ""}
           {plan.geometry?.assumptions?.length > 0 &&
             `${criteria.length || requirements.length ? " · " : ""}默认参数 ${plan.geometry.assumptions.length} 项`}
         </p>
       </div>}
-    <RequestTrace task={task} />
+    {plan.requestTrace && <details className="task-plan-details" open={unresolved.length > 0}>
+      <summary>需求追踪与核对依据</summary><RequestTrace task={task} />
+    </details>}
     {children}
   </section>;
 }

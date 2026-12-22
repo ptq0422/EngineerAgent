@@ -3,7 +3,7 @@ from contextlib import contextmanager
 import hashlib
 import json
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
 
@@ -78,6 +78,11 @@ class TaskStore:
         return list(created.values())
 
     def _create(self, db, owner, thread, request_key, kind, plan, status, params, *, conversation_intro=""):
+        # A planner submission is never a user's confirmation of a new DWG.
+        # This includes direct creates and CAD steps in otherwise automatic batches.
+        if kind == 'create' and status == 'queued':
+            status = 'awaiting_confirmation'
+            conversation_intro = ""
         delivery = None
         if kind == 'solidworks_mcp' and plan.get('deliveryProgress'):
             progress = plan['deliveryProgress']
@@ -190,6 +195,10 @@ class TaskStore:
                 if source := task['plan'].get('cadReportSource'):
                     self.check_report_version(owner, task['thread'], source['taskId'], db=db)
             timestamp = now()
+            # CAD review uses updatedAt as a snapshot token. Consecutive writes can
+            # share a Windows clock tick, including an acknowledgement and its retry.
+            if task['kind'] in ('create', 'modify') and timestamp <= task['updatedAt']:
+                timestamp = (datetime.fromisoformat(task['updatedAt']) + timedelta(microseconds=1)).isoformat()
             task['updatedAt'] = timestamp
             status = task['status']
             if status != 'verifying':

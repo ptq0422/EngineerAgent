@@ -1,7 +1,7 @@
 
 "use client";
 
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import Button from "./ui/button";
 import Icon from "./ui-icon";
 import { engineering } from "../lib/engineering-client";
@@ -10,7 +10,87 @@ import styles from "./cad-component-library.module.css";
 const origins = { components: "内置", custom: "用户", project: "当前项目", designcenter: "AutoCAD 示例" };
 const filters = [["", "全部"], ["components", origins.components], ["custom", origins.custom]];
 
+function Drawing({ component, large = false }) {
+  const svg = useRef(null);
+  const preview = component.preview;
+  useLayoutEffect(() => {
+    const node = svg.current;
+    if (!node) return;
+    // SVG computes exact extents for arcs, text and arbitrary drawing units.
+    function fit() {
+      const { x, y, width, height } = node.firstElementChild.getBBox();
+      if (!width && !height) return;
+      const padding = Math.max(width, height) * (large ? 0.09 : 0.13);
+      // getBBox is local to the group, before the CAD Y-axis inversion.
+      node.setAttribute("viewBox", [x - padding, -y - height - padding, width + 2 * padding, height + 2 * padding].join(" "));
+    }
+    fit();
+    const observer = new ResizeObserver(fit);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [preview, large]);
+  return <span className={styles.drawing}>
+    {preview ? <svg ref={svg} role="img" aria-label={component.name + " 图块预览"}>
+      <g transform="scale(1 -1)" fill="currentColor">
+        <path d={preview.lines} fill="none" stroke="currentColor" vectorEffect="non-scaling-stroke"
+          strokeWidth={large ? 1.65 : 1.15} strokeLinejoin="round" strokeLinecap="round" />
+        <path d={preview.fills} />
+        {preview.labels.map((label, i) => <text key={i} textAnchor={label.anchor} fontSize={label.height}
+          transform={`translate(${label.x} ${label.y}) rotate(${label.rotation}) scale(1 -1)`}>{label.text}</text>)}
+      </g>
+    </svg> : <span>暂无图形预览</span>}
+    {preview?.partial && <small>部分图元未显示</small>}
+  </span>;
+}
+
+function ComponentViewer({ items, index, select, copy, message }) {
+  const viewer = useRef(null);
+  const component = items[index];
+  const title = useId();
+  useLayoutEffect(() => {
+    const node = viewer.current;
+    node.showModal();
+    return () => node.close();
+  }, []);
+  function step(delta) {
+    const next = items[index + delta];
+    if (next) select(next.component_id);
+  }
+  return <dialog ref={viewer} className={`${styles.dialog} ${styles.viewer}`} aria-labelledby={title}
+    onCancel={() => select(null)} onKeyDown={event => {
+      if (event.key === "ArrowLeft") step(-1);
+      if (event.key === "ArrowRight") step(1);
+    }}>
+    <header className={styles.header}>
+      <h2 id={title}>{component.name}</h2>
+      <div className={styles.pagination}>
+        <button type="button" className={styles.pageButton} aria-label="上一个组件" disabled={!index} onClick={() => step(-1)}><Icon name="chevron" /></button>
+        <span className={styles.count}>{index + 1} / {items.length}</span>
+        <button type="button" className={styles.pageButton} aria-label="下一个组件" disabled={index === items.length - 1} onClick={() => step(1)}><Icon name="chevron" /></button>
+      </div>
+      <button type="button" className={styles.close} aria-label="关闭图块预览" onClick={() => select(null)}><Icon name="close" /></button>
+    </header>
+    <Drawing component={component} large />
+    <div className={styles.info}>
+      <dl className={styles.details}>
+        <div><dt>来源</dt><dd>{origins[component.library]} · {component.source_ref}</dd></div>
+        <div><dt>图块名</dt><dd>{component.block_name}</dd></div>
+        {component.spec && <div><dt>规格</dt><dd>{component.spec}</dd></div>}
+        <div><dt>单位</dt><dd>{component.unit === "unitless" ? "未设置" : component.unit}</dd></div>
+        <div><dt>插入基点</dt><dd>{component.base_point.join(", ")}</dd></div>
+        {Object.entries(component.ports).map(([name, point]) => <div key={name}><dt>{name}</dt><dd>{point.join(", ")}</dd></div>)}
+      </dl>
+      <footer>
+        <span className={styles.count}>ID <code>{component.component_id}</code></span>
+        <button className={styles.primary} type="button" onClick={() => void copy(component)}><Icon name="copy" />复制引用</button>
+      </footer>
+      {message && <span role="status" className={styles.toast}>{message}</span>}
+    </div>
+  </dialog>;
+}
+
 export default function CadComponentLibrary({ binding = null }) {
+  const [selected, setSelected] = useState(null);
   const dialog = useRef(null);
   const list = useRef(null);
   const session = useRef(0);
@@ -31,6 +111,7 @@ export default function CadComponentLibrary({ binding = null }) {
   const offset = data?.offset || 0;
   const pages = Math.max(1, Math.ceil((data?.total ?? 0) / pageSize));
   const currentPage = Math.floor(offset / pageSize) + 1;
+  const index = data?.components.findIndex(item => item.component_id === selected) ?? -1;
   const componentCount = data?.components.length ?? 0;
 
   useEffect(() => {
@@ -46,6 +127,7 @@ export default function CadComponentLibrary({ binding = null }) {
   }, [report, reportOpen]);
 
   function close() {
+    setSelected(null);
     session.current += 1;
     setReport(null);
     setReportOpen(false);
@@ -60,7 +142,7 @@ export default function CadComponentLibrary({ binding = null }) {
     setReport(null);
     setReportOpen(false);
     try {
-      const params = new URLSearchParams({ action: "components", query: term, offset: start });
+      const params = new URLSearchParams({ action: "components", previews: "1", query: term, offset: start });
       if (binding) params.set("binding", binding);
       if (source) params.set("library", source);
       const result = await engineering("?" + params);
@@ -180,42 +262,36 @@ export default function CadComponentLibrary({ binding = null }) {
         {error && <p className={styles.error} role="alert">{error}</p>}
 
         <div className={styles.body} ref={list} aria-busy={busy === "search"}>
-          {busy === "search" && !data && <p className={styles.empty} role="status">正在读取组件…</p>}
+          {busy === "search" && !data && <div className={styles.list} aria-hidden="true">
+            {Array.from({ length: 12 }, (_, i) => <div key={i} className={styles.placeholder} />)}
+          </div>}
           {!busy && data?.total === 0 && <p className={styles.empty}>未找到组件</p>}
           {data?.warnings.map((warning, index) => <p key={index} className={styles.notice}>{warning}</p>)}
           {componentCount > 0 && <ul className={styles.list} aria-label="当前页组件">
             {data.components.map(component => <li className={styles.row} key={component.component_id}>
-              <details className={styles.component}>
-                <summary>
-                  <span className={styles.glyph}><Icon name="component" /></span>
-                  <span className={styles.description}>
-                    <span className={styles.nameLine}><strong>{component.name}</strong>
-                      {component.same_name_count > 1 && <span className={styles.duplicate}>同名 {component.same_name_count} 项</span>}
-                    </span>
-                    <span className={styles.metadata}><span>{origins[component.library] ?? component.library}</span>
-                      {component.spec && <span>{component.spec}</span>}<span>{component.unit === "unitless" ? "未设单位" : component.unit}</span>
-                    </span>
-                    <span className={styles.source} title={component.source_ref}>{component.source_ref} · {component.block_name}
-                      {component.same_name_count > 1 && ` · ${component.component_id.slice(0, 8)}`}</span>
+              <button className={styles.card} type="button" aria-haspopup="dialog" disabled={busy === "search"}
+                aria-label={`查看「${component.name}」图块`} onClick={() => { setFeedback(""); setSelected(component.component_id); }}>
+                <Drawing component={component} />
+                <span className={styles.description}>
+                  <strong>{component.name}</strong>
+                  <span className={styles.metadata}>
+                    {[component.category || origins[component.library], component.unit === "unitless" ? "未设单位" : component.unit].filter(Boolean).join(" · ")}
                   </span>
-                  <span className={styles.disclosure}><Icon name="chevron" /></span>
-                </summary>
-                <dl className={styles.details}>
-                  <div><dt>组件 ID</dt><dd><code>{component.component_id}</code></dd></div>
-                  <div><dt>插入基点</dt><dd>{component.base_point.join(", ")}</dd></div>
-                  {Object.entries(component.ports).map(([name, point]) => <div key={name}><dt>{name}</dt><dd>{point.join(", ")}</dd></div>)}
-                </dl>
-              </details>
-              <button type="button" className={styles.copy} data-tutorial-target="components-copy"
-                aria-label={`复制「${component.name}」引用`} onClick={() => void copy(component)}>
-                <Icon name="copy" /><span>复制引用</span>
+                  {component.same_name_count > 1 && <span className={styles.source}>
+                    {component.source_ref} · {component.component_id.slice(0, 8)}
+                  </span>}
+                </span>
+              </button>
+              <button type="button" className={styles.copy} disabled={busy === "search"} data-tutorial-target="components-copy"
+                title="复制引用" aria-label={`复制「${component.name}」引用`} onClick={() => void copy(component)}>
+                <Icon name="copy" />
               </button>
             </li>)}
           </ul>}
         </div>
 
         <footer className={styles.footer}>
-          <span className={styles.count} role="status">{busy === "search" ? "正在读取组件…" : data
+          <span className={styles.count} role="status">{busy === "search" ? "正在读取图块预览…" : data
             ? componentCount ? `第 ${offset + 1}–${offset + componentCount} 项，共 ${data.total} 项` : `共 ${data.total} 项` : ""}</span>
           {pages > 1 && <div className={styles.pagination}>
             <button type="button" className={styles.pageButton} aria-label="上一页" disabled={Boolean(busy) || currentPage <= 1}
@@ -235,5 +311,7 @@ export default function CadComponentLibrary({ binding = null }) {
         <div className="workbench-tutorial-slot" data-tutorial-slot />
       </div>
     </dialog>
+    {index >= 0 && <ComponentViewer items={data.components} index={index} copy={copy}
+      message={feedback || error} select={id => { setFeedback(""); setSelected(id); }} />}
   </>;
 }

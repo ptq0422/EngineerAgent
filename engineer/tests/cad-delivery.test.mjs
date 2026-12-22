@@ -8,6 +8,11 @@ test("file verification cannot override layout, pending review or missing eviden
   const task = { status: "completed", kind: "create", plan: {}, result };
   assert.equal(cadDelivery(task, []).layoutIssues.length, 2);
   assert.equal(cadDelivery(task, []).title, "已生成，需修订");
+  result.requirements.push({kind: "annotation_check", passed: null, target: "width", actual: "穿过边线"});
+  const mixed = cadDelivery(task, [{status: "pending"}]);
+  assert.deepEqual(mixed.layoutPending, ["width · 穿过边线"]);
+  assert.deepEqual(mixed.layoutIssues, ["碰撞", "遮挡"]);
+  result.requirements.pop();
   layout.passed = true;
   assert.equal(cadDelivery(task, [{status: "passed"}]).title, "已生成，需复核");
   result.requestEvidence = { rows: [{status: "已核实"}] };

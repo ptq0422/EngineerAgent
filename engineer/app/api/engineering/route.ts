@@ -20,6 +20,7 @@ export async function GET(request: NextRequest) {
     if ((binding || library === "project") && !project) return user.reply({ error: "请先绑定项目文件夹。" }, 404);
     const result = await callLocalAgent("/components", {
       user_id: user.id, project_path: project, library, query: params.get("query") || "",
+      include_previews: params.get("previews") === "1",
       offset: Number(params.get("offset") || 0),
     }, request.signal);
     return user.reply(result.data, result.status);

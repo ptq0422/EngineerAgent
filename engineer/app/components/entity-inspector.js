@@ -88,11 +88,10 @@ export function entityShape(entity) {
 }
 
 export default function EntityInspector({ id, result, selected, onSelect, openInChat, onClose, layer = "", onLayerChange,
-  componentGroups, componentResources, view, onViewChange, onLocate = onSelect }) {
+  dock, collapsed, setCollapsed, referenced, pickVersion, inspection, componentGroups, componentResources, view, onViewChange, onLocate = onSelect }) {
   const [query, setQuery] = useState("");
   const [type, setType] = useState("");
   const [page, setPage] = useState(0);
-  const [locateRequest, setLocateRequest] = useState(0);
   const [internalView, setInternalView] = useState("entities");
   const [pendingComponent, setPendingComponent] = useState(null);
   const list = useRef(null);
@@ -124,12 +123,6 @@ export default function EntityInspector({ id, result, selected, onSelect, openIn
   const lastPage = Math.max(0, Math.ceil(visible.length / pageSize) - 1);
   const currentPage = Math.min(page, lastPage);
   useEffect(() => {
-    if (!locateRequest) return;
-    const button = list.current?.querySelector('[aria-pressed="true"]');
-    button?.focus({ preventScroll: true });
-    button?.scrollIntoView({ block: "nearest", inline: "nearest" });
-  }, [locateRequest]);
-  useEffect(() => {
     if (!pendingComponent) return;
     const index = entities?.indexOf(pendingComponent) ?? -1;
     if (index < 0) return;
@@ -151,12 +144,6 @@ export default function EntityInspector({ id, result, selected, onSelect, openIn
     onLayerChange(nextLayer);
   }
 
-  function locateInList() {
-    clearListFilters();
-    setPage(Math.floor(selected / pageSize));
-    setLocateRequest(request => request + 1);
-  }
-
   function locateComponent(entity) {
     const index = entities.indexOf(entity);
     if (index >= 0) onLocate(index);
@@ -166,66 +153,163 @@ export default function EntityInspector({ id, result, selected, onSelect, openIn
     }
   }
 
-  return <aside id={id} className="entity-panel" aria-label="图纸检查" data-tutorial-protect>
+  const [height, setHeight] = useState(null);
+  const resize = useRef(null);
+  const adjust = n => setHeight(Math.max(24,Math.min(58,Math.round(n))));
+  const [componentQuery, setComponentQuery] = useState("");
+  const [listOnly, setListOnly] = useState(false);
+  const components = currentView === "components";
+  const matched = useMemo(() => {
+    const key = componentQuery.trim().toLowerCase();
+    if (!key) return groups;
+    return groups.flatMap(group => {
+      if ([group.label,group.origin,group.blockName].join(" ").toLowerCase().includes(key)) return [group];
+      const instances = group.instances.filter(e => ("#" + e.handle).toLowerCase().includes(key));
+      return instances.length ? [{...group,instances}] : [];
+    });
+  }, [componentQuery,groups]);
+  const component = current?.type === "INSERT" && groups.find(g => g.instances.includes(current));
+  const title = component?.label || types[current?.type] || current?.type;
+  const showDetail = current && (!components || component);
+  const inspecting = Boolean(showDetail && !listOnly);
+  const size = height ?? (inspecting ? 25 : 32);
+  const glyph = e => ({INSERT:"component",CIRCLE:"circle",LINE:"line",LWPOLYLINE:"polyline",
+    DIMENSION:"ruler",TEXT:"note",MTEXT:"note",HATCH:"layers"})[e.type] || "entity";
+  const search = components ? componentQuery : query;
+  function updateSearch(value) {
+    if (components) setComponentQuery(value);
+    else { setQuery(value); setPage(0); }
+  }
+  function switchView(next) {
+    setCollapsed?.(false);
+    setListOnly(true);
+    changeView(next);
+  }
+  useEffect(() => { setListOnly(false); },[selected, pickVersion]);
+  useEffect(() => { if (components && !groups.length && entities) changeView("entities"); },
+    [components,groups.length,entities,changeView]);
+  useEffect(() => {
+    if (!list.current) return;
+    const item = list.current.querySelector('[aria-pressed="true"]');
+    list.current.scrollTop = item ? item.offsetTop - 36 : 0;
+  },[currentPage,selected,components,collapsed,listOnly]);
+  return <aside id={id} className={"entity-panel drawing-dock" + (dock ? " in-workspace" : "")}
+    style={{"--inspector-size": size+"%"}} data-folded={collapsed || undefined} data-detail={inspecting || undefined} aria-label="图纸检查" data-tutorial-protect>
+    {dock && !collapsed && <div role="separator" tabIndex={0} aria-label="调整检查区高度"
+      title="上下拖动调整高度，双击复原" aria-orientation="horizontal"
+      aria-valuenow={size} aria-valuemin={24} aria-valuemax={58} className="dock-grip"
+      onKeyDown={e => {
+        const next = {ArrowUp:size+4,ArrowDown:size-4,Home:24,End:58}[e.key];
+        if (next !== undefined) {e.preventDefault();adjust(next);}
+      }}
+      onDoubleClick={() => setHeight(null)}
+      onPointerDown={e => {
+        if (e.button !== 0) return;
+        const panel = e.currentTarget.parentElement;
+        resize.current = {y:e.clientY,h:panel.offsetHeight,available:panel.parentElement.clientHeight};
+        e.currentTarget.setPointerCapture(e.pointerId);
+      }}
+      onPointerMove={e => {
+        const drag = resize.current;
+        if (drag && e.currentTarget.hasPointerCapture(e.pointerId)) adjust(100*(drag.h+drag.y-e.clientY)/drag.available);
+      }}
+      onLostPointerCapture={() => {resize.current = null;}} />}
     <header className="entity-heading" data-tutorial-target="inspector-heading">
-      <h2>图纸检查</h2>
+      {!inspecting && <div className="dock-tabs" role="group" aria-label="检查内容">
+        <button type="button" aria-pressed={!components} onClick={() => switchView("entities")}>
+          <Icon name="layers" />图元信息 <span>{entities?.length ?? 0}</span></button>
+        {groups.length > 0 && <button type="button" aria-pressed={components} onClick={() => switchView("components")}>
+          <Icon name="component" />图中组件 <span>{groups.reduce((sum,g) => sum+g.instances.length,0)}</span></button>}
+      </div>}
+      {showDetail && <button type="button" className="dock-return" onClick={() => {setListOnly(inspecting);setCollapsed?.(false);}}>
+        {inspecting ? <><Icon name="chevron" />{components ? "组件列表" : "图元列表"}</> : "#" + current.handle}</button>}
+      {dock && <IconButton size="sm" icon="down" label={collapsed ? "展开检查" : "收起检查"}
+        aria-expanded={!collapsed} onClick={() => setCollapsed(!collapsed)} />}
       {onClose && <IconButton size="sm" icon="close" label="关闭图纸检查" onClick={onClose} />}
     </header>
-    <div className="drawing-inspector-switch" role="group" aria-label="检查内容">
-      <button type="button" aria-pressed={currentView === "entities"} onClick={() => changeView("entities")}>图元信息</button>
-      <button type="button" aria-pressed={currentView === "components"} onClick={() => changeView("components")}>图中组件</button>
-    </div>
-    {!entities ? <p role="status">{result?.error || "正在读取图元…"}</p> : currentView === "components" ?
-      <DrawingComponentList groups={groups} current={current} locate={locateComponent} /> : <>
-      <input type="search" aria-label="搜索图元" placeholder="句柄、图层、文字或图块名" value={query}
-        onChange={e => { setQuery(e.target.value); setPage(0); }} />
-      <div className="entity-filters">
-        <select aria-label="图元图层" value={layer} onChange={e => selectLayer(e.target.value)}>
-          <option value="">全部图层</option>{options.layers.map(value => <option key={value} value={value}>{value}</option>)}
-        </select>
-        <select aria-label="图元类型" value={type} onChange={e => { setType(e.target.value); setPage(0); }}>
-          <option value="">全部类型</option>{options.types.map(value => <option key={value} value={value}>{types[value] || value}</option>)}
-        </select>
-      </div>
-      {current && <section key={selected} className="entity-selection" data-tutorial-target="entity-detail" aria-label="当前图元">
-        <div className="entity-selection-title">
-          <Icon name="entity" />
-          <strong title={current.type}>{types[current.type] || current.type}</strong>
-        </div>
-        <dl className="entity-summary">
-          <div><dt>图层</dt><dd title={current.layer}>{current.layer || "—"}</dd></div>
-          <div><dt>句柄</dt><dd><code>{current.handle ? `#${current.handle}` : "—"}</code></dd></div>
-        </dl>
-        <div className="entity-selection-actions">
-          {current.handle && openInChat && <Button size="sm" variant="primary" icon="clip" data-tutorial-target="entity-reference"
-            onClick={() => openInChat(current)}>引用到对话</Button>}
-          <Button size="sm" onClick={locateInList}>定位到列表</Button>
-          {current.layer && layer !== current.layer && <Button size="sm" onClick={() => selectLayer(current.layer)}>只看此图层</Button>}
-        </div>
-        {properties.length > 0 && <details className="entity-properties">
-          <summary>详细属性</summary>
-          <dl tabIndex={0} aria-label="图元详细属性">{properties.map(([key, value]) =>
-            <div key={key}><dt>{labels[key]}</dt><dd><PropertyValue value={value} coordinates={coordinateFields.has(key)} /></dd></div>)}</dl>
-          {!entityShape(current) && <p>预览暂无此图元的定位轮廓。</p>}
-        </details>}
-      </section>}
-      <div className="entity-list-heading">
-        <p className="entity-result-count" role="status">{visible.length
-          ? `显示 ${currentPage * pageSize + 1}–${Math.min((currentPage + 1) * pageSize, visible.length)} 项，共 ${visible.length}`
-          : "没有匹配的图元"}</p>
-        {visible.length > 0 && <span>图层</span>}
-      </div>
-      {visible.length > 0 ? <ul ref={list} className="entity-list" data-tutorial-target="entity-list">{visible.slice(currentPage * pageSize, (currentPage + 1) * pageSize).map(({ entity, index }) =>
-        <li key={index}><button aria-pressed={selected === index} onClick={() => onSelect(index)}>
-          <strong>{types[entity.type] || entity.type} · #{entity.handle || index + 1}</strong>
-          <small title={entity.layer || undefined}>{entity.layer || "—"}</small>
-        </button></li>)}</ul> : <EmptyState icon={null}
-          action={(query || layer || type) && <Button size="sm" onClick={() => selectLayer("")}>清除筛选</Button>} />}
-      {lastPage > 0 && <div className="entity-filters entity-pagination">
-        <Button size="sm" disabled={currentPage === 0} onClick={() => setPage(currentPage - 1)}>上一页</Button>
-        <span>{currentPage + 1} / {lastPage + 1}</span>
-        <Button size="sm" disabled={currentPage === lastPage} onClick={() => setPage(currentPage + 1)}>下一页</Button>
+    {!entities ? <p role="status">{result?.error || "正在读取图元…"}</p> :
+      <div className="dock-body" hidden={collapsed}>
+        {!inspecting && <div className="dock-browser">
+          <div className="dock-controls">
+            <label className="dock-search">
+              <Icon name="search" />
+              <input type="search" aria-label={components ? "搜索图中组件" : "搜索图元"}
+                placeholder={components ? "组件名称、来源或编号" : "搜索图元、编号或文字"}
+                value={search} onChange={e => updateSearch(e.target.value)} />
+            </label>
+            {!components && <>
+              <select aria-label="图元图层" title={layer || "全部图层"} value={layer} onChange={e => selectLayer(e.target.value)}>
+                <option value="">全部图层</option>{options.layers.map(value => <option key={value}>{value}</option>)}
+              </select>
+              <select aria-label="图元类型" value={type} onChange={e => { setType(e.target.value); setPage(0); }}>
+                <option value="">全部类型</option>{options.types.map(value => <option key={value} value={value}>{types[value] || value}</option>)}
+              </select>
+            </>}
+          </div>
+          {components ? <DrawingComponentList groups={matched} current={current} svg={result.svgSource}
+            searching={Boolean(search)} locate={entity => {setListOnly(false); locateComponent(entity);}} /> :
+          visible.length > 0 ? <>
+            <ul ref={list} className="entity-list" data-tutorial-target="entity-list">
+              {visible.slice(currentPage * pageSize, (currentPage + 1) * pageSize).map(({ entity, index }) =>
+                <li key={entity.handle || index}><button type="button" aria-pressed={selected === index}
+                  onClick={() => {setListOnly(false);onSelect(index);}}>
+                  <Icon name={glyph(entity)} />
+                  <strong>{types[entity.type] || entity.type}</strong>
+                  <code>#{entity.handle || index + 1}</code>
+                  <small title={entity.layer || undefined}>{entity.layer || "—"}</small>
+                </button></li>)}
+            </ul>
+            <div className="dock-page">
+              <span role="status">{currentPage * pageSize + 1}–{Math.min((currentPage + 1) * pageSize, visible.length)} / {visible.length}</span>
+              {lastPage > 0 && <>
+                <IconButton icon="chevron" label="上一页" size="sm" disabled={!currentPage} onClick={() => setPage(currentPage - 1)} />
+                <IconButton icon="chevron" label="下一页" size="sm" disabled={currentPage === lastPage} onClick={() => setPage(currentPage + 1)} />
+              </>}
+            </div>
+          </> : <EmptyState icon={null} title="没有匹配的图元"
+            action={(query || layer || type) && <Button size="sm" onClick={() => selectLayer("")}>清除筛选</Button>} />}
+        </div>}
+        {inspecting && <section key={current.handle || selected} className="dock-detail" data-tutorial-target="entity-detail" aria-label="当前图元">
+          <div className="dock-title">
+            <Icon name={glyph(current)} /><strong title={title}>{title}</strong><code>#{current.handle}</code>
+            {current.handle && openInChat && <Button size="sm" variant="primary" icon={referenced ? "check" : "clip"}
+              disabled={referenced} data-tutorial-target="entity-reference" onClick={() => openInChat(current,title)}>
+              {referenced ? "已引用" : "引用到对话"}</Button>}
+          </div>
+          <div className="dock-data" tabIndex={0} aria-label="图元属性与依据">
+            <div className="dock-meta">
+              <span>图层　{current.layer || "—"}</span>
+              {current.colorIndex != null && <span>{current.colorIndex === 256 ?
+                "随层 " + (current.layerColor ?? "未解析") : current.colorIndex === 0 ? "随块" : "索引色 " + current.colorIndex}</span>}
+              {component && <span>{component.origin}</span>}
+              <span className="dock-actions">
+                {current.layer && <button type="button" onClick={() => selectLayer(layer === current.layer ? "" : current.layer)}>
+                  {layer === current.layer ? "全部图层" : "只看此图层"}</button>}
+              </span>
+            </div>
+            {current.text && <p className="dock-text">{current.text}</p>}
+            {inspection && <section className="cad-evidence" aria-label="图纸依据">
+              {Number.isFinite(inspection.diameter) && <div className="dock-measure">回读直径 <strong>Ø{inspection.diameter} {inspection.unit}</strong></div>}
+              {inspection.checks.map(check => <p key={check.id} data-pass={check.passed}>
+                {check.passed === true ? "✓ 本项通过" : check.passed === false ? "△ 未通过" : "待核对"}
+                {["string","number"].includes(typeof check.actual) && " · " + check.actual}</p>)}
+              {inspection.rows.length > 0 && <details className="dock-sources">
+                <summary>参数依据 · {inspection.rows.length} 项</summary>
+                {inspection.rows.map(row => <div key={row.id}>
+                  <strong>{row.label} · {row.status === "resolved" ? [row.value,row.unit].join(" ") : "待核对"}</strong>
+                  <small>{row.originLabel}</small>
+                  {row.evidence?.map((s,i) => <p key={i}>{[s.path,s.location,s.cell || s.locator].filter(Boolean).join(" · ")}</p>)}
+                </div>)}
+              </details>}
+              {!inspection.rows.length && !component && <small>未关联独立资料参数</small>}
+            </section>}
+            {properties.length > 0 && <details className="entity-properties">
+              <summary>详细属性</summary>
+              <dl aria-label="图元详细属性">{properties.map(([key, value]) =>
+                <div key={key}><dt>{labels[key]}</dt><dd><PropertyValue value={value} coordinates={coordinateFields.has(key)} /></dd></div>)}</dl>
+            </details>}
+          </div>
+        </section>}
       </div>}
-    </>}
   </aside>;
 }

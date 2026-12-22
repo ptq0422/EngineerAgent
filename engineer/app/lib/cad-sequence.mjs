@@ -43,8 +43,28 @@ export function replayHandles(task, entities) {
     text_create:"TEXT", dimension_create:"DIMENSION", component_insert:"INSERT" };
   const { calls, callOutputs, runtimeOperations = [] } = task.plan;
   const expected = [...calls.map(([name]) => types[name]), ...runtimeOperations.map(() => "HATCH")];
-  if (entities?.length !== expected.length) return null;
   const checks = new Map(task.result?.geometryHandles);
+  // Keep template entities on the sheet. Resolve generated items by saved handle,
+  // or by unique content AND insertion point for text omitted from older indexes.
+  if (task.result?.template && entities?.length > expected.length) {
+    const byHandle = new Map(entities.map(e => [e.handle?.toUpperCase(),e]));
+    if (byHandle.size !== entities.length || !checks.size) return null;
+    const texts = entities.filter(e => e.type === "TEXT" || e.type === "MTEXT");
+    entities = expected.map((type,i) => {
+      const key = callOutputs?.[i] ?? runtimeOperations[i-calls.length]?.id;
+      if (checks.has(key)) return byHandle.get(checks.get(key).toUpperCase());
+      if (type !== "TEXT") return null;
+      const { content, alignment, insertion_point: xy } = calls[i][1];
+      const matches = texts.filter(e => {
+        const p = e.type === "TEXT" && ["center","right"].includes(alignment)
+          ? e.endPoint : e.startPoint ?? e.insertionPoint;
+        return e.text === content && p && xy && Math.hypot(p.x-xy[0],p.y-xy[1]) < 1e-5;
+      });
+      return matches.length === 1 ? matches[0] : null;
+    });
+    if (entities.some(e => !e)) return null;
+  }
+  if (entities?.length !== expected.length) return null;
   const handles = new Set();
   for (const [i, entity] of entities.entries()) {
     const key = callOutputs?.[i], handle = entity.handle?.toUpperCase();

@@ -87,7 +87,8 @@ from cad_point_links import PlanPointLink
 from cad_request_audit import RequestAudit, UnboundChange
 from cad_revision_checks import prepare_revision_check
 from cad_interval import PositionQuestion
-from cad_excel_revision import excel_revision_mode, plan_excel_revision, capture_parameter_tables
+from cad_axis_layout import normalize_pitch_bindings
+from cad_excel_revision import check_excel_target, excel_revision_mode, plan_excel_revision, capture_parameter_tables
 from document_sources import load_parameter_sources
 from wps_document_workflow import (DocumentPlan, ReportPlan, plan_new_document, plan_source_report,
                                    plan_template_document, requests_document)
@@ -245,7 +246,7 @@ CAD_PROMPT = (
     "圆孔用 hole 或 hole_pattern。独立矩形槽用闭合 polyline 并设置 properties.role=rectangular_slot，成组矩形槽用 slot_pattern。"
     "hole_pattern 的 geometry 用 diameter 和 grid；grid 用 x、y 两个坐标列表，取全部组合，也可用 centers 直接列圆心。"
     "可用 geometry.axis_layout 由结构推导定位。矩形底板的独立孔组需 hole_patterns 指定 outline 和 holes=[组ID]，"
-    "grid 只填 y，axis_layout 填 columns 和已知 start_margin、end_margin（到孔心），孔距已知时填 hole_patterns.pitch_x。"
+    "grid 只填 y，axis_layout 填 columns 和已知 start_margin、end_margin（到孔心），孔距已知时只绑定 hole_patterns.<阵列验收ID>.pitch_x，不要在特征 geometry 或 axis_layout 中重复填写或绑定孔距。"
     "直墙门窗可用 axis_layout 的 start_margin、end_margin 代替 offset，width 可由两侧边距推导。"
     "明确要求或获授权自行设计时可选择 centered=true，自选时在 assumptions 说明依据。优先填原始条件，不必计算坐标。"
     "slot_pattern 的 geometry 用 width、height 和 grid，grid 给槽的左下角坐标，也可用 origins 直接列左下角。"
@@ -285,7 +286,8 @@ CAD_PROMPT = (
     "inputs 给两个 anchors，如 [hole_a:center,plate:vertex.0]。轮廓包络中点用 :bounds_center，"
     "也支持线段的 :start、:end 和轮廓极值 :min_x、:max_x、:min_y、:max_y。轮廓有多处等极值时，明确角点可用 :vertex.序号。"
     "尺寸必须落在真正参与测量的边、圆心或基准线上。水平或垂直测量点可省略 axis，其他情况明确给 axis（x、y 或 aligned）。"
-    "标注位置 position 可省略或写 auto。水平尺寸可指定 top 或 bottom，垂直尺寸可指定 left 或 right，也可给二维坐标。"
+    "关联尺寸默认省略 parameters.position 或用 auto，让后端综合避让。仅在用户或资料明确限定排布时指定水平尺寸 top/bottom、垂直尺寸 left/right 或固定坐标。"
+    "若同一基准边有多个等价测量点，优先选靠近被测特征的端点，避免尺寸界线贯穿视图。保留用户或资料指定的锚点。"
     "工程图需标注关键尺寸，草稿退回后修正引用或方向，保留应有的尺寸。"
     "提供 source_drawing_acceptance 时，沿用其中的视图、对象及测量点 ID。程序会直接对照附件规则验收，不要在 requirements 重复提交这些规则，source_parameters 仅用于实际几何参数绑定。confirmed_clauses 表示用户已确认的冲突处理，采用表值。直径和外廓尺寸验收可引用整个阵列，逐个成员核对。"
     "独立的 linear_dimension_relation 只在需要额外验收时填写。target 必须是原生线性尺寸 ID，"
@@ -591,7 +593,7 @@ class ComponentQuery(BaseModel):
     query: str = Field(default="", max_length=100)
     spec: str = Field(default="", max_length=100)
     offset: int = Field(default=0, ge=0, le=100000)
-    library: Literal["project", "components", "custom", "designcenter"] | None = None
+    library: Literal["project", "components", "custom"] | None = None
 
 
 class ComponentSearch(ComponentQuery):
@@ -613,6 +615,7 @@ class ResourceUser(BaseModel):
 
 
 class BoundComponentQuery(ComponentQuery, ResourceUser):
+    include_previews: bool = False
     project_path: str | None = Field(default=None, max_length=32_000)
 
 
@@ -649,6 +652,7 @@ async def service(name: str, *, component_library=None, component_root=None,
         # The MCP stdio client forwards a minimal environment by default.
         env.update({key: os.environ[key] for key in AUTOCAD_ENV if key in os.environ})
     if name == "autocad":
+        env["AUTOCAD_MCP_WORKBENCH_ONLY"] = "1"
         env.pop("AUTOCAD_MCP_PROJECT_COMPONENT_DIR", None)
         if component_library and component_library.is_dir():
             env["AUTOCAD_MCP_PROJECT_COMPONENT_DIR"] = str(component_library)
@@ -1165,6 +1169,9 @@ def prepare_cad_sheet(body):
         if profile.get("dwg_sha256") and profile["dwg_sha256"] != binding["digest"]:
             raise ValueError("CAD 图框档案与已固定的模板版本不一致。")
         binding = {**binding, "profile": profile, "profileDigest": sha256(data).hexdigest()}
+    if binding.get("profile", {}).get("model_area") is None:
+        from cad_sheet import infer_template_profile
+        binding = {**binding, "profile": {**binding.get("profile", {}), **infer_template_profile(binding)}}
     area, _, _, _ = sheet_metadata(binding.get("profile", {}), {})
     targets = sheet_field_targets(binding.get("profile", {}))
     sheet_metadata(binding.get("profile", {}), {key: "0" for keys in targets.values() for key in keys})
@@ -1267,7 +1274,8 @@ async def cad_library(body: LibraryRequest):
 COMPONENT_PAGE_SIZE = 25
 
 
-async def components(body: ComponentQuery, snapshot_sink=None, project_root=None, user_id=None, component_root=None):
+async def components(body: ComponentQuery, snapshot_sink=None, project_root=None, user_id=None, component_root=None,
+                     include_previews=False):
     COMPONENT_ROOT.mkdir(parents=True, exist_ok=True)
     library = library_for(project_root)
     if body.library == "project" and (not library or not library.is_dir()):
@@ -1280,6 +1288,7 @@ async def components(body: ComponentQuery, snapshot_sink=None, project_root=None
         await tool(client, "acad_start", wait_seconds=100)
         for attempt in range(3):
             result = await tool(client, "component_search", query=body.query, limit=COMPONENT_PAGE_SIZE,
+                                **({"include_previews": True} if include_previews else {}),
                                 **({"spec": body.spec} if body.spec else {}),
                                 **({"library": body.library} if body.library else {}),
                                 **({"offset": body.offset} if body.offset else {}))
@@ -1296,14 +1305,16 @@ async def components(body: ComponentQuery, snapshot_sink=None, project_root=None
     return {"components": [
         {**{key: row[key] for key in ("component_id", "name", "category", "block_name", "unit_code", "unit",
                                      "spec", "library", "base_point", "size", "ports")},
-         "source_ref": row.get("source_ref", Path(row["source"]).name), "same_name_count": row.get("same_name_count", 1)}
+         "source_ref": row.get("source_ref", Path(row["source"]).name), "same_name_count": row.get("same_name_count", 1),
+         **({"preview": row.get("preview")} if include_previews else {})}
         for row in result["components"]
     ], "total": result["total"], "warnings": warnings, "next_offset": result.get("next_offset"),
         "offset": result.get("offset", body.offset), "page_size": result.get("page_size", COMPONENT_PAGE_SIZE)}
 
 
 async def bound_components(body: BoundComponentQuery):
-    return await components(body, project_root=body.project_path, user_id=body.user_id)
+    return await components(body, project_root=body.project_path, user_id=body.user_id,
+                            include_previews=body.include_previews)
 
 
 async def validate_components(body: BoundComponentQuery):
@@ -2853,7 +2864,7 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
                 raise ValueError(cad_sheet_error)
             if source_acceptance_errors:
                 raise ValueError("来源验收表无法读取：\n" + "\n".join(source_acceptance_errors))
-            bindings = parameter_bindings or {}
+            plan, bindings = normalize_pitch_bindings(plan, parameter_bindings or {})
             plan_unit = plan.get("unit") if isinstance(plan, dict) else None
             if unit and plan_unit and unit != plan_unit:
                 raise ValueError(f"图纸单位 unit={unit} 与 plan.unit={plan_unit} 冲突，请统一坐标与尺寸单位。")
@@ -2862,7 +2873,7 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
                 plan = {"unit": drawing_unit_code, **plan}
             bound = bind_geometry({"entities": entities or [], "unit": drawing_unit_code},
                                   bindings if plan is None else {}, parameter_snapshot, drawing_unit_code)
-            geometry = Geometry.model_validate({**bound, "parameter_bindings": parameter_bindings or {}, "stages": stages or [],
+            geometry = Geometry.model_validate({**bound, "parameter_bindings": bindings, "stages": stages or [],
                                                 "assumptions": assumptions or [], "dimensions": dimensions or [], "texts": texts or [],
                                                 "plan": plan, "title_fields": title_fields or {}, "sheet": sheet,
                                                 "source_parameters": source_parameters or []})
@@ -2884,9 +2895,11 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
             if draft_plan is not None and (bindings or geometry.source_parameters):
                 draft_plan = bind_plan_parameters(draft_plan, bindings, resolved_parameters, parameter_snapshot)
             template_profile = (cad_template_binding or {}).get("profile", {})
+            if template_profile.get("units") not in (None, 0, UNITS[drawing_unit_code][1]):
+                raise ValueError("模板模型空间单位与绘图单位不一致，请选择单位一致的模板。")
             plan_v2, compiled = normalize_plan(
                 geometry, draft_plan, include_title_block=not cad_template_binding,
-                layout_annotations=not cad_template_binding or geometry.sheet is not None,
+                layout_annotations=not cad_template_binding or geometry.sheet is not None or bool(cad_sheet_area),
                 sheet=geometry.sheet, template_profile=template_profile if cad_template_binding else None,
                 sheet_area=cad_sheet_area,
             )
@@ -3259,7 +3272,9 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
         *draft_tools,
         ability(clarify_cad, "仅提交 AutoCAD 的实际阻塞项，或用户明确要求先确认的事项。", CadClarification),
         ability(search_cad_resources, "按名称搜索已配置的 PAT 和 LIN 资源。自定义填充把名称放在 hatch 操作的 pattern 或闭合实体的 hatch_pattern，自定义线型把名称放在实体或 v2 特征 geometry 的 line_style。", CadResourceQuery),
-        ability(search_components, "查找图块，返回 ID、单位、基点和接口。查多个构件时一次传 queries，逐条填写名称和规格。可指定组件库 library。", ComponentSearch),
+        ability(search_components, "查找图块，返回 ID、单位、基点和接口。查多个构件时一次传 queries，逐条填写名称、规格和 library。"
+                "只使用工作台组件库：内置 components、用户 custom、当前项目 project。用户粘贴的组件引用优先按完整 ID 查询，"
+                "必须使用该 ID，不得按同名图块替换。未指定来源时可省略 library。", ComponentSearch),
         define_component_tool,
     )
     read_cad_tool = ability(inspect_drawing, "只读查看已有 DWG 的单位、实体几何及线性尺寸测量点。已知多个句柄时传 handles。", CadInspection)
@@ -3452,7 +3467,8 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
         CAD_PROMPT + planning_defaults + unit_context + web_prompt
         + "本轮只交付新的二维 DWG。提交前核对特征引用、尺寸操作的测量点及图纸单位。"
         "直线、圆、多段线等直接绘制的对象放在 plan.features；plan.operations 用于投影、填充、组件插入等操作。"
-        "组件库优先是选件偏好。需要查多个构件时集中在一次 search_components 的 queries。查无匹配时，按已有尺寸和视向用可编辑实体表达，记录需要确认的替代。"
+        "用户指定库来源或要求真实图块时必须遵守，查无匹配先询问，不得自行换库或仿画。"
+        "需要查多个构件时集中在一次 search_components 的 queries。仅偏好使用组件库时，查无匹配可按已有尺寸和视向用可编辑实体表达，记录需要确认的替代。"
         "首次新建时按 cad_request_contract 为支持且明确的条目填写 semantic_proposals，使用原始条目 ID 和原文对象名。"
         "条件、否定和设计假设不得转成无条件候选。返回 planned 后停止提交。"
         "比较后先读 requestReview，eligible 为空时调整方案，不得忽略冲突。若有 swapSearch，说明换位前后的检修距离和其他设备的取舍。"
@@ -3686,6 +3702,10 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
             audit.data["stage"] = "rebind"
             if not active_plan:
                 raise HTTPException(422, "请选择本对话中已验收的参数化图纸。")
+            try:
+                check_excel_target(latest_request, active_base["plan"].get("outputTitle"))
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
             update = await save_linked_revision(plan_excel_revision, parameter_sources, excel_update)
             if "error" in update:
                 raise HTTPException(422, update["error"])
@@ -3978,10 +3998,17 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
     if batch:
         audit.data["stage"] = "publish_plan"
         needs_model_confirmation = any(kind in {"solidworks", "solidworks_mcp"} for _, kind, _, _ in batch)
+        # A mixed batch containing SolidWorks always waits for confirmation.
+        cad_review = any(kind == "create" and (
+            payload.get("componentResources") or
+            any(name == "component_insert" for name, _ in payload.get("calls", [])) or
+            re.search(r"待确认|确认后|确认执行|等待.{0,6}确认", "".join(streamed_prose) + (reply or ""))
+        ) for _, kind, payload, _ in batch)
         auto_execute = (
             not needs_model_confirmation
             and not re.search(r"待确认|确认后|先.{0,12}确认", latest_request)
-            and not (linked_plan_edit or excel_update or cad_record or source_acceptance or parameter_sources or component_drafts)
+            and any(kind != "create" for _, kind, _, _ in batch)
+            and not (linked_plan_edit or excel_update or cad_record or source_acceptance or parameter_sources or component_drafts or cad_review)
             and not fresh_drawing
             and (not requested_families or ordered)
             and all(kind in {"create", "wps"} for _, kind, _, _ in batch)
@@ -3997,7 +4024,8 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
                                   auto_execute=auto_execute, conversation_intro=intro)
         if auto_execute and not any(delivery_progress_text(task["plan"], "queued") for task in tasks):
             for task in tasks:
-                spawn(task)
+                if task["status"] == "queued":
+                    spawn(task)
         response["engineeringTasks"] = tasks
         response["engineeringTask"] = tasks[0]
         if len(tasks) > 1:
@@ -4007,7 +4035,9 @@ async def _plan_chat(body, origin, audit, *, continuation=None):
             response["text"] = ("已准备 WPS 文档任务单。核对后点击确认执行，完成后可在对话中下载 DOCX。"
                                 if tasks[0]["kind"] == "wps"
                                 else "已生成工程任务单，请核对参数、目标和影响范围后点击确认执行。")
-        if auto_execute:
+        if auto_execute and any(t["kind"] == "create" and t["status"] == "awaiting_confirmation" for t in tasks):
+            response["text"] = "已提交多项工程任务。新建 DWG 须在任务单中点击确认执行，其他任务按各自状态和依赖关系执行。"
+        elif auto_execute:
             notice = next(filter(None, (delivery_progress_text(task["plan"], "queued") for task in tasks)),
                           "已生成并提交工程任务，系统将自动执行。")
             response["text"] = "\n\n".join(filter(None, dict.fromkeys((intro, notice))))
@@ -4113,7 +4143,8 @@ async def invoke_request(body, workflow):
                 if tasks:
                     if not any(delivery_progress_text(task["plan"], "queued") for task in tasks):
                         for task in tasks:
-                            spawn(task)
+                            if task["status"] == "queued":
+                                spawn(task)
                     notice = next(filter(None, (delivery_progress_text(task["plan"], "queued")
                                                  for task in tasks if task["status"] == "queued")), "")
                     intro = next((task["conversationIntro"] for task in tasks if task.get("conversationIntro")), "")

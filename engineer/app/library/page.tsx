@@ -14,20 +14,33 @@ const libraries = { standards: "规范库", design: "设计知识库" } as const
 type Library = keyof typeof libraries;
 const fileUrl = (kind: Library, name: string) => "/api/engineering?" + new URLSearchParams({ kind, name });
 
-function SearchExcerpt({ text, query }: { text: string; query: string }) {
+function searchPattern(query: string) {
   const terms = [...new Set(query.match(/[\p{L}\p{N}]+/gu) ?? [])].sort((a, b) => b.length - a.length);
   const pattern = terms.join("|");
-  if (!pattern) return text;
-  const match = new RegExp(pattern, "giu");
+  return pattern ? new RegExp(pattern, "iu") : null;
+}
+
+function SearchExcerpt({ text, pattern }: { text: string; pattern: RegExp | null }) {
+  const [expanded, setExpanded] = useState(false);
+  const first = pattern?.exec(text);
+  const limit = Math.max(180, (first?.[0].length ?? 0) + 80);
+  const startAt = Math.min(Math.max(0, (first?.index ?? 0) - 60), Math.max(0, text.length - limit));
+  const excerpt = expanded ? text : first ? text.slice(startAt, startAt + limit) : "";
   const parts = [];
   let cursor = 0;
-  for (const entry of text.matchAll(match)) {
+  for (const entry of pattern ? excerpt.matchAll(new RegExp(pattern.source, "giu")) : []) {
     const start = entry.index;
-    parts.push(text.slice(cursor, start), <mark key={start}>{entry[0]}</mark>);
+    parts.push(excerpt.slice(cursor, start), <mark key={start}>{entry[0]}</mark>);
     cursor = start + entry[0].length;
   }
-  parts.push(text.slice(cursor));
-  return parts;
+  parts.push(excerpt.slice(cursor));
+  return <>
+    {!first && <span className="knowledge-indirect">返回的片段中未找到原词</span>}
+    {excerpt && <p className="knowledge-excerpt">{!expanded && startAt > 0 && "…"}{parts}
+      {!expanded && startAt + limit < text.length && "…"}</p>}
+    {(!first || text.length > limit) && <button type="button" className="knowledge-expand" aria-expanded={expanded}
+      onClick={() => setExpanded(value => !value)}>{expanded ? "收起片段" : "展开完整片段"}</button>}
+  </>;
 }
 
 export default function KnowledgeLibrary() {
@@ -70,6 +83,11 @@ function LibraryContents({ kind }: { kind: Library }) {
   const busy = uploading || Boolean(removing);
   const visible = files?.filter(name => name.toLocaleLowerCase().includes(term.toLocaleLowerCase())) ?? [];
   const currentResult = result?.query === term ? result : null;
+
+  const pattern = searchPattern(currentResult?.query ?? "");
+  // 同组内沿用服务端的相关性顺序。
+  const hits = currentResult?.hits?.slice();
+  if (pattern) hits?.sort((a, b) => Number(pattern.test(b.text)) - Number(pattern.test(a.text)));
 
   async function search(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -148,6 +166,7 @@ function LibraryContents({ kind }: { kind: Library }) {
           <div className="resource-section-head"><h2 id="standards-title">{libraries[kind]}</h2>
             {files && <span className="resource-muted">{files.length} 份文件</span>}</div>
           <form className="knowledge-search" onSubmit={search}>
+            <Icon name="search" />
             <input className="resource-field" type="search" aria-label={`搜索${libraries[kind]}`} data-tutorial-target="knowledge-query" value={query} maxLength={1500}
               placeholder={kind === "standards" ? "搜索标准编号、文件名或条款" : "搜索文件名、选型手册或设计方法"} onChange={event => setQuery(event.target.value)} />
             <Button type="submit" variant="primary" data-tutorial-target="knowledge-submit" disabled={searching || busy || !term}>
@@ -159,12 +178,13 @@ function LibraryContents({ kind }: { kind: Library }) {
               {currentResult.hits && <span className="resource-muted" role="status">{currentResult.hits.length} 条结果</span>}</div>
             {currentResult.error && <p className="resource-feedback error" role="alert">{currentResult.error}</p>}
             {searching && <p className="resource-muted" role="status">正在检索正文…</p>}
-            {currentResult.hits?.length === 0 && <EmptyState icon="books" title="没有找到相关正文" />}
+            {currentResult.hits?.length === 0 && <EmptyState icon="books" title="没有找到相关正文"
+              action={<Button size="sm" onClick={() => { setQuery(""); setResult(null); }}>清除筛选</Button>} />}
             {!!currentResult.skipped?.length && <p className="resource-muted">未能索引正文的文件：{currentResult.skipped.join("、")}</p>}
-            {currentResult.hits?.map((hit, index) => <article className="knowledge-hit" key={index} data-tutorial-target="knowledge-hit">
+            {hits?.map((hit, index) => <article className="knowledge-hit" key={index} data-tutorial-target="knowledge-hit">
               <div><h4>{hit.name}</h4>{hit.section && <p className="resource-muted">{hit.section}</p>}</div>
-              <a href={fileUrl(kind, hit.name)} aria-label={`下载原文 ${hit.name}`}>下载原文</a>
-              <p className="knowledge-excerpt"><SearchExcerpt text={hit.text} query={currentResult.query} /></p>
+              <a href={fileUrl(kind, hit.name)} aria-label={`下载原文 ${hit.name}`}><Icon name="download" />下载原文</a>
+              <SearchExcerpt text={hit.text} pattern={pattern} />
             </article>)}
           </div>}
         </section>
@@ -177,12 +197,14 @@ function LibraryContents({ kind }: { kind: Library }) {
           {loadError && <div className="resource-feedback error" role="alert">{loadError} <Button size="sm"
             onClick={() => { setLoadError(""); setReload(value => value + 1); }}>重试</Button></div>}
           {!files && !loadError && <p className="resource-muted" role="status">正在读取资料…</p>}
-          {files && !visible.length && <EmptyState icon="books" title={files.length ? "没有匹配的文件名" : "暂无资料"}
+          {files && !visible.length && term && files.length > 0 && !currentResult &&
+            <p className="resource-muted" role="status">文件名中没有这个关键词。按回车或点击「检索正文」查找文件内容。</p>}
+          {files && !visible.length && (!term || !files.length || currentResult) && <EmptyState icon="books" title={files.length ? "没有匹配的文件名" : "暂无资料"}
             action={term ? <Button size="sm" onClick={() => { setQuery(""); setResult(null); }}>清除筛选</Button> : null} />}
           {visible.length > 0 && <ul className="resource-file-list">{visible.map(name => <li key={name} className="resource-file-row knowledge-file-row" data-tutorial-target="knowledge-file-row">
             <span className="resource-file-icon"><Icon name="file" /></span>
             <span className="resource-file-title"><strong>{name}</strong></span>
-            <a href={fileUrl(kind, name)} aria-label={`下载原文 ${name}`}>下载原文</a>
+            <a href={fileUrl(kind, name)} aria-label={`下载原文 ${name}`}><Icon name="download" />下载原文</a>
             <Button type="button" className="knowledge-file-delete" size="sm" variant="ghost" icon="trash"
               aria-label={`删除 ${name}`} title={removing === name ? "正在删除…" : "删除资料"}
               disabled={busy || searching} onClick={() => void remove(name)}>{null}</Button>

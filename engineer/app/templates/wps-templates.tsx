@@ -119,7 +119,7 @@ export default function WpsTemplates({ thread, bind }: { thread: TemplateThread 
   return <section className="template-category" aria-label="WPS 文档模板">
     <div className="template-binding">
       <Icon name="file" />
-      <div data-tutorial-target="wps-template-current"><span>本对话 WPS 模板</span><strong>{bound?.title || (selected ? "已绑定模板" : "尚未绑定")}</strong></div>
+      <div data-tutorial-target="wps-template-current"><span>本对话 WPS 模板</span><strong>{!thread ? "请先打开对话" : bound?.title || (selected ? "已绑定模板" : "尚未绑定")}</strong></div>
       {selected && library && !bound && <Badge tone="warning">模板缺失</Badge>}
     </div>
     <div className="template-catalog-layout">
@@ -132,6 +132,7 @@ export default function WpsTemplates({ thread, bind }: { thread: TemplateThread 
           }}>上传模板</Button>
         </div>
         <div className="template-search">
+          <Icon name="search" />
           <input type="search" aria-label="搜索 WPS 模板" data-tutorial-target="template-search"
             placeholder="按模板名称搜索" value={query} onChange={event => setQuery(event.target.value)} />
           {library && <span>{templates.length} 个文件</span>}
