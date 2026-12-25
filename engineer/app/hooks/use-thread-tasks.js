@@ -57,7 +57,7 @@ export default function useThreadTasks(threadId, { kind, refreshKey, pollInterva
   }, [threadId]);
 
   const pending = tasks.some(task => !task.reportOutdated && (!kind || task.kind === kind) &&
-    (activeTaskStatuses.includes(task.status) || task.continuation?.status === "planning")) ||
+    (activeTaskStatuses.includes(task.status) || task.modelCheck?.status === "running" || task.backgroundReview === "running" || task.continuation?.status === "planning")) ||
     conversationNotes.some(note => note.status === "pending");
   const shouldPoll = pending || Boolean(error);
 

@@ -15,6 +15,7 @@ from docx import Document
 from pydantic import BaseModel, Field, ValidationError, field_validator
 from starlette.exceptions import HTTPException
 
+from workflow_intent import requests_document as requests_document
 from agent_activity import activity
 from agent_knowledge import file_chunks
 from agent_memory import output_folder
@@ -126,26 +127,6 @@ class DocumentPlan(BaseModel):
         return ReportRow.single_line(value)
 
 
-def requests_document(text):
-    """Recognize explicit requests to produce a document, without routing Q&A by topic alone."""
-    chat_only = r"(?:不用|不要|无需|不必)(?:额外)?(?:生成|导出|创建|给我|提供|出)?(?:文档|文件|Word|WPS|DOCX)|只(?:要|需)在(?:聊天|对话)(?:框)?(?:中|里)|chat only|no file"
-    code_request = r"(?:写|给我|生成|用|使用)(?:一段|一个|一份)?[^。！？!?]{0,12}(?:代码|脚本).*(?:生成|导出|创建|保存)"
-    if re.search(chat_only, text, re.I) or re.search(code_request, text, re.I):
-        return False
-    if re.search(r"^\s*(?:请问)?(?:如何|怎么|怎样|能否介绍|什么是)\s*.*", text, re.I):
-        return False
-    action = r"写|撰写|编写|起草|整理|编制|制作|创建|新建|生成|输出|导出|发|给|提供|另存|保存|(?:想要|需要)一(?:份|篇|个)|prepare|draft|create|write|export|save"
-    deliverable = (
-        r"DOCX|Word|WPS\s*(?:文档|文件)|说明书|报告|总结|纪要|手册|计划书|方案书|技术方案|设计方案|施工方案|"
-        r"技术规格书|检验记录|验收记录|复核记录|核验记录|校核记录|核对表|文档|\breport\b|\bminutes\b"
-    )
-    return bool(re.search(
-        rf"(?:{action})[^。！？!?]{{0,60}}(?:{deliverable})"
-        rf"|(?:转换|转成|做成|生成|导出|保存|另存)(?:为|成)?\s*(?:WPS|Word|DOCX)"
-        rf"|(?:{deliverable})[^。！？!?]{{0,18}}(?:格式|文件)交付", text, re.I,
-    ))
-
-
 async def plan_new_document(body, document, parameters, *, root):
     document_id = str(uuid4())
     sections = [
@@ -183,7 +164,7 @@ async def plan_source_report(body, report, sources, parameters, *, root):
     return payload
 
 
-async def plan_template_document(body, *, root, store, run_react):
+async def plan_template_document(body, *, root, store, run_react, draft_only=False):
     path = (root / "tasks" / str(body.task_id) / "document.docx").resolve()
     if not path.is_relative_to(root.resolve()) or not path.is_file():
         raise HTTPException(404, "找不到模板任务副本。")
@@ -256,6 +237,8 @@ async def plan_template_document(body, *, root, store, run_react):
         if planned_task is None:
             raise
     if planned_task:
+        if draft_only:
+            return planned_task
         task = store.create(body.user_id, body.thread_id, "wps:" + str(body.task_id), "wps",
                             planned_task, status="queued", parameters=parameter_snapshot)
         return {"engineeringTask": task, "text": "设计文档任务单已提交，将自动生成。"}

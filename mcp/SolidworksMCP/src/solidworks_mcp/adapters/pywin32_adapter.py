@@ -162,21 +162,6 @@ _SW_RUN_MACRO_ERROR = {
 }
 
 
-def _headless_requested() -> bool:
-    """True when ``SOLIDWORKS_MCP_HEADLESS`` asks the SW window to stay hidden.
-
-    Off by default - a normal MCP session keeps the SolidWorks window visible.
-    The live test suite sets it so ``connect()`` does not re-show the window on
-    every per-test reconnect (each show/hide is a full window relayout).
-    """
-    return os.getenv("SOLIDWORKS_MCP_HEADLESS", "").strip().lower() in {
-        "1",
-        "true",
-        "yes",
-        "on",
-    }
-
-
 # Operations that open, create, close or switch documents. SolidWorks rebuilds
 # its UI (document window, CommandManager tabs, task panes) for each of these,
 # so they get the longer settle pause.
@@ -371,15 +356,9 @@ class _ComSessionCoordinator:
             Sets ``adapter.swApp`` to the acquired COM object.
         """
         self._adapter.swApp = None
-        if _headless_requested() and os.getenv("ENGINEER_SW_INSTANCE"):
+        if os.getenv("ENGINEER_SW_INSTANCE"):
             from .background import acquire
             app = await acquire()
-            self._adapter.swApp = app
-            self._adapter._background_instance = True
-            return app
-        if not _headless_requested() and "ENGINEER_SW_FOREGROUND_EXE" in os.environ:
-            from .background import acquire_foreground
-            app = await acquire_foreground(os.environ["ENGINEER_SW_FOREGROUND_EXE"])
             self._adapter.swApp = app
             return app
         last_error: Exception | None = None
@@ -489,8 +468,7 @@ class _ComSessionCoordinator:
         1. Initialise the COM apartment.
         2. Acquire the ``SldWorks.Application`` COM object (with retries).
         3. Wait for the server to become ready.
-        4. Show the application window (hidden instead when
-           ``SOLIDWORKS_MCP_HEADLESS`` is set).
+        4. Show the application window and all document types.
         5. Suppress interactive dialogs for automation.
 
         On any failure the adapter state is cleaned up (``swApp`` set to
@@ -506,27 +484,11 @@ class _ComSessionCoordinator:
                 lambda: sw_type_info.flag_methods(app, "ISldWorks"), default=0
             )
             await self.wait_for_server_ready(app)
-            if _headless_requested():
-                app.UserControlBackground = True
-                app.Visible = False
-                for kind in (1, 2, 3):
-                    app.DocumentVisible(False, kind)
-                self._adapter._background_instance = True
-                if app.Visible:
-                    raise SolidWorksMCPError("SolidWorks did not enter background mode")
-            else:
-                app.UserControl = True
-                app.Visible = True
-                for kind in (1, 2, 3):
-                    app.DocumentVisible(True, kind)
+            app.UserControl = True
+            app.Visible = True
+            for kind in (1, 2, 3):
+                app.DocumentVisible(True, kind)
             self.set_automation_preferences(app, interactive=False)
-            if receipt := os.getenv("ENGINEER_SW_CONNECTION_RECEIPT"):
-                try:
-                    app._FlagAsMethod("GetProcessID")
-                    with open(receipt, "w", encoding="ascii") as output:
-                        output.write(str(app.GetProcessID()))
-                except (OSError, pywintypes.com_error):
-                    logger.warning("Could not record the SolidWorks foreground process")
         except Exception as exc:
             self._adapter.swApp = None
             self.uninitialize_com_apartment()

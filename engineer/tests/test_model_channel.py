@@ -7,12 +7,14 @@ from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
 import httpx
+from starlette.exceptions import HTTPException
 
 from agent_backend import ChatRequest, health, http_error, replan_solidworks_task, stream_reply
 from agent_models import GPT_GATEWAY_URL, REQUEST_MODEL, REQUEST_REASONING_EFFORT, available_models, model_configs
 from agent_react import (PLANNING_DEADLINE, ModelChannelUnavailable, ModelTemporarilyUnavailable, NoInputs, PlanningTimeout,
                          RepeatedToolArgumentsRail, Runner, ability, run_react)
-from openjiuwen.core.foundation.llm import Model
+from openjiuwen.core.foundation.llm import AssistantMessage, AssistantMessageChunk, Model, ToolCall
+from agent_activity import activity_unit, capture
 from openjiuwen.core.foundation.llm.utils.responses_transport import OpenAIAccountResponsesTransport
 from openjiuwen.core.foundation.llm.utils.responses_utils import OpenAIAccountResponsesError
 
@@ -185,7 +187,7 @@ class ModelChannelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(503, response.status_code)
         self.assertFalse(json.loads(response.body)["retryable"])
 
-    async def test_gpt_gateway_failures_stream_activity_and_request_model_retry(self):
+    async def test_gateway_failure_does_not_request_a_second_chat(self):
         async def plan(body):
             return {"text": await run_react("测试", "仅测试通道")}
 
@@ -199,10 +201,96 @@ class ModelChannelTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(cause=str(cause)):
                 error = RuntimeError("Model request failed")
                 error.__cause__ = cause
+                async def fail_stream(_model, **kwargs):
+                    raise error
+                    yield
+
                 with patch.dict("os.environ", {"ENGINEER_GATEWAY_API_KEY": "test"}), \
-                     patch.object(Runner, "run_agent", AsyncMock(side_effect=error)):
+                     patch("model_retry.DELAYS", (0, 0, 0, 0)), patch.object(Model, "stream", fail_stream):
                     frames = [json.loads(frame) async for frame in stream_reply(request, plan)]
                 detail = ModelTemporarilyUnavailable("gpt-6.2-sol").detail
-                model = frames[-2]["activity"][-1]
+                model = frames[-2]["activity"][0]
                 self.assertEqual(("failed", detail), (model["status"], model["detail"]))
-                self.assertEqual({"error": detail, "retryable": True, "retryReason": "model"}, frames[-1]["final"])
+                self.assertEqual({"error": detail, "retryable": False, "retryReason": "model"}, frames[-1]["final"])
+
+    async def test_model_retry_retains_tool_result_and_unit(self):
+        calls = []
+
+        async def read_part():
+            calls.append(1)
+            return {"size": 8}
+
+        first = AssistantMessage(content="", tool_calls=[ToolCall(id="read", type="function",
+                                                                  name="read_part", arguments="{}")])
+        invoke = AsyncMock(side_effect=[first, ConnectionError(), AssistantMessage(content=""),
+                                        AssistantMessage(content="完成")])
+        events = []
+        with (patch.dict("os.environ", {"ENGINEER_GATEWAY_API_KEY": "test"}),
+              patch.object(Model, "invoke", invoke), patch("model_retry.DELAYS", (0, 0, 0, 0)),
+              capture(events), activity_unit("pin")):
+            result = await run_react("检查", "按结果回答", ability(read_part, "读取零件", NoInputs), max_iterations=2)
+        self.assertEqual("完成", result)
+        self.assertEqual([1], calls)
+        self.assertEqual(4, invoke.await_count)
+        self.assertEqual("read", invoke.await_args.kwargs["messages"][-1].tool_call_id)
+        retries = [e for e in events if e["name"] == "retry_model"]
+        self.assertEqual(["pin", "pin"], [e["unit"] for e in retries])
+        self.assertIn("3/5", retries[-1]["detail"])
+
+    async def test_stream_retry_only_before_output(self):
+        attempts = []
+
+        async def stream(_model, **kwargs):
+            attempts.append(1)
+            if len(attempts) > 1:
+                yield AssistantMessageChunk(content="已输出")
+            raise ConnectionError("disconnected")
+
+        sink = AsyncMock()
+        from agent_react import TEXT_STREAM
+        token = TEXT_STREAM.set(sink)
+        try:
+            with (patch.dict("os.environ", {"ENGINEER_GATEWAY_API_KEY": "test"}),
+                  patch.object(Model, "stream", stream), patch("model_retry.DELAYS", (0, 0, 0, 0)),
+                  self.assertRaises(ModelTemporarilyUnavailable)):
+                await run_react("检查", "回答")
+            self.assertEqual(2, len(attempts))
+            sink.assert_awaited_once_with({"delta": "已输出"})
+        finally:
+            TEXT_STREAM.reset(token)
+
+    async def test_model_attempt_limit_and_permanent_failure(self):
+        for status, total in [(503, 5), (401, 1)]:
+            invoke = AsyncMock(side_effect=OpenAIAccountResponsesError("failure", status_code=status))
+            with (patch.dict("os.environ", {"ENGINEER_GATEWAY_API_KEY": "test"}),
+                  patch.object(Model, "invoke", invoke), patch("model_retry.DELAYS", (0, 0, 0, 0)),
+                  self.assertRaises(HTTPException) as failed):
+                await run_react("检查", "回答", max_iterations=1)
+            self.assertEqual(total, invoke.await_count)
+            self.assertEqual(503 if status == 503 else 502, failed.exception.status_code)
+
+    async def test_cancel_during_backoff_stops_the_request(self):
+        from model_retry import request_model_text
+
+        waiting = asyncio.Event()
+        events = []
+        request = AsyncMock(side_effect=ConnectionError())
+        with capture(events, waiting.set):
+            task = asyncio.create_task(request_model_text(request, 60))
+            await asyncio.wait_for(waiting.wait(), 1)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        request.assert_awaited_once()
+        self.assertEqual("stopped", events[-1]["status"])
+
+    async def test_retry_after_must_fit_deadline(self):
+        from model_retry import request_model_text
+
+        response = httpx.Response(429, headers={"Retry-After": "120"}, request=httpx.Request("POST", "https://example.test"))
+        with self.assertRaises(httpx.HTTPStatusError) as error:
+            response.raise_for_status()
+        request = AsyncMock(side_effect=error.exception)
+        with self.assertRaises(httpx.HTTPStatusError):
+            await request_model_text(request, 60)
+        request.assert_awaited_once()

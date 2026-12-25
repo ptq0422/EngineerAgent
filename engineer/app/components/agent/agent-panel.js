@@ -3,7 +3,6 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { ThreadPrimitive, useAui, useAuiState } from "@assistant-ui/react";
 import EngineeringPanel from "../engineering-panel";
-import AcceptancePanel from "../acceptance-panel";
 import Button from "../ui/button";
 import { AttachmentBusy, ThreadTasks, useLiveActivity } from "../../lib/chat-context";
 import { activeTaskStatuses } from "../../hooks/use-thread-tasks";
@@ -14,23 +13,23 @@ import Composer, { StopRunButton } from "./composer";
 import DesignPulse from "./design-pulse";
 
 const prompts = [
+  { icon: "books", label: "查资料", text: "帮我查一下资料库里有哪些设计规范，列出来源和适用范围" },
+  { icon: "block", label: "SolidWorks 建模", text: "请用 SolidWorks 按参数文档建模，先核对零件清单和缺少的参数" },
   { icon: "drawing", label: "绘制二维图纸", text: "帮我生成一张二维图纸，先和我核对所需参数" },
   { icon: "create", label: "修改已有 DWG", text: "修改已有 DWG，请先核对来源和修改目标" },
-  { icon: "books", label: "查找制图规范", text: "查找项目制图规范" },
+  { icon: "file", label: "编写 WPS 文档", text: "根据已有资料编写一份 WPS 技术说明书，先和我确认范围" },
 ];
 
-const desktopModes = [{ id: "chat", label: "对话", icon: "chat" }, { id: "acceptance", label: "模型验收", icon: "task" }];
+const desktopModes = [{ id: "chat", label: "对话", icon: "chat" }];
 const mobileModes = [{ id: "preview", label: "图纸", icon: "drawing" }, ...desktopModes];
 
 // 右侧智能体面板：头部、消息列表、工程任务、输入区，任务数据在此拉取一次向下共享。
-// 顶部页签切到验收模块时对话只是隐藏，运行中的请求、滚动位置与已保存的报告都保留。
-export default function AgentPanel({ referenceIntent, threadId, selection, setSelection, settings, reasoningEffort, setReasoningEffort, folderBusy, project,
+export default function AgentPanel({ referenceIntent, threadId, selection, setSelection, settings, reasoningEffort, setReasoningEffort, folderBusy,
   openSettings, references, attachments, attachmentBusy, attachmentError, onAttach, removeReference,
-  onDelivered, threadTasks, webSearch, setWebSearch, folder, files, acceptanceFile, resolveFile, contextUsage,
-  onStartTutorial, onTutorial, mobileView, setMobileView, openFiles }) {
+  onDelivered, threadTasks, modelCheck, onModelCheckChange, webSearch, setWebSearch, contextUsage,
+  onStartTutorial, onTutorial, mobileView, setMobileView }) {
   const running = useAuiState(state => state.thread.isRunning);
   const aui = useAui();
-  const messages = useAuiState(state => state.thread.messages);
   const { run, setRun } = useLiveActivity();
   const continuationRuns = threadTasks.tasks
     .filter(task => (!task.thread || task.thread === threadId) && task.continuation?.status === "planning")
@@ -38,7 +37,8 @@ export default function AgentPanel({ referenceIntent, threadId, selection, setSe
     .filter(run => run?.status === "running");
   const pending = threadTasks.tasks.filter(task => !task.reportOutdated && activeTaskStatuses.includes(task.status)).length;
   const backgroundRunning = threadTasks.tasks.some(task => !task.stopRequestedAt &&
-    (["queued", "executing", "verifying"].includes(task.status) || task.continuation?.status === "planning")) ||
+    (["queued", "executing", "verifying"].includes(task.status) || task.modelCheck?.status === "running" ||
+      task.backgroundReview === "running" || task.continuation?.status === "planning")) ||
     threadTasks.conversationNotes?.some(note => note.status === "pending");
   const stopRequest = useRef(false);
   const [stopping, setStopping] = useState(false);
@@ -123,21 +123,15 @@ export default function AgentPanel({ referenceIntent, threadId, selection, setSe
           {continuationRuns.map(run => <ToolCallList key={run.id}
             run={{ ...run, startedAt: run.events[0]?.startedAt }} label={run.model} progress />)}
         </div>
-        {run?.quietModelFailure && <p className="agent-note" role="status">模型暂未响应，后台重试已结束。</p>}
         {stopFeedback}
         <Composer selection={selection} setSelection={setSelection} settings={settings} folderBusy={folderBusy}
           reasoningEffort={reasoningEffort} setReasoningEffort={setReasoningEffort} visible={mode === "chat"}
           running={running} references={references} removeReference={removeReference}
           canStop={canStop} stopping={stopping} onStop={stopConversation}
           attachmentBusy={attachmentBusy} attachmentError={attachmentError} onAttach={onAttach}
+          modelCheck={modelCheck} onModelCheckChange={onModelCheckChange}
           webSearch={webSearch} setWebSearch={setWebSearch}
           contextUsage={contextUsage} />
-      </div>
-      <div className="agent-mode-body agent-mode-acceptance" id={`${panelId}-acceptance`}
-        role="tabpanel" aria-labelledby={`${panelId}-tab-acceptance`} hidden={mode !== "acceptance"}>
-        <AcceptancePanel folder={folder} files={files} currentFile={acceptanceFile} threadId={threadId}
-          selection={selection} messages={messages} references={references}
-          projectDescription={project?.description} resolveFile={resolveFile} openFiles={openFiles} folderBusy={folderBusy} />
       </div>
       {mode !== "chat" && canStop && <div className={`agent-stop-dock agent-stop-dock--${mode}`}>
         {stopFeedback}{stopButton}

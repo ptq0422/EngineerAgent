@@ -20,7 +20,7 @@ from starlette.exceptions import HTTPException
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from agent_backend import ChatAttachment, extract_chat_attachment
-from document_sources import load_visuals, read_visual_sources, source_catalog, workspace_visuals
+from document_sources import chat_reference_documents, load_visuals, read_visual_sources, source_catalog, workspace_visuals
 from web_visuals import public_target, web_visuals
 from agent_activity import track
 from document_sources import load_parameter_sources
@@ -90,6 +90,27 @@ class ChatAttachmentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({"规格": {"E4": "mm", "E5": "count"}}, manifest["cell_units"])
         self.assertEqual(([], []), load_visuals(self.data, self.owner, [attachment_id]))
 
+    async def test_archived_workbook_reference_is_reopened_for_a_later_request(self):
+        buffer = io.BytesIO()
+        workbook = Workbook()
+        workbook.active.title = "运动参数"
+        workbook.active["B3"] = "滑台行程"
+        workbook.active["C3"] = 160
+        workbook.active["D3"] = "mm"
+        workbook.save(buffer)
+        workspace = self.data / "workspace"
+        external = workspace / "外部引用"
+        external.mkdir(parents=True)
+        (external / "M15-K.xlsx").write_bytes(buffer.getvalue())
+        result = await self.upload("M15-K.xlsx", buffer.getvalue())
+        reference = {"kind": "document", "path": "外部引用/M15-K.xlsx", "attachmentId": result["attachmentId"]}
+
+        documents = chat_reference_documents(self.data, self.owner, [reference], [workspace])
+
+        self.assertIn("[运动参数]", documents[0]["content"])
+        self.assertIn("C3=160", documents[0]["content"])
+        self.assertEqual("外部引用/M15-K.xlsx", documents[0]["path"])
+
     async def test_units_in_value_headers_are_scoped(self):
         workbook = Workbook()
         for row in [("数值 (mm)", "备注"), (10, 12), ("数值（厘米）", None), (2, None),
@@ -152,6 +173,7 @@ class ChatAttachmentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("俯视外轮廓左端收窄", observations[0]["detail"])
         self.assertEqual("第 1 页", observations[0]["location"])
 
+    @patch("model_retry.DELAYS", (0, 0, 0, 0))
     async def test_visual_channel_rate_limit_names_the_failure(self):
         def recognize(request):
             return httpx.Response(429, json={"error": {"type": "rate_limit_error"}})
@@ -165,6 +187,7 @@ class ChatAttachmentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(429, error.exception.status_code)
         self.assertIn("识读被模型通道限流", error.exception.detail)
 
+    @patch("model_retry.DELAYS", (0, 0, 0, 0))
     async def test_visual_gateway_failure_is_visible_in_activity(self):
         session = httpx.AsyncClient(transport=httpx.MockTransport(
             lambda request: httpx.Response(503, json={"error": {"type": "api_error"}})))
@@ -174,6 +197,7 @@ class ChatAttachmentTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(HTTPException) as error:
                 await read_visual_sources([{"path": "图纸.pdf", "location": "第 1 页", "image": "test"}], "读尺寸")
         self.assertIn("HTTP 503", error.exception.detail)
+        self.assertEqual(4, sum(e["name"] == "retry_model" for e in events))
         self.assertEqual("failed", events[0]["status"])
         self.assertEqual(error.exception.detail, events[0]["detail"])
 

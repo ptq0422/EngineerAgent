@@ -28,7 +28,7 @@ from pypdfium2 import PdfDocument, PdfiumError
 from starlette.exceptions import HTTPException
 from starlette.responses import JSONResponse, Response
 
-from agent_knowledge import validate_office_archive
+from office_documents import validate_office_archive
 
 logger = logging.getLogger(__name__)
 SOLIDWORKS_DOCUMENTS = {"sldprt", "sldasm", "slddrw"}

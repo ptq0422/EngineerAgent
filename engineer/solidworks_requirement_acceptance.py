@@ -15,16 +15,19 @@ from starlette.exceptions import HTTPException
 from agent_activity import activity, activity_unit
 from agent_models import REQUEST_MODEL
 from agent_react import TEXT_STREAM, run_react
-from solidworks_measurement_engine import automatic, compile_rule, evaluate, measured_acceptance, model_scope
+from solidworks_measurement_engine import COMPONENT_RULES, automatic, compile_rule, evaluate, measured_acceptance, model_scope
 from engineering_tasks import digest
 from solidworks_acceptance_probes import (
     MeasurementProbe, bore_counts, central_bore_rays, plane_readings, ray_readings, supplemental_requests, topology_readings,
 )
 from solidworks_tools import inspect_saved_models, check_inventory_version
-from solidworks_delivery_evidence import bind_features, inventory_request, native_cache, part_targets, required_sections
-from solidworks_assembly_acceptance import bind_assembly, check_component_group, check_interface
+from solidworks_delivery_evidence import (bind_features, inventory_request, motion_interface_parts, native_cache,
+                                          part_targets, required_sections)
+from solidworks_assembly_acceptance import (OccurrenceIndex, bind_assembly, check_component_group, check_component_origin,
+                                           check_component_types, check_interface, end_face_binding)
+from solidworks_requirement_plan import complete_comparison, complete_comparisons, is_condition, split_conditions
 from solidworks_motion import inspect_motion
-from solidworks_inspection_skills import describe_checks, diagnostic_prompt, requires_pose
+from solidworks_inspection_skills import describe_checks, diagnostic_prompt, guidance, requires_pose
 
 logger = logging.getLogger(__name__)
 _UNMATCHED = "未取得与该参数唯一对应的模型读数。"
@@ -101,8 +104,8 @@ def _readings(raw, radial_result=None, *, rays=(), model_geometry=None):
 
 
 def unavailable_acceptance(parameters, detail):
-    return [{**row, "passed": None, "status": "criteria" if row.get("criteria") else "missing", "detail": detail}
-            for row in parameters]
+    return [{**row, "passed": None, "status": "missing", "detail": detail}
+            for row in parameters if not is_condition(row)]
 
 
 def acceptance_state(row):
@@ -129,6 +132,149 @@ class Gap(BaseModel):
     reason: str = Field(min_length=1, max_length=400)
 
 
+class OrderCorrection(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    part: str = Field(min_length=1)
+    axis: Literal["X", "Y", "Z"]
+    labels: list[str] = Field(min_length=2, max_length=40)
+    quote: str = Field(min_length=1, max_length=400)
+
+
+class Review(Gap):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    quantity: Literal["length", "angle"] | None = None
+    action: Literal["explain", "accept", "rebind", "measure_end_face"] = Field(
+        default="explain", description="能确认符合要求时用 accept 并在 reason 中说明依据，直接改判通过。")
+    order: OrderCorrection | None = None
+
+
+async def _ask_inspector(query, instructions, profile):
+    token = REQUEST_MODEL.set(profile or REQUEST_MODEL.get())
+    stream = TEXT_STREAM.set(None)
+    try:
+        raw = await run_react(json.dumps(query, ensure_ascii=False, separators=(",", ":")), instructions, max_iterations=1)
+    finally:
+        TEXT_STREAM.reset(stream)
+        REQUEST_MODEL.reset(token)
+    raw = raw.strip()
+    if raw.startswith("\x60\x60\x60"):
+        raw = raw.split("\n", 1)[-1].rsplit("\x60\x60\x60", 1)[0].strip()
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError("诊断结果必须是 JSON 对象")
+    return data
+
+
+def _apply_review(row, checked, action):
+    fields = ("status", "passed", "reasonCode", "detail", "actual", "unit", "measurement", "evidence",
+              "instancesChecked", "inspectionErrors", "reviewError")
+    before = {k: row[k] for k in fields if k in row}
+    row.update(checked, reviewCorrection={"action": action, "before": before})
+    for key in ("detail", "reasonCode", "reviewError", "inspectionErrors"):
+        row.pop(key, None)
+
+
+def _recheck_binding(row, index, actuals, action):
+    rule = row.get("rule") or {}
+    op = rule.get("op")
+    if action == "measure_end_face":
+        binding = end_face_binding(row, index)
+        if not binding or row["status"] != "missing" or rule.get("interface"):
+            return False
+        scope = [key for key, model in index.models.items()
+                 if model is index.assembly or model.get("part") == binding["left"]["part"]]
+        candidate = {**row, "rule": {**rule, "interface": binding, "models": scope}}
+        checked = check_interface(candidate, binding, actuals, index.models)
+    elif op in {"component_origin", "component_group_count"}:
+        check = check_component_origin if op == "component_origin" else check_component_group
+        checked = check(row, index.models, index.jobs, index=index)
+    else:
+        return False
+    if checked["passed"] is None:
+        return False
+    _apply_review(row, checked, action)
+    return True
+
+
+async def review_exceptions(report, models, conditions, profile, on_progress, *, occurrences=None, actuals=None):
+    """A final review includes mismatches and rows blocked before the geometry diagnosis."""
+    pending = {str(row.get("id") or f"row-{index}"): row for index, row in enumerate(report)
+               if row.get("status") in {"failed", "missing"} and not row.get("criteria")}
+    if not pending:
+        return
+    if on_progress:
+        on_progress(f"验收智能体正在复核 {len(pending)} 项异常", list(report))
+    instances = [{"name": i["name"], "part": i["part"], "document": Path(i["file_path"]).name,
+                  "configuration": i.get("configuration"), "suppressed": i.get("suppressed"),
+                  "transform": i.get("transform")} for m in models.values() for i in m.get("instances", ())]
+    fields = ("parameter", "target", "group", "observation", "frame", "specification", "quote", "source", "comparison", "actual",
+              "unit", "measurement", "status", "reasonCode", "detail", "inspectionErrors", "instancesChecked")
+    actions = {}
+    assembly = {}
+    if occurrences:
+        assembly = {"basis": occurrences.basis, "orders": occurrences.orders,
+                    "parts": [{k: job.get(k) for k in ("id", "filename", "targets", "instance_groups")}
+                              for job in occurrences.jobs.values()]}
+    for start in range(0, len(pending), 20):
+        keys = list(pending)[start:start + 20]
+        items = []
+        for key in keys:
+            item = pending[key]
+            items.append({"id": key, **{k: item[k] for k in fields if k in item}, "rule": item.get("rule"),
+                          "evidence": (item.get("evidence") or [])[:8]})
+        query = {"reviewItems": items, "conditions": list(conditions), "instances": instances, "assembly": assembly,
+                 "reviewSchema": Review.model_json_schema()}
+        try:
+            data = await _ask_inspector(query, guidance("review"), profile)
+            for raw in data.get("reviews", []):
+                try:
+                    review = Review.model_validate(raw)
+                except ValidationError:
+                    continue
+                key = str(review.requirement)
+                if key not in keys or pending[key].get("agentReview"):
+                    continue
+                row = pending[key]
+                row["agentReview"] = review.reason
+                if review.action == "accept":
+                    _apply_review(row, {"status": "passed", "passed": True}, review.action)
+                    continue
+                if occurrences and review.action != "explain":
+                    if review.order and not occurrences.propose(review.order.model_dump()):
+                        row["reviewError"] = "实例排序提议缺少可核验的方向依据，保留原判定。"
+                    else:
+                        actions[key] = review.action
+                    continue
+                # An agent can identify the quantity. Only a unique, cited unit can enable comparison.
+                if (review.quantity and row.get("reasonCode") == "comparison" and row["status"] == "missing"
+                        and type(row.get("actual")) in (int, float) and row.get("source")
+                        and row.get("unit") in {"mm", "deg"} and not (row.get("comparison") or {}).get("unit")
+                        and (row.get("rule") or {}).get("op") == "scalar"):
+                    enriched = complete_comparison(row, conditions, quantity=review.quantity)
+                    if enriched is not row:
+                        enriched["rule"] = {**row["rule"], **compile_rule(enriched)}
+                        checked = measured_acceptance(enriched, {"actual": row["actual"], "unit": row["unit"]})
+                        if checked["passed"] is not None:
+                            row.update(checked)
+                            row.pop("detail", None)
+                            row.pop("reasonCode", None)
+        except Exception as exc:
+            logger.warning("SolidWorks exception review unavailable: %s", type(exc).__name__)
+        for key in keys:
+            if not pending[key].get("agentReview"):
+                pending[key]["reviewError"] = "智能体未返回有效复核意见，保留原判定。"
+    # Resolve all affected axes together after validating the complete set of proposals.
+    if actions:
+        for key, row in pending.items():
+            action = actions.get(key)
+            if (not action and "rebind" in actions.values() and row.get("reasonCode") == "assembly_scope"
+                    and (row.get("rule") or {}).get("op") in {"component_origin", "component_group_count"}):
+                action = "rebind"
+            if action and not _recheck_binding(row, occurrences, actuals or {}, action) and key in actions:
+                row["reviewError"] = "复核提议未能唯一绑定有效证据，保留原判定。"
+
+
 def diagnostic_inventory(model, parameters):
     # The ledger retains all measurements. Avoid repeating labels and unrelated per-arc data in context.
     names = " ".join(row["parameter"] for row in parameters.values())
@@ -146,26 +292,14 @@ def diagnostic_inventory(model, parameters):
             "locators": {k: v for k, v in model.get("locators", {}).items() if k in parameters}}
 
 
-async def diagnose(parameters, inventory, profile, rejected, budget):
+async def diagnose(parameters, inventory, profile, rejected, budget, *, conditions=()):
     schemas = {"calculations": Calculation, "probes": MeasurementProbe, "missing": Gap}
     scope = {key for row in parameters.values() for key in model_scope(row["rule"], inventory)}
-    query = {"parameters": list(parameters.values()),
+    query = {"parameters": list(parameters.values()), "conditions": list(conditions),
              "inventory": [diagnostic_inventory(m, parameters) for k, m in inventory.items() if k in scope],
              "rejected": {k: v for k, v in rejected.items() if k in parameters or k in schemas}, "remainingQueries": budget,
              "itemSchemas": {k: schema.model_json_schema() for k, schema in schemas.items()}}
-    token = REQUEST_MODEL.set(profile or REQUEST_MODEL.get())
-    stream = TEXT_STREAM.set(None)
-    try:
-        raw = await run_react(json.dumps(query, ensure_ascii=False, separators=(",", ":")), diagnostic_prompt(parameters), max_iterations=1)
-    finally:
-        TEXT_STREAM.reset(stream)
-        REQUEST_MODEL.reset(token)
-    raw = raw.strip()
-    if raw.startswith("\x60\x60\x60"):
-        raw = raw.split("\n", 1)[-1].rsplit("\x60\x60\x60", 1)[0].strip()
-    data = json.loads(raw)
-    if not isinstance(data, dict):
-        raise ValueError("诊断结果必须是 JSON 对象")
+    data = await _ask_inspector(query, diagnostic_prompt(parameters), profile)
     plans, probes, issues = defaultdict(list), [], {}
     for field, schema in schemas.items():
         entries = data.get(field, [])
@@ -201,18 +335,23 @@ async def accept_required_parameters(parameters, files, service, tool, *, invent
                                      profile=None, radial_result=None, radial_path=None, aliases=None,
                                      parameter_readings=None, conditions=(), stage_evidence=(), evidence_path=None, on_progress=None,
                                      part_snapshots=None, native_checks=(), manifest=None, deterministic_only=False,
-                                     motion_runs=None, on_static_complete=None):
+                                     motion_runs=None, on_static_complete=None, quick=False):
     studies = ((manifest or {}).get("assembly") or {}).get("motions", ()) if not deterministic_only else ()
     motion_ids = {c["requirement"] for study in studies for c in study.get("checks", ())}
     motion_runs = [] if motion_runs is None else motion_runs
+    parameters, conditions = split_conditions(parameters, conditions)
     if not parameters and not studies:
         return []
+    parameters = complete_comparisons(parameters, conditions)
     with activity_unit("SolidWorks 参数验收"), activity("step", "批量读取模型并比对必要参数"):
         report = unavailable_acceptance(parameters, _UNMATCHED)
         remaining, positions = {}, {}
         for index, row in enumerate(parameters):
-            if row.get("criteria"):
-                report[index]["detail"] = "用于同组测项的单位或公差。"
+            if ((reason := (manifest or {}).get("staticDeferred", {}).get(row.get("id")))
+                    and (row.get("rule") or {}).get("op") not in COMPONENT_RULES):
+                report[index].update(status="missing", passed=None, reasonCode="static_deferred", detail=reason)
+            elif reason := (manifest or {}).get("motionDeferred", {}).get(row.get("id")):
+                report[index].update(status="missing", passed=None, reasonCode="motion_deferred", detail=reason)
             elif row.get("id") in motion_ids:
                 report[index].update(status="pending", detail="等待独立姿态实测。")
             elif requires_pose(row):
@@ -237,6 +376,8 @@ async def accept_required_parameters(parameters, files, service, tool, *, invent
 
 
         async def finish(models, batches=0, turns=0, diagnosis=()):
+            if not models and not deterministic_only and not quick:
+                await review_exceptions(report, models, conditions, profile, on_progress)
             trace = describe_checks(report)
             logger.info("SolidWorks inspection checks=%s diagnosis_turns=%s unresolved=%s", len(trace), turns,
                         [(r["requirement"], r["reasonCode"]) for r in trace if r["status"] == "missing"])
@@ -258,7 +399,10 @@ async def accept_required_parameters(parameters, files, service, tool, *, invent
         part_snapshots = part_snapshots or {}
         manifest = manifest or {}
         jobs = {job["id"]: job for job in manifest.get("parts", ())}
+        assembly_basis = (manifest.get("assembly") or {}).get("requirements", "")
         interfaces = {b["requirement"]: b for b in (manifest.get("assembly") or {}).get("interfaces", ())}
+        selected_motion = studies and manifest.get("selectedAssembly") and not remaining
+        interface_parts = motion_interface_parts(manifest["assembly"]) if selected_motion else set()
         targets, inventory, actuals, previous, seen = {}, {}, {}, {}, {}
         models, requests, readings = {}, [], []
         for path in native_paths:
@@ -285,7 +429,8 @@ async def accept_required_parameters(parameters, files, service, tool, *, invent
             if assembly and dependencies:
                 reference["dependencies"] = dependencies
             old = part_snapshots.get(key)
-            request = inventory_request(reference, sections, full_part=bool(entry["part"]),
+            geometry_needed = quick and not assembly and any(rule["sections"] for rule in rules)
+            request = inventory_request(reference, sections, full_part=bool(entry["part"]) or geometry_needed,
                                         components=bool(assembly and jobs))
             if assembly and any(i["operation"] == "axial_fixed" for i in interfaces.values()):
                 request["extra_queries"]["mates", None] = ("list_mates", {}, (), None)
@@ -294,6 +439,10 @@ async def accept_required_parameters(parameters, files, service, tool, *, invent
                     and (deterministic_only or (not old["raw"].get("errors") and set(sections) <= set(old["sections"])))):
                 readings.append(old["raw"])
                 entry["source"] = "part_snapshot"
+                continue
+            if selected_motion and entry["part"] in jobs and entry["part"] not in interface_parts:
+                # Keep the model in the assembly dependency list and final version checks.
+                entry["source"] = "assembly_reference"
                 continue
             cache = native_cache(reference, native_checks)
             if cache:
@@ -330,6 +479,12 @@ async def accept_required_parameters(parameters, files, service, tool, *, invent
                 entry["mates"] = (raw.get("mates") or {}).get("mates") or []
                 if error:
                     entry["errors"].append(error)
+                elif selected_motion:
+                    for part in inventory.values():
+                        if part.get("source") == "assembly_reference":
+                            configs = {i.get("configuration") for i in instances if i["part"] == part["part"]}
+                            if len(configs) == 1:
+                                part["configuration"] = configs.pop()
 
         for key, row in remaining.items():
             rule = row["rule"]
@@ -402,6 +557,8 @@ async def accept_required_parameters(parameters, files, service, tool, *, invent
                 report[positions[key]].update(reasonCode="file", detail="未取得可校验的成品文件。")
             return await finish({})
 
+        occurrences = OccurrenceIndex(inventory, jobs, assembly_basis, parameters)
+
         def record(key, result):
             old = report[positions[key]]
             if result["passed"] is None and old.get("actual") is not None and "actual" not in result:
@@ -411,7 +568,7 @@ async def accept_required_parameters(parameters, files, service, tool, *, invent
                 remaining.pop(key, None)
 
         def defer(key, row):
-            if key in interfaces or row["rule"]["op"] == "component_group_count" or not jobs:
+            if key in interfaces or row["rule"]["op"] in COMPONENT_RULES or not jobs:
                 return None
             name = row["parameter"] + row["specification"]
             if re.search("直径间隙|径向间隙|孔轴间隙|配合间隙", name) or (
@@ -421,11 +578,32 @@ async def accept_required_parameters(parameters, files, service, tool, *, invent
             return None
 
         def resolve():
+            # Independent checks have no feature IDs supplied by a builder. Never select on nominal values.
+            if quick:
+                for model in inventory.values():
+                    walls = [f for f in model["readings"] if f.get("wall")]
+                    for key, row in remaining.items():
+                        if not model.get("completeTopology") or key in model["locators"]:
+                            continue
+                        name = row.get("group") or row["parameter"]
+                        candidates = {f.get("feature") for f in walls if "孔" not in name or f["wall"] == "hole"}
+                        if name in candidates:
+                            model["locators"][key] = [name]
+                        elif len(candidates) == 1 and all(candidates) and "孔" in name:
+                            model["locators"][key] = list(candidates)
+                        elif name in {"外径", "外圆直径"}:
+                            bosses = [f for f in walls if f["wall"] == "boss"]
+                            if len(bosses) == 1 and bosses[0].get("feature"):
+                                model["locators"][key] = [bosses[0]["feature"]]
             for key, row in list(remaining.items()):
                 if detail := defer(key, row):
                     report[positions[key]].update(reasonCode="assembly_scope", detail=detail)
+                elif row["rule"]["op"] == "component_type_count":
+                    record(key, check_component_types(row, inventory))
                 elif row["rule"]["op"] == "component_group_count":
-                    record(key, check_component_group(row, inventory, jobs))
+                    record(key, check_component_group(row, inventory, jobs, index=occurrences))
+                elif row["rule"]["op"] == "component_origin":
+                    record(key, check_component_origin(row, inventory, jobs, index=occurrences))
                 elif key in interfaces:
                     record(key, check_interface(row, interfaces[key], actuals, inventory))
                 elif result := automatic(row, actuals, inventory):
@@ -487,7 +665,7 @@ async def accept_required_parameters(parameters, files, service, tool, *, invent
                                               for key, entry in inventory.items())
 
         def actionable_key(key):
-            return (key not in interfaces and remaining[key]["rule"]["op"] != "component_group_count"
+            return (key not in interfaces and remaining[key]["rule"]["op"] not in COMPONENT_RULES
                     and report[positions[key]].get("reasonCode") not in {"comparison", "assembly_scope"})
 
         def planned_probes():
@@ -528,7 +706,7 @@ async def accept_required_parameters(parameters, files, service, tool, *, invent
                     if not await collect([axial]):
                         break
             rejected = {}
-            while remaining and turns < 3 and not deterministic_only:
+            while remaining and turns < 3 and not deterministic_only and not quick:
                 for key in remaining:
                     item = report[positions[key]]
                     if item.get("reasonCode"):
@@ -541,7 +719,8 @@ async def accept_required_parameters(parameters, files, service, tool, *, invent
                 turns += 1
                 progress(f"正在诊断 {len(actionable)} 个未决测项", actionable)
                 with activity("step", f"诊断 {len(actionable)} 个未决测项"):
-                    plans, probes, issues = await diagnose(actionable, inventory, profile, rejected, max_batches-batches)
+                    plans, probes, issues = await diagnose(actionable, inventory, profile, rejected, max_batches-batches,
+                                                           conditions=conditions)
                 diagnosis_log.append({"turn": turns, "requirements": list(actionable), "plans": dict(plans),
                                       "probes": [p.model_dump() for p in probes], "issues": issues})
                 for key, groups in plans.items():
@@ -622,6 +801,9 @@ async def accept_required_parameters(parameters, files, service, tool, *, invent
             report.extend(summaries)
             if on_progress:
                 on_progress("正在汇总运动验收结果", list(report))
+        if inventory and not deterministic_only and not quick:
+            await review_exceptions(report, inventory, conditions, profile, on_progress, occurrences=occurrences,
+                                    actuals=actuals)
         # An external edit during diagnosis invalidates dependent conclusions, not unrelated parts.
         for model, request in targets.items():
             try:
@@ -630,7 +812,7 @@ async def accept_required_parameters(parameters, files, service, tool, *, invent
                 inventory[model]["errors"].append("验收期间文件或引用版本变化。")
                 if studies:
                     for run in motion_runs:
-                        run.update(status="missing", error="验收期间总装或依赖文件变化，运动证据已失效。")
+                        run.update(status="missing", invalidVersion=True, error="验收期间总装或依赖文件变化，运动证据已失效。")
                     for i, item in enumerate(report):
                         if item.get("id") in motion_ids or i >= len(parameters):
                             report[i] = {**item, "status": "missing", "passed": None, "reasonCode": "version",

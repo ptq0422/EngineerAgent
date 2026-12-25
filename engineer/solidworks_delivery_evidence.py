@@ -17,6 +17,12 @@ def part_targets(job):
     return [job["id"], job["filename"], Path(job["filename"]).stem, *job.get("targets", ())]
 
 
+def motion_interface_parts(assembly):
+    """Only interface measurements need local part geometry at a sampled pose."""
+    return {binding[side]["part"] for binding in assembly.get("interfaces", ())
+            for side in ("left", "right") if binding.get(side)}
+
+
 def required_sections(rules, assembly=False):
     ops = {rule["op"] for rule in rules}
     sections = ["geometry", "dimensions"]

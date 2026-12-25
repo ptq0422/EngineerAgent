@@ -18,6 +18,7 @@ def revision(plan, params):
     return fingerprint(
         [
             params,
+            *([plan["staticRepair"]] if plan.get("staticRepair") else []),
             *([plan.get("stageKind"), plan.get("motionIntent"), plan.get("motionTask")]
               if plan.get("motionIntent") is not None or plan.get("motionTask") else []),
             *(
@@ -135,6 +136,131 @@ def pin(state, job, root, checksum):
     return entry
 
 
+def retry_targets(task):
+    """Expose only failed scopes. A linked output must be retried on its latest card."""
+    if (task["kind"] not in {"solidworks", "solidworks_mcp"} or task.get("outdated")
+            or task.get("projectSuccessor") or task.get("staticRepairChild")
+            or task.get("confirmedRevision") != task["revision"]):
+        return []
+    continuation = task.get("continuation") or {}
+    if continuation.get("status") in {"planning", "queued"} or continuation.get("taskId"):
+        return []
+    plan = task["plan"]
+    result = task.get("result") or {}
+    build = plan.get("parallelBuild")
+    states = task.get("parallelProgress", {})
+    if task["status"] == "executing" and build and not plan.get("motionTask") and not task.get("stopRequestedAt"):
+        return [p["id"] for p in build["parts"] if states.get(p["id"], {}).get("status") == "failed"]
+    if task["status"] == "completed":
+        if continuation.get("status") in {"failed", "stopped"} and plan.get("operations"):
+            return ["_model"]
+        if not (task.get("error") or result.get("saveError")
+                or any((result.get(k) or {}).get("status") == "failed"
+                       for k in ("projectAcceptance", "motionAcceptance"))
+                or any(r.get("passed") is False or r.get("status") == "failed"
+                       for r in result.get("requirementAcceptance", []))
+                or any((r.get("result") or {}).get("verdict") in {"error", "fail", "failed"}
+                       for r in result.get("modelChecks", []))):
+            return []
+    elif task["status"] not in {"failed", "interrupted"}:
+        return []
+    if not build:
+        return ["_model"] if plan.get("operations") or plan.get("radialPart") else []
+    if plan.get("motionTask"):
+        return ["_assembly"]
+    parts = [p["id"] for p in build["parts"]]
+    unfinished = [key for key in parts if states.get(key, {}).get("status") != "completed"]
+    if unfinished:
+        return unfinished
+    if not build.get("assembly"):
+        return parts
+    return [*parts, "_assembly"] if task["status"] == "completed" else ["_assembly"]
+
+
+def initialize_retry(task, source):
+    request = source["continuation"]
+    unit = request["retryUnit"]
+    task["manualRetry"] = {"unit": unit, "sourceId": source["id"],
+                           "number": source.get("manualRetry", {}).get("number", 0) + request["generation"]}
+    build = task["plan"].get("parallelBuild")
+    if not build:
+        return
+    states = source.get("parallelProgress", {})
+    previous = states.get(unit, {})
+    failed = previous.get("operation")
+    task["manualRetry"]["evidence"] = {
+        "error": (previous.get("error") or source.get("error") or "")[:1000],
+        "failed_node": next((op for op in previous.get("operations", []) if op["id"] == failed), None),
+        "detail": previous.get("nodeStates", {}).get(failed, {}).get("detail"),
+        "attempt": previous.get("attempt", 1),
+        "failed_checks": [row for row in (source.get("result") or {}).get("requirementAcceptance", [])
+                          if row.get("passed") is False][:12],
+    }
+    progress = task["parallelProgress"] = {unit: {"status": "queued"}}
+    for part in build["parts"]:
+        key = part["id"]
+        if key == unit:
+            continue
+        prior = states.get(key, {})
+        if prior.get("status") == "completed":
+            progress[key] = {k: prior[k] for k in ("status", "filename", "savedPath", "digest",
+                             "inspection", "inspectionDigest", "featureLocators") if k in prior}
+            progress[key]["reused"] = True
+        elif task["plan"].get("motionTask"):
+            progress[key] = {"status": "queued", "reused": True}
+        else:
+            progress[key] = {**prior, "status": "failed" if prior.get("error") else "interrupted"}
+            progress[key].pop("preview", None)
+
+
+def parallel_retry_plan(source, params, unit, checksum):
+    """Preserve the confirmed manifest and replan only the chosen execution unit."""
+    plan = deepcopy(source["plan"])
+    build = plan["parallelBuild"]
+    progress = source.get("parallelProgress", {})
+    old = plan.get("mechanicalProject") or {}
+    root = Path(plan["outputFolder"]).resolve()
+    inputs = {}
+    for part in build["parts"]:
+        key = part["id"]
+        if key == unit:
+            continue
+        state = progress.get(key, {})
+        prior = old.get("inputs", {}).get(key) or plan.get("retryInputs", {}).get(key)
+        if plan.get("motionTask") and prior:
+            # The confirmed input is authoritative. Only carry a receipt from the
+            # completed run for this exact file and version, never repin a changed part.
+            completed = state
+            state = {"savedPath": prior["path"], "digest": prior["digest"]}
+            if (completed.get("status") == "completed" and completed.get("digest") == prior["digest"]
+                    and PureWindowsPath(completed.get("savedPath") or "") == PureWindowsPath(prior["path"])
+                    and completed.get("inspectionDigest")):
+                state["inspectionDigest"] = completed["inspectionDigest"]
+        elif state.get("status") != "completed":
+            if unit == "_assembly":
+                raise HTTPException(409, "请先完成所有零件，再重试总装。")
+            continue
+        ref = pin(state, part, root, checksum)
+        if not ref or ref["changed"]:
+            raise HTTPException(409, f"{part['filename']} 已变化或丢失，无法复用。请核对工作区文件。")
+        inputs[key] = ref
+    plan["continuationFrom"] = source["id"]
+    if build.get("assembly"):
+        attach_project({"id": source["id"], "plan": plan}, params)
+        assembly = progress.get("_assembly", {})
+        history = {"taskId": source["id"], "status": source["status"], "saved": len(inputs),
+                   "stage": assembly.get("status", "waiting"), "reason": (source.get("error") or "")[:300]}
+        plan["mechanicalProject"] = {
+            "id": old.get("id", source["id"]), "revision": revision(plan, params),
+            "generation": old.get("generation", 1) + 1, "parent": source["id"], "mode": "resume",
+            "inputs": inputs, "history": [*old.get("history", []), history][-12:],
+            "failures": [*old.get("failures", []), *assembly.get("faults", [])][-12:],
+        }
+    else:
+        plan["retryInputs"] = inputs
+    return plan
+
+
 def recovery_plan(source, params, mode, checksum):
     if (source.get("continuation") or {}).get("status") == "planning":
         raise HTTPException(409, "续建正在规划，请等待任务单更新。")
@@ -153,6 +279,12 @@ def recovery_plan(source, params, mode, checksum):
     plan = deepcopy(source["plan"])
     if plan.get("mechanicalProject"):
         attach_project({"plan": plan, "id": source["id"]}, params)
+    if plan.get("stageKind") == "static" and not plan.get("motionTask"):
+        from solidworks_requirement_plan import refresh_static_rules
+
+        refresh_static_rules(plan)
+    if mode != "resume" and plan.pop("staticRepair", None):
+        plan["outputTitle"] = plan["parallelBuild"]["output_title"]
     manifest = plan["parallelBuild"]
     assembly = manifest["assembly"]
     old = plan.get("mechanicalProject") or {"id": source["id"], "generation": 1}
@@ -174,7 +306,7 @@ def recovery_plan(source, params, mode, checksum):
     saved = pin(unit, assembly, root, checksum)
     dependencies = {k: v["digest"] for k, v in inputs.items()}
     if plan.get("motionTask") and (len(inputs) != len(manifest["parts"]) or any(v["changed"] for v in inputs.values())):
-        raise HTTPException(409, "运动任务引用的零件版本已改变，请从重新核验的静态总装生成任务单。")
+        raise HTTPException(409, "运动任务引用的零件版本已改变，请重新选择已保存的总装生成运动任务单。")
     if (
         saved
         and not saved["changed"]
@@ -333,7 +465,8 @@ def motion_summary(plan, result):
         return None
     runs = result.get("motionStudies", [])
     failed = any(run.get("status") == "failed" for run in runs)
-    complete = len(runs) == len(studies) and all(
+    task = plan.get("motionTask") or {}
+    complete = not (task.get("deferred") or task.get("issues")) and len(runs) == len(studies) and all(
         run.get("status") == "passed"
         and len(run.get("frames", [])) == run.get("total")
         and run.get("total", 0) > 0
@@ -348,6 +481,8 @@ def motion_summary(plan, result):
 
 
 def acceptance_summary(plan, result):
+    from solidworks_requirement_plan import is_condition
+
     studies = ((plan.get("parallelBuild") or {}).get("assembly") or {}).get("motions", [])
     runs = result.get("motionStudies", [])
     reached = sum(sum(bool(f.get("reached")) for f in run.get("frames", [])) for run in runs)
@@ -366,6 +501,8 @@ def acceptance_summary(plan, result):
     )
     pending = (
         not checks
+        or bool((plan.get("motionTask") or {}).get("issues"))
+        or bool((plan.get("motionTask") or {}).get("deferred"))
         or not any(c.get("tool") == "verify_model" for c in result.get("modelChecks", []))
         or len(studies) != len(runs)
         or reached < expected
@@ -377,7 +514,7 @@ def acceptance_summary(plan, result):
         or not {
             r["id"]
             for r in plan.get("modelRequirements", {}).get("parameters", [])
-            if r.get("id") and not r.get("criteria")
+            if r.get("id") and not is_condition(r)
         }
         <= {r.get("id") for r in rows}
         or any(c.get("verdict") == "report_only" and not c.get("checks") for c in checks)
@@ -392,8 +529,10 @@ def acceptance_summary(plan, result):
 
 
 def advances_delivery(task):
+    request = task.get("continuation") or {}
     return (
         task["status"] == "completed"
+        and (not request.get("retryUnit") or request.get("nextStage"))
         and task["plan"].get("stageKind") != "diagnostic"
         and not (task.get("result") or {}).get("diagnosticOnly")
     )
@@ -474,6 +613,8 @@ def rule_migration(old_rows, new_rows):
                         "comparison",
                         "group",
                         "criteria",
+                        "observation",
+                        "orders",
                     )
                 ]
             )

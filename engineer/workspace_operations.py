@@ -12,6 +12,8 @@ from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
+from office_documents import OFFICE_SUFFIXES, read_office_page
+
 
 RECYCLE = ".engineeragent-recycle"
 TEXT_LIMIT = 256_000
@@ -29,7 +31,7 @@ class WorkspaceOperation(BaseModel):
     destination: str | None = Field(default=None, max_length=2000, description="复制、移动或恢复的目标相对路径。")
     content: str | None = Field(default=None, max_length=TEXT_LIMIT, description="write 的 UTF-8 文本内容。")
     version: str | None = Field(default=None, description="覆盖现有文本前先 read，传回读取结果的 version。")
-    offset: int = Field(default=0, ge=0, description="list 的分页偏移量。")
+    offset: int = Field(default=0, ge=0, description="list 或 read DOCX/XLSX 时传上次返回的 next_offset，首次为 0。")
 
 
 def plain_entry(path):
@@ -133,10 +135,14 @@ def _operate(root, request):
         end = request.offset + 100
         return {"entries": entries[request.offset:end], "next_offset": end if len(entries) > end else None}
     if action == "read":
+        if path.suffix.lower() in OFFICE_SUFFIXES:
+            return {"path": relative, **read_office_page(path, request.offset)}
         return {"path": relative, **read_text(path)}
     if action == "mkdir":
         path.mkdir(parents=True)
     elif action == "write":
+        if path.suffix.lower() in OFFICE_SUFFIXES:
+            raise ValueError("DOCX 和 XLSX 仅支持读取，不能写入纯文本。")
         content = request.content
         if content is None or len(content.encode("utf-8")) > TEXT_LIMIT or "\x00" in content:
             raise ValueError("请提供 256 KB 以内的 UTF-8 文本。")

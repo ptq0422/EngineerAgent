@@ -44,6 +44,7 @@ function ConnectionForm({ mode, current, onSaved, pending, setPending }) {
     <p>{model ? "使用 OpenAI 官方接口或兼容 Chat Completions 的服务。" :
       "填写智能体的完整 POST 地址。接口接收 messages，返回 text 和可选的 fileId。"}</p>
     <fieldset className="connection-fields" data-tutorial-target="connection-fields" disabled={Boolean(pending)}>
+    <legend>连接信息</legend>
     <label>{model ? "API 基础地址" : "智能体接口地址"}
       <input type="url" name="url" maxLength={2048} required defaultValue={current.url}
         placeholder={model ? "https://api.openai.com/v1" : "http://127.0.0.1:8080/chat"} />
@@ -92,7 +93,7 @@ export default function ConnectionSettings({ settings, onSaved, onModelConfigure
       setVersion(value => value + 1);
       dialog.current.showModal();
     }}><Icon name="cpu" /><span>模型接入</span></button>
-    <dialog ref={dialog} className="settings-dialog" aria-labelledby="settings-heading" onClose={() => {
+    <dialog ref={dialog} className="settings-dialog" aria-labelledby="settings-heading" aria-describedby="settings-description" onClose={() => {
       if (saved.current) onModelConfigured?.();
     }}
       onCancel={event => { if (pending) event.preventDefault(); }}>
@@ -101,7 +102,7 @@ export default function ConnectionSettings({ settings, onSaved, onModelConfigure
           <h2 id="settings-heading">模型接入设置</h2>
           <IconButton icon="close" label="关闭模型接入设置" disabled={pending} onClick={() => dialog.current.close()} />
         </div>
-        <p className="settings-note">配置加密保存在本地服务中。使用同一浏览器打开此工作台，重启后也可继续使用。</p>
+        <p className="settings-note" id="settings-description">配置加密保存在本地服务中。使用同一浏览器打开此工作台，重启后也可继续使用。</p>
         {mode === "model" && <label className="model-profile-picker">模型配置
           <select value={editing} disabled={pending} onChange={event => { setEditing(event.target.value); setNotice(""); }}>
             <option value="">新增模型</option>

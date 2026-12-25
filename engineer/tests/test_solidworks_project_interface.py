@@ -363,6 +363,7 @@ def test_layout_fallback_keeps_all_references_and_one_save():
 
 def test_static_rows_survive_an_unexpected_motion_error(monkeypatch, tmp_path):
     import asyncio
+    from unittest.mock import AsyncMock
     import solidworks_requirement_acceptance as acceptance
 
     events = []
@@ -375,6 +376,7 @@ def test_static_rows_survive_an_unexpected_motion_error(monkeypatch, tmp_path):
         raise RuntimeError("test interruption")
 
     monkeypatch.setattr(acceptance, "inspect_motion", fail)
+    monkeypatch.setattr(acceptance, "run_react", AsyncMock(side_effect=TimeoutError))
     manifest = {"assembly": {"motions": [{"checks": [{"requirement": "M1"}]}]}}
     parameters = [
         dict(id="S1", parameter="单位", criteria=True),
@@ -392,5 +394,5 @@ def test_static_rows_survive_an_unexpected_motion_error(monkeypatch, tmp_path):
         )
     )
     assert [key for key, _ in events] == ["static", "motion"]
-    assert result[0] == events[0][1][0] and result[0]["status"] == "criteria"
-    assert result[1]["status"] == "missing" and "test interruption" in result[1]["detail"]
+    assert all(row.get("id") != "S1" for row in [*events[0][1], *result])
+    assert result[0]["status"] == "missing" and "test interruption" in result[0]["detail"]

@@ -51,12 +51,10 @@ const saveTemplateProfile: ActionHandler = async ({ body }) => {
 
 const setPreferences: ActionHandler = async (context) => {
   const { body, request } = context;
-  const { unit, solidworksMode } = body;
-  if (unit === undefined && solidworksMode === undefined) return invalid();
-  if (unit !== undefined && !units.has(unit)) return invalid();
-  if (solidworksMode !== undefined && solidworksMode !== "background" && solidworksMode !== "foreground") return invalid();
+  const { unit } = body;
+  if (!units.has(unit)) return invalid();
   const user = localUser(request);
-  const result = await callLocalAgent("/preferences", { user_id: user.id, unit, solidworks_mode: solidworksMode }, request.signal);
+  const result = await callLocalAgent("/preferences", { user_id: user.id, unit }, request.signal);
   return user.reply(result.data, result.status);
 };
 

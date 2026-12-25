@@ -1,5 +1,6 @@
 """Confirmed plans execute without a second model interpretation."""
 import asyncio
+import contextvars
 import json
 import logging
 import re
@@ -14,7 +15,7 @@ from pydantic import BaseModel, Field
 from starlette.exceptions import HTTPException
 from starlette.responses import FileResponse
 
-from engineering_tasks import TaskStore, digest, now
+from engineering_tasks import TaskStore, digest, now, is_batch, is_part_batch
 from agent_outputs import artifact_filename, register_saved_output
 from agent_outputs import INTERMEDIATE_FOLDER, delivery_directory, drawing_title_for_delivery
 from agent_activity import activity, capture
@@ -22,7 +23,8 @@ from wps_document_workflow import execute_new_document, execute_source_report, e
 from solidworks_workflow import RadialPart, build_radial_part
 from solidworks_tools import execute_sequence, is_final_delivery_stage, primary_solidworks_file, read_resume, resume_manifest, verified_feature_reference
 from solidworks_trace import CURRENT_TRACE, SolidWorksTrace
-from solidworks_project import acceptance_summary, motion_summary, blocked_project, recovery_plan, require_delivery, verify_receipts
+from solidworks_project import (acceptance_summary, motion_summary, blocked_project, recovery_plan, require_delivery,
+                                verify_receipts, parallel_retry_plan, retry_targets)
 from solidworks_parallel import WORKERS, execute_parallel_build
 from solidworks_delivery_evidence import load_part_snapshots
 from solidworks_requirement_acceptance import accept_required_parameters, acceptance_state, unavailable_acceptance
@@ -41,6 +43,7 @@ logger = logging.getLogger(__name__)
 ROOT = Path(os.environ.get('ENGINEER_TASK_ROOT') or Path(__file__).resolve().parent / '.data' / 'engineering').resolve()
 STORE = TaskStore(ROOT)
 JOBS = {}
+CHECK_JOBS = {}
 FAILURE_NOTE_JOBS = {}
 CONTINUATION_JOBS = {}
 CHAT_JOBS = {}
@@ -84,7 +87,11 @@ PlotCoordinate = Annotated[float, Field(ge=0, le=1, allow_inf_nan=False)]
 
 
 class TaskRequest(BaseModel):
+    retry_unit: str = Field(default="_model", max_length=64)
+    retry_generation: int = Field(default=0, ge=0)
     motion_note: str = Field(default="", max_length=2000)
+    motion_conversation: list[dict] | None = None
+    motion_workspace_path: str | None = Field(default=None, max_length=32_000)
     mesh_version: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     review_snapshot: str | None = Field(default=None, max_length=64)
     plot_focus: tuple[PlotCoordinate, PlotCoordinate] | None = None
@@ -126,7 +133,8 @@ def spawn(task):
             if preceding['status'] != 'completed' and (preceding.get('continuation') or {}).get('status') == 'planning':
                 return
             if preceding['status'] in ('failed', 'interrupted', 'superseded'):
-                blocked = STORE.state(task, 'failed', retryable=False, error='前置任务未完成，本任务未执行。')
+                blocked = STORE.state(task, 'failed', retryable=False, dependencyBlocked=True,
+                                      error='前置任务未完成，本任务未执行。')
                 for dependent in STORE.queued_dependents(blocked):
                     spawn(dependent)
                 return
@@ -160,18 +168,153 @@ def task_activity(task, label, *, continuation=False):
                 update({"failed": "failed", "queued": "failed", "interrupted": "stopped"}.get(current["status"], "done"))
 
 
+@asynccontextmanager
+async def inspection_service(task, name):
+    import agent_backend as app
+
+    plan = task["plan"]
+    if task['kind'] == 'solidworks_mcp' and is_batch(plan):
+        # Keep instance 1 available for the next batch. In single-instance mode
+        # only inspection waits for the delivery chain to become idle.
+        while WORKERS.limit == 1 and plan.get("deliveryId") and await asyncio.to_thread(STORE.delivery_busy, task):
+            await asyncio.sleep(1)
+        exclude = (1,) if WORKERS.limit > 1 else ()
+        async with WORKERS.lease("分批建模校核", exclude=exclude) as worker:
+            async with app.service(name, solidworks_worker=worker) as client:
+                yield client
+    elif plan.get("parallelBuild"):
+        async with WORKERS.lease("模型校核") as worker:
+            async with app.service(name, solidworks_worker=worker) as client:
+                yield client
+    else:
+        async with app.service(name) as client:
+            yield client
+
+
+def deferred_requirements(task):
+    # Older batch plans may already have a compiled list of parameters.
+    plan = task["plan"]
+    if (task["kind"] == "solidworks_mcp" and is_part_batch(plan) and (is_final_delivery_stage(plan) or plan.get("modelingScope"))
+            and plan.get("solidworksRequirementReview", True)):
+        return plan.get("modelRequirements", {}).get("parameters", ())
+    return ()
+
+
+async def finish_part_review(task):
+    import agent_backend as app
+    from solidworks_tools import review_saved_parts
+
+    updates = {}
+
+    def publish(row):
+        if row.get("backgroundReview") == "running" and row["revision"] == task["revision"]:
+            row["result"].update(updates)
+            row.pop("backgroundReview", None)
+
+    try:
+        with solidworks_task("零件复验和预览"):
+            result = await asyncio.to_thread(STORE.recovered_result, task)
+            artifact = task_artifact(task, app.DATA)
+            if result.get("deferredPartReview"):
+                updates = await review_saved_parts(result, artifact, partial(inspection_service, task), app.tool)
+            if parameters := deferred_requirements(task):
+                updates["requirementAcceptance"] = await verify_solidworks_requirements(
+                    task, parameters, {**result, **updates}, artifact, app)
+    except Exception:
+        logger.warning("Cannot inspect delivered batch %s", task["id"], exc_info=True)
+    finally:
+        STORE.change(task["owner"], task["id"], publish)
+
+
+async def finish_model_check(task, extraction, profile):
+    import agent_backend as app
+    from solidworks_model_check import run_model_check
+
+    owner, key = task['owner'], task['id']
+    result = task['result']
+
+    def publish(row):
+        if row.get('modelCheck', {}).get('status') == 'running' and row['revision'] == task['revision']:
+            row['modelCheck'] = report
+
+    report = {'status': 'stopped'}
+    try:
+        features = await extraction if extraction is not None else None
+        request = STORE.staged_check_request(task) if task.get("checkAfterDelivery") else task['plan']['modelCheckRequest']
+        files = result.get('files') or [result.get('savedPath') or task_artifact(task, app.DATA)]
+        with solidworks_task('模型校核'):
+            report = await run_model_check(request, files, partial(inspection_service, task), app.tool,
+                                           profile=profile, extracted=features, evidence=result)
+    except Exception:
+        logger.warning('Model check failed for %s', key, exc_info=True)
+        report = {'status': 'failed', 'detail': '模型校核未完成，可在对话中引用文件重新校核。'}
+    finally:
+        STORE.change(owner, key, publish)
+
+
+def start_check(task, extraction=None):
+    from agent_models import REQUEST_MODEL
+    key = task['id']
+    profile = task["plan"].get("repairProfile") or REQUEST_MODEL.get()
+
+    async def inspect():
+        jobs = []
+        if task.get("modelCheck", {}).get("status") == "running":
+            jobs.append(finish_model_check(task, extraction, profile))
+        if task.get("backgroundReview") == "running":
+            jobs.append(finish_part_review(task))
+        if len(jobs) == 1:
+            await jobs[0]
+        else:
+            await asyncio.gather(*jobs)
+
+    job = contextvars.Context().run(asyncio.create_task, inspect(), name='model-check-' + key)
+    CHECK_JOBS[key] = job
+
+    def done(finished):
+        if CHECK_JOBS.get(key) is finished:
+            CHECK_JOBS.pop(key)
+        if extraction is not None:
+            if not extraction.done():
+                extraction.cancel()
+            elif not extraction.cancelled():
+                extraction.exception()
+        if not finished.cancelled() and (error := finished.exception()):
+            logger.error('Cannot publish model check for %s', key, exc_info=error)
+
+    job.add_done_callback(done)
+
+
 async def run(task):
     labels = {"automatic": "自动重试", "manual": "手动重试", "recovery": "服务恢复后自动续跑"}
     while task['status'] == 'queued':
         events = ()
+        extraction = None
+        batch = task["kind"] == "solidworks_mcp" and is_batch(task["plan"])
         try:
+            if not batch and (request := task['plan'].get('modelCheckRequest')):
+                from agent_models import REQUEST_MODEL
+                from solidworks_model_check import extract_features
+                extraction = contextvars.Context().run(asyncio.create_task,
+                    extract_features(request, task['plan'].get('repairProfile') or REQUEST_MODEL.get()),
+                    name='model-features-' + task['id'])
             with task_activity(task, labels.get(task.get('nextAttempt'), "自动执行" if task.get('autoExecute') else "确认执行")) as events:
                 await execute_task(task)
+            if extraction is not None:
+                completed = STORE.get(task['owner'], task['id'])
+                if completed.get('modelCheck', {}).get('status') == 'running':
+                    start_check(completed, extraction)
+                    extraction = None
         except asyncio.CancelledError:
             stopped = STORE.get(task['owner'], task['id'])
             if not stopped.get('stopRequestedAt'):
                 remember_failure_note(stopped, events)
             raise
+        finally:
+            if extraction is not None:
+                if not extraction.done():
+                    extraction.cancel()
+                await asyncio.gather(extraction, return_exceptions=True)
         task = STORE.get(task['owner'], task['id'])
         if task['status'] == 'completed' and task['kind'] == 'solidworks_mcp':
             record_solidworks_completion(task)
@@ -180,6 +323,9 @@ async def run(task):
             spawn_solidworks_continuation(task)
             if task['status'] != 'completed':
                 return
+        if (batch and task["status"] == "completed" and
+                (task.get("modelCheck", {}).get("status") == "running" or task.get("backgroundReview") == "running")):
+            start_check(task)
         if note := remember_failure_note(task, events):
             spawn_failure_note(task, note)
     for dependent in STORE.queued_dependents(task):
@@ -231,6 +377,8 @@ def continuation_models(task):
 
 async def continue_solidworks(task):
     label = "规划下一阶段" if task["status"] == "completed" else "规划失败后的续建"
+    if (task.get("continuation") or {}).get("retryUnit"):
+        label = "手动重试 · 重新规划执行任务单"
     with task_activity(task, label, continuation=True):
         await _plan_solidworks_continuation(task)
 
@@ -240,11 +388,21 @@ async def _plan_solidworks_continuation(task):
     from agent_react import ModelTemporarilyUnavailable
 
     child = None
+    reason = "续建任务已取消。"
     quiet_model_failure = False
+    request = task.get("continuation") or {}
+    unit = request.get("retryUnit")
     try:
-        with activity("step", "prepare_continuation"):
-            models = await asyncio.to_thread(continuation_models, task)
-        plan, reason = await app.replan_solidworks_task(task, models)
+        if unit and task["plan"].get("parallelBuild"):
+            with activity("step", "prepare_continuation"):
+                params = {"version": task["parameterVersion"], "rows": task["parameters"]}
+                plan = await asyncio.to_thread(parallel_retry_plan, task, params, unit, digest)
+                if task.get("checkAfterDelivery"):
+                    plan["modelCheckRequest"] = STORE.staged_check_request(task)
+        else:
+            with activity("step", "prepare_continuation"):
+                models = await asyncio.to_thread(continuation_models, task)
+            plan, reason = await app.replan_solidworks_task(task, models)
         if not plan:
             reason = reason or "对话模型未提交可执行的续建任务单。"
         else:
@@ -267,10 +425,10 @@ async def _plan_solidworks_continuation(task):
         return
 
     def report_failure(row):
-        if row.get('stopRequestedAt'):
+        if row.get('stopRequestedAt') or (unit and row.get("continuation") != request):
             return
-        row["continuation"] = {"status": "failed", "reason": reason}
-        if not quiet_model_failure:
+        row["continuation"] = {**request, "status": "failed", "reason": reason}
+        if not quiet_model_failure and not unit:
             record_continuation_note(row, "stopped", f"自动续建已停止。{reason}")
 
     updated = STORE.change(task["owner"], task["id"], report_failure)
@@ -314,9 +472,15 @@ def solidworks_completion_text(task):
         summary += ("\n\n**3D 总装已交付** · 固定布局版本，运动配合未完成。" if delivery["modelDelivery"].get("staticOnly")
                     else "\n\n**3D 总装已交付** · 已核对总装文件与零件引用。")
         if task["plan"].get("stageKind") == "static":
-            summary += "\n\n本次验收仅覆盖静态模型。如需验证运动，可在成果中选择“生成运动任务单”，核对工况后单独执行。"
+            summary += "\n\n如需添加运动，请在对话中引用已保存的 .SLDASM 文件并说明工况。"
         if delivery.get("motionAcceptance") and not delivery.get("motionStudies"):
             summary += "\n\n机构运动尚未完成验收，可在现有总装上复测。"
+    if preview := delivery.get("nativePreview"):
+        runs = preview.get("runs", [])
+        count = sum(len(r["frames"]) > 1 for r in runs)
+        summary += (f"\n\n已取得 {count} 组原生运动轨迹，可在预览页拖动滑块。"
+                    if count else "\n\n总装已保存，暂未取得可拖动的原生运动轨迹。")
+        return summary
     if delivery.get("motionStudies"):
         lines = []
         for study in delivery["motionStudies"]:
@@ -335,6 +499,11 @@ def solidworks_completion_text(task):
                 + (f"。{reason}" if state != "通过" and reason else "")
             )
         summary += "\n\n**机构运动验收**\n\n" + "\n\n".join(lines)
+    if motion := task["plan"].get("motionTask"):
+        if pending := motion.get("deferred"):
+            summary += f"\n\n有 {len(pending)} 项需求仍待复核，可展开运动需求查看原因。"
+        if motion.get("issues"):
+            summary += "\n\n" + "\n".join(motion["issues"])
     if "modelRequirements" in task["plan"] or delivery.get("motionStudies"):
         rows = delivery.get("requirementAcceptance", [])
         if rows:
@@ -342,7 +511,7 @@ def solidworks_completion_text(task):
             passed, failed, missing = (states.count(state) for state in ("passed", "failed", "missing"))
             return f"{summary}\n\n**必要参数验收** · 通过 {passed} 项，实测不符 {failed} 项，待复核 {missing} 项。"
         return summary
-    if ((not is_final_delivery_stage(task["plan"]) or delivery.get("parallel")) and not delivery.get("modelChecks")):
+    if not delivery.get("modelChecks") or task.get("checkAfterDelivery") or "solidworksRequirementReview" in task["plan"]:
         return summary
     messages = [summary, "### 验收结果"]
     names = {"bounding_box_mm": "包围盒尺寸（X × Y × Z）", "component_count": "组件实例数",
@@ -350,8 +519,6 @@ def solidworks_completion_text(task):
              "feature_count": "特征数量", "mass_kg": "质量", "mate_count": "配合数量"}
     units = {"components": "个", "bodies": "个", "features": "个", "count": "个", "mm^3": "mm³", "deg": "°"}
     model_checks = delivery.get("modelChecks", [])
-    if not model_checks:
-        messages.append("本次没有可用的验收记录。")
 
     def display(value):
         if value is None:
@@ -618,6 +785,10 @@ async def execute_task(task):
             if STORE.parameters(task['owner'], task['thread'])['version'] != task['parameterVersion']:
                 raise HTTPException(409, '排队期间工程参数已变化，请重新规划。')
             template = plan.get('template')
+            if (repair := plan.get("staticRepair")) and repair.get("sourcePath"):
+                original = Path(repair["sourcePath"])
+                if not original.is_file() or original.is_symlink() or await asyncio.to_thread(digest, original) != repair["digest"]:
+                    raise HTTPException(409, "待修复零件版本已改变，请重新核验。")
             if template and (not Path(template['snapshot']).is_file() or digest(template['snapshot']) != template['digest']):
                 raise HTTPException(409, '模板快照内容已变化，任务终止。')
             if category == 'cad':
@@ -749,9 +920,7 @@ async def execute_task(task):
 
                 trace_token = CURRENT_TRACE.set(trace)
                 try:
-                    mode = app.configured_mode(app.DATA / "solidworks")
-                    task_service = partial(app.service, solidworks_mode=mode)
-                    result = await execute_sequence(plan, artifact_path, task_service, app.tool, phase, on_node=on_node,
+                    result = await execute_sequence(plan, artifact_path, app.service, app.tool, phase, on_node=on_node,
                                                     on_part_preview=preview.snapshot, on_verification=native_progress,
                                                     propose_repair=app.solidworks_repair_callback(plan.get("repairProfile"), trace))
                 finally:
@@ -776,11 +945,15 @@ async def execute_task(task):
             result['parameterVersion'] = task['parameterVersion']
             if task["kind"] == "solidworks_mcp":
                 require_delivery(plan, result)
-            if category == "solidworks" and is_final_delivery_stage(plan):
+            if (category == "solidworks" and not (task["kind"] == "solidworks_mcp" and is_part_batch(plan))
+                    and (is_final_delivery_stage(plan) or plan.get("modelingScope"))):
                 parameters = plan.get("modelRequirements", {}).get("parameters", ())
                 motions = ((plan.get("parallelBuild") or {}).get("assembly") or {}).get("motions")
                 if parameters or motions or result.get("assemblyReference"):
-                    result["requirementAcceptance"] = unavailable_acceptance(parameters, "模型已保存，参数验收尚未完成。")
+                    native_motion = bool(motions and plan.get("motionTask"))
+                    requirement_review = bool(parameters) and not native_motion and plan.get("solidworksRequirementReview", True)
+                    if requirement_review:
+                        result["requirementAcceptance"] = unavailable_acceptance(parameters, "模型已保存，参数验收尚未完成。")
                     if result.get("assemblyReference"):
                         # Commit the versioned 3D delivery before opening any inspection copy.
                         await checkpoint_assembly(task, result, artifact_path)
@@ -798,18 +971,31 @@ async def execute_task(task):
                             progress["motionStudies"] = result["motionStudies"]
                         STORE.state(task, "verifying", acceptanceProgress=progress)
 
-                    if parameters or motions:
-                        report_progress("运动总装已保存，正在核对组件和初态" if plan.get("motionTask") else
-                                        "3D 总装已交付，正在核对成品参数" if result.get("modelDelivery") else "正在读取成品参数")
+                    if native_motion:
+                        from solidworks_native_preview import capture_native_preview
+
+                        try:
+                            result["nativePreview"] = await capture_native_preview(
+                                motions, result, artifact_path.parent, app.service, app.tool, report_progress,
+                                workers=WORKERS, preferred=task.get("parallelProgress", {}).get("_assembly", {}).get("worker")
+                                or plan.get("motionWorker"))
+                        except Exception as exc:
+                            logger.warning("Native motion preview unavailable", exc_info=True)
+                            result["nativePreview"] = {"runs": [], "error": str(getattr(exc, "detail", exc))[:240]}
+                    elif requirement_review and (parameters or motions):
+                        report_progress("3D 总装已交付，正在核对成品参数" if result.get("modelDelivery") else "正在读取成品参数")
                         result["requirementAcceptance"] = await verify_solidworks_requirements(
-                            task, parameters, result, artifact_path, app, on_progress=report_progress,
+                            task, parameters if requirement_review else [], result, artifact_path, app,
+                            on_progress=report_progress,
                         )
-                    if motions:
+                    if motions and not native_motion:
                         result["motionAcceptance"] = motion_summary(plan, result)
-                    report_progress("正在汇总验收报告", result["requirementAcceptance"])
+                    if not native_motion and (requirement_review or motions):
+                        report_progress("正在汇总验收报告", result["requirementAcceptance"])
             if plan.get("mechanicalProject"):
                 await asyncio.to_thread(verify_receipts, plan, result, digest)
-                result["projectAcceptance"] = acceptance_summary(plan, result)
+                if not plan.get("motionTask") and "modelRequirements" in plan:
+                    result["projectAcceptance"] = acceptance_summary(plan, result)
             STORE.checkpoint(task, result, artifact_path)
             # Delivery is separate from successful execution: recovery never repeats desktop writes.
             with activity("step", "deliver"):
@@ -849,10 +1035,11 @@ async def checkpoint_assembly(task, result, artifact_path):
     result.update(await asyncio.to_thread(register_saved_output, primary))
     result.update(primaryFile=str(primary), filename=primary.name,
                   modelDelivery={"status":"delivered", "digest":ref["digest"],
-                                 "staticOnly":bool((result.get("assemblyPlacement") or {}).get("staticOnly"))},
-                  projectAcceptance=acceptance_summary(plan, result))
-    if motion := motion_summary(plan, result):
-        result["motionAcceptance"] = motion
+                                 "staticOnly":bool((result.get("assemblyPlacement") or {}).get("staticOnly"))})
+    if not plan.get("motionTask") and "modelRequirements" in plan:
+        result["projectAcceptance"] = acceptance_summary(plan, result)
+        if motion := motion_summary(plan, result):
+            result["motionAcceptance"] = motion
     STORE.checkpoint(task, result, artifact_path)
 
 
@@ -883,19 +1070,23 @@ async def verify_solidworks_requirements(task, parameters, result, artifact, app
             break
         if previous["status"] == "completed":
             files.extend((previous.get("result") or {}).get("files", ()))
-            stage_evidence.extend((previous.get("result") or {}).get("featureLocators", ()))
+            # Scoped stages compile their own measurement IDs.
+            if not plan.get("modelingScope") or previous["plan"].get("modelingScope") == plan["modelingScope"]:
+                stage_evidence.extend((previous.get("result") or {}).get("featureLocators", ()))
         previous_id = previous["plan"].get("continuationFrom")
 
     try:
-        mode = app.configured_mode(app.DATA / "solidworks")
         @asynccontextmanager
         async def service(name):
-            if plan.get("parallelBuild"):
+            if is_part_batch(plan):
+                async with inspection_service(task, name) as client:
+                    yield client
+            elif plan.get("parallelBuild"):
                 async with WORKERS.lease("SolidWorks 成品验收") as worker:
                     async with app.service(name, solidworks_worker=worker) as client:
                         yield client
             else:
-                async with app.service(name, solidworks_mode=mode) as client:
+                async with app.service(name) as client:
                     yield client
 
         snapshots = await asyncio.to_thread(load_part_snapshots, artifact, result.get("parts", ()))
@@ -918,8 +1109,12 @@ async def verify_solidworks_requirements(task, parameters, result, artifact, app
         manifest = plan.get("parallelBuild")
         if manifest and manifest.get("assembly"):
             placement = result.get("assemblyPlacement") or {}
-            manifest = {**manifest, "assembly": {**manifest["assembly"],
+            motion = plan.get("motionTask") or {}
+            manifest = {**manifest, "motionDeferred": motion.get("deferred", {}),
+                        "selectedAssembly": bool(motion.get("selectedAssembly")),
+                        "assembly": {**manifest["assembly"],
                 "plannedOrigins": placement.get("origins", []), "staticOnly": placement.get("staticOnly", False),
+                "driveMates": placement.get("driveMates"),
                 "unavailableMotionTools": result.get("unavailableMotionTools", [])}}
         return await accept_required_parameters(
             parameters, files, service, app.tool,
@@ -1032,7 +1227,8 @@ async def handle_failure(task, exc, artifact_path, started):
             row["retryable"] = False
         STORE.change(task["owner"], task["id"], block)
         return
-    auto_continue = (started and task['kind'] == 'solidworks_mcp' and task['plan'].get('autonomous')
+    auto_continue = (started and task['kind'] == 'solidworks_mcp' and not task['plan'].get('parallelBuild')
+                     and task['plan'].get('autonomous')
                      and task['plan'].get('continuationDepth', 0) < MAX_SOLIDWORKS_CONTINUATIONS)
     if started and task['kind'] == 'solidworks_mcp' and task['plan'].get('continuationDepth', 0) >= MAX_SOLIDWORKS_CONTINUATIONS:
         error = f"{error} 已达到三次自动续建上限。"
@@ -1072,6 +1268,7 @@ async def deliver(task, result):
     import agent_backend as app
     plan = task['plan']
     path = task_artifact(task, app.DATA)
+    check = {"modelCheck": {"status": "running"}} if task.get("checkAfterDelivery") or plan.get("modelCheckRequest") else {}
     if task["kind"] == "cad_component":
         STORE.state(task, "completed", result={**result, "filename": "项目组件创建记录.json",
                                                "savedPath": result["projectComponents"][0]["path"]}, error=None)
@@ -1090,7 +1287,9 @@ async def deliver(task, result):
             result = {**result, **delivery, "primaryFile": str(primary), "filename": primary.name}
         else:
             result = {**result, "filename": "SolidWorks 执行报告.json"}
-        STORE.state(task, "completed", result=result, error=None)
+        if result.pop("deferredPartReview", None) or deferred_requirements(task):
+            check["backgroundReview"] = "running"
+        STORE.state(task, "completed", result=result, error=None, **check)
         return
     elif task['kind'] == 'solidworks':
         filename = artifact_filename(plan.get('outputTitle'), '零件-' + task['id'], '.sldprt')
@@ -1110,12 +1309,21 @@ async def deliver(task, result):
             delivery["desktopOpened"] = True
     def complete(row):
         row.update(status="completed", result={**result, **delivery, "filename": Path(saved_path).name if saved_path else filename},
-                   error=None)
+                   error=None, **check)
     STORE.change(task["owner"], task["id"], complete)
+
+
+def stop_inspection(row):
+    row.pop("backgroundReview", None)
+    if row.get("modelCheck", {}).get("status") == "running":
+        row["modelCheck"] = {"status": "stopped"}
 
 
 async def recover():
     import agent_backend as app
+    for task in STORE.running_checks():
+        if task['id'] not in CHECK_JOBS:
+            STORE.change(task['owner'], task['id'], stop_inspection)
     for task in STORE.all_unfinished():
         if (job := JOBS.get(task['id'])) is not None and not job.done():
             continue
@@ -1164,18 +1372,20 @@ def stop_thread(owner, thread):
         worker = JOBS.get(key)
 
         def mark(row):
-            row.setdefault('stopRequestedAt', now())
+            stop_inspection(row)
+            if row['status'] != 'completed':
+                row.setdefault('stopRequestedAt', now())
             if row['status'] == 'queued' or (row['status'] in {'executing', 'verifying'} and (not worker or worker.done())):
                 row.update(status='interrupted', error=STOPPED_BY_USER, retryable=False)
             if (row.get('continuation') or {}).get('status') == 'planning':
-                row['continuation'] = {'status': 'stopped'}
+                row['continuation'] = {**row['continuation'], 'status': 'stopped'}
             for note in row.get('failureNotes', {}).values():
                 if note['status'] == 'pending':
                     note['status'] = 'stopped'
 
         STORE.change(owner, key, mark)
         now_stopping.append(key)
-        jobs.update(job for job in (worker, CONTINUATION_JOBS.get(key)) if job)
+        jobs.update(job for job in (worker if task['status'] != 'completed' else None, CHECK_JOBS.get(key), CONTINUATION_JOBS.get(key)) if job)
         for note_id, note in task.get('failureNotes', {}).items():
             if note['status'] == 'pending' and (job := FAILURE_NOTE_JOBS.get(note_id)):
                 jobs.add(job)
@@ -1183,6 +1393,84 @@ def stop_thread(owner, thread):
         if not job.done() and not job.cancelling():
             job.cancel()
     return {'stopped': now_stopping}
+
+
+async def prepare_dependent_motion(task, body):
+    import agent_backend as app
+    from agent_models import REQUEST_MODEL, REQUEST_REASONING_EFFORT
+    from chat_workflows import add_motion_drawing
+    from solidworks_motion_task import MotionInputNeeded, plan_selected_motion
+
+    pending = task["plan"].get("pendingMotion")
+    if not pending or task["status"] != "awaiting_confirmation" or task["revision"] != body.revision:
+        raise HTTPException(409, "运动任务单已更新，请刷新后核对。")
+    dependency = task["plan"]["dependsOn"]
+    source = STORE.get(task["owner"], dependency)
+    if source["thread"] != task["thread"] or source["status"] != "completed":
+        raise HTTPException(409, "前置总装任务完成后才能生成运动任务单。")
+    params = STORE.parameters(task["owner"], task["thread"])
+    if not all(row["parameterVersion"] == params["version"] and row["parameters"] == params["rows"]
+               for row in (source, task)):
+        raise HTTPException(409, "工程参数已更新，请基于对应版本的总装重新规划。")
+    result = source.get("result") or {}
+    reference = result.get("assemblyReference") or {}
+    files = set(path for path in result.get("files", ()) if Path(path).suffix.casefold() == ".sldasm")
+    if reference.get("path"):
+        files &= {reference["path"]}
+    if len(files) != 1 or not source["plan"].get("outputFolder"):
+        raise HTTPException(422, "前置任务没有唯一的已交付总装，请引用要添加运动的 SLDASM 文件重新发起。")
+    path = Path(files.pop()).resolve()
+    root = Path(source["plan"]["outputFolder"]).resolve()
+    if not path.is_relative_to(root) or not path.is_file():
+        raise HTTPException(409, "找不到前置任务交付的总装。")
+    if reference.get("digest") and await asyncio.to_thread(digest, path) != reference["digest"]:
+        raise HTTPException(409, "前置总装与交付版本不一致，请核对后重新规划。")
+    note = body.motion_note.strip() or pending["note"]
+    model = REQUEST_MODEL.set(REQUEST_MODEL.get() or pending.get("modelProfile"))
+    effort = REQUEST_REASONING_EFFORT.set(pending.get("reasoningEffort"))
+    question = ""
+    try:
+        conversation = body.motion_conversation or task["plan"].get("planningConversation", ())
+        context_request = app.ChatRequest(
+            user_id=task["owner"], thread_id=task["thread"],
+            messages=conversation or [{"role": "user", "content": note}],
+            workspace_path=body.motion_workspace_path or task["plan"].get("planningWorkspacePath") or task["plan"].get("outputFolder"),
+            project_path=task["plan"].get("planningProjectPath"),
+        )
+        planning_context = {"planningConversation": conversation,
+                            "planningWorkspacePath": context_request.workspace_path,
+                            "planningProjectPath": context_request.project_path,
+                            "planningDocuments": await app.chat_documents(context_request, conversation)}
+        with task_activity(task, "基于已交付的总装规划运动"):
+            plan = await plan_selected_motion(path, root, params, note, pending.get("question", ""),
+                                              app.service, app.tool, source_id=source["id"],
+                                              expected_digest=reference.get("digest"),
+                                              planning_context=planning_context)
+        if spec := task["plan"].get("modelCheckRequest"):
+            plan["modelCheckRequest"] = {**spec, "request": note, "sources": [*spec["sources"], ["运动说明", note]]}
+        if pending["drawing"]:
+            add_motion_drawing(plan, params, pending["bom"])
+    except MotionInputNeeded as exc:
+        question = exc.detail
+        plan = {**task["plan"], "pendingMotion": {**pending, "note": note, "question": question}}
+    finally:
+        REQUEST_REASONING_EFFORT.reset(effort)
+        REQUEST_MODEL.reset(model)
+
+    def replace_pending(row):
+        current_source = STORE.get(row["owner"], dependency)
+        if (row["status"] != "awaiting_confirmation" or row["revision"] != body.revision
+                or current_source["status"] != "completed" or current_source["revision"] != source["revision"]
+                or (current_source.get("result") or {}) != result
+                or STORE.parameters(row["owner"], row["thread"]) != params):
+            raise HTTPException(409, "规划期间任务或参数版本已变化，请刷新后重试。")
+        project = plan.get("mechanicalProject")
+        if project:
+            project["id"] = row["id"]
+        row.update(plan={**plan, "dependsOn": dependency,
+                         "solidworksRequirementReview": False}, revision=row["revision"] + 1)
+
+    return STORE.change(task["owner"], task["id"], replace_pending)
 
 
 async def request(body: TaskRequest):
@@ -1209,6 +1497,9 @@ async def request(body: TaskRequest):
             present_solidworks_delivery(task)
             present_live_preview_times(task, app.DATA)
             task['dependencyPending'] = STORE.is_dependency_pending(task)
+            if task["kind"] in {"solidworks", "solidworks_mcp"}:
+                task["plan"].pop("modelCheckRequest", None)
+                task["solidworksRetryTargets"] = retry_targets(task)
             failure_notes = task.pop("failureNotes", {})
             task["failureNoteInChat"] = not task.get('stopRequestedAt') and (
                 bool(task.get("continuation")) or current_failure_note_id(task) in failure_notes)
@@ -1259,28 +1550,35 @@ async def request(body: TaskRequest):
             with STORE.connect() as db:
                 task['reportOutdated'] = source['taskId'] in STORE.revision_parents(db, task['owner'], task['thread'])
         return task
-    if body.action == "plan_motion":
-        import agent_backend as app
-        from solidworks_motion_task import plan_motion
-        from solidworks_project import fingerprint
-        if (task["kind"] != "solidworks_mcp" or not (task["plan"].get("parallelBuild") or {}).get("assembly")
-                or task["status"] != "completed" or task["plan"].get("motionTask")
-                or task["revision"] != body.revision or not (task.get("result") or {}).get("assemblyReference")):
-            raise HTTPException(409, "请刷新并选择已交付的总装。")
+    if body.action == "repair_static":
+        from solidworks_static_repair import part_repair_order, static_repair_plan
+        if task["revision"] != body.revision:
+            raise HTTPException(409, "任务版本已改变，请刷新后重试。")
+        if task.get("staticRepairChild"):
+            return STORE.get(body.user_id, task["staticRepairChild"])
         params = STORE.parameters(body.user_id, body.thread_id)
-        if params["version"] != task["parameterVersion"] or params["rows"] != task["parameters"]:
-            raise HTTPException(409, "参数版本发生变化，请选择对应的最新总装。")
-        note = body.motion_note.strip()
-        generation = len(task.get("motionChildren", []))
-        for child_id in reversed(task.get("motionChildren", [])):
-            child = STORE.get(body.user_id, child_id)
-            if (child["status"] == "awaiting_confirmation" and child["parameterVersion"] == params["version"]
-                    and child["plan"]["motionTask"]["note"] == note):
-                return child
-        plan = await plan_motion(task, params, task_artifact(task, app.DATA), note)
+        if task["plan"].get("parallelBuild"):
+            plan = await asyncio.to_thread(static_repair_plan, task, params, digest)
+        else:
+            import agent_backend as app
+            order = part_repair_order(task, params)
+            models = await asyncio.to_thread(continuation_models, task)
+            result = task["result"]
+            delivered = {Path(file).resolve() for file in result.get("files", []) if file.lower().endswith(".sldprt")}
+            models = [m for m in models if Path(m["path"]) in delivered]
+            if len(models) != 1:
+                raise HTTPException(409, "未找到已交付零件，请先核对保存路径和版本。")
+            path = Path(models[0]["path"])
+            checksum = await asyncio.to_thread(digest, path)
+            if result.get("modelSnapshots", {}).get(str(path), checksum) != checksum:
+                raise HTTPException(409, "零件与验收版本不一致，请先核验。")
+            order.update(sourcePath=str(path), digest=checksum)
+            plan, reason = await app.replan_solidworks_task(task, models, repair_order=order)
+            if not plan:
+                raise HTTPException(422, reason or "未能生成可执行的零件修复工单。")
         if STORE.parameters(body.user_id, body.thread_id) != params:
-            raise HTTPException(409, "生成期间工程参数已发生变化，请重新核对。")
-        key = f"solidworks:motion:{task['id']}:{generation}:{fingerprint(note)}"
+            raise HTTPException(409, "修复规划期间参数已更新，请重新核对。")
+        key = f"solidworks:repair:{task['id']}:{body.revision}"
         return STORE.create_batch(body.user_id, body.thread_id, [(key, "solidworks_mcp", plan, None)], params)[0]
     if body.action in {"resume_project", "inspect_project"}:
         if (task["kind"] != "solidworks_mcp" or not (task["plan"].get("parallelBuild") or {}).get("assembly")
@@ -1292,14 +1590,26 @@ async def request(body: TaskRequest):
         return STORE.create_batch(body.user_id, body.thread_id,
                                   [(f"solidworks:{mode}:{task['id']}:{body.revision}", "solidworks_mcp", plan, None)],
                                   params)[0]
+    if body.action == "prepare_motion":
+        return await prepare_dependent_motion(task, body)
     if body.action == 'confirm':
         task = STORE.confirm(body.user_id, body.task_id, body.revision)
         if task['status'] == 'queued':
             spawn(task)
         return task
     if body.action == 'retry':
-        if task["kind"] == "solidworks_mcp":
-            raise HTTPException(409, "已取消 SolidWorks 保存点回放，请基于现有模型创建新任务。")
+        if task["kind"] in {"solidworks", "solidworks_mcp"}:
+            worker = JOBS.get(task["id"])
+            planning = CONTINUATION_JOBS.get(task["id"])
+            if ((planning and not planning.done()) or
+                    (worker and not worker.done() and task["status"] != "executing")):
+                raise HTTPException(409, "当前任务仍在收尾，请稍后重试。")
+            task = STORE.begin_solidworks_retry(task, body.revision, body.version, body.retry_unit, body.retry_generation)
+            # A failed part can be selected while its siblings are running. run()
+            # will start the continuation once their final receipts are available.
+            if task["status"] != "executing":
+                spawn_solidworks_continuation(task)
+            return {key: value for key, value in task.items() if key not in {"failureNotes", "progressNotes"}}
         task = STORE.retry(task, body.revision, body.version)
         spawn(task)
         return task
@@ -1373,7 +1683,11 @@ async def file_request(request):
         from solidworks_live_preview import finished_mesh
         key = body.preview_part
         receipt = task.get("acceptanceProgress") if task["status"] == "verifying" else task.get("result")
-        geometry = next((g for run in (receipt or {}).get("motionStudies", [])
+        native = (receipt or {}).get("nativePreview")
+        runs = native.get("runs", []) if native else (receipt or {}).get("motionStudies", [])
+        if native and (not native.get("snapshot") or native["snapshot"] != receipt["assemblyReference"]["digest"]):
+            raise HTTPException(409, "运动预览与总装版本不一致。")
+        geometry = next((g for run in runs
                          if (g := (run.get("geometry") or {}).get(key)) and g.get("snapshot") == body.mesh_version
                          and not run.get("invalidVersion")), None)
         state = task.get("parallelProgress", {}).get(key, {})
@@ -1384,9 +1698,10 @@ async def file_request(request):
         if (source.is_symlink() or source.suffix.casefold() != ".sldprt"
                 or not source.resolve().is_relative_to(Path(task["plan"]["outputFolder"]).resolve())):
             raise HTTPException(409, "运动零件来源异常。")
-        path = await finished_mesh(task_artifact(task, app.DATA), {"path": str(source), "digest": state["digest"]},
-                                   geometry["configuration"], WORKERS, app.service, app.tool)
-        return FileResponse(path, media_type="model/stl", headers={"Cache-Control": "no-store"})
+        path, box = await finished_mesh(task_artifact(task, app.DATA), {"path": str(source), "digest": state["digest"]},
+                                        geometry["configuration"], WORKERS, app.service, app.tool, box=geometry.get("box"))
+        return FileResponse(path, media_type="model/stl", headers={"Cache-Control": "no-store",
+                            "X-SW-Box": json.dumps(box, allow_nan=False, separators=(",", ":"))})
     if body.action == "live_model":
         parts = (task["plan"].get("parallelBuild") or {}).get("parts", ())
         allowed = {part["id"] for part in parts}
@@ -1397,6 +1712,8 @@ async def file_request(request):
                 allowed.add("_assembly")
         if not body.preview_part or body.preview_part not in allowed:
             raise HTTPException(404, "找不到该任务中的零件。")
+        if body.mesh_version and task.get("parallelProgress", {}).get(body.preview_part, {}).get("digest") != body.mesh_version:
+            raise HTTPException(409, "静态网格的零件版本不匹配。")
         path = live_mesh_path(task_artifact(task, app.DATA), body.preview_part)
         if (path.is_symlink() or path.parent.is_symlink() or not path.is_file()
                 or not 84 < path.stat().st_size <= MAX_LIVE_MESH_BYTES):
@@ -1455,7 +1772,10 @@ async def file_request(request):
             else:
                 model = primary_solidworks_file(files)
             if model_snapshot:
-                return await snapshot_response(path, model, verified_result.get("modelSnapshots", {}).get(str(model)))
+                checksum = verified_result.get("modelSnapshots", {}).get(str(model))
+                if not checksum and is_part_batch(task["plan"]):
+                    checksum = verified_result.get("modelVersions", {}).get(str(model))
+                return await snapshot_response(path, model, checksum)
             if model and preview:
                 from file_preview import render_preview
                 return await render_preview(model, app.service, app.tool, body.preview_page or 0)

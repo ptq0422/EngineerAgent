@@ -9,14 +9,14 @@ import { useAttachmentBusy, useLiveActivity, useOpenPreview, useThreadTasks } fr
 import AgentMessage from "./agent-message";
 import { markdownParts } from "./markdown-text";
 import { MessageTime } from "../engineering-time";
+import { MotionHistory } from "../engineering-panel";
+import { referencesByMessage } from "../../lib/chat-history.mjs";
 
-// 用户消息：正文 + 本条消息实际携带的引用（来自下一条助手消息的回落记录）。
 function UserMessage() {
   const open = useOpenPreview();
   const live = useLiveActivity();
   const id = useAuiState(state => state.message.id);
-  const savedReferences = useAuiState(state => state.thread.messages[
-    state.thread.messages.findIndex(message => message.id === id) + 1]?.metadata?.custom?.inputReferences);
+  const savedReferences = useAuiState(state => referencesByMessage(state.thread.messages).get(id));
   const inputReferences = savedReferences ?? (live?.run?.userMessageId === id ? live.run.inputReferences : undefined);
   return <MessagePrimitive.Root className="message user">
     {inputReferences?.length > 0 && <div className="reference-list">
@@ -42,7 +42,7 @@ function FailureConversationNotes() {
   useEffect(() => {
     if (running || !conversationNotes?.length) return;
     const seen = new Set(messages.map(message => message.metadata?.custom?.progressNoteId ?? message.metadata?.custom?.failureNoteId));
-    const historyCutoff = messages.length >= 100 ? new Date(messages[0].createdAt).getTime() : 0;
+    const historyCutoff = messages[0] ? new Date(messages[0].createdAt).getTime() : 0;
     const next = conversationNotes.find(note => note.status === "ready" && note.text &&
       !seen.has(note.id) && !appended.current.has(note.id) && new Date(note.createdAt).getTime() >= historyCutoff);
     if (!next) return;
@@ -69,6 +69,12 @@ function FailureConversationNotes() {
 export default function MessageList({ prompts, selection, folderBusy, onStartTutorial }) {
   const aui = useAui();
   const attachmentBusy = useAttachmentBusy();
+  const { tasks } = useThreadTasks();
+  const messages = useAuiState(state => state.thread.messages);
+  const linked = new Set(messages.flatMap(message => {
+    const meta = message.metadata?.custom;
+    return meta?.engineeringTaskIds?.length ? meta.engineeringTaskIds : [meta?.engineeringTaskId];
+  }));
   return <ThreadPrimitive.Viewport className="messages">
     <ThreadPrimitive.Empty>
       <div className="welcome">
@@ -76,8 +82,8 @@ export default function MessageList({ prompts, selection, folderBusy, onStartTut
           <path d="M19 4C20.5 16.5 25.5 21.5 38 23 25.5 24.5 20.5 29.5 19 42 17.5 29.5 12.5 24.5 0 23 12.5 21.5 17.5 16.5 19 4Z" />
           <path d="M38 0Q39 8 47 9 39 10 38 18 37 10 29 9 37 8 38 0Z" />
         </svg>
-        <h3>今天想设计什么？</h3>
-        <p className="welcome-hint">描述你的想法，或从以下任务开始。</p>
+        <h3>今天想解决什么问题？</h3>
+        <p className="welcome-hint">可以直接提问，也可以引用资料，让我规划建模、绘图或文档任务。</p>
         <div className="suggestions">{prompts.map(({ label, text, icon }) =>
           <button key={label} title={text} disabled={folderBusy || !selection || attachmentBusy} onClick={() => {
             aui.thread().append({ role: "user", content: [{ type: "text", text }] });
@@ -88,6 +94,7 @@ export default function MessageList({ prompts, selection, folderBusy, onStartTut
     </ThreadPrimitive.Empty>
     <ThreadPrimitive.Messages components={{ UserMessage, AssistantMessage: AgentMessage }} />
     <FailureConversationNotes />
+    <MotionHistory tasks={tasks} linked={linked} />
     <ConversationTime />
     <div className="message-jump">
       <ThreadPrimitive.ScrollToBottom title="回到最新消息" aria-label="回到最新消息"><Icon name="arrowUp" /></ThreadPrimitive.ScrollToBottom>

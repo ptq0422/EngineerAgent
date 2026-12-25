@@ -4,10 +4,10 @@ from functools import lru_cache
 
 import tiktoken
 
-CONTEXT_LIMIT = 200_000
-COMPACTION_THRESHOLD = 150_000
-COMPACTION_TARGET = 130_000
-CONTEXT_LIMIT_ERROR = "本轮必要内容超过 200K 上下文上限。请缩短本轮输入或减少引用资料后重试。"
+CONTEXT_LIMIT = 250_000
+COMPACTION_THRESHOLD = 200_000
+COMPACTION_TARGET = 180_000
+CONTEXT_LIMIT_ERROR = f"本轮必要内容超过 {CONTEXT_LIMIT // 1000}K 上下文上限。请缩短本轮输入或减少引用资料后重试。"
 EXCERPT_MARKER = "\n[上下文已压缩，省略部分原文]\n"
 IMAGE_TOKENS = 8192
 

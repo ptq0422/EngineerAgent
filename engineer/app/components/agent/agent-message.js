@@ -1,10 +1,11 @@
 "use client";
 
-import { Fragment } from "react";
+import { Fragment, useState } from "react";
 import { MessagePrimitive, useAuiState } from "@assistant-ui/react";
-import { currentTask, drawingOwner } from "../../lib/task-progress.mjs";
+import { messageBatches, drawingOwner } from "../../lib/task-progress.mjs";
 import { fileReference, ReferenceChip } from "../reference-chip";
 import Icon from "../ui-icon";
+import IconButton from "../ui/icon-button";
 import { WebReferences } from "../web-reference";
 import OpenOutput from "../../lib/open-output";
 import { useLiveActivity, useOpenPreview, useThreadTasks } from "../../lib/chat-context";
@@ -54,6 +55,39 @@ function FileOutput({ task, threadId }) {
   </ArtifactCard>;
 }
 
+function BatchCard({ batches, threadId }) {
+  // Follow new batches until the reader explicitly goes back.
+  const [selected, setSelected] = useState(null);
+  const index = batches.findIndex(item => item.plan.deliveryProgress.current === selected);
+  const position = index < 0 ? batches.length - 1 : index;
+  const task = batches[position];
+  const { current, titles } = task.plan.deliveryProgress;
+  const title = titles[current - 1] || task.plan.outputTitle;
+  const complete = task.status === "completed";
+  function move(delta) {
+    const next = position + delta;
+    if (next < 0 || next >= batches.length) return;
+    setSelected(next === batches.length - 1 ? null : batches[next].plan.deliveryProgress.current);
+  }
+  return <section className="batch-card" aria-label="分批建模">
+    <div className="batch-navigation" role="group" aria-label="切换建模批次"
+      onKeyDown={event => {
+        if (!["ArrowLeft", "ArrowRight"].includes(event.key)) return;
+        event.preventDefault();
+        move(event.key === "ArrowLeft" ? -1 : 1);
+      }}>
+      <strong title={title}>{title}</strong>
+      <IconButton icon="chevron" label="上一批" size="sm" disabled={!position} onClick={() => move(-1)} />
+      <span aria-live="polite" aria-atomic="true">第 {current} / {titles.length} 批</span>
+      <IconButton icon="chevron" label="下一批" size="sm" disabled={position === batches.length - 1} onClick={() => move(1)} />
+    </div>
+    <Fragment key={task.id}>
+      {complete && <FileOutput task={task} threadId={threadId} />}
+      <TaskTimeline task={task} threadId={threadId} afterArtifact={complete} />
+    </Fragment>
+  </section>;
+}
+
 // 助手消息：工具调用、正文、任务进度、工程产物、来源与校验信息按阅读顺序排列。
 export default function AgentMessage() {
   const live = useLiveActivity();
@@ -78,7 +112,13 @@ export default function AgentMessage() {
   // 任务优先按 id 关联；历史消息没有 id 时退回用产物 id 匹配。
   const ids = engineeringTaskIds?.length ? engineeringTaskIds : engineeringTaskId ? [engineeringTaskId] : [];
   const byId = new Map(tasks.map(task => [task.id, task]));
-  const messageTasks = ids.length ? [...new Set(ids.map(taskId => currentTask(taskId, byId)).filter(Boolean))]
+  const batchesByTask = new Map();
+  for (const taskId of ids) {
+    const batches = messageBatches(taskId, byId);
+    const latest = batches.at(-1);
+    if (latest && batches.length > (batchesByTask.get(latest)?.length ?? 0)) batchesByTask.set(latest, batches);
+  }
+  const messageTasks = ids.length ? [...batchesByTask.keys()]
     : cadId ? tasks.filter(item => item.result?.cadId === cadId) : [];
   const allTasksCompleted = messageTasks.length > 0 && (!ids.length || messageTasks.length === ids.length) &&
     messageTasks.every(item => item.status === "completed");
@@ -120,6 +160,10 @@ export default function AgentMessage() {
 
     {cadId && !owner && <DrawingOutput drawingId={cadId} savedPath={savedPath} verification={cadVerification} />}
     {messageTasks.map(task => {
+      const batches = batchesByTask.get(task);
+      if (task.plan?.deliveryId && task.plan.deliveryProgress?.titles?.length > 1 && batches?.length) {
+        return <BatchCard key={task.plan.deliveryId} batches={batches} threadId={threadId} />;
+      }
       const complete = task.status === "completed";
       const drawingId = complete && ["create", "modify"].includes(task.kind) &&
         (task.result?.cadId || (owner === task && cadId));

@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 
 _ROOT = Path(__file__).with_name("skills") / "solidworks-acceptance"
-_METHODS = {"geometry": "尺寸与空间关系", "bores": "孔槽与贯通", "gears": "齿轮与周期特征",
+_METHODS = {"geometry": "尺寸与空间关系", "bores": "孔槽与贯通", "gears": "齿轮与周期特征", "review": "异常复核",
             "assembly": "装配与接口", "scope": "姿态与运动",
             "motion": "运动工况与测项", "motion-diagnosis": "机构故障定位"}
 _REVIEW = {
@@ -54,7 +54,7 @@ def method(row):
     if requires_pose(row) or (row.get("rule") or {}).get("motion"):
         return "scope"
     if row.get("frame") == "assembly" or rule.get("interface") or rule.get("op") in {
-            "component_group_count", "component_count", "mate_count", "interference"}:
+            "component_group_count", "component_type_count", "component_count", "mate_count", "interference"}:
         return "assembly"
     if re.search("齿|模数|分度圆|压力角", row["parameter"]):
         return "gears"
@@ -83,5 +83,6 @@ def describe_checks(rows):
         row["inspection"] = info
         trace.append({"requirement": row.get("id"), "status": row.get("status"), "method": topic,
                       "reasonCode": row.get("reasonCode"), "detail": row.get("detail"),
+                      **{k: row[k] for k in ("agentReview", "reviewError", "reviewCorrection") if k in row},
                       "readings": [f.get("id") for f in row.get("evidence", ())]})
     return trace

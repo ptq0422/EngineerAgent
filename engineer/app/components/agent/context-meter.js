@@ -1,6 +1,6 @@
 "use client";
 
-import { COMPACTION_THRESHOLD, CONTEXT_LIMIT, formatTokens, usageDetail } from "../../lib/context-budget.mjs";
+import { COMPACTION_TARGET, COMPACTION_THRESHOLD, CONTEXT_LIMIT, formatTokens, usageDetail } from "../../lib/context-budget.mjs";
 
 export default function ContextMeter({ usage }) {
   const tokens = usage?.tokens ?? 0;
@@ -8,7 +8,7 @@ export default function ContextMeter({ usage }) {
   const ratio = Math.min(1, tokens / limit);
   const label = [
     usage ? `最近一次模型请求约 ${tokens.toLocaleString("zh-CN")} tokens` : "尚无上下文用量",
-    `上限 ${formatTokens(limit)}，超过 ${formatTokens(COMPACTION_THRESHOLD)} 时自动压缩`,
+    `上限 ${formatTokens(limit)}，超过 ${formatTokens(COMPACTION_THRESHOLD)} 时尝试压缩至 ${formatTokens(COMPACTION_TARGET)}`,
     usage?.compacted && "本轮已自动压缩",
     usageDetail(usage),
   ].filter(Boolean).join(" · ");

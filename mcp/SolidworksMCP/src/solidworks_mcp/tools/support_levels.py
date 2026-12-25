@@ -302,6 +302,7 @@ SUPPORT_LEVELS: dict[str, Support] = {
     "inspect_mate": Support(SupportLevel.BETA, "Native mate feature data depends on the SolidWorks version."),
     "get_component_dof": Support(SupportLevel.BETA, "Some mates have no analytic DOF description."),
     "set_component_pose": Support(SupportLevel.BETA, "Solver requests require an active assembly."),
+    "add_mates": _STABLE,
     "add_mate": _STABLE,
     "close_model": _STABLE,
     "create_assembly": _STABLE,

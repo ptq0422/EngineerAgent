@@ -10,14 +10,11 @@ from functools import lru_cache
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Literal
-from zipfile import ZipFile
 
 import pdfplumber
-from docx import Document
-from docx.table import Table
-from openpyxl import load_workbook
 from starlette.exceptions import HTTPException
 
+from office_documents import OFFICE_SUFFIXES, office_lines, validate_office_archive
 from openjiuwen.core.foundation.store.base_embedding import EmbeddingConfig
 from openjiuwen.core.retrieval.embedding.openai_embedding import OpenAIEmbedding
 
@@ -52,46 +49,25 @@ def sections(path: Path, *, cell_addresses=False):
         with pdfplumber.open(path) as pdf:
             for number, page in enumerate(pdf.pages, 1):
                 yield f"第 {number} 页", page.extract_text() or ""
-    elif path.suffix.lower() == ".docx":
-        document = Document(path)
+    elif path.suffix.lower() in OFFICE_SUFFIXES:
         paragraphs = []
-        heading = "正文"
-        for block in document.iter_inner_content():
-            if isinstance(block, Table):
-                paragraphs.extend(" | ".join(cell.text for cell in row.cells) for row in block.rows)
-            elif block.style and block.style.name.startswith("Heading") and block.text.strip():
-                if paragraphs:
+        heading = None
+        for label, line in office_lines(path, cell_addresses=cell_addresses):
+            if line is None:
+                if heading is not None:
                     yield heading, "\n".join(paragraphs)
-                heading, paragraphs = block.text.strip(), []
+                paragraphs = []
             else:
-                paragraphs.append(block.text)
-        yield heading, "\n".join(paragraphs)
-    elif path.suffix.lower() == ".xlsx":
-        workbook = load_workbook(path, read_only=True, data_only=True)
-        try:
-            for sheet in workbook.worksheets:
-                if cell_addresses:
-                    rows = (" | ".join(f"{cell.coordinate}={cell.value}" for cell in row if cell.value is not None)
-                            for row in sheet.iter_rows())
-                else:
-                    rows = (" | ".join(str(value) for value in row if value is not None)
-                            for row in sheet.iter_rows(values_only=True))
-                yield sheet.title, "\n".join(row for row in rows if row.strip())
-        finally:
-            workbook.close()
+                paragraphs.append(line)
+            heading = label
+        if heading is not None:
+            yield heading, "\n".join(paragraphs)
     else:
         yield "正文", path.read_text(encoding="utf-8-sig")
 
 
-def validate_office_archive(path: Path):
-    with ZipFile(path) as archive:
-        entries = archive.infolist()
-        if len(entries) > 4000 or sum(entry.file_size for entry in entries) > 100_000_000:
-            raise ValueError("Office 文件超过解压上限")
-
-
 def file_chunks(path: Path, *, cell_addresses=False):
-    if path.suffix.lower() in {".docx", ".xlsx"}:
+    if path.suffix.lower() in OFFICE_SUFFIXES:
         validate_office_archive(path)
     chunks = []
     for label, text in sections(path, cell_addresses=cell_addresses):

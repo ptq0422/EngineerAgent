@@ -1,3 +1,7 @@
+import { setTimeout as sleep } from "node:timers/promises";
+import retryPolicy from "../../model-retry.json";
+import { streamLines } from "./stream-lines";
+
 const statusDetails = {
   400: "接口拒绝了请求参数，请检查模型 ID 或智能体请求格式。",
   401: "身份验证失败，请检查 API 密钥或令牌。",
@@ -9,6 +13,32 @@ const statusDetails = {
 };
 
 export async function requestUpstream(connection, mode, messages, signal, timeout, workspace, localUserId, context = {}) {
+  // The local Python agent owns its retries. Only standalone model calls
+  // without an agent can safely be repeated here.
+  if (mode !== "model" || context.probe) {
+    return requestOnce(connection, mode, messages, signal, timeout, workspace, localUserId, context);
+  }
+  const { delaysSeconds, jitterFraction } = retryPolicy;
+  const end = performance.now() + timeout;
+  let emitted = false;
+  const direct = { ...context, onDelta: context.onDelta && (delta => {
+    emitted = true;
+    return context.onDelta(delta);
+  }) };
+  for (let attempt = 0; ; attempt++) {
+    const remaining = Math.ceil(end - performance.now());
+    if (remaining <= 0 || signal.aborted) return { error: "模型请求已停止或超时。" };
+    const result = await requestOnce(connection, mode, messages, signal, remaining, workspace, localUserId, direct);
+    if (!result.retryable || emitted || signal.aborted || attempt >= delaysSeconds.length) return result;
+    const delay = Math.max(result.retryAfter || 0, delaysSeconds[attempt] * (1 + Math.random() * jitterFraction));
+    if (performance.now() + delay * 1000 >= end) return result;
+    await context.onPhase?.(`模型暂未响应，约 ${Math.round(delay)} 秒后进行第 ${attempt + 2}/${delaysSeconds.length + 1} 次尝试。`);
+    await sleep(delay * 1000, undefined, { signal });
+    await context.onPhase?.("等待模型响应");
+  }
+}
+
+async function requestOnce(connection, mode, messages, signal, timeout, workspace, localUserId, context) {
   const model = mode === "model";
   const { url, name, key } = connection;
   let response;
@@ -19,8 +49,9 @@ export async function requestUpstream(connection, mode, messages, signal, timeou
       headers: { "Content-Type": "application/json", ...(key ? { Authorization: `Bearer ${key}` } : {}) },
       body: JSON.stringify(model ? { model: name, messages, ...(context.onDelta && { stream: true }) } : {
         messages, thread_id: context.threadId || "initial", request_id: context.requestId || "", cad_template: context.cadTemplate || null, model_config_override: context.modelConfig, ...(workspace && { workspace }), ...(context.projectDescription && { project_description: context.projectDescription }),
-        ...(localUserId && { user_id: localUserId, model_profile: context.modelProfile, stream: Boolean(context.onActivity || context.onHeartbeat), activity_id: context.activityId, workspace_path: context.workspacePath, project_path: context.projectPath, active_dwg: context.activeDwg,
+        ...(localUserId && { user_id: localUserId, model_profile: context.modelProfile, stream: Boolean(context.onActivity || context.onHeartbeat), activity_id: context.activityId, workspace_path: context.workspacePath, project_path: context.projectPath, active_dwg: context.activeDwg, active_model: context.activeModel,
           web_search: context.webSearch, reasoning_effort: context.reasoningEffort,
+          solidworks_requirement_review: context.solidworksRequirementReview === true,
           attachment_ids: context.attachmentIds, visual_paths: context.visualPaths }),
       }),
     });
@@ -28,14 +59,19 @@ export async function requestUpstream(connection, mode, messages, signal, timeou
       const status = response.status;
       if (localUserId) {
         const data = await response.json().catch(() => null);
-          if (typeof data?.error === "string") return {
-            error: data.error, retryable: data.retryable ?? [408, 429, 502, 503, 504].includes(status),
-            retryReason: data.retryReason, status,
-          };
+        if (typeof data?.error === "string") return { error: data.error, retryReason: data.retryReason, status };
       }
       const hint = statusDetails[status] || (status >= 500 ? "上游服务发生错误。" :
         status >= 300 && status < 400 ? "接口返回重定向，请填写最终地址。" : "接口拒绝了请求。");
-      return { error: `HTTP ${status}：${hint}`, retryable: [408, 429, 502, 503, 504].includes(status) };
+      const after = response.headers.get("retry-after");
+      const retryAfter = Number.isFinite(Number(after)) ? Number(after) : (Date.parse(after) - Date.now()) / 1000;
+      const failure = model && [400, 429].includes(status) ? (await response.json().catch(() => null))?.error : null;
+      const quota = [failure?.code, failure?.type].includes("insufficient_quota");
+      const wrapped = status === 400 && (/^Upstream request failed\.?$/i.test(failure?.message) ||
+        ["get_channel_failed", "no_available_channel"].includes(failure?.code));
+      await response.body?.cancel().catch(() => {});
+      return { error: `HTTP ${status}：${hint}`, retryAfter,
+        retryable: !quota && (wrapped || status === 408 || status === 429 || status >= 500) };
     }
     const type = response.headers.get("content-type") || "";
     if (type.includes("application/x-ndjson")) {
@@ -56,8 +92,12 @@ export async function requestUpstream(connection, mode, messages, signal, timeou
         const raw = line.slice(5).trim();
         if (raw === "[DONE]") { finished = true; break; }
         const frame = JSON.parse(raw);
-        if (frame.error) return { error: "模型接口返回错误。" };
+        if (frame.error) return { error: "模型接口返回错误。", retryable:
+          ["server_error", "overloaded_error", "rate_limit_exceeded", "no_available_channel", "get_channel_failed"]
+            .includes(frame.error.code || frame.error.type) };
         const choice = frame.choices?.[0];
+        if (choice?.finish_reason === "content_filter" || choice?.delta?.refusal) return { error: "模型拒绝了此请求。" };
+        if (choice?.finish_reason === "length" && !text && !choice.delta?.content) return { error: "模型已达到输出上限。" };
         if (choice?.finish_reason) finished = true;
         const delta = choice?.delta?.content;
         if (typeof delta === "string" && delta) {
@@ -65,15 +105,19 @@ export async function requestUpstream(connection, mode, messages, signal, timeou
           await context.onDelta(delta);
         }
       }
-      return finished && text.trim() ? { text } : { error: "模型输出流提前结束或未返回正文。", retryable: !finished };
+      return finished && text.trim() ? { text } : { error: "模型输出流提前结束或未返回正文。", retryable: !text.trim() };
     }
     const raw = await response.text();
+    if (model && !raw.trim()) return { error: "模型未返回正文。", retryable: true };
     let data;
     try { data = JSON.parse(raw); }
     catch { return { error: "接口已响应，但返回内容不是 JSON。" }; }
     const text = model ? data?.choices?.[0]?.message?.content : data?.text;
     if (typeof text !== "string" || !text.trim()) {
-      return { error: `接口已响应，但 ${model ? "choices[0].message.content" : "text"} 缺失或为空。` };
+      const choice = data?.choices?.[0];
+      return { error: `接口已响应，但 ${model ? "choices[0].message.content" : "text"} 缺失或为空。`,
+        retryable: model && !!choice && !choice.message?.refusal && !choice.message?.tool_calls?.length &&
+          !["content_filter", "length"].includes(choice.finish_reason) };
     }
     return { text, fileId: data.fileId,
       ...(localUserId && { cadId: data.cadId, cadVerification: data.cadVerification, workflowClarification: data.workflowClarification, cadClarification: data.cadClarification, engineeringTasks: data.engineeringTasks, engineeringTask: data.engineeringTask,
@@ -89,7 +133,6 @@ export async function requestUpstream(connection, mode, messages, signal, timeou
     if (["CERT_HAS_EXPIRED", "DEPTH_ZERO_SELF_SIGNED_CERT", "UNABLE_TO_VERIFY_LEAF_SIGNATURE", "ERR_TLS_CERT_ALTNAME_INVALID"].includes(code)) {
       return { error: `TLS 证书验证失败（${code}）。` };
     }
-    return { error: "网络连接中断，请检查接口地址及服务状态。", retryable: !signal.aborted };
+    return { error: "网络连接中断，请检查接口地址及服务状态。", retryable: !signal.aborted && !(error instanceof SyntaxError) };
   }
 }
-import { streamLines } from "./stream-lines";

@@ -45,7 +45,9 @@ class MechanismSpec(BaseModel):
         default="auto", description="明确要求自由滑动或自由转动用 free。普通距离或角度尺寸驱动用 dimension"
     )
     follower_direction: Literal[1, -1] | None = Field(default=None, description="从动量相对驱动量的符号")
-    joint: Literal["prismatic", "revolute", "cylindrical", "screw", "gear", "rack_pinion"] | None = None
+    joint: Literal["prismatic", "revolute", "cylindrical"] | None = Field(
+        None, description="相对支承的自由度。移动用 prismatic，转动用 revolute，同轴转动和移动用 cylindrical。传动另填 coupling"
+    )
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
     name: str = Field(min_length=1, max_length=80)
     driver: str = Field(description="浮动驱动件 ID")
@@ -68,13 +70,25 @@ class MechanismSpec(BaseModel):
     datum_offset: float = Field(
         default=0, description="配合读数减运动坐标的固定基准偏移，mm 或 deg，须有装配基准依据"
     )
-    coupling: Literal["gear", "screw", "rack_pinion"] | None = None
+    coupling: Literal["gear", "screw", "rack_pinion"] | None = Field(
+        None, description="驱动件和从动件之间的传动关系，独立于 joint"
+    )
     follower_axis: Literal["X", "Y", "Z"] | None = Field(
         default=None, description="从动件旋转轴或齿条/螺母移动轴"
     )
     follower_instance: str | None = None
     follower: str | None = Field(default=None, description="传动副另一零件 ID，螺旋副可为固定螺母")
     checks: list[MotionCheck] = Field(default_factory=list, max_length=160)
+
+    @model_validator(mode="before")
+    @classmethod
+    def legacy_transmission(cls, data):
+        # Previous saved jobs duplicated the transmission type in joint.
+        if isinstance(data, dict) and data.get("joint") in ("gear", "screw", "rack_pinion"):
+            if data["joint"] != data.get("coupling"):
+                raise ValueError("旧版传动类型与 coupling 不一致。")
+            return {**data, "joint": None}
+        return data
 
     @model_validator(mode="after")
     def valid(self):
@@ -85,15 +99,12 @@ class MechanismSpec(BaseModel):
         ):
             raise ValueError("运动区间须递增且包含保存初态，驱动件不得是固定参考件。")
         if self.joint is None:
-            self.joint = self.coupling or ("prismatic" if self.kind == "linear" else "revolute")
+            self.joint = "prismatic" if self.kind == "linear" else "revolute"
         if (
             (self.joint == "prismatic" and self.kind != "linear")
             or (self.joint == "revolute" and self.kind != "rotary")
-            or (self.joint in ("gear", "screw", "rack_pinion") and self.joint != self.coupling)
         ):
             raise ValueError("运动副与驱动方式不匹配。")
-        if self.coupling and self.joint != self.coupling:
-            raise ValueError("传动工况的 joint 必须匹配 coupling。")
         if self.follower_direction and not self.coupling:
             raise ValueError("仅传动副能指定从动方向。")
         if self.drive_mode == "limit" and not self.limit or self.drive_mode == "dimension" and self.limit:
@@ -126,9 +137,12 @@ class MechanismSpec(BaseModel):
         if self.coupling and self.kind != "rotary":
             raise ValueError("传动副请从旋转轴驱动。")
         if self.datum_offset and not self.limit and self.drive_mode != "dimension":
-            raise ValueError("基准偏移只适用于原生限位。")
-        if self.limit and self.start + self.datum_offset < 0:
-            raise ValueError("原生限位须使用非负的配合读数，以 direction 表示反向。")
+            raise ValueError("基准偏移只适用于原生限位或尺寸驱动。")
+        if self.limit or self.drive_mode == "dimension":
+            low, high = self.start + self.datum_offset, self.end + self.datum_offset
+            if low < 0 or not math.isfinite(high) or (self.kind == "rotary" and high > 180):
+                raise ValueError(f"{self.name} 的原生读数区间 [{low:g}, {high:g}] 不可用。距离须非负，"
+                                 "平面角须在 0～180°。请核实真实基准偏移，无尺寸或限位要求时可规划自由导向。")
         for check in self.checks:
             if any(not self.start <= pos <= self.end for pos in check.at):
                 raise ValueError("测量姿态超出运动范围。")

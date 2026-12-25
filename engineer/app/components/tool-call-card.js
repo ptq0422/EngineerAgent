@@ -11,6 +11,7 @@ export const toolNames = {
   read_continuation_evidence: "读取建模记录和失败原因",
   load_continuation_tools: "读取 SolidWorks 续建工具目录",
   retry_continuation_model: "等待后重试模型",
+  retry_model: "等待重试模型",
   clarify_cad: "整理待确认事项",
   inspect_drawing: "检查来源图纸",
   read_design_dwg: "只读核对设计图纸",
@@ -151,7 +152,8 @@ export default function ToolCallList({ run, model, setRun, label, progress = fal
   const actualModel = events.find(event => event.kind === "model")?.name;
   const active = events.findLast(event => event.kind !== "model" && event.status === "running");
   const modelRunning = events.some(event => event.kind === "model" && event.status === "running");
-  const summary = running ? active ? toolLabel(active) : modelRunning ? "模型正在处理请求" : run?.phase || "等待下一步进度"
+  const summary = running ? active?.name === "retry_model" ? active.detail
+    : active ? toolLabel(active) : modelRunning ? "模型正在处理请求" : run?.phase || "等待下一步进度"
     : statusLabels[run?.status] || "";
   const elapsed = progress && run?.startedAt ? Math.max(0, Math.floor((now - run.startedAt) / 1000)) : null;
   const modelName = actualModel || model;

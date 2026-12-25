@@ -1,10 +1,49 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { motionReport } from "../app/lib/motion-report.mjs";
-import { currentTask, drawingOwner, solidWorksAcceptanceState, solidWorksAssemblyChecks, taskStages, taskState, unresolvedRequirements } from "../app/lib/task-progress.mjs";
+import { currentTask, messageBatches, drawingOwner, replanningUnit, retryRequest, solidWorksAcceptanceState, solidWorksAssemblyChecks,
+  taskStages, taskState, unresolvedRequirements, visibleParallelProgress } from "../app/lib/task-progress.mjs";
 
 const events = (...statuses) => statuses.map(status => ({ status }));
 const drawing = (cadId, kind = "create") => ({ kind, status: "completed", result: { cadId } });
+
+test("SolidWorks retry submits a versioned request for the chosen target only", () => {
+  const task = { id: "old", thread: "chat", kind: "solidworks_mcp", status: "failed",
+    revision: 2, attempt: 3, retryGeneration: 1, solidworksRetryTargets: ["rod", "pin"] };
+  assert.deepEqual(retryRequest(task, "rod"), { action: "retry", task_id: "old", thread_id: "chat",
+    revision: 2, version: 3, retry_generation: 1, retry_unit: "rod" });
+  for (const key of ["base", "_model", "_assembly"]) assert.equal(retryRequest(task, key), null);
+  for (const patch of [{ outdated: true }, { dependencyPending: true }, { projectSuccessor: "next" },
+    { continuation: { status: "planning" } }, { continuation: { taskId: "new" } }, { kind: "create" }]) {
+    assert.equal(retryRequest({ ...task, ...patch }, "rod"), null);
+  }
+});
+
+test("replanning clears only the selected part and dependent assembly, then restores the retry on failure", () => {
+  const parallelProgress = { base: { status: "completed" }, rod: { status: "failed", error: "old", done: 3 },
+    pin: { status: "failed", error: "outage" }, _assembly: { status: "failed", preview: "old" } };
+  const task = { kind: "solidworks_mcp", status: "executing", parallelProgress, solidworksRetryTargets: ["rod"],
+    continuation: { status: "planning", retryUnit: "rod" } };
+  assert.equal(taskState(task).label, "已安排重试");
+  assert.deepEqual(visibleParallelProgress(task).rod, { status: "retryPending" });
+  task.status = "failed";
+  assert.equal(taskState(task).label, "重新规划中");
+  assert.deepEqual(visibleParallelProgress(task), { ...parallelProgress, rod: { status: "planning" }, _assembly: { status: "waiting" } });
+  task.continuation.status = "failed";
+  assert.equal(replanningUnit(task), null);
+  assert.equal(taskState(task).label, "重试规划失败");
+  assert.equal(visibleParallelProgress(task).rod.error, "old");
+  assert.equal(retryRequest(task, "rod").retry_unit, "rod");
+});
+
+test("the original radial task follows a fresh MCP plan and failed stage planning is visible", () => {
+  const original = { id: "old", kind: "solidworks", status: "interrupted", thread: "chat", solidworksRetryTargets: ["_model"] };
+  assert.equal(retryRequest(original, "_model").version, 0);
+  const child = { id: "new", kind: "solidworks_mcp", status: "completed", thread: "chat", continuation: { status: "failed" } };
+  original.continuation = { status: "queued", taskId: child.id };
+  assert.equal(currentTask("old", new Map([["old", original], ["new", child]])), child);
+  assert.equal(taskState(child).label, "续建规划失败");
+});
 
 test("incomplete event histories still show only the current step as running", () => {
   const cases = {
@@ -93,6 +132,17 @@ test("a generated file with a save error has no successful export step", () => {
   assert.equal(taskState(task).tone, "warning");
 });
 
+test("static assembly status ignores old acceptance results but preserves delivery errors", () => {
+  for (const [status, label] of [["failed", "验收未通过"], ["incomplete", "验收待复核"]]) {
+    const task = { kind: "solidworks_mcp", status: "completed", plan: { stageKind: "static" },
+      result: { projectAcceptance: { status } } };
+    assert.equal(taskState(task).label, "已完成");
+    assert.equal(taskState({ ...task, plan: { stageKind: "motion" } }).label, label);
+    task.result.saveError = "保存失败";
+    assert.equal(taskState(task).label, "保存异常");
+  }
+});
+
 test("only completed drawings flag failed or unconfirmed acceptance checks", () => {
   const task = drawing("plate", "modify");
   const checks = [{ passed: true }, { passed: false }, { passed: null }, {}];
@@ -149,4 +199,16 @@ test("transmission evidence can be exported during preflight and after pose samp
   assert.match(html, /已移除/);
   assert.match(html, /限位恢复后读数/);
   assert.match(html, /<td>25<\/td>/);
+});
+
+test("batch navigation retains previous deliveries and replaces only retries of the same batch", () => {
+  const batch = (id, current, taskId) => [id, { id, thread: "t", kind: "solidworks_mcp", continuation: { taskId },
+    plan: { deliveryId: "d", deliveryProgress: { current, titles: ["base", "frame", "arm"] } } }];
+  const byId = new Map([batch("failed", 1, "retry"), batch("retry", 1, "second"), batch("second", 2, "third")]);
+  const ids = () => messageBatches("failed", byId).map(task => task.id);
+  assert.deepEqual(ids(), ["retry", "second"]);
+  byId.set(...batch("third", 3, "failed"));
+  assert.deepEqual(ids(), ["retry", "second", "third"]);
+  assert.equal(currentTask("failed", byId).id, "third");
+  assert.deepEqual(messageBatches("missing", byId), []);
 });

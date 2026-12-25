@@ -1,4 +1,4 @@
-"""Keep the private SolidWorks process outside the disposable MCP stdio process tree."""
+"""Schedule foreground SolidWorks sessions and track their process identities."""
 import asyncio
 import json
 import os
@@ -7,11 +7,9 @@ import subprocess
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from time import time
-from typing import Literal
 from uuid import uuid4
 
 
-SolidWorksMode = Literal["background", "foreground"]
 CURRENT_SOLIDWORKS_TASK = ContextVar("current_solidworks_task", default=None)
 SOLIDWORKS_SESSIONS = {}
 LAST_USED = {}
@@ -41,8 +39,12 @@ async def watch_session(lock, instance):
             SOLIDWORKS_SESSIONS.pop(instance, None)
 
 
+class NoEligibleWorker(Exception):
+    """Every configured slot was excluded by the caller."""
+
+
 class SolidWorksWorkers:
-    """Lease private SolidWorks instances for the full lifetime of a modeling job."""
+    """Lease the primary or additional SolidWorks instances for the full lifetime of a modeling job."""
 
     def __init__(self, count: int):
         self.limit = count
@@ -55,10 +57,17 @@ class SolidWorksWorkers:
             self.condition.notify_all()
 
     @asynccontextmanager
-    async def lease(self, title=None):
+    async def lease(self, title=None, *, exclude=(), preferred=None):
         async with self.condition:
-            await self.condition.wait_for(lambda: any(i not in self.active for i in range(1, self.limit + 1)))
-            worker = next(i for i in range(1, self.limit + 1) if i not in self.active)
+            while True:
+                eligible = [i for i in range(1, self.limit + 1) if i not in exclude]
+                if not eligible:
+                    raise NoEligibleWorker
+                available = [i for i in eligible if i not in self.active]
+                if available:
+                    worker = preferred if preferred in available else available[0]
+                    break
+                await self.condition.wait()
             self.active[worker] = title or "SolidWorks 建模"
         try:
             yield worker
@@ -77,7 +86,7 @@ def parallel_worker_count() -> int:
 
 
 def worker_state(directory: Path, worker: int) -> Path:
-    return directory / ("background.json" if worker == 1 else f"background-worker-{worker}.json")
+    return directory / ("primary.json" if worker == 1 else f"extra-{worker}.json")
 
 
 def instance_limit(directory: Path) -> int:
@@ -100,27 +109,6 @@ def save_instance_limit(directory: Path, value: int):
         pending.unlink(missing_ok=True)
 
 
-def configured_mode(directory: Path) -> SolidWorksMode:
-    try:
-        mode = (directory / "run-mode").read_text(encoding="ascii").strip()
-    except FileNotFoundError:
-        mode = ""
-    if mode in ("background", "foreground"):
-        return mode
-    legacy = os.getenv("SOLIDWORKS_MCP_HEADLESS", "1").strip().lower()
-    return "foreground" if legacy in {"0", "false", "off", "no"} else "background"
-
-
-def save_mode(directory: Path, mode: SolidWorksMode) -> None:
-    directory.mkdir(parents=True, exist_ok=True)
-    pending = directory / f"run-mode-{uuid4().hex}.pending"
-    try:
-        pending.write_text(mode, encoding="ascii")
-        pending.replace(directory / "run-mode")
-    finally:
-        pending.unlink(missing_ok=True)
-
-
 def _created(pid):
     import win32api
     import win32event
@@ -134,54 +122,42 @@ def _created(pid):
         handle.Close()
 
 
-def background_pid(state: Path, exe: Path | None) -> int:
-    # Called under the same SolidWorks lock as MCP startup and shutdown.
-    import pywintypes
-    state.parent.mkdir(parents=True, exist_ok=True)
+def remember_worker(directory: Path, worker: int, pid: int, created: float):
+    directory.mkdir(parents=True, exist_ok=True)
+    pending = directory / f"worker-{uuid4().hex}.pending"
     try:
-        info = json.loads(state.read_text(encoding="utf-8"))
-        pid = info["pid"]
-        if isinstance(pid, int) and pid > 0 and _created(pid) == info["created"]:
-            return pid
-    except (FileNotFoundError, ProcessLookupError, ValueError, KeyError, pywintypes.error):
-        pass
+        info = {"pid": pid, "created": created, "worker": worker, "extra": worker > 1}
+        pending.write_text(json.dumps(info), encoding="utf-8")
+        pending.replace(worker_state(directory, worker))
+    finally:
+        pending.unlink(missing_ok=True)
+
+
+def launch_worker(directory: Path, worker: int, exe: Path | None):
+    """Launch outside the disposable MCP process tree with normal window visibility."""
     if not exe or not exe.is_file() or exe.name.lower() != "sldworks.exe":
-        raise RuntimeError("Set SOLIDWORKS_EXE to the installed SLDWORKS.exe")
-    startup = subprocess.STARTUPINFO()
-    startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-    startup.wShowWindow = 0
-    # Start a full SolidWorks process. OLE embedding activation can reuse an
-    # existing COM server or exit before registering its own PID in the ROT.
-    process = subprocess.Popen([str(exe)], cwd=exe.parent,
-                               startupinfo=startup, stdin=subprocess.DEVNULL,
+        raise RuntimeError("请配置 SOLIDWORKS_EXE 指向已安装的 SLDWORKS.exe。")
+    directory.mkdir(parents=True, exist_ok=True)
+    process = subprocess.Popen([str(exe)], cwd=exe.parent, stdin=subprocess.DEVNULL,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
-    pid = process.pid
-    try:
-        created = _created(pid)
-    except (ProcessLookupError, pywintypes.error) as exc:
-        raise RuntimeError(f"SolidWorks PID {pid} 在启动后退出。") from exc
-    tmp = state.with_suffix(".tmp")
-    tmp.write_text(json.dumps({"pid": pid, "created": created}), encoding="utf-8")
-    tmp.replace(state)
-    return pid
+    created = _created(process.pid)
+    remember_worker(directory, worker, process.pid, created)
+    return process.pid
 
 
-def managed_workers(directory: Path) -> dict:
-    if os.name != "nt":
-        return {}
-    import pywintypes
+def managed_workers(directory: Path, processes: list[dict]) -> dict:
+    """Only current-session identities from the foreground registry are eligible."""
+    live = {(row["pid"], row["created"]): row for row in processes}
     workers = {}
     for worker in range(1, 5):
         try:
             item = json.loads(worker_state(directory, worker).read_text(encoding="utf-8"))
-            pid = item["pid"]
-            if isinstance(pid, int) and pid > 0 and _created(pid) == item["created"]:
-                workers[worker] = item
-        except (OSError, ValueError, TypeError, KeyError, pywintypes.error):
+            if item["worker"] != worker or item["extra"] is not (worker > 1):
+                continue
+            row = live.pop((item["pid"], item["created"]), None)
+            if row is not None:
+                workers[worker] = row
+        except (OSError, ValueError, TypeError, KeyError):
             continue
     return workers
-
-
-def managed_pids(directory: Path) -> list[int]:
-    return [item["pid"] for item in managed_workers(directory).values()]

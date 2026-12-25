@@ -5,6 +5,7 @@ import { workspaceRequest } from "../lib/local-workspace";
 import { useRunningThreads } from "../lib/chat-context";
 import Icon from "./ui-icon";
 import Button from "./ui/button";
+import IconButton from "./ui/icon-button";
 import { WorkspaceLinks } from "./workbench-navigation";
 
 const THREAD_PAGE_SIZE = 5;
@@ -84,7 +85,7 @@ export function ScopeEditor({ editor, projects, save, close }) {
   const [name, setName] = useState(project?.name ?? "");
   const [description, setDescription] = useState(project?.description ?? "");
   const [projectId, setProjectId] = useState(item.projectId ?? "");
-  const [binding, setBinding] = useState(item.binding);
+  const [binding, setBinding] = useState(project?.binding);
   const [wpsTemplate, setWpsTemplate] = useState(item.wpsTemplate ?? "");
   const [wpsTemplates, setWpsTemplates] = useState([]);
   const [cadTemplate, setCadTemplate] = useState(item.cadTemplate ?? "");
@@ -103,11 +104,10 @@ export function ScopeEditor({ editor, projects, save, close }) {
   const [busy, setBusy] = useState(null);
   const [error, setError] = useState("");
   useEffect(() => { dialog.current.showModal(); }, []);
-  const inherited = projects.find(value => value.id === projectId)?.binding;
   async function choose() {
     setBusy("choose"); setError("");
     try {
-      const result = await workspaceRequest({ action: "choose-workspace", binding: binding?.id ?? inherited?.id });
+      const result = await workspaceRequest({ action: "choose-workspace", binding: binding?.id });
       if (result.binding) setBinding(result.binding);
     } catch (error) { setError(error.message); }
     finally { setBusy(null); }
@@ -116,7 +116,7 @@ export function ScopeEditor({ editor, projects, save, close }) {
     event.preventDefault();
     if (busy) return;
     if (!project) {
-      save({ ...item, projectId: projectId || null, binding, cadTemplate, wpsTemplate });
+      save({ ...item, projectId: projectId || null, cadTemplate, wpsTemplate });
       return;
     }
     const projectName = name.trim();
@@ -138,37 +138,40 @@ export function ScopeEditor({ editor, projects, save, close }) {
   return <dialog ref={dialog} aria-labelledby="scope-dialog-title" className="settings-dialog scope-dialog" onCancel={event => {
     event.preventDefault(); if (!busy) close();
   }}>
-    <form className="connection-form" onSubmit={submit}>
-      <h2 id="scope-dialog-title">{project ? (item.id ? "项目设置" : "新建项目") : "对话设置"}</h2>
+    <form className="connection-form settings-dialog-content" onSubmit={submit}>
+      <div className="settings-heading">
+        <h2 id="scope-dialog-title">{project ? (item.id ? "项目设置" : "新建项目") : "对话设置"}</h2>
+        <IconButton icon="close" label="关闭设置" disabled={Boolean(busy)} onClick={close} />
+      </div>
       {project ? <>
         <label>项目名称<input value={name} maxLength={80} required disabled={busy === "save"} onChange={event => setName(event.target.value)} /></label>
         <label>项目介绍<textarea value={description} rows={5} maxLength={4000} disabled={busy === "save"} onChange={event => setDescription(event.target.value)} /></label>
         <p>项目介绍会随项目内的对话发给所选模型。</p>
-      </> : <label>所属项目<select value={projectId} onChange={event => setProjectId(event.target.value)}>
-        <option value="">独立对话</option>{projects.map(value => <option key={value.id} value={value.id}>{value.name}</option>)}
-      </select></label>}
-      {!project && <>
-        <label>本对话 CAD 模板<select value={cadTemplate} onChange={e => setCadTemplate(e.target.value)}>
-          <option value="">AutoCAD 默认空白图纸</option>
-          {cadTemplates.map(file => {
-            const name = typeof file === "string" ? file : file.name;
-            return <option key={name} value={name}>{name}</option>;
-          })}
+        <div className="scope-folder"><strong>项目文件夹</strong>
+          <p>{binding?.path ?? "默认在成果总文件夹下创建同名文件夹"}</p>
+          <Button disabled={Boolean(busy)} onClick={choose}>{busy === "choose" ? "等待 Windows 选择…" : "选择文件夹"}</Button>
+        </div>
+      </> : <>
+        <label>所属项目<select value={projectId} onChange={event => setProjectId(event.target.value)}>
+          <option value="">独立对话</option>{projects.map(value => <option key={value.id} value={value.id}>{value.name}</option>)}
         </select></label>
-        <label>本对话 WPS 模板<select value={wpsTemplate} onChange={e => setWpsTemplate(e.target.value)}>
-          <option value="">尚未绑定</option>
-          {wpsTemplates.map(template => <option key={template.id} value={template.id}>{template.title}</option>)}
-        </select></label>
-        <p>每个对话最多绑定一个 CAD 和一个 WPS 模板。WPS 可从同一模板生成多份文档。</p>
-        <a href={`/templates?${new URLSearchParams({ thread: item.id })}`}>管理 AutoCAD 和 WPS 模板 →</a>
+        <div className="scope-templates">
+          <label>AutoCAD 模板<select value={cadTemplate} onChange={e => setCadTemplate(e.target.value)}>
+            <option value="">默认空白图纸</option>
+            {cadTemplates.map(file => {
+              const name = typeof file === "string" ? file : file.name;
+              return <option key={name} value={name}>{name}</option>;
+            })}
+          </select></label>
+          <label>WPS 模板<select value={wpsTemplate} onChange={e => setWpsTemplate(e.target.value)}>
+            <option value="">尚未绑定</option>
+            {wpsTemplates.map(template => <option key={template.id} value={template.id}>{template.title}</option>)}
+          </select></label>
+        </div>
       </>}
-      <div className="scope-folder"><strong>{project ? "项目文件夹" : "对话工作区"}</strong>
-        <p>{binding?.path ?? inherited?.path ?? (project ? "默认在成果总文件夹下创建同名文件夹" : "在保存位置下创建对话文件夹")}</p>
-        <button type="button" disabled={Boolean(busy)} onClick={choose}>{busy === "choose" ? "等待 Windows 选择…" : "选择文件夹"}</button>
-        {!project && binding && <button type="button" disabled={Boolean(busy)} onClick={() => setBinding(undefined)}>恢复继承</button>}
-      </div>
       {error && <p role="alert">{error}</p>}
-      <div className="settings-actions"><button type="button" disabled={Boolean(busy)} onClick={close}>取消</button>
+      <div className="settings-actions">
+        <Button disabled={Boolean(busy)} onClick={close}>取消</Button>
         <Button type="submit" variant="primary" disabled={Boolean(busy || (project && !name.trim()))}>
           {busy === "save" ? "正在创建文件夹…" : "保存"}</Button></div>
     </form>

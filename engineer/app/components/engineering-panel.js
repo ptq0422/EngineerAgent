@@ -4,24 +4,26 @@ import { Fragment, useEffect, useId, useRef, useState } from "react";
 import CadVisualReview from "./cad-visual-review";
 import SolidWorksToolDirectory from "./solidworks-tool-directory";
 import SolidWorksParallelProgress from "./solidworks-parallel-progress";
+import SolidWorksRetry from "./solidworks-retry";
+import TaskTimeline from "./task-timeline";
 import WorkflowStepList from "./workflow-step-list";
 import { WorkbenchPreviewButton } from "./file-preview";
 import DwgPreview from "./dwg-preview";
 import Icon from "./ui-icon";
-import SolidWorksResult, { SolidWorksLiveButton, SolidWorksFilePreview, solidWorksResultFiles } from "./solidworks-result";
+import SolidWorksResult, { inspectionLabel, isBuildInspection, SolidWorksLiveButton, SolidWorksFilePreview, solidWorksResultFiles } from "./solidworks-result";
 import EmptyState from "./ui/empty-state";
 import Button from "./ui/button";
 import IconButton from "./ui/icon-button";
 import ToolCallList from "./tool-call-card";
 import { solidWorksFirstFailure, solidWorksReviewSteps } from "../lib/solidworks-review";
-import useThreadTasks, { activeTaskStatuses, readThreadTasks } from "../hooks/use-thread-tasks";
+import useThreadTasks, { activeTaskStatuses } from "../hooks/use-thread-tasks";
 import { WebReferences } from "./web-reference";
-import TaskAcceptance, { AcceptanceProgress, CadDeliveryStatus, hasTaskAcceptance, TaskVersion, taskValue } from "./task-acceptance";
+import TaskAcceptance, { AcceptanceProgress, CadDeliveryStatus, hasTaskAcceptance, SolidWorksConditions, TaskVersion, taskValue } from "./task-acceptance";
 import TaskReviewSummary, { modificationScopes } from "./task-review-summary";
 import { templateProfileSummary } from "../lib/cad-template-profile";
 import { TaskExecutionTime } from "./engineering-time";
 import TaskStatus from "./task-status";
-import { currentTask, taskLabels } from "../lib/task-progress.mjs";
+import { currentTask, replanningUnit, taskLabels } from "../lib/task-progress.mjs";
 const kinds = { create: "生成图纸", modify: "修改图纸", wps: "生成文档", solidworks: "SolidWorks 零件", solidworks_mcp: "SolidWorks MCP", cad_component: "创建项目组件" };
 const propertyNames = { radius: "半径", center: "圆心", start: "起点", end: "终点", insertion_point: "插入点",
   layer: "图层", color_index: "颜色索引", text: "文字", vertices: "顶点", bulges: "凸度", closed: "闭合",
@@ -29,15 +31,8 @@ const propertyNames = { radius: "半径", center: "圆心", start: "起点", end
 const properties = value => Object.entries(value || {}).map(([key, item]) => `${propertyNames[key] || key} ${taskValue(item)}`).join(" · ");
 const show = value => typeof value === "object" ? JSON.stringify(value) : String(value ?? "—");
 const shapeNames = { circle: "圆", line: "直线", polyline: "多段线", block: "图块" };
-const parameterFields = [
-  { key: "name", label: "参数名称", maxLength: 100 },
-  { key: "value", label: "参数值", maxLength: 1000 },
-  { key: "unit", label: "单位", maxLength: 40 },
-  { key: "source", label: "来源", maxLength: 500 },
-];
 const tabs = [
   { id: "tasks", label: "任务单", icon: "task" },
-  { id: "parameters", label: "共享参数", icon: "sliders" },
   { id: "results", label: "成果", icon: "folder" },
 ];
 
@@ -61,7 +56,7 @@ function WorkflowSteps({ task }) {
       ...(task.plan.inputCheckpoint ? [["_open_checkpoint", "打开上一阶段模型副本"]] : []),
       ...(hasStep("reconnect") ? [["reconnect", "重新连接 SolidWorks"]] : []),
       ...(hasStep("repair_plane") ? [["repair_plane", "核对并修复草图基准面"]] : []),
-      ...(task.plan.geometryGuard ? solidWorksReviewSteps(task.plan) :
+      ...(task.plan.geometryGuard || task.partBatch ? solidWorksReviewSteps(task.plan) :
         (task.plan.operations?.map(step => [step.id, step.tool]) ?? [])),
     ],
     wps: [["replace", "写入设计章节"]],
@@ -74,7 +69,7 @@ function WorkflowSteps({ task }) {
     ["component_" + component.component_id, "保存 " + component.name]);
   const execution = task.kind === "cad_component" ? [...componentSteps, ["deliver", "登记组件库"]]
     : task.kind === "solidworks_mcp" ? (stagedModel ? [...operation, ["_verify_checkpoint", "保存并复验本阶段模型"]]
-      : [...operation, ["deliver", "保存执行报告"]])
+      : [...operation, ["deliver", task.partBatch ? "交付本批零件" : "保存执行报告"]])
     : [...componentSteps, ...operation, ["save", "保存"], ["validate", "校验"], ["deliver", "交付"]];
   const latest = runs.filter(run => run.id !== "planning").at(-1);
   const events = new Map((latest?.events ?? []).filter(event => event.kind === "step").map(event => [event.name, event.status]));
@@ -138,11 +133,12 @@ function AnnotationTable({ geometry }) {
   </table></div>;
 }
 
-function SolidWorksRequirements({ requirements }) {
+function SolidWorksRequirements({ requirements, title = "必要建模参数" }) {
   const { parameters, notice } = requirements;
-  return <section aria-label="必要建模参数">
-    <h4>必要建模参数</h4>
+  return <section aria-label={title}>
+    <h4>{title}</h4>
     {notice && <p>{notice}</p>}
+    <SolidWorksConditions conditions={requirements.conditions} />
     {requirements.rejected?.map((item, i) => <p key={i}>来源待核对 · {item.parameter} · {item.reason}</p>)}
     {parameters.length ? <div className="confirmation-scroll" role="region" tabIndex={0} aria-label="必要建模参数表">
       <table>
@@ -152,7 +148,8 @@ function SolidWorksRequirements({ requirements }) {
             <td>{target || "—"}</td>
             <th scope="row">{parameter}{id && <small>{id}</small>}</th>
             <td>{specification}{rule?.instances > 1 && <small>逐一核对 {rule.instances} 处</small>}{criteria && <small>验收条件</small>}
-              {comparison?.unit && <small>单位 {comparison.unit === "count" ? "个" : comparison.unit}</small>}
+              {comparison?.unit && <small>单位 {comparison.unit === "count"
+                ? (rule?.op === "component_type_count" ? "种" : "个") : comparison.unit}</small>}
               {comparison?.tolerance != null && <small>允许偏差 ±{comparison.tolerance}{" "}
                 {comparison.toleranceUnit ?? comparison.unit}</small>}</td>
             <td>{source}<small>{quote}</small>
@@ -214,7 +211,11 @@ function openTaskDrawing(task, threadId, name) {
   }));
 }
 
-export function TaskReviewDialog({ task, threadId, currentVersion, view, setView, refresh, onClose, stopButton, stopFeedback }) {
+function hasVisibleSuccessor(task, tasks) {
+  return task.projectSuccessor && !tasks.find(item => item.id === task.projectSuccessor)?.plan.staticRepair;
+}
+
+export function TaskReviewDialog({ task, tasks = [], threadId, currentVersion, view, setView, refresh, onClose, stopButton, stopFeedback }) {
   const dialog = useRef(null);
   const heading = useRef(null);
   const titleId = useId();
@@ -223,7 +224,7 @@ export function TaskReviewDialog({ task, threadId, currentVersion, view, setView
   const canViewAcceptance = hasTaskAcceptance(task);
   const solidworks = task.kind.startsWith("solidworks");
   const modelFile = solidworks && completed && solidWorksResultFiles(task, threadId)[0];
-  const name = task.result?.filename || task.plan.outputTitle || kinds[task.kind];
+  const name = (task.plan.deliveryProgress && task.plan.outputTitle) || task.result?.filename || task.plan.outputTitle || kinds[task.kind];
   useEffect(() => {
     const element = dialog.current;
     element.showModal();
@@ -242,8 +243,10 @@ export function TaskReviewDialog({ task, threadId, currentVersion, view, setView
     <div className="task-review-frame">
       <header className="task-review-header">
         <div>
-          <span className="task-review-context">{task.plan.motionTask ? (acceptance ? "运动验收" : "运动任务单")
-            : task.plan.stageKind === "static" ? (acceptance ? "静态验收" : "静态建模任务单")
+          <span className="task-review-context">{acceptance && task.modelCheck ? "模型校核智能体"
+            : acceptance && isBuildInspection(task) ? "建模检查" : task.plan.motionTask ? (acceptance ? "运动验收" : "运动任务单")
+            : task.plan.staticRepair ? (acceptance ? "修复验收" : "静态修复工单")
+            : task.plan.stageKind === "static" ? "静态建模任务单"
             : acceptance ? (solidworks ? "模型验收" : "图纸验收") : "任务单"}</span>
           <h2 id={titleId} ref={heading} tabIndex={-1}>{name}</h2>
         </div>
@@ -258,14 +261,14 @@ export function TaskReviewDialog({ task, threadId, currentVersion, view, setView
           {completed && task.result?.verified && ["create", "modify"].includes(task.kind) &&
             <CadVisualReview task={task} threadId={threadId} refresh={refresh} />}
           <TaskAcceptance task={task} />
-          <MotionLauncher task={task} threadId={threadId} currentVersion={currentVersion} refresh={refresh} />
         </> : <Plan key={`${task.id}:${task.revision}`} task={task} threadId={threadId} currentVersion={currentVersion} refresh={refresh}
+          showSuccessor={hasVisibleSuccessor(task, tasks)}
           closeReview={() => dialog.current?.close()} />}
       </div>
       {(canViewAcceptance || acceptance || modelFile || stopButton || (solidworks && task.parallelProgress?._model?.preview)) && <footer className="task-review-footer">
         {(canViewAcceptance || acceptance) && <Button size="sm" data-tutorial-target={!acceptance ? "acceptance-view" : undefined}
           onClick={() => setView(acceptance ? "plan" : "acceptance")}>
-          {acceptance ? "查看任务单" : "查看验收"}
+          {acceptance ? "查看任务单" : inspectionLabel(task)}
         </Button>}
         {completed && ["create", "modify"].includes(task.kind) && <Button size="sm" variant="primary" icon="eye"
           aria-controls="workbench-preview" data-tutorial-target="acceptance-drawing" onClick={() => {
@@ -293,52 +296,50 @@ function PartDimensions({ part }) {
   </dl>;
 }
 
-function MotionLauncher({ task, threadId, currentVersion, refresh }) {
-  const [note, setNote] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  if (task.kind !== "solidworks_mcp" || task.status !== "completed" || task.plan.motionTask ||
-      !task.plan.parallelBuild?.assembly || !task.result?.assemblyReference || !task.parallelProgress?._assembly?.verifiedReferences ||
-      task.outdated || (currentVersion != null && task.parameterVersion != null && currentVersion !== task.parameterVersion)) return null;
-  const latest = task.motionChildren?.at(-1);
-  const count = task.plan.motionIntent?.parameters?.length;
-  function focus(taskId) {
-    window.dispatchEvent(new CustomEvent("engineering-task-focus", {
-      detail: { threadId, taskId, kind: task.kind, view: "plan" },
-    }));
+function focusWorkOrder(threadId, taskId, view = "plan") {
+  window.dispatchEvent(new CustomEvent("engineering-task-focus", {
+    detail: { threadId, taskId, kind: "solidworks_mcp", view },
+  }));
+}
+
+export function MotionHistory({ tasks, linked }) {
+  const [selected, setSelected] = useState("");
+  const projects = new Map();
+  for (const item of tasks) {
+    const source = item.plan.motionTask?.sourceAssembly;
+    if (!source || item.outdated || item.continuation?.taskId) continue;
+    if (!projects.has(source)) projects.set(source, []);
+    projects.get(source).push(item);
   }
-  async function generate() {
-    setBusy(true);
-    setError("");
-    try {
-      const child = await action(threadId, { action: "plan_motion", task_id: task.id, revision: task.revision, motion_note: note });
-      await refresh();
-      focus(child.id);
-    } catch (e) { setError(e.message); }
-    finally { setBusy(false); }
-  }
-  return <section className="sw-motion-launch" aria-label="可选运动任务">
+  if (!projects.size) return null;
+  const project = projects.has(selected) ? selected : projects.keys().next().value;
+  const children = projects.get(project);
+  const child = children[0];
+  const byId = new Map(tasks.map(row => [row.id, row]));
+  const showTimeline = ![...linked].some(id => currentTask(id, byId)?.id === child.id);
+  const actions = <div className="sw-motion-history">
     <div className="sw-project-title">
-      <strong>运动任务 · 可选</strong>
-      {latest && <Button size="sm" onClick={() => focus(latest)}>查看最近任务单</Button>}
+      {projects.size > 1 ? <select aria-label="选择运动源总装" value={project} onChange={e => setSelected(e.target.value)}>
+        {Array.from(projects.keys(), path => <option key={path} value={path} title={path}>
+          {path.split(/[\\/]/).at(-1)}
+        </option>)}
+      </select> : <strong title={project}>{project.split(/[\\/]/).at(-1)} · 运动任务</strong>}
     </div>
-    <p>{count > 0 ? "已保留 " + count + " 项运动需求。" : "将结合原对话和已交付总装规划工况。"}确认后另建运动总装，原文件保持不变。</p>
-    <details open={error ? true : undefined}>
-      <summary>补充运动要求</summary>
-      <textarea aria-label="补充运动要求" rows={3} maxLength={2000} value={note} disabled={busy}
-        placeholder="可补充驱动件、参考件、方向、行程或角度范围" onChange={e => setNote(e.target.value)} />
-    </details>
-    {error && <p role="alert">{error}</p>}
-    <div className="sw-project-actions">
-      <Button variant="primary" size="sm" disabled={busy} onClick={() => void generate()}>
-        {busy ? "正在规划工况…" : "生成运动任务单"}
-      </Button>
-      <small>生成后先核对，再执行</small>
-    </div>
+    {children.length > 1 && <details className="task-timeline-details">
+      <summary><Icon name="chevron" />历史运动任务单<span>{children.length - 1} 份</span></summary>
+      {children.slice(1).map(item => <Button size="sm" key={item.id}
+        onClick={() => focusWorkOrder(child.thread, item.id)}>{item.plan.outputTitle} · {new Date(item.createdAt).toLocaleString()}</Button>)}
+    </details>}
+  </div>;
+  if (showTimeline) return <TaskTimeline task={child} key={child.id} threadId={child.thread}>{actions}</TaskTimeline>;
+  if (children.length === 1 && projects.size === 1) return null;
+  return <section className="task-timeline" aria-label="历史运动任务单">
+    <header className="task-timeline-head"><Icon name="task" /><strong>历史运动任务单</strong></header>
+    {actions}
   </section>;
 }
 
-function ResultRow({ task, threadId, currentVersion, onAcceptance, refresh }) {
+function ResultRow({ task, threadId, currentVersion, onAcceptance }) {
   const wps = task.kind === "wps";
   const solidworks = task.kind === "solidworks";
   const name = task.result?.filename || task.result?.savedPath?.split(/[\\/]/).at(-1) ||
@@ -357,7 +358,6 @@ function ResultRow({ task, threadId, currentVersion, onAcceptance, refresh }) {
     return <li className="model-result">
       <SolidWorksResult task={task} threadId={threadId}
         onAcceptance={hasTaskAcceptance(task) ? () => onAcceptance(task.id) : undefined} />
-      <MotionLauncher task={task} threadId={threadId} currentVersion={currentVersion} refresh={refresh} />
       {otherFiles.length > 0 && <details className="task-history">
         <summary>其他成果 ({otherFiles.length})</summary>
         <ul className="result-files" aria-label="其他成果文件">{otherFiles.map(file =>
@@ -405,13 +405,14 @@ async function action(threadId, body) {
   return data;
 }
 
-function Plan({ task, threadId, refresh, currentVersion, closeReview }) {
+function Plan({ task, threadId, refresh, currentVersion, closeReview, showSuccessor }) {
   const [agreed, setAgreed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [preview, setPreview] = useState(null);
   const [previewOpen, setPreviewOpen] = useState(false);
   const plan = task.plan;
+  const [motionNote, setMotionNote] = useState(plan.pendingMotion?.note || "");
   const originalTargets = [...new Set((plan.rows ?? []).map(row => row.handle))];
   const scopeOptions = [...new Set((plan.seedRows ?? []).map(row => row.handle))];
   const [selected, setSelected] = useState(originalTargets);
@@ -423,7 +424,7 @@ function Plan({ task, threadId, refresh, currentVersion, closeReview }) {
   const waitingForDependency = ["awaiting_confirmation", "queued"].includes(task.status)
     && Boolean(plan.dependsOn) && task.dependencyPending !== false;
   const canConfirm = task.status === "awaiting_confirmation" && !outdated && !task.reportOutdated && !task.pendingWebRecommendation && !waitingForDependency;
-  const canRetry = task.kind !== "solidworks_mcp" && task.status === "failed" && task.retryable !== false &&
+  const canRetry = !["solidworks", "solidworks_mcp"].includes(task.kind) && task.status === "failed" && task.retryable !== false &&
     task.confirmedRevision === task.revision && !outdated && !task.reportOutdated;
   async function run(body) {
     setBusy(true); setError(""); setAgreed(false);
@@ -454,7 +455,7 @@ function Plan({ task, threadId, refresh, currentVersion, closeReview }) {
     }).then(setPreview).catch(e => { if (!controller.signal.aborted) setError(e.message); });
     return () => controller.abort();
   }, [previewOpen, fileUrl, task.kind, plan.source]);
-  const confirm = canConfirm && <div className="task-confirm" data-tutorial-target="task-confirm">
+  const confirm = canConfirm && !plan.pendingMotion && <div className="task-confirm" data-tutorial-target="task-confirm">
     <label><input type="checkbox" checked={agreed} disabled={busy || scopeChanged} onChange={e => setAgreed(e.target.checked)} />我已核对本版本参数、目标及影响范围</label>
     {task.kind === "create" && <Button variant="ghost" disabled={busy} className="cad-return-chat"
       onClick={() => {
@@ -511,19 +512,30 @@ function Plan({ task, threadId, refresh, currentVersion, closeReview }) {
       <h4>建议默认参数</h4>
       <ul>{plan.geometry.assumptions.map((value, index) => <li key={index}>{value}</li>)}</ul>
     </section>}
-    {task.projectSuccessor && <div className="sw-project-actions"><Button size="sm" onClick={() =>
+    {plan.staticRepair && <section className="sw-motion-case" aria-label="静态修复工单">
+      <strong>静态修复工单 · {plan.staticRepair.issues.length} 项</strong>
+      <p>{plan.staticRepair.rebuild.length ? "另建 " + plan.staticRepair.rebuild.join("、") : "只重新取证和验收，保留全部模型。"}</p>
+      {plan.staticRepair.reuse.length > 0 && <p>复用 {plan.staticRepair.reuse.join("、")}</p>}
+      {plan.staticRepair.issues.map((issue, index) => <div className="sw-motion-binding" key={index}>
+        <div><b>{issue.action === "rebuild" ? "修复" : "复测"}</b>　{issue.id} · {issue.parameter} · {issue.document || issue.target}
+          <small>要求 {show(issue.specification ?? "—")}　原读数 {show(issue.actual ?? "未取得")} {issue.unit}</small>
+          {issue.detail && <small>{issue.detail}</small>}
+        </div>
+      </div>)}
+    </section>}
+    {showSuccessor && <div className="sw-project-actions"><Button size="sm" onClick={() =>
       window.dispatchEvent(new CustomEvent("engineering-task-focus", {
         detail: { threadId, taskId: task.projectSuccessor, kind: task.kind, view: "plan" },
       }))}>查看后续任务单</Button></div>}
-    {!task.projectSuccessor && plan.parallelBuild?.assembly && ["failed", "interrupted", "completed"].includes(task.status) && !outdated &&
+    {!replanningUnit(task) && !task.projectSuccessor && plan.parallelBuild?.assembly && ["failed", "interrupted", "completed"].includes(task.status) && !outdated &&
       <div className="sw-project-actions">
         {task.status !== "completed" && <Button size="sm" disabled={busy} onClick={() => void run({ action: "resume_project" })}>
           复用零件继续工程</Button>}
         {task.parallelProgress?._assembly?.verifiedReferences && <Button size="sm" disabled={busy}
-          onClick={() => void run({ action: "inspect_project" })}>{plan.motionTask ? "复测运动" : "重新验收总装"}</Button>}
+          onClick={() => void run({ action: "inspect_project" })}>{plan.motionTask ? "重新读取运动轨迹" : "重新检查总装"}</Button>}
       </div>}
-    <MotionLauncher task={task} threadId={threadId} currentVersion={currentVersion} refresh={refresh} />
-    {plan.parallelBuild ? <SolidWorksParallelProgress task={task} showPlan beforePreview={closeReview} /> : !plan.reportRows && <WorkflowSteps task={task} />}
+    {plan.parallelBuild ? <SolidWorksParallelProgress task={task} showPlan beforePreview={closeReview} /> :
+      replanningUnit(task) ? <p role="status">正在重新规划执行任务单…</p> : !plan.reportRows && <WorkflowSteps task={task} />}
     <WebReferences sources={plan.webSources} />
     {plan.projectComponents?.length > 0 && <section className="task-resources" aria-label="待创建的项目组件">
       <h4>待创建的项目组件</h4>
@@ -531,7 +543,7 @@ function Plan({ task, threadId, refresh, currentVersion, closeReview }) {
         {component.name} · compenent/{component.file} · {component.unit}
       </li>)}</ul>
     </section>}
-    {task.kind === "solidworks_mcp" && <section className="task-resources" aria-label="SolidWorks 任务目标">
+    {task.kind === "solidworks_mcp" && !plan.motionTask && <section className="task-resources" aria-label="SolidWorks 任务目标">
       <h4>SolidWorks 任务目标</h4>
       {plan.modelingStage && <>
         <p>第 {plan.modelingStage.index + 1} / {plan.modelingStage.milestones.length} 阶段</p>
@@ -560,7 +572,8 @@ function Plan({ task, threadId, refresh, currentVersion, closeReview }) {
     {task.kind === "solidworks" && <section aria-label="SolidWorks 建模参数">
       <h4>SolidWorks 建模参数</h4><PartDimensions part={plan.radialPart} />
     </section>}
-    {plan.modelRequirements && <SolidWorksRequirements requirements={plan.modelRequirements} />}
+    {plan.modelRequirements && !plan.motionTask && <SolidWorksRequirements requirements={plan.modelRequirements}
+      title={plan.pendingMotion ? "运动需求" : "必要建模参数"} />}
     {task.kind === "create" && <>{plan.planV2
       ? <CadPlanTable plan={plan.planV2} requirements={plan.requirements} />
       : <><GeometryTable entities={plan.geometry.entities} unit={plan.unit} /><AnnotationTable geometry={plan.geometry} /></>}
@@ -700,7 +713,7 @@ function Plan({ task, threadId, refresh, currentVersion, closeReview }) {
     </>)}
     {parameterSnapshot}
   </>;
-  const firstFailure = solidWorksFirstFailure(task);
+  const firstFailure = !replanningUnit(task) && solidWorksFirstFailure(task);
   return <div className="engineering-plan">
     {firstFailure && <p role="status" className="task-warning">{firstFailure}</p>}
     {plan.cadReportSource && <p>来源 DWG 摘要 {plan.cadReportSource.sha256.slice(0, 16)}　复核时间 {plan.cadReportSource.checkedAt}</p>}
@@ -714,7 +727,7 @@ function Plan({ task, threadId, refresh, currentVersion, closeReview }) {
     </TaskReviewSummary>}
     {task.nextAttempt === "automatic" && <p role="status">首次执行失败，已安排自动重试（1/1）。</p>}
     {task.attempt > 1 && <small>已启动 {task.attempt} 次执行</small>}
-    {task.error && !task.failureNoteInChat && task.error !== firstFailure &&
+    {!replanningUnit(task) && task.error && !task.failureNoteInChat && task.error !== firstFailure &&
       <p role="status" className="task-warning">{task.error}</p>}
     {task.repairDraft && <details className="task-plan-details">
       <summary>查看未执行的修复草案</summary>
@@ -738,6 +751,7 @@ function Plan({ task, threadId, refresh, currentVersion, closeReview }) {
           下载部分模型
         </a>
       </div>}
+    {!plan.parallelBuild && <SolidWorksRetry task={task} />}
     {canRetry && <Button variant="primary" icon="refresh" disabled={busy}
       onClick={() => void run({ action: "retry", version: task.attempt ?? 0 })}>{busy ? "提交中…" : "重试"}</Button>}
     <details className="task-history"><summary>执行记录</summary>
@@ -745,18 +759,38 @@ function Plan({ task, threadId, refresh, currentVersion, closeReview }) {
       <ol>{task.events.map((event, i) => <li key={i}>{taskLabels[event.status] || event.status} · {new Date(event.at).toLocaleString()}</li>)}</ol>
     </details>
     {error && <p role="alert">{error}</p>}
+    {plan.pendingMotion && <section className="task-confirm">
+      <label>运动工况<textarea value={motionNote} maxLength={2000} disabled={busy || !canConfirm}
+        onChange={e => setMotionNote(e.target.value)} /></label>
+      {plan.pendingMotion.question && <p role="status">{plan.pendingMotion.question}</p>}
+      {canConfirm && <Button variant="primary" disabled={busy}
+        onClick={() => void run({ action: "prepare_motion", motion_note: motionNote })}>
+        {busy ? "正在规划…" : "生成运动任务单"}
+      </Button>}
+    </section>}
     {confirm}
   </div>;
 }
 
-export default function EngineeringPanel({ threadId, kind, refreshKey, onDelivered = null, tasks: provided = null,
-  stopButton = null, stopFeedback = null }) {
-  const local = useThreadTasks(provided ? null : threadId, { kind, refreshKey, pollInterval: 1000 });
-  const [draft, setDraft] = useState(null);
-  const lastParameterName = useRef(null);
-  const focusNewParameter = useRef(false);
-  const [error, setError] = useState("");
-  const [saving, setSaving] = useState(false);
+export function WpsTaskReview({ threadId, taskId }) {
+  const { tasks, parameters, refresh, loaded, error } = useThreadTasks(threadId, { kind: "wps" });
+  const task = tasks.find(item => item.id === taskId && item.kind === "wps");
+  const [view, setView] = useState(null);
+  if (!task) return <p role="status">{error || (loaded ? "未找到任务单，请返回对话查看。" : "正在读取任务单…")}</p>;
+  return <>
+    <div className="resource-actions">
+      <TaskStatus task={task} />
+      <Button size="sm" icon="task" data-tutorial-target="wps-review" aria-haspopup="dialog"
+        onClick={() => setView("plan")}>{task.status === "awaiting_confirmation" ? "核对任务单" : "查看任务单"}</Button>
+    </div>
+    {error && <p role="alert">{error}</p>}
+    {task.status === "completed" && <ul className="result-list"><ResultRow task={task} threadId={threadId} /></ul>}
+    {view && <TaskReviewDialog task={task} tasks={tasks} threadId={threadId} currentVersion={parameters.version}
+      view={view} setView={setView} refresh={refresh} onClose={() => setView(null)} />}
+  </>;
+}
+
+export default function EngineeringPanel({ threadId, onDelivered, tasks: threadTasks, stopButton, stopFeedback }) {
   const [opened, setOpened] = useState(false);
   const [tab, setTab] = useState("tasks");
   const [review, setReview] = useState(null);
@@ -765,11 +799,8 @@ export default function EngineeringPanel({ threadId, kind, refreshKey, onDeliver
   const previousStatuses = useRef(new Map());
   const initializedStatuses = useRef(false);
 
-  // 由 AgentPanel 传入时共用同一份任务数据，避免两个面板各自轮询。
-  const { tasks, parameters, refresh } = provided ?? local;
-  const loaded = Boolean(provided) || local.loaded;
-  const errorMessage = error || (provided ?? local).error;
-  const reviewTask = review && currentTask(review.taskId, new Map(tasks.map(task => [task.id, task])));
+  const { tasks, parameters, refresh, loaded, error } = threadTasks;
+  const reviewTask = review && tasks.find(task => task.id === review.taskId);
 
   useEffect(() => {
     if (!onDelivered) return;
@@ -800,51 +831,24 @@ export default function EngineeringPanel({ threadId, kind, refreshKey, onDeliver
       previousStatuses.current.set(task.id, task.status);
     }
   }, [tasks, loaded, threadId]);
-  const visible = tasks.filter(task => task.kind in kinds && (!kind || task.kind === kind));
-  const pending = visible.filter(task => !task.reportOutdated && activeTaskStatuses.includes(task.status));
-  const results = visible.filter(task => task.status === "completed");
+  const replaced = new Set(tasks.filter(task => !task.plan?.deliveryId).map(task => task.manualRetry?.sourceId).filter(Boolean));
+  const visible = tasks.filter(task => task.kind in kinds && !replaced.has(task.id));
+  const pending = visible.filter(task => !task.reportOutdated && (activeTaskStatuses.includes(task.status) || replanningUnit(task)));
+  const results = tasks.filter(task => task.kind in kinds && task.status === "completed");
   const waiting = pending.filter(task => task.status === "awaiting_confirmation").length;
   const requiresAttention = waiting > 0;
   const [dismissed, setDismissed] = useState(false);
   useEffect(() => { if (!requiresAttention) setDismissed(false); }, [requiresAttention]);
-  const expanded = Boolean(kind) || opened || (requiresAttention && !dismissed);
+  const expanded = opened || (requiresAttention && !dismissed);
   useEffect(() => {
     const handler = event => {
       const detail = event.detail;
       if (detail?.threadId !== threadId || !detail?.taskId) return;
-      const task = tasks.find(item => item.id === detail.taskId);
-      if (kind && kind !== (task?.kind || detail.kind)) return;
       setReview({ taskId: detail.taskId, view: detail.view === "acceptance" ? "acceptance" : "plan" });
     };
     window.addEventListener("engineering-task-focus", handler);
     return () => window.removeEventListener("engineering-task-focus", handler);
-  }, [threadId, kind, tasks]);
-  useEffect(() => {
-    if (!focusNewParameter.current) return;
-    focusNewParameter.current = false;
-    lastParameterName.current?.focus();
-  }, [draft?.rows.length]);
-
-  function addParameter() {
-    focusNewParameter.current = true;
-    setDraft(old => ({ ...old, rows: [...old.rows, { name: "", value: "", unit: "", source: "用户录入" }] }));
-  }
-  function edit(index, key, value) {
-    setDraft(old => ({ ...old, rows: old.rows.map((row, i) => i === index ? { ...row, [key]: value } : row) }));
-  }
-  async function saveParameters() {
-    setSaving(true);
-    setError("");
-    try {
-      await action(threadId, { action: "save_parameters", version: draft.version, rows: draft.rows });
-      setDraft(null);
-      await refresh();
-    } catch (e) {
-      setError(e.message);
-    } finally {
-      setSaving(false);
-    }
-  }
+  }, [threadId]);
   const region = id => ({ id: `${panelId}-${id}`, role: "tabpanel", "aria-labelledby": `${panelId}-tab-${id}`, hidden: tab !== id, tabIndex: 0 });
   return <>
     <details className="engineering-panel" open={expanded}>
@@ -852,7 +856,7 @@ export default function EngineeringPanel({ threadId, kind, refreshKey, onDeliver
       event.preventDefault();
       setOpened(!expanded);
       setDismissed(expanded && requiresAttention);
-    }} data-tutorial-target={kind === "wps" ? "wps-task-overview" : "task-overview"}><span className="task-panel-icon"><Icon name="task" /></span><strong>工程任务</strong>
+    }} data-tutorial-target="task-overview"><span className="task-panel-icon"><Icon name="task" /></span><strong>工程任务</strong>
       {requiresAttention && <span className="task-count" data-attention="true">{waiting} 待确认</span>}
       {pending.length > waiting && <span className="task-count">{pending.length - waiting} 进行中</span>}
       <Icon name="chevron" />
@@ -868,7 +872,7 @@ export default function EngineeringPanel({ threadId, kind, refreshKey, onDeliver
         document.getElementById(`${panelId}-tab-${tabs[next].id}`)?.focus();
       }}>
       {tabs.map(({ id, label, icon }) => <Button key={id} variant="ghost" size="sm" icon={icon} role="tab" id={`${panelId}-tab-${id}`}
-        data-tutorial-target={id === "results" ? (kind === "wps" ? "wps-results-tab" : "task-results-tab") : undefined}
+        data-tutorial-target={id === "results" ? "task-results-tab" : undefined}
         aria-selected={tab === id} aria-controls={`${panelId}-${id}`} tabIndex={tab === id ? 0 : -1} onClick={() => setTab(id)}>
         {label}{id === "results" && results.length > 0 && <span className="tab-count">{results.length}</span>}
       </Button>)}
@@ -887,54 +891,25 @@ export default function EngineeringPanel({ threadId, kind, refreshKey, onDeliver
           <TaskStatus task={task} />
           <Icon name="chevron" />
         </button>
-        {task.kind.startsWith("solidworks") && (task.status === "verifying" ||
+        {task.kind.startsWith("solidworks") && (task.modelCheck || task.status === "verifying" ||
           (task.status === "executing" && task.parallelProgress?._model?.preview)) &&
           <div className="sw-task-list-actions">
             <SolidWorksLiveButton task={task} />
-            {task.status === "verifying" && <Button size="sm" aria-haspopup="dialog"
-              onClick={() => setReview({ taskId: task.id, view: "acceptance" })}>查看验收</Button>}
+            {hasTaskAcceptance(task) && <Button size="sm" aria-haspopup="dialog"
+              onClick={() => setReview({ taskId: task.id, view: "acceptance" })}>{inspectionLabel(task)}</Button>}
           </div>}
       </Fragment>)}
-      {!kind && <SolidWorksToolDirectory />}
-    </section>
-    <section {...region("parameters")} className="shared-parameters">
-      {(draft || parameters.rows.length > 0) && <h3>共享参数 <small>版本 {draft?.version ?? parameters.version}</small></h3>}
-      {draft ? <>
-        {draft.rows.map((row, index) => <div key={index} className="parameter-row" role="group" aria-label={`参数 ${index + 1}`}>
-          {parameterFields.map(({ key, label, maxLength }) => <label key={key}>{label}
-            <input ref={key === "name" && index === draft.rows.length - 1 ? lastParameterName : null}
-              aria-label={`${label} ${index + 1}`} value={row[key]} maxLength={maxLength} disabled={saving}
-              onChange={event => edit(index, key, event.target.value)} />
-          </label>)}
-          <IconButton icon="close" size="sm" label={`移除参数 ${index + 1}`} disabled={saving}
-            onClick={() => setDraft(old => ({ ...old, rows: old.rows.filter((_, i) => i !== index) }))} />
-        </div>)}
-        <div className="parameter-actions">
-          <Button size="sm" icon="plus" disabled={saving} onClick={addParameter}>添加参数</Button>
-          <Button variant="ghost" size="sm" disabled={saving} onClick={() => setDraft(null)}>取消</Button>
-          <Button variant="primary" size="sm" disabled={saving} onClick={saveParameters}>{saving ? "正在保存…" : "保存为新版本"}</Button>
-        </div>
-      </> : <>
-        {parameters.rows.length ? <div className="confirmation-scroll" role="region" tabIndex={0} aria-label="共享参数表"><table>
-          <thead><tr><th>参数</th><th>值</th><th>单位</th><th>来源</th></tr></thead>
-          <tbody>{parameters.rows.map((row, index) => <tr key={index}>
-            {parameterFields.map(({ key }) => <td key={key}>{row[key]}</td>)}
-          </tr>)}</tbody>
-        </table></div> : <EmptyState icon="sliders" title="暂无共享参数" description="确认任务时用到的参数会记录在这里。" />}
-        <Button size="sm" icon="sliders" onClick={() => setDraft({
-          version: parameters.version, rows: parameters.rows.map(row => ({ ...row })),
-        })}>编辑共享参数</Button>
-      </>}
+      <SolidWorksToolDirectory />
     </section>
     <section {...region("results")}>
-      {results.length ? <ul className="result-list">{results.map(task => <ResultRow task={task} refresh={refresh} threadId={threadId} key={task.id} currentVersion={parameters.version}
+      {results.length ? <ul className="result-list">{results.map(task => <ResultRow task={task} threadId={threadId} key={task.id} currentVersion={parameters.version}
         onAcceptance={taskId => setReview({ taskId, view: "acceptance" })} />)}</ul>
         : <EmptyState icon="folder" title="暂无成果" description="任务执行完成后，生成的图纸与文档会列在这里。" />}
     </section>
-    {errorMessage && <p role="alert">{errorMessage}</p>}
+    {error && <p role="alert">{error}</p>}
     </div>
     </details>
-    {reviewTask && <TaskReviewDialog key={review.taskId} task={reviewTask} threadId={threadId} currentVersion={parameters.version}
+    {reviewTask && <TaskReviewDialog key={review.taskId} task={reviewTask} tasks={tasks} threadId={threadId} currentVersion={parameters.version}
       view={review.view === "acceptance" && hasTaskAcceptance(reviewTask) ? "acceptance" : "plan"}
       setView={view => setReview(request => ({ ...request, view }))} refresh={refresh} onClose={() => setReview(null)}
       stopButton={stopButton} stopFeedback={stopFeedback} />}

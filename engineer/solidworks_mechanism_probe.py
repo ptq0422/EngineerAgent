@@ -123,7 +123,7 @@ async def inspect_draft(config, path, call, publish):
         progress("初态干涉，正在定位配合原因", initialHit=initial_hit)
     else:
         state["initialInterferences"] = 0
-    for raw in config["studies"]:
+    for index, raw in enumerate(config["studies"], 1):
         spec = MechanismSpec.model_validate(raw)
         for key in ("target", "step", "total", "constraint"):
             state.pop(key, None)
@@ -137,6 +137,8 @@ async def inspect_draft(config, path, call, publish):
         if not same_document(mates.get("assembly_path"), path):
             raise ValueError("配合清单与当前装配不一致。")
         run = {}
+        if config.get("driveMates") is not None:
+            run["driveMates"] = config["driveMates"].get(f"motion-{index}", {})
         driver, fixed, lead = _binding(spec, original, mates["mates"], run, config["studies"])
         if run.get("transmissionPlan"):
             state.setdefault("transmissions", []).append({"study": spec.name, **run["transmissionPlan"]})

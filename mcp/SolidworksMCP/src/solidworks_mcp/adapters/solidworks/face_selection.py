@@ -22,8 +22,10 @@ holds the plane normal at ``[6:9]`` and origin at ``[9:12]``, and
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Any
 
+from ..topology_rules import face_type
 from .com_utils import as_list, selection_count
 from .com_utils import attempt as _attempt
 from .com_utils import flag as _flag
@@ -56,6 +58,7 @@ _ON_PLANE_M = 1e-6  # metres
 #: (#271, fixed in 2.2.0); the nearest face is always the one taken, so this only decides
 #: whether a point counts as on a face at all.
 _ON_FACE_M = 1e-4
+_AXIS_M = 1e-6  # Only an actual axis point qualifies for cylindrical recovery.
 
 
 # ---- pure helpers ---------------------------------------------------------
@@ -63,6 +66,33 @@ _ON_FACE_M = 1e-4
 
 def _dot(a: tuple[float, ...], b: tuple[float, ...]) -> float:
     return sum(x * y for x, y in zip(a, b, strict=True))
+
+
+def _wall_at_axis_point(params, point, closest):
+    """Resolve an axial station on a trimmed cylinder. All inputs are in metres."""
+    if len(params) != 7 or not all(math.isfinite(v) for v in params):
+        return None
+    length = math.hypot(*params[3:6])
+    radius = params[6]
+    if length < 1e-12 or radius <= 0:
+        return None
+    axis = tuple(v / length for v in params[3:6])
+    height = _dot(tuple(p - o for p, o in zip(point, params[:3])), axis)
+    center = tuple(o + height * v for o, v in zip(params[:3], axis))
+    if math.dist(point, center) > _AXIS_M:
+        return None
+    # Project the least parallel basis vector into the normal plane.
+    i = min(range(3), key=lambda k: abs(axis[k]))
+    radial = tuple(float(j == i) - axis[i] * v for j, v in enumerate(axis))
+    scale = radius / math.hypot(*radial)
+    probe = tuple(c + scale * r for c, r in zip(center, radial))
+    hit = closest(*probe)
+    if hit is None or len(hit) < 3 or not all(math.isfinite(v) for v in hit[:3]):
+        return None
+    delta = tuple(p - c for p, c in zip(hit[:3], center))
+    if abs(_dot(delta, axis)) > _AXIS_M or abs(math.hypot(*delta) - radius) > _AXIS_M:
+        return None  # Outside the trimmed face, e.g. another step of the same shaft.
+    return [v * 1000 for v in hit[:3]]
 
 
 def side_vector(side: str) -> tuple[float, float, float]:
@@ -332,7 +362,7 @@ class FaceEdgeSelector:
         return self._face_info(self._adapter.entity_by_id(entity_id, "face"), 0)
 
     def face_at_point(self, faces: list[FaceInfo], point_mm: list[float]) -> FaceInfo:
-        """Return the face containing ``point_mm`` (closest within 0.01 mm)."""
+        """Return the face containing ``point_mm`` (closest within 0.1 mm)."""
         q = tuple(c / 1000.0 for c in point_mm)
         best: tuple[float, FaceInfo] | None = None
         for f in faces:
@@ -347,6 +377,39 @@ class FaceEdgeSelector:
         if best is None or best[0] > _ON_FACE_M:
             raise LookupError(f"No face found at point {list(point_mm)} mm.")
         return best[1]
+
+    def mate_face(self, faces, point_mm, axial):
+        """Prefer a direct surface hit. Only axial mates can recover an axis point."""
+        try:
+            direct = self.face_at_point(faces, point_mm)
+        except LookupError:
+            if not axial:
+                raise
+        else:
+            if not axial or math.hypot(*direct.normal) < 1e-9:
+                return direct, None
+
+        point = tuple(value / 1000 for value in point_mm)
+        candidates = []
+        for face in faces:
+            if math.hypot(*face.normal) > 1e-9:
+                continue
+            _flag(self._adapter, face.handle, "GetSurface")
+            surface = _attempt(self._adapter, lambda: face.handle.GetSurface())
+            _flag(self._adapter, surface, "Identity")
+            if surface is None or face_type(_attempt(self._adapter, lambda: surface.Identity())) != "cylinder":
+                continue
+            params = as_list(_attempt(self._adapter, lambda: surface.CylinderParams))
+            wall = _attempt(self._adapter, lambda: _wall_at_axis_point(params, point, face.handle.GetClosestPointOn))
+            if wall is not None:
+                candidates.append((face, wall))
+        if len(candidates) != 1:
+            examples = [wall for _, wall in candidates[:4]]
+            raise LookupError(
+                f"Expected one cylindrical wall at this axial station, found {len(candidates)}. "
+                f"Use a part-local point on the intended wall, not its center. Candidate points (mm): {examples}"
+            )
+        return candidates[0]
 
     def plane_geometry(
         self, plane: str

@@ -25,7 +25,12 @@ class RequestAuditTests(unittest.IsolatedAsyncioTestCase):
             messages=[dict(role="user", content="按新版 Excel 更新当前图纸，另改私密参数")])
 
     async def test_mixed_instructions_and_missing_attachment_leave_no_task(self):
-        with patch.object(app, "STORE", self.store):
+        from workflow_routing import WorkflowStep
+
+        async def route(app, body, origin, *args):
+            return origin, [WorkflowStep(action="cad_revision", request=origin.content)]
+
+        with patch.object(app, "STORE", self.store), patch("chat_workflows._semantic_steps", route):
             for text in [self.body.messages[0].content, "按新版 Excel 更新当前图纸"]:
                 self.body.messages[0].content = text
                 with self.assertRaises(HTTPException):

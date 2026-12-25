@@ -116,6 +116,15 @@ def describe_mate(adapter, feature, name):
     return result
 
 
+def _gear_ratio(params):
+    values = (params.get("numerator"), params.get("denominator"))
+    if all(type(v) in (float, int) and math.isfinite(v) and v > 0 for v in values):
+        ratio = values[0] / values[1]
+        if math.isfinite(ratio) and ratio > 0:
+            return ratio
+    return None
+
+
 def mate_difference(kind, names, params, observed):
     """Report the first incompatible property, with original units retained."""
     actual = observed or {}
@@ -123,7 +132,8 @@ def mate_difference(kind, names, params, observed):
         "type": kind,
         "suppressed": False,
         "components": sorted(names),
-        **{("value" if k == "initial" else k): v for k, v in params.items()},
+        **{("value" if k == "initial" else k): v for k, v in params.items()
+           if kind != "gear" or k not in ("numerator", "denominator")},
     }
     for key, value in expected.items():
         read = actual.get(key)
@@ -149,8 +159,33 @@ def mate_difference(kind, names, params, observed):
                 "expected": value,
                 "actual": read,
                 "unit": units.get(key),
-                "components": sorted(names),
+                "components": list(names),
+                "readComponents": actual.get("components"),
             }
+    if kind == "gear":
+        # IMate2 may enumerate the gears in the opposite order. Keep the
+        # original pair intact for motion sampling and compare in A,B order.
+        requested = _gear_ratio(params)
+        ordered = list(actual["components"])
+        read = _gear_ratio(actual)
+        if ordered == list(reversed(names)) and read:
+            read = 1 / read
+        if not requested or not read or not math.isclose(requested, read, rel_tol=1e-8):
+            return {
+                "code": "MATE_PARAMETER_MISMATCH", "mate": kind, "field": "ratio",
+                "expected": requested, "actual": read, "components": list(names),
+                "readComponents": ordered, "unit": None,
+                "requestedPair": [params.get("numerator"), params.get("denominator")],
+                "readPair": [actual.get("numerator"), actual.get("denominator")],
+            }
+    return None
+
+
+def reciprocal_gear_write(names, params, observed):
+    """Retry only if the entire verified definition matches the reciprocal."""
+    swapped = {**params, "numerator": params["denominator"], "denominator": params["numerator"]}
+    if mate_difference("gear", names, params, observed) and not mate_difference("gear", names, swapped, observed):
+        return swapped
     return None
 
 
@@ -559,6 +594,43 @@ def _angular_drive(adapter, model, assembly, inventory, before, request):
     return receipt
 
 
+def _solve_with_driver_hold(adapter, model, assembly, part, transform):
+    """Some SW solves return success but leave the carrier at its old pose.
+
+    Hold only the requested driver during the rebuild. Followers are always
+    positioned by native constraints, and the driver is released before readback.
+    """
+    from .io import _apply_component_state, _assembly_mate_features, _component_transforms
+
+    sw_type_info.flag_members(model, "IsOpenedReadOnly")
+    if not model.IsOpenedReadOnly() or part.IsFixed():
+        raise ValueError("临时支承试动仅允许在只读副本上移动浮动驱动件。")
+    initial = _assembly_mate_features(adapter, model)
+    if not initial:
+        raise ValueError("临时支承试动无法核对原生配合。")
+    manager = sw_type_info.flagged(model.SelectionManager, "ISelectionMgr")
+
+    def hold(enabled):
+        _apply_component_state(model, assembly, part, {"fixed": not enabled}, enabled, None,
+                               manager.CreateSelectData())
+        model.ClearSelection2(True)
+        if bool(part.IsFixed()) != enabled or not model.EditRebuild3():
+            raise ValueError("试动驱动件的临时固定或释放失败。")
+
+    try:
+        part.Transform2 = transform
+        hold(True)
+        if any(not issue.is_warning for issue in collect_rebuild_issues(adapter, model)):
+            raise ValueError("临时驱动导致配合冲突。")
+        solved = _component_transforms(adapter, assembly)
+    finally:
+        if part.IsFixed():
+            hold(False)
+    if (set(_assembly_mate_features(adapter, model) or {}) != set(initial)
+            or not _unchanged_pose(solved, _component_transforms(adapter, assembly))):
+        raise ValueError("释放临时驱动后配合或求解位姿发生变化。")
+
+
 def execute(adapter: Any, request: dict):
     from .io import (
         _active_assembly_inventory,
@@ -618,6 +690,7 @@ def execute(adapter: Any, request: dict):
     before = _component_transforms(adapter, assembly)
     drive = request.get("limit_drive")
     angular = request.get("angular_drive")
+    used_hold = False
     if angular and drive:
         original = describe_mate(
             adapter, _assembly_mate_features(adapter, model)[drive["name"]], drive["name"]
@@ -630,7 +703,13 @@ def execute(adapter: Any, request: dict):
         sw_type_info.flag_members(adapter.swApp, "GetMathUtility")
         math_util = sw_type_info.flagged(adapter.swApp.GetMathUtility(), "IMathUtility")
         transform = math_util.CreateTransform(double_array(request["transform"]))
-        if not part.SetTransformAndSolve3(transform, True):
+        solved = part.SetTransformAndSolve3(transform, True)
+        if request.get("passive_supports") and not request.get("draft_probe") and (
+            not solved or math.dist(part.Transform2.ArrayData[:12], request["transform"][:12]) > 1e-7
+        ):
+            _solve_with_driver_hold(adapter, model, assembly, part, math_util.CreateTransform(double_array(request["transform"])))
+            used_hold = True
+        elif not solved:
             raise ValueError("SetTransformAndSolve3 failed")
     if not model.EditRebuild3() or any(not x.is_warning for x in collect_rebuild_issues(adapter, model)):
         raise ValueError("Unsolved assembly after pose change")
@@ -653,6 +732,8 @@ def execute(adapter: Any, request: dict):
         if drive
         else "temporary_angle"
         if angular
+        else "temporary_driver_hold"
+        if used_hold
         else "SetTransformAndSolve3",
         "translationErrorMm": math.dist(after[name][9:12], request["transform"][9:12]) * 1000,
         "rotationMatrixError": math.dist(after[name][:9], request["transform"][:9]),

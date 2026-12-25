@@ -4,7 +4,8 @@ import { useOpenPartPreview } from "../lib/chat-context";
 import Button from "./ui/button";
 import ArtifactCard from "./artifact-card";
 import { WorkbenchPreviewButton } from "./file-preview";
-import { solidWorksAcceptanceState, solidWorksAssemblyChecks } from "../lib/task-progress.mjs";
+import { checkSummary } from "./model-check-report";
+import { hasNativeMotion, isStaticAssembly, solidWorksAcceptanceState, solidWorksAssemblyChecks } from "../lib/task-progress.mjs";
 
 const modelKinds = ["sldprt", "sldasm", "step", "stp"];
 const fileKind = name => name.split(".").at(-1)?.toLowerCase();
@@ -64,28 +65,44 @@ export function SolidWorksFilePreview({ file, variant, label }) {
     url={file.url + "&preview=1"} snapshotUrl={file.snapshot ? file.url + "&snapshot=1" : undefined} variant={variant} />;
 }
 
+export function isBuildInspection(task) {
+  return !task.modelCheck && task.kind?.startsWith("solidworks") && (isStaticAssembly(task) ||
+    (!task.plan?.modelRequirements?.parameters?.length && !task.result?.requirementAcceptance?.length && !task.result?.motionAcceptance));
+}
+
+export function inspectionLabel(task) {
+  if (task.modelCheck) return "查看校核";
+  return isBuildInspection(task) ? "查看建模检查" : "查看验收";
+}
+
 export default function SolidWorksResult({ task, threadId, onAcceptance }) {
+  const open = useOpenPartPreview();
+  const interactive = open && hasNativeMotion(task);
   const files = solidWorksResultFiles(task, threadId);
   const primary = files[0];
-  const checks = task.result?.requirementAcceptance;
+  const isStatic = isStaticAssembly(task);
+  const checks = isStatic ? [] : task.result?.requirementAcceptance;
   const states = checks?.map(solidWorksAcceptanceState) ?? [];
   states.push(...solidWorksAssemblyChecks(task).map(({ result }) =>
     result?.verdict === "pass" ? "passed" : ["fail", "failed"].includes(result?.verdict) ? "failed" : "missing"));
   const object = task.plan?.parallelBuild ? "模型" : "必要参数";
-  const delivered = task.plan.motionTask ? "运动总装已交付" : task.plan.stageKind === "static" ? "静态总装已交付" : "3D 总装已交付";
-  const status = task.result?.modelDelivery ? delivered : states.includes("failed") ? `${object}验收未通过`
+  const delivered = task.plan.motionTask ? "运动总装已交付" : isStatic ? "静态总装已交付" : "3D 总装已交付";
+  const status = task.result?.modelDelivery || (isStatic && task.result?.assemblyReference) ? delivered
+    : isStatic ? undefined : task.modelCheck ? "模型已交付" : states.includes("failed") ? `${object}验收未通过`
     : states.includes("missing") ? `${object}验收待复核`
     : states.includes("passed") ? `${object}验收通过` : undefined;
   const motion = task.result?.motionAcceptance?.status;
-  const staticStatus = task.plan.stageKind === "static" && task.result?.projectAcceptance?.status;
-  const meta = [files.length > 1 && "共 " + files.length + " 个文件",
+  const checking = task.partBatch && task.modelCheck?.status === "running";
+  const meta = [checking ? "后台校核中" : checkSummary(task.modelCheck), files.length > 1 && "共 " + files.length + " 个文件",
     task.result?.modelDelivery?.staticOnly ? "固定布局 · 运动配合待补建" :
       motion && ({ passed: "运动验收通过", failed: "运动验收未通过", incomplete: "运动待复核" })[motion],
-    staticStatus && ({ passed: "静态验收通过", failed: "静态验收未通过", incomplete: "静态验收待复核" })[staticStatus],
-    !staticStatus && !motion && task.result?.modelDelivery && states.includes("failed") && "有验收项未通过"
+    !motion && task.result?.modelDelivery && states.includes("failed") && "有建模检查未通过"
   ].filter(Boolean).join(" · ") || undefined;
   return <ArtifactCard name={primary?.name || task.plan.outputTitle || "SolidWorks 执行报告"}
     kind={primary?.kind || "file"} meta={meta} status={status} downloadHref={primary?.url}
-    openAction={primary && <SolidWorksFilePreview file={primary} variant="primary" />}
-    onAcceptance={onAcceptance} />;
+    openAction={interactive ? <Button size="sm" variant="primary" icon="eye" onClick={event => {
+      event.currentTarget.closest("dialog")?.close();
+      open(task.id, "_motion");
+    }}>预览运动</Button> : primary && <SolidWorksFilePreview file={primary} variant="primary" />}
+    onAcceptance={onAcceptance} acceptanceLabel={inspectionLabel(task)} />;
 }

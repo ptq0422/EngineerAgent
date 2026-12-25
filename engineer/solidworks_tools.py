@@ -16,14 +16,16 @@ from uuid import uuid4
 
 from jsonschema import validators
 from pydantic import BaseModel, Field
+from pydantic.json_schema import SkipJsonSchema
 from starlette.exceptions import HTTPException
 
 from agent_activity import activity
 from agent_outputs import INTERMEDIATE_FOLDER, OUTPUT_FOLDERS, output_subfolder
-from engineering_tasks import digest
+from engineering_tasks import digest, is_part_batch
 from solidworks_evidence import SolidWorksAcceptanceBinding, acceptance_verdict, expectation_result, read_bound_expectations
 from solidworks_graph import result_dependencies
 from solidworks_snapshot import capture_model_snapshot
+from solidworks_motion_source import check_motion_instances, require_motion_layout
 from workflow_intent import solidworks_drawing_requested
 
 logger = logging.getLogger(__name__)
@@ -254,7 +256,7 @@ class SolidWorksOperation(BaseModel):
         '工具使用 input_data 时，将 file_path 放入 input_data。'
     ))
     description: str = Field(default="", max_length=100)
-    measurement_ids: list[str] | None = Field(default=None, max_length=200,
+    measurement_ids: SkipJsonSchema[list[str] | None] = Field(default=None, max_length=200,
         description="由此特征整体形成的成品测项 ID。仅用于定位，保存后独立实测。")
     phase: str | None = Field(default=None, description="可选的界面阶段短语，同一组步骤共用，如“成形摇杆帽”。仅展示，不参与执行。")
     depends_on: list[str] | None = Field(default=None,
@@ -271,7 +273,7 @@ class SolidWorksSequence(BaseModel):
     operations: list[SolidWorksOperation] = Field(min_length=1)
     expected_document: str | None = Field(default=None, max_length=1500)
     final_verification: dict[str, Any] = Field(default_factory=dict, description="已明确的最终验收预期值，使用 verify_model 的 input_data 格式。")
-    acceptance_bindings: list[SolidWorksAcceptanceBinding] = Field(default_factory=list, max_length=80, description="将已有规格规则绑定到保存副本的测量项。共享规格只填规则 ID。")
+    acceptance_bindings: SkipJsonSchema[list[SolidWorksAcceptanceBinding]] = Field(default_factory=list, max_length=80, description="将已有规格规则绑定到保存副本的测量项。共享规格只填规则 ID。")
     delivery_progress: SolidWorksDeliveryProgress | None = Field(default=None, description="分阶段时填写完整任务标题及当前序号。用于通知、自动规划和执行下一阶段。")
 
 
@@ -340,16 +342,18 @@ def is_final_delivery_stage(plan):
     return not (isinstance(current, int) and 1 <= current < len(titles))
 
 
-def default_assembly_drawing(operations, catalog, request, progress=None):
+def default_assembly_drawing(operations, catalog, request, progress=None, *, requested=None):
     """Append a native drawing package for the last assembly delivery."""
     tool = "generate_drawing_package"
-    if not solidworks_drawing_requested(request) or tool not in catalog or catalog[tool].get("blocked"):
+    if requested is None:
+        requested = solidworks_drawing_requested(request)
+        if re.search(r"(?:不要|无需|不用|不需要|不必|不做|取消|跳过|不生成|不输出|暂不)[^，。\n]{0,8}(?:出图|图纸|装配图|工程图|二维图|制图)|不出图|"
+                     r"(?:仅|只)(?:需要|需|要|交付|生成|输出|做|建)?(?:三维|3D|模型|建模|装配体|STEP|SLDASM)|"
+                     r"\b(?:no drawings?|model only|3d only|without drawings?)\b", request, re.I):
+            return operations
+    if not requested or tool not in catalog or catalog[tool].get("blocked"):
         return operations
     if progress and progress["current"] < len(progress["titles"]):
-        return operations
-    if re.search(r"(?:不要|无需|不用|不需要|不必|不做|取消|跳过|不生成|不输出|暂不)[^，。\n]{0,8}(?:出图|图纸|装配图|工程图|二维图|制图)|不出图|"
-                 r"(?:仅|只)(?:需要|需|要|交付|生成|输出|做|建)?(?:三维|3D|模型|建模|装配体|STEP|SLDASM)|"
-                 r"\b(?:no drawings?|model only|3d only|without drawings?)\b", request, re.I):
         return operations
     assembly = None
     for op in operations:
@@ -2003,7 +2007,7 @@ async def checkpoint_copy(checkpoint, folder, client, tool, *, cleanup_options=N
     folder.mkdir(parents=True, exist_ok=True)
     with ExitStack() as copies:
         # Keep the assembly's relative component search root and use a distinct document title.
-        if read_only and source.suffix.casefold() == ".sldasm":
+        if source.suffix.casefold() == ".sldasm":
             with NamedTemporaryFile(dir=source.parent, prefix="~acceptance-", suffix=".sldasm", delete=False) as file:
                 copy = Path(file.name)
             copies.callback(copy.unlink, missing_ok=True)
@@ -2568,6 +2572,79 @@ def feature_locators(operations, results, files, snapshots):
     return hints
 
 
+async def read_saved_checks(read_copy, verify, native_inputs, rules):
+    reading = {"status": "error", "verdict": "inconclusive"}
+    native_rows = []
+    measured = {}
+    if verify or any(
+            not row.get("unresolved") and row["measure"] != "dimension" for row in rules):
+        reading = await read_copy("verify_model", {"input_data": native_inputs})
+        native_rows = reading.get("checks") or []
+        measured = reading.get("measured") or {}
+    bound_rows = await read_bound_expectations(rules, read_copy, measured)
+    rows = [*native_rows, *bound_rows]
+    verdict = acceptance_verdict(rows, reading.get("verdict", "report_only") if not rules else "report_only")
+    if native_inputs and reading.get("verdict") in {"fail", "inconclusive"} and verdict != "fail":
+        verdict = reading["verdict"]
+    reading = {**reading, "status": "success", "verdict": verdict, "checks": rows}
+    if rules:
+        passed = sum(row.get("passed") is True for row in rows)
+        failed = sum(row.get("passed") is False for row in rows)
+        reading["message"] = f"{passed} 项通过，{failed} 项未通过，{len(rows) - passed - failed} 项未确认。"
+    return reading, measured
+
+
+async def review_saved_parts(result, artifact, service, tool):
+    """Read only version-matched copies. No execution phases or continuation decisions here."""
+    checks, snapshots = [], {}
+    for item in result["deferredPartReview"]:
+        target, rules = item["path"], item["rules"]
+        evidence = None
+        measured = {}
+        try:
+            if not target:
+                raise HTTPException(422, "无法将验收规则匹配到本批保存的唯一零件。")
+            evidence = {"path": target, "digest": result["modelVersions"][target], "method": "saved_copy"}
+            async with service("solidworks") as client:
+                async with open_inspection_copy(evidence, artifact.parent, client, tool,
+                                                cleanup_options={"wait_seconds": 8}) as copy:
+                    async def assert_active():
+                        if not same_document(await active_document(client, tool, wait_seconds=8), str(copy)):
+                            raise HTTPException(409, "活动文档已离开成果副本。")
+
+                    async def read_copy(name, arguments):
+                        await assert_active()
+                        reply = await tool(client, name, wait_seconds=15 if name == "export_image" else 60, **arguments)
+                        await assert_active()
+                        if name == "verify_model" and reply.get("status") == "success":
+                            return reply
+                        return check_result(reply)
+
+                    if item["snapshot"]:
+                        async def export(inputs):
+                            await read_copy("export_image", {"input_data": inputs})
+
+                        if await capture_model_snapshot(artifact, evidence["digest"], export):
+                            snapshots[target] = evidence["digest"]
+                    if item["verify"] or rules:
+                        reading, measured = await read_saved_checks(read_copy, item["verify"], item["inputs"], rules)
+                await asyncio.to_thread(verified_checkpoint_path, evidence)
+                if measured:
+                    await asyncio.to_thread(save_inventory, evidence, artifact.parent,
+                                            ("geometry", None), (measured, len(measured)))
+        except Exception as error:
+            # A finished snapshot remains usable even if a later measurement fails.
+            detail = str(getattr(error, "detail", error))
+            logger.warning("Background inspection failed for %s: %s", target, detail)
+            reading = {"status": "error", "verdict": "inconclusive", "message": detail,
+                       "checks": [expectation_result(row, detail=row.get("unresolved") or detail) for row in rules],
+                       "requested": item["inputs"]}
+        if item["verify"] or rules:
+            checks.append({"step": "最终验收", "tool": "verify_model", "result": reading,
+                           **({"document": Path(target).name, "evidence": evidence} if target else {})})
+    return {**({"modelSnapshots": snapshots} if snapshots else {}), **({"modelChecks": checks} if checks else {})}
+
+
 async def execute_sequence(plan, artifact, service, tool, phase, propose_repair=None, *, on_node=None,
                            agent_attempts=0, on_part_preview=None, snapshot_artifact=None, on_verification=None):
     if plan.get("resumeCheckpoint"):
@@ -2622,6 +2699,9 @@ async def close_stage_parts(client, tool, initial_paths, stage_paths):
 async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_node=None, ask_repair=None,
                                    on_part_preview=None, snapshot_artifact=None, on_verification=None):
     operations = plan["operations"]
+    bindings = plan.get("driveBindings", [])
+    drive_nodes = {b["operation"] for b in bindings if "operation" in b}
+    created_drives, drive_mates = {}, {}
     dependencies = []
     pins = plan.get("assemblyDependencyDigests")
     if pins is not None:
@@ -2709,8 +2789,15 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
             output_paths = resolved
         can_save_progress = "save_as" in catalog and (operations[0]["tool"] == "create_part" or plan.get("inputCheckpoint"))
         previous_copy = None
+        stages = None
+        if "motionInputs" in plan and plan.get("inputCheckpoint"):
+            from solidworks_motion_stages import MotionStages
+            stages = MotionStages(plan, artifact.parent)
         if checkpoint := plan.get("inputCheckpoint"):
             with activity("step", "_open_checkpoint"):
+                if stages:
+                    await asyncio.to_thread(verify_saved_files, [checkpoint, *dependencies], phase="运动阶段恢复前")
+                    checkpoint = await asyncio.to_thread(stages.checkpoint) or checkpoint
                 previous_copy = await open_working_copy(checkpoint)
         for path in output_paths.values():
             if path.parent.resolve() != output_root.resolve() / path.parent.relative_to(output_root):
@@ -2724,8 +2811,9 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
         private_document = previous_copy is not None
         document_key = "_checkpoint" if previous_copy else None
         owned_documents = {expected.casefold(): document_key} if previous_copy else {}
-        assembly_documents = set()
-        part_documents = {document_key} if previous_copy else set()
+        assembly_copy = previous_copy and previous_copy.suffix.casefold() == ".sldasm"
+        assembly_documents = {document_key} if assembly_copy else set()
+        part_documents = {document_key} if previous_copy and not assembly_copy else set()
         written_outputs = {}
         saved_native_paths = {}
         saved_count = 0
@@ -2857,6 +2945,14 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
                     raise HTTPException(502, "抽壳未确认移除所有指定面，不能继续开孔。")
             return result
 
+        async def read_drive_inventory():
+            from solidworks_motion_drives import native_inventory
+            raw = await invoke("list_mates", {}, document_expected=expected)
+            if (not expected or not same_document(raw.get("assembly_path"), expected)
+                    or not isinstance(raw.get("mates"), list)):
+                raise HTTPException(409, "无法确认当前总装副本的原生配合清单。")
+            return native_inventory(raw["mates"])
+
         async def read_bodies():
             if "inspect_model_state" in catalog:
                 snapshot = await invoke("inspect_model_state", {"input_data": {"bodies": True, "model": False}},
@@ -2902,6 +2998,9 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
         while index < len(operations):
             operation = operations[index]
             step, name = operation["id"], operation["tool"]
+            reading_source = index == 0 and "motionInputs" in plan
+            if reading_source and (not assembly_copy or name != "list_components"):
+                raise HTTPException(409, "添加运动前必须先读取源总装副本的实例清单。")
             failure = None
             normalized_edges = False
             guarded = geometry_guard and name in GUARDED_BODY_TOOLS
@@ -2920,7 +3019,10 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
                 if on_node:
                     on_node(step, "running", None)
                 source_arguments = normalize_plane_arguments(name, source_arguments)
-                if index or not starts_with_selection:
+                if (stages and on_node and stages.phases[index]
+                        and stages.phases[index] != stages.phases[index - 1]):
+                    on_node(None, "stage", {"name": stages.phases[index], "start": index})
+                if (index or not starts_with_selection) and not (stages and index in stages.pending):
                     actual = await inspect_document()
                     if not same_document(actual, expected):
                         if expected and PureWindowsPath(expected).is_absolute() and "activate_document" in catalog:
@@ -3063,9 +3165,27 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
                                 dependencies = [{"path": p, "digest": await asyncio.to_thread(digest, Path(p))}
                                                 for p in plan["assemblyDependencies"]]
                             if dependencies and name in SAVE_TOOLS:
-                                await asyncio.to_thread(verify_saved_files, dependencies, phase="总装保存前")
+                                pinned = [plan["inputCheckpoint"], *dependencies] if stages else dependencies
+                                await asyncio.to_thread(verify_saved_files, pinned, phase="总装保存前")
+                            if bindings and name in SAVE_TOOLS:
+                                from solidworks_motion_drives import resolve_drives
+                                drive_mates = resolve_drives(bindings, created_drives, await read_drive_inventory())
+                            if step in drive_nodes:
+                                previous_mates = await read_drive_inventory()
                             write_started = write_started or name not in READ_ONLY
-                            result = await invoke(name, arguments, document_expected=expected)
+                            receipt = None
+                            if stages and name == "add_mate":
+                                pristine_working_parts.pop(expected.casefold(), None)
+                                receipt = await stages.batch(index, expected, client, tool, catalog, validate_arguments)
+                            result = (check_result(receipt) if receipt is not None else
+                                      await invoke(name, arguments, document_expected=expected))
+                            if step in drive_nodes:
+                                current_mates = await read_drive_inventory()
+                                new_names = current_mates.keys() - previous_mates.keys()
+                                if len(new_names) != 1 or not previous_mates.keys() <= current_mates.keys():
+                                    raise HTTPException(409, f"无法唯一确认 {step} 新增的原生驱动配合。")
+                                created_drives[step] = new_names.pop()
+                                result["driveMate"] = created_drives[step]
                             if dependencies and name in SAVE_TOOLS:
                                 await asyncio.to_thread(verify_saved_files, dependencies, phase="总装保存后")
                             if save_path:
@@ -3104,6 +3224,15 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
                             else:
                                 after = await read_bodies()
                             result["body_verification"] = verify_body_change(name, inputs, targets, before, after)
+                if reading_source:
+                    if not same_document(result.get("assembly_path"), expected):
+                        raise HTTPException(409, "无法确认运动总装副本的实例来源。")
+                    check_motion_instances(result.get("instances"))
+                    initial = stages.restore["instances"] if stages and stages.restore else plan["motionInputs"]
+                    require_motion_layout(initial, result["instances"])
+                    actual_paths = {PureWindowsPath(item["file_path"]) for item in result["instances"]}
+                    if actual_paths != {PureWindowsPath(item["path"]) for item in dependencies}:
+                        raise HTTPException(409, "运动总装副本的零件路径与任务单不一致。")
                 if name == "add_mate" and plan.get("assemblyDependencies") and not written_outputs:
                     from solidworks_mechanism import inserted_paths, mirrored_limit
                     mismatch = mirrored_limit(result.get("mate") or {}, plan.get("placementTargets", {}),
@@ -3224,11 +3353,16 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
                             saved_count = index + 1
                 if on_node:
                     on_node(step, "completed", saved_model)
-                if on_part_preview and (document_key in part_documents or document_key in assembly_documents
-                                        or str(expected).lower().endswith((".sldprt", ".sldasm"))):
+                if (not stages and on_part_preview
+                        and not (name == "add_mate" and (result.get("mate") or {}).get("geometry_moved") is False)
+                        and (document_key in part_documents or document_key in assembly_documents
+                             or str(expected).lower().endswith((".sldprt", ".sldasm")))):
                     await on_part_preview(client, catalog, name, step, expected)
                 index += 1
             except Exception as exc:
+                if reading_source:
+                    # No writes yet. Release the copy without initiating a modeling repair.
+                    raise
                 status = exc.status_code if isinstance(exc, HTTPException) else 502
                 detail = exc.detail if isinstance(exc, HTTPException) else str(exc)
                 if (name in MODEL_CHECK_TOOLS | {"check_drawing"}
@@ -3349,6 +3483,24 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
                 if discarded_assembly:
                     raise AssemblyDraftDiscarded(status, message) from exc
                 raise HTTPException(status, message) from exc
+            if stages and reading_source:
+                if stages.restore:
+                    index = stages.resume(result["instances"], await read_drive_inventory(),
+                                          results, created_drives, on_node)
+                if on_part_preview:
+                    source_pose = stages.source_pose(result["instances"])
+                    await on_part_preview(client, catalog, "motion_source" if source_pose else "motion_stage",
+                                          "初始总装" if source_pose else "恢复总装", expected)
+            elif stages and index in stages.ends:
+                title = stages.ends[index]
+                with activity("step", "_motion_stage"):
+                    moved = await stages.finish(index, expected, invoke, read_drive_inventory, results,
+                                                inspect_document)
+                if on_node:
+                    on_node(None, "stage", {"name": title, "completed": index})
+                if moved and on_part_preview:
+                    mode = "motion_source" if stages.source_pose(stages.last) else "motion_stage"
+                    await on_part_preview(client, catalog, mode, title, expected)
         files = list(dict.fromkeys([str(path) for path in output_paths.values() if path.exists()] + generated_drawings))
         missing = [name for name, path in output_paths.items() if not path.exists()]
         if missing:
@@ -3402,10 +3554,20 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
             target = aliases.get(output.casefold()) if output else (primary if len(models) == 1 else None)
             targets.setdefault(target, []).append(rule)
 
+        snapshot_targets = [path for path in files if path in models] if snapshot_artifact and "export_image" in catalog else []
+        deferred = []
+        if (is_part_batch(plan) or plan.get("deferPartReview")) and models and not assemblies and not inventory.get("requiresDiskCheck"):
+            await asyncio.to_thread(verify_saved_files, [{"path": p, "digest": d} for p, d in models.items()])
+            for target in dict.fromkeys([*targets, *snapshot_targets]):
+                verify = verify_final and target == primary
+                deferred.append({"path": target, "rules": targets.get(target, []), "verify": verify,
+                                 "inputs": (plan.get("finalVerification") or {}) if verify else {},
+                                 "snapshot": target in snapshot_targets})
+            targets, snapshot_targets = {}, []
         if targets:
             await phase("verifying")
-        snapshot_targets = [path for path in files if path in models] if snapshot_artifact and "export_image" in catalog else []
-        for target in dict.fromkeys([*targets, *snapshot_targets]):
+        disk_targets = [primary] if inventory.get("requiresDiskCheck") else []
+        for target in dict.fromkeys([*targets, *snapshot_targets, *disk_targets]):
             checking = target in targets
             rules = targets.get(target, [])
             native_inputs = dict(plan.get("finalVerification") or {}) if verify_final and target == primary else {}
@@ -3414,7 +3576,6 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
             label = Path(target).name if target else (rules[0].get("output") if len(rules) == 1 else None)
             evidence = {"path": target, "digest": models[target], "method": "saved_copy"} if target else None
             reading = {"status": "error", "verdict": "inconclusive"}
-            native_rows = []
             if checking and on_verification:
                 on_verification(f"正在核对 {label or '保存的模型'} · {len(final_checks)+1}/{len(targets)}", final_checks)
             with activity("step", "_final_model_check" if checking else "_model_snapshot") as event:
@@ -3455,27 +3616,13 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
 
                                 if await capture_model_snapshot(snapshot_artifact, models[target], export_snapshot):
                                     model_snapshots[target] = models[target]
-                            measured = {}
-                            if (verify_final and target == primary) or any(
-                                    not row.get("unresolved") and row["measure"] != "dimension" for row in rules):
-                                reading = await read_copy("verify_model", {"input_data": native_inputs})
-                                native_rows = reading.get("checks") or []
-                                measured = reading.get("measured") or {}
-                            bound_rows = await read_bound_expectations(rules, read_copy, measured)
+                            reading, measured = await read_saved_checks(
+                                read_copy, verify_final and target == primary, native_inputs, rules)
                             await asyncio.to_thread(verified_checkpoint_path, {**evidence, "path": str(copy)})
                         await asyncio.to_thread(check_inventory_version, evidence)
                         if measured and Path(target).suffix.casefold() == ".sldprt":
                             await asyncio.to_thread(save_inventory, evidence, artifact.parent,
                                                     ("geometry", None), (measured, len(measured)))
-                        rows = [*native_rows, *bound_rows]
-                        verdict = acceptance_verdict(rows, reading.get("verdict", "report_only") if not rules else "report_only")
-                        if native_inputs and reading.get("verdict") in {"fail", "inconclusive"} and verdict != "fail":
-                            verdict = reading["verdict"]
-                        reading = {**reading, "status": "success", "verdict": verdict, "checks": rows}
-                        if rules:
-                            passed = sum(row.get("passed") is True for row in rows)
-                            failed = sum(row.get("passed") is False for row in rows)
-                            reading["message"] = f"{passed} 项通过，{failed} 项未通过，{len(rows) - passed - failed} 项未确认。"
                     finally:
                         current = await inspect_document()
                         if previous and not same_document(current, previous) and "activate_document" in catalog:
@@ -3519,10 +3666,12 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
             if overlap := (result.get("data") or {}).get("overlap_check"):
                 drawing_checks.append({"step": row["id"], "overlap": overlap})
     locators = feature_locators(operations, results, files, models)
-    report = {"workflow": "solidworks_mcp", "steps": [
+    drive_receipt = {"driveMates": drive_mates} if "driveBindings" in plan else {}
+    report = {"workflow": "solidworks_mcp", **drive_receipt, "steps": [
         {"id": row["id"], "tool": row["tool"], "result": results[row["id"]]} for row in operations
     ], "files": files, "repairs": repairs, "modelChecks": model_checks, "drawingChecks": drawing_checks,
         **({"modelSnapshots": model_snapshots} if model_snapshots else {}),
+        **({"modelVersions": models} if models else {}),
         **({"featureLocators": locators} if locators else {}),
         **({"closedPartWindows": cleanup} if cleanup else {})}
     pending = artifact.with_suffix(".pending")
@@ -3531,12 +3680,14 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
     verifications = [{"step": row["id"], **measurement} for row in operations
                      if (measurement := results[row["id"]].get("body_verification"))]
     primary = primary_solidworks_file(files)
-    return {"workflow": "solidworks_mcp", "stepCount": len(results), "files": files,
+    return {"workflow": "solidworks_mcp", **drive_receipt, "stepCount": len(results), "files": files,
             **({"primaryFile": str(primary)} if primary else {}),
             "repairs": repairs, **({"checkpoint": checkpoint} if checkpoint else {}),
             **({"modelChecks": model_checks} if model_checks else {}),
             **({"modelSnapshots": model_snapshots} if model_snapshots else {}),
+            **({"modelVersions": models} if models else {}),
             **({"featureLocators": locators} if locators else {}),
             **({"drawingChecks": drawing_checks} if drawing_checks else {}),
             **({"closedPartWindows": cleanup} if cleanup else {}),
+            **({"deferredPartReview": deferred} if deferred else {}),
             **({"bodyVerifications": verifications} if verifications else {})}

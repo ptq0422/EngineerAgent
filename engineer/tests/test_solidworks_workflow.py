@@ -23,32 +23,17 @@ class SolidWorksTests(unittest.IsolatedAsyncioTestCase):
             self.part(hole=40)
 
     async def test_independent_acceptance_can_compare_whole_model_extents(self):
-        @asynccontextmanager
-        async def document(path, _service, _tool):
-            async def call(name):
-                return {
-                    "get_mass_properties": {"mass_properties": {}},
-                    "get_custom_properties": {},
-                    "list_model_dimensions": {},
-                    "verify_model": {"measured": {"bounding_box_mm": {"size": [20, 30, 40]}}},
-                }[name]
-            yield call, path, path.parent
-
-        async def expectations(_context, inventory):
-            self.assertTrue({"bbox_x", "bbox_y", "bbox_z"} <= set(inventory[0]["parameters"]))
-            return "test-model", [acceptance.Expectation(parameter="bbox_x", expected="2", unit="cm")]
-
         with tempfile.TemporaryDirectory() as folder:
             target = Path(folder) / "part.sldprt"
             target.touch()
             body = acceptance.AcceptanceWorkflowRequest(user_id=uuid4(), path=str(target),
                 messages=[{"role": "user", "content": "X 方向总长 2 cm"}])
-            with (patch.object(acceptance, "solidworks_document", document),
-                  patch.object(acceptance, "search_knowledge", AsyncMock(return_value={"hits": []})),
-                  patch.object(acceptance, "_expectations", expectations)):
+            raw = {"model_path": str(target), "geometry": {"bounding_box_mm": {"size": [20, 30, 40]}}}
+            with (patch("solidworks_model_check._ask_inspector", AsyncMock(return_value={"part": [["", "整模 X 向尺寸", "2 cm", 1]]})),
+                  patch("solidworks_requirement_acceptance.inspect_saved_models", AsyncMock(return_value=[raw]))):
                 result = await acceptance.run_acceptance(body, None, None)
         row, = result["rows"]
-        self.assertEqual(("2", "cm", 20, "mm", "pass"),
+        self.assertEqual(("2 cm", "", 20, "mm", "pass"),
                          (row["expected"], row["unit"], row["actual"], row["actual_unit"], row["verdict"]))
 
     async def test_saves_reopens_and_checks_single_solid(self):

@@ -9,11 +9,16 @@ from fastmcp import FastMCP
 
 from solidworks_mcp.adapters.base import AdapterResult, AdapterResultStatus
 from solidworks_mcp.adapters.solidworks import mechanism as native
+from solidworks_mcp.adapters.solidworks import io
+from solidworks_mcp.adapters.solidworks.face_selection import FaceEdgeSelector, FaceInfo
 from solidworks_mcp.tools.modeling import AddMateInput, register_modeling_tools
 from solidworks_mcp.tools.tool_boundary import ToolRegistrar
 
 
 class Probe:
+    async def list_open_documents(self, active_only=False):
+        return AdapterResult(status=AdapterResultStatus.SUCCESS, data=[{"is_active": True, "path": "C:/work.sldasm"}])
+
     async def mechanism(self, request):
         return AdapterResult(status=AdapterResultStatus.SUCCESS, data={"received": request})
 
@@ -63,6 +68,16 @@ async def main():
     assert failure.structured_content["status"] == "error"
     assert failure.structured_content["failure"]["rollback"] == "restored"
 
+    batch = {"assembly_path": "C:/work.sldasm", "mates": [
+        {"component_a": name, "component_b": "b", "mate_type": "lock"} for name in ["a", "reject", "never"]
+    ]}
+    failed = (await tools["add_mates"].run({"input_data": batch})).structured_content
+    assert failed["failed_index"] == 1 and len(failed["results"]) == 1
+    assert failed["failure"]["code"] == "MATE_PARAMETER_MISMATCH"
+    batch["assembly_path"] = "C:/other.sldasm"
+    wrong = (await tools["add_mates"].run({"input_data": batch})).structured_content
+    assert wrong["failed_index"] == 0 and not wrong["results"]
+
     for kind, args in [
         ("limit_distance", {"minimum": 0, "maximum": 100, "distance": 25}),
         ("limit_angle", {"minimum": 0, "maximum": 90, "angle": 10}),
@@ -78,6 +93,86 @@ async def main():
 
 
 class MechanismContract(unittest.TestCase):
+    def test_gear_ratio_belongs_to_ordered_components(self):
+        names = ["small", "large"]
+        params = dict(numerator=40, denominator=80, reverse=False)
+        result = dict(type="gear", suppressed=False, components=names, **params)
+        for order, num, den in [(names, 1, 2), (names[::-1], 80, 40), (names[::-1], 2, 1)]:
+            read = dict(result, components=order, numerator=num, denominator=den)
+            self.assertIsNone(native.mate_difference("gear", names, params, read))
+            self.assertIsNone(native.reciprocal_gear_write(names, params, read))
+        wrong = dict(result, numerator=80, denominator=40)
+        diff = native.mate_difference("gear", names, params, wrong)
+        self.assertEqual((diff["field"], diff["expected"], diff["actual"]), ("ratio", .5, 2))
+        self.assertEqual(diff["readPair"], [80, 40])
+        for change in ({"reverse": True}, {"denominator": 0}, {"numerator": 53},
+                       {"components": ["other", "large"]}, {"suppressed": True}):
+            read = {**wrong, **change}
+            self.assertIsNotNone(native.mate_difference("gear", names, params, read))
+            self.assertIsNone(native.reciprocal_gear_write(names, params, read))
+
+    def test_reciprocal_write_requires_full_rollback_and_matching_second_read(self):
+        adapter = io.SolidWorksIOMixin()
+        adapter._attempt = lambda fn, default=None: fn()
+        adapter._handle_com_operation = lambda op, fn: fn()
+        model = NS(SelectionManager=NS(GetSelectedObjectCount2=lambda mark: 2),
+                   ClearSelection2=lambda flag: True, EditRebuild3=lambda: True, ForceRebuild3=lambda flag: True)
+        adapter.currentModel = model
+        params = dict(numerator=40, denominator=80, reverse=False)
+        read = dict(type="gear", components=["A", "B"], suppressed=False, **params)
+        swapped = dict(read, numerator=80, denominator=40)
+        for restored, second in [(False, read), (True, swapped), (True, read)]:
+            with (patch.object(io, "_active_assembly_inventory", return_value=(model, NS(), "assembly", [])),
+                  patch.object(io, "resolve_component", side_effect=lambda name, *_: (name, name, NS())),
+                  patch.object(io, "_select_component_face", return_value=None),
+                  patch.object(io, "_component_transforms", return_value={"A": [1], "B": [2]}),
+                  patch.object(io, "_assembly_mate_features", side_effect=[{}, {"gear": 1}, {"gear": 1}] * 2),
+                  patch.object(io, "_remove_rejected_mate", return_value=restored),
+                  patch("solidworks_mcp.adapters.solidworks.rebuild_inspector.collect_rebuild_issues", return_value=[]),
+                  patch.object(native, "create_mechanical") as create,
+                  patch.object(native, "describe_mate", side_effect=[swapped, second])):
+                call = adapter.add_mate("A", "B", mate_type="gear", mechanical=params,
+                                        face_a=[1, 0, 0], face_b=[2, 0, 0])
+                if restored and second == read:
+                    result = asyncio.run(call)
+                    self.assertEqual(result["native"]["correction"]["writtenPair"], [80, 40])
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "MATE_FAILURE"):
+                        asyncio.run(call)
+                self.assertEqual(create.call_count, 2 if restored else 1)
+                self.assertEqual(create.call_args.args[-1]["numerator"], 80 if restored else 40)
+
+    def test_axis_recovery_requires_unique_wall_at_same_station(self):
+        selector = FaceEdgeSelector(NS(_attempt=lambda fn, default=None: fn()))
+
+        def cylinder(radius, along=2, end=.03):
+            direction = [int(i == along) for i in range(3)]
+            surface = NS(Identity=lambda: 4002, CylinderParams=[0, 0, 0, *direction, radius])
+
+            def closest(*point):
+                xyz = [0, 0, 0]
+                xyz[along] = min(end, max(.01, point[along]))
+                xyz[1 if along == 0 else 0] = radius
+                return xyz
+
+            return FaceInfo(0, (0, 0, 0), (0,) * 6, 1, NS(GetSurface=lambda: surface, GetClosestPointOn=closest))
+
+        for along in range(3):
+            wall = cylinder(.006, along)
+            point = [20 if i == along else 0 for i in range(3)]
+            faces = [wall, cylinder(.008, along, end=.015)]
+            face, picked = selector.mate_face(faces, point, True)
+            self.assertIs(face, wall)
+            self.assertEqual(sorted(picked), [0, 6, 20])
+            self.assertEqual(selector.mate_face(faces, picked, True), (wall, None))
+            with self.assertRaisesRegex(LookupError, "found 2"):
+                selector.mate_face([wall, cylinder(.007, along)], point, True)
+            with self.assertRaises(LookupError):
+                selector.mate_face(faces, point, False)
+        for bad in [[1, 0, 20], [0, 0, 40]]:
+            with self.assertRaises(LookupError):
+                selector.mate_face([cylinder(.006)], bad, True)
+
     def test_mechanical_mismatch_contract(self):
         expected = {"travel_per_rev_mm": 6.0, "reverse": True}
         native_reading = {"type": "screw", "components": ["b", "a"], "suppressed": False, **expected}
@@ -178,6 +273,7 @@ class MechanismContract(unittest.TestCase):
             {"mate_type": "distance", "minimum": 0, "maximum": 100},
             {"mate_type": "limit_angle", "minimum": 0, "maximum": 45, "angle": 90},
             {"mate_type": "screw"},
+            {"mate_type": "lock", "entity_a": "Front Plane"},
         ]:
             with self.assertRaises(ValueError):
                 AddMateInput(component_a="a", component_b="b", **bad)

@@ -1,8 +1,7 @@
-"""Discover and gracefully close SolidWorks in the current Windows session."""
+"""Own foreground launches and retire only workbench-created extra instances."""
 
 import asyncio
 import ctypes
-import json
 import logging
 import os
 import re
@@ -16,16 +15,15 @@ from typing import Literal
 from pydantic import BaseModel, Field
 from starlette.exceptions import HTTPException
 
-from solidworks_background import LAST_USED, SOLIDWORKS_SESSIONS, _created, managed_workers, save_instance_limit
+from solidworks_background import (LAST_USED, SOLIDWORKS_SESSIONS, _created, launch_worker,
+                                   managed_workers, remember_worker, save_instance_limit)
 
 logger = logging.getLogger(__name__)
 
 
 class SolidWorksInstanceRequest(BaseModel):
-    action: Literal["list", "limit", "reclaim", "close"] = "list"
+    action: Literal["list", "limit"] = "list"
     limit: int | None = Field(default=None, ge=1, le=4)
-    pid: int | None = Field(default=None, gt=0)
-    created: float | None = Field(default=None, gt=0, allow_inf_nan=False)
 
 
 @contextmanager
@@ -77,21 +75,49 @@ def _processes():
     for pid in process_ids:
         try:
             result.append({"pid": pid, "created": _created(pid), "visible": pid in windows})
-        except (ProcessLookupError, pywintypes.error):
-            continue  # The process may have exited during enumeration.
+        except ProcessLookupError:
+            continue
+        except pywintypes.error as exc:
+            if exc.winerror != 87:  # An inaccessible process may still be running.
+                raise OSError(f"无法确认 SolidWorks PID {pid} 的状态。") from exc
     return result
 
 
-def _close_application(pid, created, allow_window):
+def _snapshot(directory):
+    processes = _processes()
+    workers = managed_workers(directory, processes)
+    if 1 not in workers:
+        candidates = [row for row in processes if row not in workers.values()]
+        if candidates:
+            workers[1] = min(candidates, key=lambda row: (not row["visible"], row["created"]))
+    return processes, workers
+
+
+def _ensure_instance(directory, worker, exe, limit):
+    _, workers = _snapshot(directory)
+    primary = workers.get(1)
+    if primary:
+        primary_pid = primary["pid"]
+        remember_worker(directory, 1, primary_pid, primary["created"])
+    else:
+        primary_pid = launch_worker(directory, 1, exe)
+    if worker == 1:
+        return primary_pid
+    if worker in workers:
+        return workers[worker]["pid"]
+    if worker > limit or 1 + sum(i > 1 for i in workers) >= limit:
+        raise HTTPException(409, "SolidWorks 已达到并行实例上限，请等待空闲实例回收。")
+    return launch_worker(directory, worker, exe)
+
+
+def _close_application(directory, worker, pid, created):
     import pywintypes
     import win32api
-    import win32con
     import win32event
-    import win32gui
-    import win32process
     from win32com.client.dynamic import Dispatch
 
-    if not any(row["pid"] == pid and row["created"] == created for row in _processes()):
+    row = managed_workers(directory, _processes()).get(worker)
+    if worker <= 1 or not row or (row["pid"], row["created"]) != (pid, created):
         return "gone"
     try:
         handle = win32api.OpenProcess(0x00100000, False, pid)
@@ -115,10 +141,6 @@ def _close_application(pid, created, allow_window):
                 except pywintypes.com_error:
                     continue
             if app is None:
-                hwnd = _windows().get(pid) if allow_window else None
-                if hwnd and _created(pid) == created and win32process.GetWindowThreadProcessId(hwnd)[1] == pid:
-                    win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
-                    return "requested"
                 return "unavailable"
             try:
                 app._FlagAsMethod("GetDocumentCount", "GetDocuments", "ExitApp")
@@ -144,36 +166,44 @@ def _close_application(pid, created, allow_window):
         handle.Close()
 
 
-def _close_in_helper(pid, created, allow_window):
+def _close_in_helper(directory, worker, pid, created):
     # A blocked COM call must not hang the web service or hold a worker forever.
     try:
-        result = subprocess.run([sys.executable, str(Path(__file__).resolve()), str(pid), str(created),
-                                 "window" if allow_window else "com"], capture_output=True, encoding="utf-8", errors="replace",
+        result = subprocess.run([sys.executable, str(Path(__file__).resolve()), str(directory), str(worker),
+                                 str(pid), str(created)], capture_output=True, encoding="utf-8", errors="replace",
                                 timeout=14, creationflags=subprocess.CREATE_NO_WINDOW)
         return result.stdout.strip() if result.returncode == 0 else "unavailable"
     except (OSError, subprocess.TimeoutExpired):
         return "unavailable"
 
 
-MESSAGES = {
-    "gone": "该 SolidWorks 实例已退出。",
-    "closed": "SolidWorks 实例已关闭。",
-    "requested": "已发送关闭请求，请留意 SolidWorks 的保存提示。",
-    "unsaved": "实例有未保存的文档，请先在 SolidWorks 中保存或关闭文档。",
-    "unavailable": "无法确认实例可安全关闭，请在 SolidWorks 中手动退出。",
-    "busy": "该实例正在执行工作台任务，请等待任务结束。",
-}
-
-
 class SolidWorksInstances:
     def __init__(self):
         self.lock = asyncio.Lock()
+        self.start_lock = asyncio.Lock()
         self.requested = {}
         self.attempted = {}
 
+    async def ensure(self, directory, worker, exe, pool):
+        if worker != 1 and (worker not in range(2, 5) or worker not in pool.active):
+            raise HTTPException(409, "额外 SolidWorks 实例只能由并行任务申请。")
+        async with self.start_lock:
+            launch = asyncio.create_task(asyncio.to_thread(_ensure_instance, directory, worker, exe, pool.limit))
+            try:
+                pid = await asyncio.shield(launch)
+            except asyncio.CancelledError:
+                # Keep the lock until a cancelled launch has registered its identity.
+                await asyncio.gather(launch, return_exceptions=True)
+                raise
+            except (OSError, RuntimeError) as exc:
+                raise HTTPException(503, f"无法连接或启动前台 SolidWorks。{exc}") from exc
+            if any(key[0] == pid and time() - at < 30 for key, at in self.requested.items()):
+                raise HTTPException(409, "额外 SolidWorks 实例正在关闭，请稍后重试。")
+            return pid
+
     async def list(self, directory, pool):
-        processes, managed = await asyncio.gather(asyncio.to_thread(_processes),
-                                                  asyncio.to_thread(managed_workers, directory))
+        async with self.start_lock:
+            processes, managed = await asyncio.to_thread(_snapshot, directory)
         by_identity = {(item["pid"], item["created"]): worker for worker, item in managed.items()}
         identities = {(row["pid"], row["created"]) for row in processes}
         self.requested = {key: value for key, value in self.requested.items() if key in identities and time() - value < 30}
@@ -181,10 +211,7 @@ class SolidWorksInstances:
         rows = []
         for row in processes:
             worker = by_identity.get((row["pid"], row["created"]))
-            session = SOLIDWORKS_SESSIONS.get(worker) if worker else SOLIDWORKS_SESSIONS.get(0)
-            # A foreground connection may still be negotiating its PID.
-            if not worker and session and session.get("pid") not in (None, row["pid"]):
-                session = None
+            session = SOLIDWORKS_SESSIONS.get(worker)
             title = pool.active.get(worker) or (session or {}).get("task")
             state = ("busy" if title else "closing" if (row["pid"], row["created"]) in self.requested else
                      "idle" if worker else "external")
@@ -192,57 +219,39 @@ class SolidWorksInstances:
             rows.append({**row, "worker": worker, "task": title, "state": state, "idleSeconds": idle})
         return {"limit": pool.limit, "instances": sorted(rows, key=lambda row: (row["worker"] is None, row["worker"] or row["pid"]))}
 
-    async def close(self, row, pool, connections, *, manual):
-        if row["state"] == "closing":
-            return "requested"
-        worker = row["worker"]
-        lock = connections[worker or 0]
-        if lock.locked() or worker in pool.active:
-            return "busy"
-        async with lock:
-            identity = (row["pid"], row["created"])
-            status = await asyncio.to_thread(_close_in_helper, *identity, manual)
-            if status == "requested":
-                self.requested[identity] = time()
-            return status if status in MESSAGES else "unavailable"
-
-    async def reclaim(self, rows, pool, connections, *, automatic=False):
-        results = []
+    async def reclaim(self, directory, rows, pool, connections):
         for row in rows:
-            if row["state"] != "idle":
+            worker = row["worker"]
+            if not worker or worker <= 1 or row["state"] != "idle":
                 continue
             identity = (row["pid"], row["created"])
-            if automatic and (row["worker"] <= pool.limit and row["idleSeconds"] < 120
-                              or time() - self.attempted.get(identity, 0) < 90):
+            if worker <= pool.limit and row["idleSeconds"] < 120:
                 continue
-            self.attempted[identity] = time()
-            status = await self.close(row, pool, connections, manual=False)
-            results.append({"pid": row["pid"], "status": status, "message": MESSAGES[status]})
-        return results
+            if time() - self.attempted.get(identity, 0) < 90:
+                continue
+            lock = connections[worker]
+            if lock.locked() or worker in pool.active:
+                continue
+            async with lock:
+                self.attempted[identity] = time()
+                status = await asyncio.to_thread(_close_in_helper, directory, worker, *identity)
+                if status == "requested":
+                    self.requested[identity] = time()
+                elif status not in ("closed", "gone"):
+                    logger.info("Retained extra SolidWorks PID %s (%s)", row["pid"], status)
 
     async def request(self, body, directory, pool, connections):
         if body.action == "list":
             return await self.list(directory, pool)
+        if body.action != "limit" or body.limit is None:
+            raise HTTPException(422, "请选择 1–4 个并行实例。")
         async with self.lock:
+            await asyncio.to_thread(save_instance_limit, directory, body.limit)
+            await pool.set_limit(body.limit)
             snapshot = await self.list(directory, pool)
-            if body.action == "limit":
-                if body.limit is None:
-                    raise HTTPException(422, "请选择 1–4 个后台实例。")
-                await asyncio.to_thread(save_instance_limit, directory, body.limit)
-                await pool.set_limit(body.limit)
-                results = await self.reclaim([row for row in snapshot["instances"] if row["worker"] and row["worker"] > body.limit],
-                                             pool, connections)
-            elif body.action == "reclaim":
-                results = await self.reclaim(snapshot["instances"], pool, connections)
-            else:
-                row = next((row for row in snapshot["instances"] if row["pid"] == body.pid and row["created"] == body.created), None)
-                if row is None:
-                    raise HTTPException(404, "实例已退出或发生变化，请刷新列表。")
-                status = await self.close(row, pool, connections, manual=True)
-                if status in {"busy", "unsaved", "unavailable"}:
-                    raise HTTPException(409, MESSAGES[status])
-                results = [{"pid": row["pid"], "status": status, "message": MESSAGES[status]}]
-            return {**await self.list(directory, pool), "results": results}
+            await self.reclaim(directory, [row for row in snapshot["instances"] if (row["worker"] or 0) > body.limit],
+                               pool, connections)
+            return await self.list(directory, pool)
 
     async def maintain(self, directory, pool, connections):
         while True:
@@ -250,11 +259,10 @@ class SolidWorksInstances:
             try:
                 async with self.lock:
                     snapshot = await self.list(directory, pool)
-                    await self.reclaim(snapshot["instances"], pool, connections, automatic=True)
+                    await self.reclaim(directory, snapshot["instances"], pool, connections)
             except Exception:
-                # Management can be unavailable while the Windows session is changing.
                 logger.debug("Could not reclaim idle SolidWorks instances", exc_info=True)
 
 
 if __name__ == "__main__":
-    print(_close_application(int(sys.argv[1]), float(sys.argv[2]), sys.argv[3] == "window"))
+    print(_close_application(Path(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]), float(sys.argv[4])))

@@ -19,6 +19,19 @@ def now():
     return datetime.now(timezone.utc).isoformat()
 
 
+def is_batch(plan):
+    return len((plan.get("deliveryProgress") or {}).get("titles") or ()) > 1
+
+
+def is_part_batch(plan):
+    build = plan.get("parallelBuild") or {}
+    if (not is_batch(plan) or build.get("assembly") or plan.get("motionTask")
+            or plan.get("checkpointFile") or plan.get("stageKind") == "diagnostic"):
+        return False
+    outputs = {Path(name).suffix.lower() for name in plan.get("outputNames", ())}
+    return bool(build.get("parts") or ".sldprt" in outputs) and not outputs.intersection({".sldasm", ".slddrw"})
+
+
 class TaskStore:
     def __init__(self, root):
         self.root = Path(root)
@@ -26,6 +39,7 @@ class TaskStore:
         self.path = self.root / 'tasks.sqlite3'
         with self.connect() as db:
             db.execute('CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, owner TEXT, thread TEXT, request_key TEXT, document TEXT, UNIQUE(owner,thread,request_key))')
+            db.execute('CREATE TABLE IF NOT EXISTS staged_model_checks (task_id TEXT PRIMARY KEY, request TEXT NOT NULL)')
             db.execute('CREATE TABLE IF NOT EXISTS solidworks_deliveries (id TEXT PRIMARY KEY, owner TEXT, thread TEXT, titles TEXT)')
             db.execute('''CREATE TABLE IF NOT EXISTS cad_requests (
                 id INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT, thread TEXT, request_key TEXT, document TEXT)''')
@@ -84,9 +98,14 @@ class TaskStore:
             status = 'awaiting_confirmation'
             conversation_intro = ""
         delivery = None
+        check_request = None
         if kind == 'solidworks_mcp' and plan.get('deliveryProgress'):
             progress = plan['deliveryProgress']
             plan = {**plan, 'autoAdvance': True}
+            if is_batch(plan):
+                check_request = plan.pop('modelCheckRequest', None)
+                if check_request:
+                    plan.pop('solidworksRequirementReview', None)
             if not plan.get('deliveryId'):
                 plan['deliveryId'] = str(uuid4())
                 delivery = (plan['deliveryId'], str(owner), thread, json.dumps(progress['titles'], ensure_ascii=False))
@@ -99,6 +118,10 @@ class TaskStore:
             project = task["plan"].get("mechanicalProject")
             if project and project["mode"] == "motion":
                 project["id"] = task["id"]
+        if kind == 'solidworks_mcp' and is_part_batch(plan):
+            task['partBatch'] = True
+        if check_request:
+            task['checkAfterDelivery'] = True
         task['events'].append({'at': now(), 'status': status})
         if conversation_intro:
             task['conversationIntro'] = conversation_intro
@@ -110,16 +133,22 @@ class TaskStore:
             row = db.execute('SELECT document FROM tasks WHERE owner=? AND thread=? AND request_key=?',
                              (str(owner), thread, request_key)).fetchone()
             return json.loads(row['document'])
+        if check_request:
+            db.execute('INSERT INTO staged_model_checks VALUES (?,?)', (task['id'], json.dumps(check_request, ensure_ascii=False)))
         project = task["plan"].get("mechanicalProject", {})
-        if project.get("parent"):
+        part_repair = not project and task["plan"].get("staticRepair")
+        if project.get("parent") or part_repair:
+            parent_id = part_repair["sourceId"] if part_repair else project["parent"]
             parent = db.execute("SELECT document FROM tasks WHERE id=? AND owner=? AND thread=?",
-                                (project["parent"], str(owner), thread)).fetchone()
+                                (parent_id, str(owner), thread)).fetchone()
             if not parent:
                 raise HTTPException(409, "找不到本会话的原始工程。")
             source = json.loads(parent["document"])
-            if project["mode"] in {"resume", "inspect"} and source.get("projectSuccessor"):
+            if project.get("mode") in {"resume", "inspect", "repair"} and source.get("projectSuccessor"):
                 raise HTTPException(409, "已有后续工程任务，请在最新任务单上继续。")
-            if project["mode"] == "motion":
+            if part_repair:
+                source["staticRepairChild"] = task["id"]
+            elif project["mode"] == "motion":
                 source.setdefault("motionChildren", []).append(task["id"])
             else:
                 source["projectSuccessor"] = task["id"]
@@ -137,6 +166,12 @@ class TaskStore:
                     record['events'].append({'at': now(), 'status': 'superseded'})
                     db.execute('UPDATE tasks SET document=? WHERE id=?', (json.dumps(record, ensure_ascii=False), item['id']))
         return task
+
+    def staged_check_request(self, task):
+        with self.connect() as db:
+            row = db.execute("SELECT request FROM staged_model_checks c JOIN tasks t ON t.id=c.task_id "
+                             "WHERE t.id=? AND t.owner=?", (task["id"], str(task["owner"]))).fetchone()
+        return json.loads(row["request"]) if row else task["plan"].get("modelCheckRequest")
 
     def get(self, owner, task_id):
         with self.connect() as db:
@@ -174,10 +209,13 @@ class TaskStore:
         return [{**task, 'outdated': task['parameterVersion'] != version} for task in tasks]
 
     def for_request(self, owner, thread, request_key):
+        prefix = f"flow:{request_key}:"
         with self.connect() as db:
             rows = db.execute(
-                "SELECT document FROM tasks WHERE owner=? AND thread=? AND request_key IN (?,?,?,?) ORDER BY rowid",
-                (str(owner), thread, *(f"{family}:{request_key}" for family in ("solidworks", "cad", "wps", "cad_component"))),
+                """SELECT document FROM tasks WHERE owner=? AND thread=?
+                AND (request_key IN (?,?,?,?) OR substr(request_key, 1, length(?)) = ?) ORDER BY rowid""",
+                (str(owner), thread, *(f"{family}:{request_key}" for family in ("solidworks", "cad", "wps", "cad_component")),
+                 prefix, prefix),
             ).fetchall()
         return [json.loads(row["document"]) for row in rows]
 
@@ -238,6 +276,8 @@ class TaskStore:
             if self.parameters(owner, task['thread'])['version'] != task['parameterVersion']:
                 raise HTTPException(409, '工程参数已变化，请重新规划并确认，旧任务不可执行。')
             if task['status'] == 'awaiting_confirmation':
+                if task['plan'].get('pendingMotion'):
+                    raise HTTPException(409, '请先生成运动任务单，再核对并确认。')
                 if self.is_dependency_pending(task):
                     raise HTTPException(409, '前置任务完成后才能确认当前任务。')
                 task['confirmedRevision'] = revision
@@ -260,6 +300,29 @@ class TaskStore:
                 raise HTTPException(409, '工程参数已变化，请重新规划并确认。')
             row.update(status='queued', error=None, nextAttempt='manual')
         return self.change(task['owner'], task['id'], apply)
+
+    def begin_solidworks_retry(self, task, revision, attempt, unit, generation):
+        from solidworks_project import retry_targets
+
+        def reserve(row):
+            if (row["revision"] != revision or row.get("attempt", 0) != attempt
+                    or row.get("retryGeneration", 0) != generation or unit not in retry_targets(row)):
+                raise HTTPException(409, "任务状态已变化，请在最新任务单选择需要重试的项目。")
+            if self.parameters(row["owner"], row["thread"]) != {
+                "version": row["parameterVersion"], "rows": row["parameters"]
+            }:
+                raise HTTPException(409, "工程参数已变化，请重新规划并确认。")
+            if self.is_dependency_pending(row):
+                raise HTTPException(409, "请先完成前置任务，再重试本任务。")
+            row.pop("stopRequestedAt", None)
+            previous = row.get("continuation") or {}
+            for note in row.get("failureNotes", {}).values():
+                if note.get("status") == "pending":
+                    note["status"] = "stopped"
+            row["retryGeneration"] = generation + 1
+            row["continuation"] = {"status": "planning", "retryUnit": unit, "generation": generation + 1,
+                                   "nextStage": row["status"] == "completed" and previous.get("nextStage", bool(previous))}
+        return self.change(task["owner"], task["id"], reserve)
 
     def record_activity(self, task, run_id, label, status, events):
         if not events:
@@ -318,11 +381,27 @@ class TaskStore:
                 WHERE json_extract(document, '$.continuation.status')='planning'""").fetchall()
         return [json.loads(row['document']) for row in rows]
 
+    def delivery_busy(self, task):
+        with self.connect() as db:
+            return db.execute("""SELECT 1 FROM tasks WHERE owner=? AND thread=?
+                AND json_extract(document, '$.plan.deliveryId')=? AND (
+                json_extract(document, '$.status') IN ('queued','executing','verifying')
+                OR json_extract(document, '$.continuation.status')='planning') LIMIT 1""",
+                (task["owner"], task["thread"], task["plan"]["deliveryId"])).fetchone() is not None
+
+    def running_checks(self):
+        with self.connect() as db:
+            rows = db.execute("""SELECT document FROM tasks WHERE json_extract(document, '$.modelCheck.status')='running'
+                OR json_extract(document, '$.backgroundReview')='running'""")
+            return [json.loads(row['document']) for row in rows]
+
     def stoppable_in_thread(self, owner, thread):
         with self.connect() as db:
             rows = db.execute("""SELECT document FROM tasks WHERE owner=? AND thread=? AND (
                 json_extract(document, '$.status') IN ('queued', 'executing', 'verifying')
                 OR json_extract(document, '$.continuation.status')='planning'
+                OR json_extract(document, '$.modelCheck.status')='running'
+                OR json_extract(document, '$.backgroundReview')='running'
                 OR EXISTS (SELECT 1 FROM json_each(document, '$.failureNotes')
                            WHERE json_extract(value, '$.status')='pending'))""", (str(owner), thread)).fetchall()
         return [json.loads(row['document']) for row in rows]
@@ -346,8 +425,18 @@ class TaskStore:
             db.execute('BEGIN IMMEDIATE')
             current_source = db.execute('SELECT document FROM tasks WHERE id=? AND owner=?',
                                         (source['id'], source['owner'])).fetchone()
-            if current_source and json.loads(current_source['document']).get('stopRequestedAt'):
+            current_source = json.loads(current_source['document']) if current_source else None
+            if not current_source or current_source.get('stopRequestedAt'):
                 return None
+            request = source.get("continuation") or {}
+            unit = request.get("retryUnit")
+            if unit:
+                if current_source.get("continuation") != request or current_source.get("projectSuccessor"):
+                    raise HTTPException(409, "重试已取消或当前工程已有后续任务。")
+                if self.parameters(source["owner"], source["thread"]) != {
+                    "version": source["parameterVersion"], "rows": source["parameters"]
+                }:
+                    raise HTTPException(409, "规划期间工程参数已变化，请重新规划。")
             parent = source['plan']
             if delivery_id := parent.get('deliveryId'):
                 delivery = db.execute('SELECT titles FROM solidworks_deliveries WHERE id=? AND owner=? AND thread=?',
@@ -363,16 +452,25 @@ class TaskStore:
             task = self._create(db, source['owner'], source['thread'], f"solidworks:continue:{source['id']}",
                                 'solidworks_mcp', plan, 'queued',
                                 {'version': source['parameterVersion'], 'rows': source['parameters']})
+            if unit:
+                from solidworks_project import initialize_retry
+                initialize_retry(task, source)
+                db.execute("UPDATE tasks SET document=? WHERE id=?", (json.dumps(task, ensure_ascii=False), task["id"]))
             rows = db.execute("""SELECT id,document FROM tasks WHERE owner=? AND thread=? AND (id=? OR
-                (? AND json_extract(document, '$.status') IN ('queued', 'awaiting_confirmation')
+                (? AND (json_extract(document, '$.status') IN ('queued', 'awaiting_confirmation')
+                     OR json_extract(document, '$.dependencyBlocked')=1)
                    AND json_extract(document, '$.plan.dependsOn')=?))""",
-                (source['owner'], source['thread'], source['id'], source['status'] != 'completed', source['id'])).fetchall()
+                (source['owner'], source['thread'], source['id'],
+                 source['status'] != 'completed' or bool(unit and not request.get("nextStage")), source['id'])).fetchall()
             for item in rows:
                 row = json.loads(item['document'])
                 if row['id'] == source['id']:
                     row['continuation'] = {'status': 'queued', 'taskId': task['id']}
                 else:
                     row['plan']['dependsOn'] = task['id']
+                    if row.pop('dependencyBlocked', False):
+                        row.update(status='queued', error=None)
+                        row['events'].append({'at': now(), 'status': 'queued'})
                 row['updatedAt'] = now()
                 db.execute('UPDATE tasks SET document=? WHERE id=?', (json.dumps(row, ensure_ascii=False), row['id']))
         return task

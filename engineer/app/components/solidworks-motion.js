@@ -1,26 +1,18 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { STLLoader } from "three/addons/loaders/STLLoader.js";
 import Button from "./ui/button";
 import { motionReport, driveLabel } from "../lib/motion-report.mjs";
+import { buildMotionPreview, pose, previewMatrices } from "../lib/motion-preview.mjs";
+import { nativeMotionRuns } from "../lib/task-progress.mjs";
 
 const num = v => Number.isFinite(v) ? String(Number(v.toFixed(4))) : "—";
 const label = v => ({ passed: "采样通过", failed: "存在异常", missing: "待复核", checking: "正在采样" })[v];
 const distance = f => f.clearance?.distance_mm;
 const sizes = f => f.box?.size.map(num).join(" × ") ?? "—";
-
-function pose(values) {
-  // SW axes are rows. three.js multiplies column vectors, with mesh positions in mm.
-  return new THREE.Matrix4().set(
-    values[0], values[3], values[6], values[9] * 1000,
-    values[1], values[4], values[7], values[10] * 1000,
-    values[2], values[5], values[8], values[11] * 1000,
-    0, 0, 0, 1
-  );
-}
 
 function localMesh(bytes, box, part) {
   const geometry = new STLLoader().parse(bytes);
@@ -37,22 +29,46 @@ function localMesh(bytes, box, part) {
   const center = meshBox.getCenter(new THREE.Vector3());
   geometry.scale(scale, scale, scale);
   geometry.translate(...box.min.map((v, i) => v + box.size[i] / 2 - center.getComponent(i) * scale));
+  geometry.computeBoundingBox();
   geometry.computeVertexNormals();
   return geometry;
 }
 
+function previewBounds(preview, parts) {
+  const bounds = new THREE.Box3();
+  const add = (name, matrix) => bounds.union(parts.get(name).geometry.boundingBox.clone().applyMatrix4(matrix));
+  for (const [name, matrix] of preview.base) add(name, matrix);
+  for (const track of preview.tracks) {
+    for (const { name, deltas } of track.moving) {
+      for (const delta of deltas) add(name, new THREE.Matrix4().multiplyMatrices(delta, preview.base.get(name)));
+    }
+  }
+  return bounds;
+}
+
 function AssemblyScene({ task, run, frame, ghost }) {
+  const [requested, setRequested] = useState(false);
+  if (!requested && !task.result?.nativePreview && !run.planned && task.plan.motionTask?.selectedAssembly &&
+      run.instances.some(item => !run.geometry?.[item.part]?.box)) {
+    return <Button size="sm" variant="secondary" onClick={() => setRequested(true)}>加载三维回放</Button>;
+  }
+  return <MotionScene task={task} run={run} frame={frame} ghost={ghost} />;
+}
+
+function MotionScene({ task, run, frame, ghost }) {
   const host = useRef(null);
   const api = useRef(null);
   const [error, setError] = useState("");
   const [ready, setReady] = useState(false);
+  const [loading, setLoading] = useState("");
   const frameRef = useRef(frame);
   const ghostRef = useRef(ghost);
   const source = JSON.stringify(run.instances.map(item => ({
     ...item, version: run.geometry?.[item.part]?.snapshot,
     geometry: run.geometry?.[item.part],
   })));
-  const taskId = task.id, thread = task.thread, driver = run.driver;
+  const planned = Boolean(run.planned);
+  const taskId = planned ? task.plan.motionTask.sourceId : task.id, thread = task.thread, driver = run.driver;
   const travel = run.kind === "linear" ? run.end - run.start : 0;
   useEffect(() => {
     frameRef.current = frame;
@@ -69,16 +85,21 @@ function AssemblyScene({ task, run, frame, ghost }) {
     setError("");
     async function build() {
       const instances = JSON.parse(source);
+      const total = new Set(instances.map(i => i.part)).size;
       for (const { part, geometry, configuration, version } of instances) {
-        if (!version || !configuration || !geometry?.box || geometry.configuration !== configuration)
+        if (!version || !configuration || geometry?.configuration !== configuration)
           throw new Error(part + " 的成品版本、配置或局部坐标尚未核实");
         if (geometries.has(part)) continue;
-        const query = new URLSearchParams({ file: taskId, thread, motionPart: part, v: version || "" });
+        setLoading(`正在加载零件网格 ${geometries.size + 1} / ${total}`);
+        const query = new URLSearchParams({ file: taskId, thread,
+          ...(planned ? { livePart: part, staticVersion: version } : { motionPart: part, v: version }) });
         const response = await fetch("/api/tasks?" + query, { signal: abort.signal });
-        if (!response.ok) throw new Error(`${part} 成品网格不可用，实测数据仍可查看。`);
+        if (!response.ok) throw new Error(`${part} 网格不可用，请检查零件文件和配置。`);
+        const box = geometry.box || JSON.parse(response.headers.get("X-SW-Box") || "null");
+        if (!box?.min || !box?.size) throw new Error(part + " 的局部外包尺寸尚未核实");
         const bytes = await response.arrayBuffer();
         if (abort.signal.aborted) return;
-        geometries.set(part, localMesh(bytes, geometry.box, part));
+        geometries.set(part, localMesh(bytes, box, part));
       }
       if (abort.signal.aborted) return;
       const scene = new THREE.Scene();
@@ -104,9 +125,24 @@ function AssemblyScene({ task, run, frame, ghost }) {
       const render = () => renderer.render(scene, camera);
       const show = () => {
         cancelAnimationFrame(raf);
-        const animate = frameRef.current.reached && last != null && frameRef.current.index === last + 1 &&
+        const { preview, matrices } = frameRef.current;
+        if (preview) {
+          for (const [name, mesh] of parts) {
+            mesh.matrix.copy(matrices.get(name));
+            mesh.matrixWorldNeedsUpdate = true;
+            mesh.material.color.setHex(preview.drivers.has(name) ? 0x078a93 :
+              preview.moving.has(name) ? 0x30aba0 : 0x899bb2);
+            const fade = ghostRef.current && !preview.moving.has(name);
+            mesh.material.transparent = fade;
+            mesh.material.opacity = fade ? .24 : 1;
+            mesh.material.depthWrite = !fade;
+          }
+          render();
+          return;
+        }
+        const animate = (planned || frameRef.current.reached) && last != null && frameRef.current.index === last + 1 &&
           !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-        last = frameRef.current.reached ? frameRef.current.index : null;
+        last = planned || frameRef.current.reached ? frameRef.current.index : null;
         const transitions = [];
         for (const [name, mesh] of parts) {
           const next = pose(frameRef.current.transforms[name]);
@@ -142,13 +178,24 @@ function AssemblyScene({ task, run, frame, ghost }) {
       };
       api.current = { show };
       show();
-      const sphere = new THREE.Box3().setFromObject(scene).getBoundingSphere(new THREE.Sphere());
-      const radius = Math.max(1, sphere.radius + travel * .8);
+      const preview = frameRef.current.preview;
+      const bounds = preview ? previewBounds(preview, parts) : new THREE.Box3().setFromObject(scene);
+      const sphere = bounds.getBoundingSphere(new THREE.Sphere());
+      const radius = Math.max(1, sphere.radius + (preview ? 0 : travel * .8));
       camera.near = radius / 1000;
       camera.far = radius * 150;
       camera.position.set(1.6, -1, .9).normalize().multiplyScalar(radius * 4.7).add(sphere.center);
       controls.target.copy(sphere.center);
       controls.update();
+      if (preview) {
+        const aspect = el.clientWidth / el.clientHeight || 1;
+        const local = bounds.clone().translate(sphere.center.clone().negate())
+          .applyMatrix4(new THREE.Matrix4().makeRotationFromQuaternion(camera.quaternion.clone().invert()));
+        const { x, y, z } = local.max;
+        const fit = z + 1.16 * Math.max(x / aspect, y) / Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));
+        camera.position.sub(sphere.center).setLength(fit).add(sphere.center);
+        controls.update();
+      }
       controls.addEventListener("change", render);
       observer = new ResizeObserver(() => {
         const w = el.clientWidth, h = el.clientHeight;
@@ -173,11 +220,52 @@ function AssemblyScene({ task, run, frame, ghost }) {
       renderer?.dispose();
       renderer?.domElement.remove();
     };
-  }, [taskId, thread, source, driver, travel]);
-  return <div className="sw-motion-canvas">
-    <div ref={host} role="img" aria-label="按实测组件变换重建的装配姿态" />
-    {!ready && <span>{error || "正在读取已验收版本的成品网格…"}</span>}
+  }, [taskId, thread, source, driver, travel, planned]);
+  return <div className={"sw-motion-canvas" + (frame.preview ? " sw-motion-canvas--interactive" : "")}>
+    <div ref={host} role="img" aria-label={frame.preview ? "自由预览装配姿态" :
+      planned ? "按计划驱动值展示的目标姿态" : "按实测组件变换重建的装配姿态"} />
+    {!ready && <span>{error || loading || "正在读取运动总装…"}</span>}
   </div>;
+}
+
+export function PlannedMotion({ task }) {
+  const { initialInstances, preview } = task.plan.motionTask;
+  const motions = task.plan.parallelBuild.assembly.motions;
+  const [selection, select] = useState(0);
+  const study = motions[selection];
+  const { frames, driver } = preview.studies[selection];
+  const [cursor, seek] = useState(null);
+  const [playing, play] = useState(false);
+  const [ghost, fade] = useState(true);
+  const index = cursor ?? Math.max(0, frames.findIndex(f => Math.abs(f.target - study.initial) < 1e-8));
+  const frame = { ...frames[index], transforms: {
+    ...Object.fromEntries(initialInstances.map(item => [item.name, item.transform])), ...frames[index].transforms,
+  }};
+  const unit = study.kind === "linear" ? "mm" : "°";
+  const run = { ...study, planned: true, driver, instances: initialInstances, geometry: preview.geometry };
+  useEffect(() => {
+    if (!playing) return;
+    const timer = setInterval(() => seek(i => ((i ?? index) + 1) % frames.length), 470);
+    return () => clearInterval(timer);
+  }, [playing, frames.length, index]);
+  return <section className="sw-motion sw-motion--compact" aria-label="目标运动预览">
+    <div className="sw-motion-heading">
+      {motions.length > 1 ? <select aria-label="预览工况" value={selection} onChange={e => {
+        play(false); seek(null); select(Number(e.target.value));
+      }}>{motions.map((m, i) => <option key={i} value={i}>{m.name}</option>)}</select> : <strong>{study.name}</strong>}
+      <span>目标预览 · 未经求解</span>
+    </div>
+    <AssemblyScene key={selection} task={task} run={run} frame={frame} ghost={ghost} />
+    <div className="sw-motion-controls">
+      <Button size="sm" onClick={() => play(v => !v)}>{playing ? "暂停" : "播放预览"}</Button>
+      <input type="range" aria-label="计划姿态" min={0} max={frames.length - 1} value={index}
+        onChange={e => { play(false); seek(Number(e.target.value)); }} />
+      <span>{num(frame.target)} {unit}</span>
+      <label><input type="checkbox" checked={ghost} onChange={e => fade(e.target.checked)} />透视</label>
+    </div>
+    <small>{driver} · {study.direction < 0 ? "−" : "+"}{study.axis} · 目标原点 ({frame.transforms[driver].slice(9,12).map(v => num(v * 1000)).join("，")}) mm</small>
+    <small>按静态初态和计划驱动值演示驱动件与刚性组。未求解从动关系、配合或碰撞，不计入验收。</small>
+  </section>;
 }
 
 function download(task, runs, raw = false) {
@@ -199,11 +287,11 @@ function Study({ run, task, compact }) {
   const [ghost, fade] = useState(false);
   const frames = run.frames;
   const end = frames.length - 1;
-  const valid = frames.filter(f => f.reached);
+  const valid = run.invalidVersion ? [] : frames.filter(f => f.reached);
   const positions = run.positions || frames.map(f => f.target);
   const byIndex = new Map(frames.map((f, i) => [f.index, i]));
   const index = Math.min(cursor ?? frames.findLastIndex(f => f.reached), end);
-  const frame = frames[index];
+  const frame = !run.invalidVersion && frames[index]?.reached ? frames[index] : null;
   useEffect(() => {
     if (!playing) return;
     const timer = setInterval(() => seek(i => {
@@ -277,7 +365,16 @@ function Study({ run, task, compact }) {
         {frame.clearance?.error && <small>{frame.clearance.error}</small>}
         <details><summary>逐姿态读数与原生约束</summary>
           <p>驱动件 {run.driver} · 基准 {run.reference} · 原生配合 {run.mates?.length ?? 0} 个</p>
-          {run.limit && <p>{run.limit.name} · {num(run.limit.minimum)} ～ {num(run.limit.maximum)} {run.unit}</p>}
+          {run.limit && <p>{run.limit.name} · 驱动坐标 {num(run.limit.minimum)} ～ {num(run.limit.maximum)} {run.unit}</p>}
+          {run.limit?.native && <p>原生限位 {num(run.limit.native.minimum)} ～ {num(run.limit.native.maximum)} {run.unit} · 初值 {num(run.limit.native.value)} {run.unit}</p>}
+          {frame.fixedStates && <p>本姿态　{Object.entries(frame.fixedStates).map(([name, fixed]) =>
+            name + (fixed == null ? " 固定状态未读到" : fixed ? " 固定" : " 浮动")).join(" · ")}</p>}
+          {frame.transforms && <details><summary>本姿态的实例变换</summary>
+            {Object.entries(frame.transforms).map(([name, matrix]) => <p key={name}>
+              {name} · 原点 ({matrix.slice(9, 12).map(v => num(v * 1000)).join("，")}) mm<br />
+              局部轴 {matrix.slice(0, 9).map(num).join("，")}
+            </p>)}
+          </details>}
           <div className="confirmation-scroll"><table>
             <thead><tr>{["姿态", "目标", "回读", "外包尺寸 (mm)", "最近距离 (mm)", "干涉数"].map(x => <th key={x}>{x}</th>)}</tr></thead>
             <tbody>{frames.map((f,i) => <tr key={i} aria-current={i === index}>
@@ -292,22 +389,88 @@ function Study({ run, task, compact }) {
   </>;
 }
 
+function InteractiveMotion({ task, preview }) {
+  const [values, setValues] = useState({});
+  const [ghost, fade] = useState(false);
+  const frame = useMemo(() => ({ preview, matrices: previewMatrices(preview, values) }), [preview, values]);
+  const changed = preview.tracks.some(t => (values[t.id] ?? t.initial) !== t.initial);
+  return <>
+    <AssemblyScene task={task} run={preview.source} frame={frame} ghost={ghost} />
+    <div className="sw-motion-controls sw-motion-toolbar">
+      <strong>{task.result?.nativePreview ? "原生运动" : "自由预览"} · {preview.tracks.length} 个驱动</strong>
+      <label><input type="checkbox" checked={ghost} onChange={e => fade(e.target.checked)} />静止件透视</label>
+      <Button size="sm" disabled={!changed} onClick={() => setValues({})}>恢复初态</Button>
+    </div>
+    <div className="sw-motion-sliders">
+      {preview.tracks.map(({ id, run, moving, min, max, initial, partial }) => {
+        const value = values[id] ?? initial;
+        const unit = run.kind === "linear" ? "mm" : "°";
+        const axis = (run.direction < 0 ? "−" : "+") + run.axis + (run.kind === "linear" ? " 轴平移" : " 轴旋转");
+        const followers = moving.map(m => m.name).filter(name => name !== run.driver);
+        return <div key={id} className="sw-motion-slider">
+          <div className="sw-motion-heading">
+            <strong title={run.driver}>{run.name || run.driver} · {axis}</strong>
+            <output>{num(value)} {unit}</output>
+          </div>
+          <div className="sw-motion-scale">
+            <span>{num(min)}</span>
+            <input type="range" min={min} max={max} step="any" value={value}
+              aria-label={run.driver + " " + axis} aria-valuetext={num(value) + " " + unit}
+              onChange={event => {
+                const next = event.target.valueAsNumber;
+                setValues(current => ({ ...current, [id]: next }));
+              }} />
+            <span>{num(max)}</span>
+          </div>
+          {partial && <small>仅显示初态附近可连续求解的区间</small>}
+          {followers.length > 0 && <details><summary>随动 {followers.length} 件</summary>
+            <small>{followers.join("、")}</small></details>}
+        </div>;
+      })}
+    </div>
+    <small>单轴轨迹来自 SolidWorks 求解。滑块中间位置采用插值，多轴叠加仅供预览。</small>
+  </>;
+}
+
 export default function SolidWorksMotion({ task, compact = false }) {
   const live = task.status === "verifying";
-  const runs = (live ? task.acceptanceProgress : task.result)?.motionStudies || [];
+  const native = task.result?.nativePreview;
+  const runs = native ? nativeMotionRuns(task) : (live ? task.acceptanceProgress : task.result)?.motionStudies || [];
   const [selection, select] = useState(null);
-  const run = runs.find(s => s.id === selection) || runs.at(-1);
+  const [mode, setMode] = useState(null);
+  const studies = task.plan.parallelBuild?.assembly?.motions;
+  const preview = useMemo(() => buildMotionPreview(studies || [], runs), [studies, runs]);
+  const interactive = preview && (mode === null ? compact && !live : mode === "preview");
+  const run = runs.find(s => s.id === selection) ||
+    runs.findLast(s => !s.invalidVersion && s.frames.some(f => f.reached)) || runs.at(-1);
+  if (native) return <section className="sw-motion sw-motion--compact" aria-label="原生运动预览">
+    {preview ? <InteractiveMotion key={task.id + preview.source.snapshot} task={task} preview={preview} /> :
+      <p>{native.error || "未取得可连续拖动的原生运动轨迹。"}</p>}
+    {runs.map(r => r.warnings?.length > 0 && <small key={r.id} data-state="failed">
+      {r.name} · {r.warnings[0]}
+    </small>)}
+  </section>;
   if (!run) return null;
   return <section className={"sw-motion" + (compact ? " sw-motion--compact" : "")} aria-label="机构运动验收">
     <div className="sw-motion-heading">
-      {runs.length > 1 ? <select aria-label="运动工况" value={run.id} onChange={e => select(e.target.value)}>
-        {runs.map(r => <option key={r.id} value={r.id}>{r.name}</option>)}
-      </select> : <strong>{run.name}</strong>}
+      {preview && <div role="group" aria-label="运动视图" className="sw-motion-modes">
+        <Button size="sm" variant={interactive ? "primary" : "ghost"} aria-pressed={interactive}
+          onClick={() => setMode("preview")}>自由预览</Button>
+        <Button size="sm" variant={interactive ? "ghost" : "primary"} aria-pressed={!interactive}
+          onClick={() => setMode("measured")}>实测回放</Button>
+      </div>}
+      {interactive && live && <small>后台正在采样</small>}
+      {interactive && runs.some(r => r.status === "failed") && <small data-state="failed">实测存在异常</small>}
       {!compact && !live && <div className="sw-motion-controls">
         <Button size="sm" variant="ghost" onClick={() => download(task, runs, true)}>原始证据 JSON</Button>
         <Button size="sm" variant="secondary" onClick={() => download(task, runs)}>导出实测报告</Button>
       </div>}
     </div>
-    <Study key={run.id} run={run} task={task} compact={compact} />
+    {interactive ? <InteractiveMotion key={task.id + preview.source.snapshot} task={task} preview={preview} /> : <>
+      {runs.length > 1 ? <select aria-label="运动工况" value={run.id} onChange={e => select(e.target.value)}>
+        {runs.map(r => <option key={r.id} value={r.id}>{r.name}</option>)}
+      </select> : <strong>{run.name}</strong>}
+      <Study key={run.id} run={run} task={task} compact={compact} />
+    </>}
   </section>;
 }

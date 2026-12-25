@@ -23,26 +23,78 @@ def excluded_requirement(name, spec):
         or (re.fullmatch(r"(?:壳体|外壳|模型)?最小壁厚", name.strip()) and not re.search(r"截面|局部|测点", spec)))
 
 
+HOLE_PATTERNS = {"hole_circle_diameter", "hole_spacing_angle"}
+COMPONENT_RULES = {"component_group_count", "component_origin", "component_type_count"}
+COUNT_LABEL = re.compile(r"数量|数目|个数|齿数|孔数|槽数|件数|实例(?:总数|数)|种类数|种数|总数|\b(?:count|quantity)\b", re.I)
+_NUMERALS = dict(zip("一二三四五六七八九十", range(1, 11))) | {"两": 2, "单": 1}
+
+
+def count_number(text, name=""):
+    """Normalize a single count, never extract the first number of a range or table."""
+    match = re.fullmatch(r"(?:共|合计)?\s*(\d{1,6}|[单一二两三四五六七八九十])\s*(.*)", text.strip())
+    if not match:
+        return None
+    suffix = re.sub(r"\s+", "", match[2])
+    if re.search("种类数|种数", name):
+        valid = re.fullmatch(r"(?:种|类|个种类)(?:零件|组件|零部件)?", suffix)
+    elif "实例" in name:
+        valid = re.fullmatch(r"(?:个|件)?(?:(?:零件|组件|零部件)?实例)?", suffix)
+    else:
+        valid = re.fullmatch(r"个|处|条|件|角|齿|片|组|根|(?:个|处)?(?:孔|槽|通孔|安装孔|零件|组件|零部件)", suffix)
+    if suffix and not valid:
+        return None
+    return int(match[1]) if match[1].isdigit() else _NUMERALS[match[1]]
+
+
+def magnitude_parameter(name):
+    # Absolute coordinates (绝对坐标) still have a sign. Only the magnitude discards it.
+    return bool(re.search(r"幅值|振幅|绝对值|\bmagnitude\b", name, re.I))
+
+
+def boundary_specification(name, axis, spec):
+    # A pair of named end coordinates is distinct from a permitted scalar range.
+    if axis and re.search("两侧边界|两端边界|左右边界|上下边界", name):
+        explicit = f"{axis}={spec.replace('−', '-')}"
+        if _AXIS_BOUNDS.fullmatch(explicit) or _SYMMETRIC_BOUNDARY.fullmatch(explicit):
+            return explicit
+    return spec
+
+
+def hole_pattern_operation(name):
+    if "孔" in name:
+        if re.search(r"(?:分度圆|节圆).*直径|\bPCD\b", name, re.I):
+            return "hole_circle_diameter"
+        if "相邻" in name and re.search("夹角|角距|间隔角", name):
+            return "hole_spacing_angle"
+
+
 def compile_rule(row, parameters=()):
     """Compile only selection and comparison instructions. Never use the nominal to select faces."""
     name = row["parameter"]
+    observed = (row.get("observation") or {}).get("kind")
     comparison = row.get("comparison") or {}
     spec = comparison.get("expected", row["specification"])
     role = expected_evidence(row)
     axis = row.get("axis")
     if not axis and (match := re.search(r"(?<![a-z])([xyz])(?![a-z])", name, re.I)):
         axis = match[1].upper()
+    if (bounds := boundary_specification(name, axis, spec)) != spec:
+        spec, role = bounds, f"boundary_{axis}"
     if role and role.startswith(("position_", "boundary_")):
         axis = role[-1]
     if not axis and (match := re.search(r"(?:沿|向|朝)\s*[+＋−-]?\s*([XYZ])", spec, re.I)):
         axis = match[1].upper()
     group = row.get("group")
     instances = row.get("instances")
-    count = bool(re.search(r"数量|数目|个数|孔数|槽数|件数|齿数|实例(?:总数|数|数量)|count", name, re.I))
+    count = bool(COUNT_LABEL.search(name)) or observed in {"component_count", "component_group_count", "component_type_count"}
+    if count and (number := count_number(spec, name)) is not None:
+        spec = str(number)
     count_rules = [item for item in parameters if group and item.get("group") == group
                    and item.get("target") == row.get("target") and item.get("id") != row.get("id")
                    and (item.get("comparison") or {}).get("unit") == "count"]
-    if len(count_rules) == 1 and not instances and not count:
+    # One named side of a feature group need not cover every member of that group.
+    subgroup = re.search(r"左(?!右)|(?<!左)右|前(?!后)|(?<!前)后|第\s*[一二三四五六七八九十\d]+", name)
+    if len(count_rules) == 1 and not instances and not count and not (subgroup and subgroup[0] not in group):
         linked = count_rules[0]
         value = linked["comparison"].get("expected", linked["specification"])
         if match := re.fullmatch(r"([1-9]\d*)\s*(?:个|件|齿)?", value):
@@ -56,10 +108,22 @@ def compile_rule(row, parameters=()):
         op = "interference"
     elif re.search(r"材料|材质|牌号|material", name, re.I):
         op = "material"
+    elif observed in {"component_count", "component_type_count", "component_group_count"}:
+        op, instances = observed, None
+    elif observed == "component_origin" and axis:
+        op, role = observed, f"position_{axis}"
+        if row["observation"].get("occurrence"):
+            instances = row.get("instances")
+    elif re.search(r"(?:零件|零部件|组件)(?:种类数|种数|种类数量)$", name):
+        op, instances = "component_type_count", None
     elif re.search(r"^(?:装配体?|总装|整机|整模)?(?:中|的)?(?:零件|组件|零部件)?实例(?:总数|数量|数)$|^(?:装配体?|总装)?(?:组件|零部件)(?:数|总数|数量)$", name):
         op, instances = "component_count", None
     elif row.get("frame") == "assembly" and re.search(r"实例(?:总数|数量|数)$", name):
         op, instances = "component_group_count", None
+    elif (row.get("frame") == "assembly" and "原点" in name and axis
+          and not re.search(r"距离|间距|相对|偏移|端面|顶面|底面|孔心|中心|角度|方向", name)
+          and (_NOMINAL.fullmatch(spec) or _AXIS_POSITION.fullmatch(spec))):
+        op, role = "component_origin", f"position_{axis}"
     elif re.search(r"配合数", name):
         op = "mate_count"
     elif re.search(r"实体数", name):
@@ -74,7 +138,9 @@ def compile_rule(row, parameters=()):
         op = "bbox"
     elif role and role.startswith("boundary_"):
         op = "interval"
-    elif "两两组合" in spec or "孔位组合" in name:
+    elif pattern := hole_pattern_operation(name):
+        op, role = pattern, None
+    elif "两两组合" in spec or "孔位组合" in name or ("孔" in name and "正负组合" in spec):
         op = "grid"
     elif re.fullmatch(r"沿\s*[XYZ]\s*(?:轴|方向)?", spec, re.I):
         op, role = "axis", "axis"
@@ -93,7 +159,7 @@ def compile_rule(row, parameters=()):
     elif role:
         op = role
     probes = []
-    if op in {"diameter", "radius", "count", "position", "point", "interval", "through", "coaxial",
+    if op in HOLE_PATTERNS or op in {"diameter", "radius", "count", "position", "point", "interval", "through", "coaxial",
               "grid", "axis", "slot_side", "radial_extension", "angular_spacing", "direction"} or re.search(
                   "齿宽|齿.*轴向起点", name):
         probes += ["cylinders", "circular_edges"]
@@ -115,6 +181,8 @@ def compile_rule(row, parameters=()):
         scalar = {"value": float(nominal), "unit": unit or comparison.get("unit") or deviation_unit,
                   "tolerance": float(deviation) if deviation else comparison.get("tolerance"),
                   "toleranceUnit": deviation_unit or comparison.get("toleranceUnit") or unit or comparison.get("unit")}
+    if magnitude_parameter(name) and op in {"position", "component_origin", "scalar", "dimension"}:
+        scalar["magnitude"] = True
     return {"op": op, "target": row.get("target", ""), "expected": spec,
             "unit": comparison.get("unit"), "tolerance": comparison.get("tolerance"),
             "toleranceUnit": comparison.get("toleranceUnit"), "sections": probes, "role": role,
@@ -261,8 +329,14 @@ def expected_evidence(row):
 def measured_acceptance(row, reading):
     comparison = row.get("comparison") or {}
     actual, unit = reading["actual"], reading["unit"]
-    spec = (row.get("rule") or {}).get("expected", comparison.get("expected", row["specification"]))
-    passed = compare_specification(spec, actual, unit,
+    rule = row.get("rule") or {}
+    spec = rule.get("expected", comparison.get("expected", row["specification"]))
+    compared = actual
+    magnitude = rule.get("magnitude") if rule else magnitude_parameter(row.get("parameter", ""))
+    if magnitude and type(actual) in (int, float):
+        compared = abs(actual)
+        reading = {**reading, "measurement": f"{reading.get('measurement', '')}（按绝对值 {compared:g} 比较）"}
+    passed = compare_specification(spec, compared, unit,
                                    specified_unit=comparison.get("unit"), tolerance=comparison.get("tolerance"),
                                    tolerance_unit=comparison.get("toleranceUnit"))
     result = {**row, **reading, "unit": "count" if unit == "interference" else unit,
@@ -321,7 +395,7 @@ def model_scope(rule, models):
         for v in (m.get("part"), m["document"], Path(m["document"]).stem, *m.get("targets", ())) if v)]
     if exact:
         return exact
-    assembly = rule["op"] in {"component_count", "mate_count", "interference"} or re.search(
+    assembly = rule["op"] in COMPONENT_RULES or rule["op"] in {"component_count", "mate_count", "interference"} or re.search(
         r"总装|装配体|assembly", target)
     if assembly or rule["sections"] or rule["op"] in {"material", "solid_body_count"}:
         suffix = ".sldasm" if assembly else ".sldprt"
@@ -413,6 +487,15 @@ def _relation(row, facts):
             return _reject(row, "coverage", "孔位组合未完整覆盖指定数量。", facts)
         if len(points) >= 4 and len(set(points)) == len(points):
             axes = [{p[i] for p in points} for i in range(3)]
+            if "正负组合" in row["specification"]:
+                named = set(re.findall(r"[XYZ]", row["specification"].upper()))
+                indices = [i for i, axis in enumerate("XYZ") if axis in named]
+                if not indices:
+                    indices = [i for i, values in enumerate(axes) if len(values) > 1]
+                if len(indices) != 2 or len(points) != 4 or any(len(a) != 1 for i, a in enumerate(axes) if i not in indices):
+                    return _reject(row, "coverage", "需确认同一端面上的四个孔心和两个组合轴。", facts)
+                signs = {tuple(p[i] > 0 for i in indices) for p in points if all(p[i] != 0 for i in indices)}
+                return verdict(len(signs) == 4, points, "按孔心原始坐标核对四种正负组合")
             if sum(len(a) > 1 for a in axes) == 2:
                 return verdict(math.prod(map(len, axes)) == len(points), points, "检查同一端面的孔心是否覆盖全部行列组合")
     return _reject(row, "geometry", "需要同一成品上可计算该关系的轴线、端面或孔口证据。", facts)
@@ -435,6 +518,8 @@ def evaluate(row, groups, actuals, models):
     """Groups are (operator, reading IDs) for separate instances. All inputs come from the fact store."""
     rule = row["rule"]
     op, axis = rule["op"], rule["axis"]
+    if op in HOLE_PATTERNS:
+        return automatic(row, actuals, models) or _reject(row, "coverage", "需完整定位同组平行孔的轴心。")
     ids = list(dict.fromkeys(key for _, keys in groups for key in keys))
     if not ids or any(key not in actuals for key in ids):
         return _reject(row, "unknown_id", "读数编号无效或为空。")
@@ -666,6 +751,42 @@ def _center_measurement(row, facts, features):
             "evidence": proof}
 
 
+def _hole_pattern(row, candidates, features):
+    walls = [f for f in candidates if f.get("feature") in features and f.get("wall") == "hole"
+             and f.get("role") == "diameter"]
+    if (len(walls) < 3 or {f["feature"] for f in walls} != set(features)
+            or any(not f.get("axisPoint") for f in walls)):
+        return None
+    axis = walls[0].get("axisIndex")
+    if axis not in (0, 1, 2) or any(f.get("axisIndex") != axis for f in walls):
+        return None
+    if row["rule"]["axis"] and row["rule"]["axis"] != "XYZ"[axis]:
+        return None
+    points = [tuple(v for i, v in enumerate(f["axisPoint"]) if i != axis) for f in walls]
+    if len(set(points)) != len(points):
+        return None
+    # Derive the center from three well-separated axes, independently of nominal values.
+    x, y = points[0]
+    offsets = [(a-x, b-y) for a, b in points]
+    u, v = max(offsets, key=lambda p: math.hypot(*p))
+    s, t = max(offsets, key=lambda p: abs(u*p[1] - v*p[0]))
+    det = 2 * (u*t - v*s)
+    if abs(det) < 1e-9:
+        return None
+    a, b = u*u + v*v, s*s + t*t
+    cx, cy = (a*t - b*v)/det, (b*u - a*s)/det
+    radii = [math.hypot(i-cx, j-cy) for i, j in offsets]
+    if row["rule"]["op"] == "hole_circle_diameter":
+        values, unit, method = [2*r for r in radii], "mm", "由同组孔轴心测量分度圆直径"
+    else:
+        if max(radii) - min(radii) > 1e-5:
+            return _reject(row, "ambiguous", "孔心不共圆，不能确定相邻夹角基准。", walls)
+        angles = sorted(math.degrees(math.atan2(j-cy, i-cx)) for i, j in offsets)
+        values = [b-a for a, b in zip(angles, angles[1:] + [angles[0]+360])]
+        unit, method = "deg", "由孔心极角依次计算相邻夹角（含首尾）"
+    return _group(row, [_item(f, value, unit, method) for f, value in zip(walls, values)], walls)
+
+
 def automatic(row, actuals, models):
     rule = row["rule"]
     scope = model_scope(rule, models)
@@ -674,6 +795,10 @@ def automatic(row, actuals, models):
     model = models[scope[0]]
     features = model.get("locators", {}).get(row["id"], [])
     candidates = [f for f in actuals.values() if f["model"] == scope[0]]
+    if rule["op"] in HOLE_PATTERNS:
+        if features and model.get("completeTopology") and not model.get("incomplete"):
+            return _hole_pattern(row, candidates, features)
+        return None
     if model.get("completeTopology") and not model.get("incomplete"):
         if result := _gear_measurement(row, candidates, features) or _center_measurement(row, candidates, features):
             return result
@@ -768,7 +893,7 @@ def _bores(row, facts, model, actuals):
                 count += 1
             end = max(end, hi)
     if row["rule"]["op"] == "count":
-        if not re.search(r"通孔|轴孔|贯穿孔|内孔(?:数|个数|实例数)", row["parameter"]):
+        if not re.search(r"通孔|轴孔|贯穿孔|孔(?:数|个数|实例数)", row["parameter"]) or "盲孔" in row["parameter"]:
             return _reject(row, "role", "孔段计数仅用于直通孔。", evidence)
         return _group(row, [_item(walls[0], count, "count", "按孔轴和独立材料区间去重")], evidence)
     expected_axis = row["rule"]["axis"]

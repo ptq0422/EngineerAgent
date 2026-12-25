@@ -100,10 +100,14 @@ def inspect_all():
             pythoncom.CoUninitialize()
 
 
-async def desktop_apps(body):
+async def desktop_apps(body, start_solidworks):
     async with _launch_lock:
         states = await asyncio.to_thread(inspect_all)
         if body.app and states[body.app]["canStart"]:
+            if body.app == "solidworks":
+                await start_solidworks()
+                states[body.app] = {"state": "starting", "canStart": False}
+                return {"apps": states}
             path = executable(body.app)
             if path is None:
                 raise HTTPException(409, "未找到桌面软件的安装位置。")

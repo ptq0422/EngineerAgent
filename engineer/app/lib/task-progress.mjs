@@ -1,3 +1,14 @@
+export function nativeMotionRuns(task) {
+  const result = task?.result;
+  const preview = result?.nativePreview;
+  if (!preview?.snapshot || preview.snapshot !== result.assemblyReference?.digest) return [];
+  return preview.runs || [];
+}
+
+export function hasNativeMotion(task) {
+  return nativeMotionRuns(task).some(run => run.driver && run.frames?.length > 1);
+}
+
 export const taskLabels = {
   superseded: "已由新任务接续", awaiting_input: "待补充", awaiting_confirmation: "待确认",
   queued: "排队中", executing: "执行中", verifying: "校验中", completed: "已完成",
@@ -15,15 +26,23 @@ export function unresolvedRequirements(task) {
   return (task.result?.requirements ?? []).filter(item => item.passed !== true);
 }
 
+export function isStaticAssembly(task) {
+  return task.plan?.stageKind === "static" && !task.plan.motionTask;
+}
+
 export function taskState(task) {
   const { status } = task;
+  if (replanningUnit(task)) return { label: status === "executing" ? "已安排重试" : "重新规划中", tone: "brand", icon: "spinner" };
+  if (task.continuation?.status === "failed" && (task.continuation.retryUnit || status === "completed"))
+    return { label: task.continuation.retryUnit ? "重试规划失败" : "续建规划失败", tone: "danger", icon: "alert" };
   if (task.reportOutdated) return { label: "旧版报告", tone: "neutral", icon: "clock" };
   if (status === "completed" && task.result?.saveError) return { label: "保存异常", tone: "warning", icon: "alert" };
   if (status === "completed" && task.result?.diagnosticOnly)
     return { label: "诊断完成", tone: "neutral", icon: "task" };
-  if (status === "completed" && task.result?.projectAcceptance?.status === "failed")
+  const acceptance = status === "completed" && !isStaticAssembly(task) && task.result?.projectAcceptance?.status;
+  if (acceptance === "failed")
     return { label: "验收未通过", tone: "danger", icon: "alert" };
-  if (status === "completed" && task.result?.projectAcceptance?.status === "incomplete")
+  if (acceptance === "incomplete")
     return { label: "验收待复核", tone: "warning", icon: "alert" };
   if (reviewed(task)) return { label: task.result.requirements?.some(item => item.passed === false)
     ? "已知悉问题" : "已人工复核", tone: "neutral", icon: "check" };
@@ -44,16 +63,56 @@ export function taskState(task) {
   return { label, tone: "neutral" };
 }
 
-export function currentTask(taskId, tasksById) {
+function continuationChain(taskId, tasksById) {
+  const chain = [];
   let task = tasksById.get(taskId);
   const visited = new Set();
-  while (task?.kind === "solidworks_mcp") {
+  while (["solidworks", "solidworks_mcp"].includes(task?.kind)) {
+    chain.push(task);
     visited.add(task.id);
     const next = tasksById.get(task.continuation?.taskId);
-    if (!next || next.kind !== task.kind || next.thread !== task.thread || visited.has(next.id)) break;
+    if (next?.kind !== "solidworks_mcp" || next.thread !== task.thread || visited.has(next.id)) break;
     task = next;
   }
-  return task;
+  return chain.length ? chain : task ? [task] : [];
+}
+
+export function currentTask(taskId, tasksById) {
+  return continuationChain(taskId, tasksById).at(-1);
+}
+
+// Keep the most recent attempt within a batch, without replacing earlier batches.
+export function messageBatches(taskId, tasksById) {
+  const chain = continuationChain(taskId, tasksById);
+  const latest = chain.at(-1);
+  const delivery = latest?.plan?.deliveryId;
+  if (!delivery || !(latest.plan.deliveryProgress?.titles?.length > 1)) return latest ? [latest] : [];
+  const batches = new Map();
+  for (const task of chain) {
+    const stage = task.plan?.deliveryProgress?.current;
+    if (task.plan?.deliveryId === delivery && Number.isInteger(stage)) batches.set(stage, task);
+  }
+  return [...batches.values()];
+}
+
+export function replanningUnit(task) {
+  return task.continuation?.status === "planning" ? task.continuation.retryUnit : null;
+}
+
+export function retryRequest(task, unit) {
+  if (!["solidworks", "solidworks_mcp"].includes(task.kind) ||
+      !task.solidworksRetryTargets?.includes(unit) || task.outdated || task.dependencyPending ||
+      task.projectSuccessor || task.continuation?.taskId || ["planning", "queued"].includes(task.continuation?.status)) return null;
+  return { action: "retry", task_id: task.id, thread_id: task.thread, revision: task.revision,
+    version: task.attempt ?? 0, retry_unit: unit, retry_generation: task.retryGeneration ?? 0 };
+}
+
+export function visibleParallelProgress(task) {
+  const progress = task.parallelProgress || {};
+  const unit = replanningUnit(task);
+  if (!unit) return progress;
+  return { ...progress, _assembly: { status: "waiting" },
+    [unit]: { status: task.status === "executing" ? "retryPending" : "planning" } };
 }
 
 export function solidWorksAcceptanceState(row) {

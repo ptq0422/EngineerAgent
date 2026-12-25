@@ -24,12 +24,103 @@ def manifest():
     }))
 
 
+def test_mate_retry_keeps_proven_wall_points_and_maps_renamed_insertions():
+    def plan(node, radius, ratio):
+        ref = lambda i: {"$result": f"{node}#/components/{i}/component"}
+        return [
+            {"id": node, "tool": "insert_components", "arguments": {"components": [{"file_path": "A"}, {"file_path": "B"}]}},
+            {"id": "seat", "tool": "add_mate", "arguments": {"input_data": {
+                "mate_type": "concentric", "component_a": ref(0), "component_b": ref(1),
+                "face_a": [radius, 0, 20], "face_b": [radius + .1, 0, 7]}}},
+            {"id": "drive", "tool": "add_mate", "arguments": {"mate_type": "gear", "numerator": ratio}},
+        ]
+    original, retry = plan("insert", 6, 40), plan("new", 0, 80)
+    fault = {"code": "MATE_PARAMETER_MISMATCH", "mate": "gear", "field": "ratio", "rollback": "restored"}
+    locked = parallel.confirmed_mate_prefix(original, "drive", fault)
+    parallel.preserve_confirmed_mates(retry, locked)
+    assert retry == plan("new", 6, 80)
+    assert original == plan("insert", 6, 40)
+    retry[0]["arguments"]["components"].reverse()
+    with pytest.raises(ValueError):
+        parallel.preserve_confirmed_mates(retry, locked)
+    assert not parallel.confirmed_mate_prefix(original, "drive", {"code": "INITIAL_POSE_MISMATCH"})
+    old = dict(fault, field="numerator")
+    unsafe = dict(old, rollback="partial")
+    assert parallel.active_mate_failures({"failures": [old, unsafe, fault]}) == [unsafe, fault]
+
+
 def test_manifest_rejects_casefolded_collisions_and_path_traversal():
     data = manifest()
     for name in ("BASE.SLDPRT", "../pin.sldprt"):
         data["parts"][1]["filename"] = name
         with pytest.raises(HTTPException):
             parallel.parallel_plan_manifest(parallel.SolidWorksParallelPlan.model_validate(data))
+
+
+def test_distinguish_referenced_files_instances_and_global_length_unit():
+    from solidworks_assembly_acceptance import check_component_types
+    from solidworks_measurement_engine import measured_acceptance
+    from solidworks_requirement_plan import measurement_table
+
+    unit = dict(source="升降台.xlsx", target="LT-100", parameter="统一长度单位", specification="mm", quote="长度用 mm。")
+    total = dict(source=unit["source"], target="LT-100", frame="assembly", quote="共 4 种零件、5 个实例")
+    length = dict(source=unit["source"], target="Base", parameter="底座长度", specification="160", quote="D23=160")
+    table = measurement_table({"parameters": [
+        unit, dict(total, parameter="装配引用零件种类数", specification="4 种零件"),
+        dict(total, parameter="装配零件实例总数", specification="5 个实例"), length,
+        dict(length, source="其他.xlsx"), dict(length, parameter="转角"),
+    ]})
+    types, count, size, unrelated, angle = table["parameters"]
+    instances = [dict(name=f"{name}-{i}", file_path=f"{name}.SLDPRT", suppressed=False)
+                 for i, name in enumerate(("Base", "Post", "Post", "Lift", "Block"))]
+    models = {"5": dict(model="5", snapshot="digest", document="LT-100.SLDASM", instances=instances)}
+    assert types["rule"]["op"] == "component_type_count"
+    assert check_component_types(types, models)["passed"]
+    assert measured_acceptance(count, dict(actual=5, unit="count"))["passed"]
+    assert not measured_acceptance(count, dict(actual=4, unit="count"))["passed"]
+    assert measured_acceptance(size, dict(actual=160, unit="mm"))["passed"]
+    assert not measured_acceptance(size, dict(actual=161, unit="mm"))["passed"]
+    assert unrelated["rule"]["unit"] is angle["rule"]["unit"] is None
+
+
+def test_agent_quantity_hint_requires_an_unambiguous_cited_unit():
+    from solidworks_requirement_acceptance import review_exceptions
+
+    unit = dict(source="表", parameter="统一长度单位", specification="mm", quote="长度用 mm。")
+    row = dict(id="P1", parameter="有效跨幅", specification="160", source="表", quote="有效跨幅 160",
+               actual=160, unit="mm", rule={"op": "scalar"}, status="missing", passed=None, reasonCode="comparison")
+    reply = '{"reviews":[{"requirement":"P1","quantity":"length","reason":"核对统一长度单位。"}]}'
+    conflict = dict(unit, specification="cm", quote="长度用 cm。")
+    with patch("solidworks_requirement_acceptance.run_react", AsyncMock(return_value=reply)):
+        for conditions, expected in (([], None), ([unit, conflict], None), ([unit], True)):
+            item = dict(row)
+            asyncio.run(review_exceptions([item], {}, conditions, None, None))
+            assert item["passed"] is expected and item["agentReview"]
+
+
+def test_static_axial_restraint_and_unresolved_bindings_are_independent():
+    from solidworks_requirement_plan import prepare_static
+
+    data = manifest()
+    data["assembly"].pop("motions")
+    row = {"id": "P040", "parameter": "摆臂相对支座的轴向固定", "specification": "禁止轴向窜动",
+           "constraint": "axial_fixed", "frame": "assembly", "rule": {}}
+    rows = [row, {**row, "id": "P041"}, {**row, "id": "P042"}]
+    pair = {"requirement": "P040", "operation": "axial_fixed",
+            "left": {"part": "pin", "selector": "plane_min", "axis": "Z"},
+            "right": {"part": "base", "selector": "plane_shoulder", "axis": "Z"}}
+    data["assembly"]["interfaces"] = [pair, {**pair, "requirement": "P041", "right": None}]
+    build = parallel.static_plan_manifest(data, rows)
+    plan = {"parallelBuild": build, "modelRequirements": {"parameters": rows}}
+    prepare_static(plan)
+    assert [r["requirement"] for r in build["assembly"]["interfaces"]] == ["P040"]
+    assert set(build["staticDeferred"]) == {"P041", "P042"}
+    with patch("solidworks_requirement_acceptance.run_react", AsyncMock(return_value='{"reviews":[]}')) as review:
+        report = asyncio.run(parallel.accept_required_parameters(rows[1:], [], None, None,
+                                                                inventory_folder=None, manifest=build))
+    assert [r["id"] for r in json.loads(review.await_args.args[0])["reviewItems"]] == ["P041", "P042"]
+    assert all(r.get("reviewError") for r in report)
+    assert all(r["status"] == "missing" and r["passed"] is None for r in report)
 
 
 def test_rejects_part_writes_outside_its_declared_output():
@@ -183,29 +274,13 @@ def test_assembly_planner_can_resolve_saved_parts_with_local_origins():
     assert result["finalVerification"]["component_count"] == 3
 
 
-def test_initial_planning_timeout_retries_with_a_complete_plan():
+@pytest.mark.parametrize("failure", [parallel.PlanningTimeout(), parallel.ModelTemporarilyUnavailable("test")])
+def test_part_does_not_restart_the_agent_after_model_failure(failure):
     data = manifest()
-    attempts = []
-
-    async def react(query, prompt, *abilities, completed, max_iterations):
-        tools = {item.name: item.func for item in abilities}
-        attempts.append(parallel.REQUEST_REASONING_EFFORT.get())
-        if len(attempts) == 1:
-            raise parallel.PlanningTimeout()
-        assert "buffered_operations" not in json.loads(query)
-        assert await tools["submit_solidworks_unit"]([{"id": "start", "tool": "create_part"},
-                                                      {"id": "save", "tool": "save_file"}]) == {"status": "planned"}
-        assert completed()
-
-    with patch.object(parallel, "run_react", react):
-        token = parallel.REQUEST_REASONING_EFFORT.set("high")
-        try:
-            result = asyncio.run(parallel.plan_unit(data["parts"][0], data, planning_catalog()))
-            assert parallel.REQUEST_REASONING_EFFORT.get() == "high"
-        finally:
-            parallel.REQUEST_REASONING_EFFORT.reset(token)
-    assert attempts == ["high", "medium"]
-    assert [row["id"] for row in result["operations"]] == ["start", "save"]
+    with patch.object(parallel, "run_react", AsyncMock(side_effect=failure)) as react:
+        with pytest.raises(type(failure)):
+            asyncio.run(parallel.plan_unit(data["parts"][0], data, planning_catalog()))
+        react.assert_awaited_once()
 
 
 @pytest.mark.parametrize("anchor_tool,failed_tool,can_resume", [
@@ -235,6 +310,41 @@ def test_parallel_recovery_only_offers_eligible_checkpoints(tmp_path, anchor_too
         assert result["saved_through"] == "saved"
     model.write_bytes(b"changed checkpoint")
     assert "model" not in parallel.unit_recovery({"operations": steps}, report, trace, failure, use_checkpoint=True)
+
+
+@pytest.mark.parametrize("save_options", [{}, {"as_copy": True}])
+def test_selected_motion_checks_the_saved_assembly_instead_of_the_source(tmp_path, save_options):
+    source = {"sourceAssembly": str(tmp_path / "guide.sldasm"), "digest": "source", "staticMates": []}
+    output = tmp_path / "guide_motion.sldasm"
+    components = [{"path": str(tmp_path / f"{part}.sldprt"), "part_id": part, "quantity": 1}
+                  for part in ("base", "slide")]
+    catalog = {name: {"name": name, "schema": {"type": "object"}} for name in ("list_components", "save_as")}
+    draft = parallel.ParallelAssemblyOperations.model_validate({"operations": [
+        {"id": "savedInventory0", "tool": "list_components"},
+        {"id": "save", "tool": "save_as",
+         "arguments": {"input_data": {"file_path": {"$output": output.name}, **save_options}}},
+    ]})
+    plan = parallel.validate_unit(draft, catalog, catalog, output.name, components, motion_source=source)
+    before, save, after = plan["operations"]
+    assert save["tool"] == "save_as" and after["tool"] == "list_components"
+    assert not save["arguments"]["input_data"].get("as_copy")
+    assert plan.get("assemblyInventory") == after["id"] != before["id"]
+    instances = [{"name": c["part_id"] + "-1", "file_path": c["path"], "configuration": "Default",
+                  "suppressed": False, "transform": [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]}
+                 for c in components]
+    report = tmp_path / "report.json"
+
+    def verify(saved):
+        report.write_text(json.dumps({"steps": [
+            {"id": before["id"], "result": {"assembly_path": source["sourceAssembly"], "instances": instances}},
+            {"id": after["id"], "result": {"assembly_path": str(output), "instances": saved}},
+        ]}), encoding="utf-8")
+        return parallel.verify_assembly_references(report, plan["assemblyInventory"], str(output), components)
+
+    result = verify(instances)
+    assert result["verdict"] == "pass"
+    assert [row["part"] for row in result["instances"]] == ["base", "slide"]
+    assert verify(instances[:1])["verdict"] == "fail"
 
 
 def test_assembly_reference_receipt_reports_files_and_quantity_mismatches(tmp_path):
@@ -277,14 +387,15 @@ def test_service_serializes_only_the_requested_worker(tmp_path):
               patch.object(backend, "server_config", return_value=(executable, [])),
               patch.object(backend, "desktop_executable", return_value=None),
               patch.object(backend, "SOLIDWORKS_CONNECTIONS", {1: asyncio.Lock(), 2: asyncio.Lock()}),
-              patch.object(backend, "background_pid", side_effect=lambda path, _exe: 115 if path.name == "background.json" else 216),
+              patch.object(backend, "ensure_solidworks", AsyncMock(side_effect=lambda worker: 115 if worker == 1 else 216)),
               patch.object(backend, "StdioClient", side_effect=connect)):
-            async with backend.service("solidworks", solidworks_worker=1) as first:
+            async with backend.service("solidworks") as first:
                 assert first.config.params["env"]["ENGINEER_SW_INSTANCE"] == "115"
                 queued = asyncio.create_task(reuse_first())
                 async with asyncio.timeout(2):
                     async with backend.service("solidworks", solidworks_worker=2) as second:
                         assert second.config.params["env"]["ENGINEER_SW_INSTANCE"] == "216"
+                        assert second.config.params["env"]["SOLIDWORKS_MCP_HEADLESS"] == "0"
                         assert not second_connection.is_set()
             await asyncio.wait_for(queued, 2)
             assert second_connection.is_set()

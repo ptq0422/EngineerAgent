@@ -124,6 +124,7 @@ class SolidWorksToolTests(unittest.IsolatedAsyncioTestCase):
 
         from engineering_runtime import solidworks_completion_text
         from solidworks_snapshot import model_snapshot_path
+        from solidworks_tools import review_saved_parts
 
         for stage, verification in [
             (1, None),
@@ -171,7 +172,7 @@ class SolidWorksToolTests(unittest.IsolatedAsyncioTestCase):
                         return {"status": "success"}
                     if name == "verify_model":
                         self.assertTrue(output.is_file())
-                        self.assertFalse(closed)
+                        self.assertTrue(closed)
                         self.assertEqual(copies[-1], Path(active))
                         verify_calls.append(kwargs["input_data"])
                         if isinstance(verification, Exception):
@@ -202,6 +203,12 @@ class SolidWorksToolTests(unittest.IsolatedAsyncioTestCase):
                 report = Path(directory) / "task.json"
                 result = await execute_sequence(plan, report, service, tool, phase)
                 self.assertEqual([str(output)], result["files"])
+                self.assertFalse(copies)
+                self.assertFalse(verify_calls)
+                phase.assert_not_awaited()
+                self.assertEqual([str(output)], closed)
+                self.assertEqual([{"file_path": str(output), "window": "closed"}], result["closedPartWindows"])
+                result.update(await review_saved_parts(result, report, service, tool))
                 self.assertEqual(1, len(copies))
                 self.assertEqual(1, len(snapshots))
                 self.assertFalse(snapshots[0].exists())
@@ -216,19 +223,12 @@ class SolidWorksToolTests(unittest.IsolatedAsyncioTestCase):
                     phase.assert_not_awaited()
                 else:
                     self.assertEqual([{"solid_body_count": 1}], verify_calls)
-                    phase.assert_awaited_once_with("verifying")
                     expectation = "inconclusive" if isinstance(verification, Exception) else verification["verdict"]
                     evidence = result["modelChecks"][0]
                     self.assertEqual(expectation, evidence["result"]["verdict"])
                     self.assertEqual({"path": str(output), "digest": digest(output), "method": "saved_copy"},
                                      evidence["evidence"])
                     self.assertIn({"inconclusive": "未确认", "fail": "未通过", "pass": "测量已完成"}[expectation], message)
-                if stage == 1 or expectation == "pass":
-                    self.assertEqual([str(output)], closed)
-                    self.assertEqual([{"file_path": str(output), "window": "closed"}], result["closedPartWindows"])
-                else:
-                    self.assertEqual([], closed)
-                    self.assertNotIn("closedPartWindows", result)
 
     def test_default_assembly_delivery(self):
         from solidworks_tools import default_assembly_drawing

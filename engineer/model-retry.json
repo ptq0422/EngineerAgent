@@ -1,0 +1,4 @@
+{
+  "delaysSeconds": [3, 10, 30, 60],
+  "jitterFraction": 0.1
+}

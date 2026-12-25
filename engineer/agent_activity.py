@@ -57,13 +57,15 @@ def activity_unit(unit):
 
 
 @contextmanager
-def activity(kind, name):
+def activity(kind, name, *, detail=None):
     context = CURRENT.get()
     if context is None:
         yield {}
         return
     events, on_change = context
     entry = {"id": uuid4().hex, "kind": kind, "name": name, "status": "running", "startedAt": int(time() * 1000)}
+    if detail:
+        entry["detail"] = detail
     if (unit := UNIT.get()) is not None:
         entry["unit"] = unit
     events.append(entry)

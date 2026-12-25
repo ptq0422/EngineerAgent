@@ -19,7 +19,7 @@ export async function GET(request) {
             : query.get("preview") === "1" ? "preview" : "download",
         preview_model: query.has("model") ? Number(query.get("model")) : undefined,
         preview_part: query.get("motionPart") || query.get("livePart") || undefined,
-        mesh_version: query.has("motionPart") ? query.get("v") : undefined,
+        mesh_version: query.has("motionPart") ? query.get("v") : query.get("staticVersion") || undefined,
         preview_page: query.has("page") ? Number(query.get("page")) : undefined }),
       signal: request.signal,
     });
@@ -28,7 +28,7 @@ export async function GET(request) {
       "Content-Disposition": result.headers.get("Content-Disposition") || "attachment",
       "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
     };
-    for (const name of ["X-SW-Mesh", "X-SW-Source"]) {
+    for (const name of ["X-SW-Mesh", "X-SW-Source", "X-SW-Box"]) {
       const value = result.headers.get(name);
       if (value) headers[name] = value;
     }

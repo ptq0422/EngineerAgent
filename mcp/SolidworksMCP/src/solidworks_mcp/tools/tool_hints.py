@@ -250,6 +250,7 @@ TOOL_HINTS: dict[str, ToolHints] = {
     "inspect_mate": _reads("Inspect Mate"),
     "get_component_dof": _reads("Inspect Degrees of Freedom"),
     "set_component_pose": _sets("Solve Component Pose"),
+    "add_mates": _adds("Add Mates"),
     "add_mate": _adds("Add Mate"),
     "set_component_state": _sets("Set Component State"),
     "set_component_states": _sets("Batch Read or Set Component States"),

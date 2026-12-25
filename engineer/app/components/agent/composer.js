@@ -18,9 +18,9 @@ export function StopRunButton({ stopping, onStop }) {
   </button>;
 }
 
-// 输入区：多行输入 + 附件 + 模型 + 联网搜索 + 发送/停止，固定在对话底部。
+// 输入区：多行输入 + 附件 + 模型 + 联网搜索 + 模型校核 + 发送/停止，固定在对话底部。
 export default function Composer({ selection, setSelection, settings, reasoningEffort, setReasoningEffort, visible, folderBusy, running, references, removeReference,
-  attachmentError, onAttach, webSearch, setWebSearch, contextUsage, canStop, stopping, onStop }) {
+  attachmentError, onAttach, modelCheck, onModelCheckChange, webSearch, setWebSearch, contextUsage, canStop, stopping, onStop }) {
   const fileInput = useRef(null);
   const attachmentStatusId = useId();
   const attachmentBusy = useAttachmentBusy();
@@ -50,7 +50,7 @@ export default function Composer({ selection, setSelection, settings, reasoningE
     <ComposerPrimitive.Input className="composer-input" data-tutorial-target="input" aria-label="消息" minRows={1} maxRows={8}
       disabled={inputDisabled} submitMode={attachmentBusy || stopping ? "none" : undefined}
       aria-describedby={attachmentBusy ? attachmentStatusId : undefined}
-      placeholder={hasModel ? "描述绘图需求，或询问图纸细节…" : settings.presetsLoading ? "正在读取模型…" : "请先在「模型接入」中配置模型"} />
+      placeholder={hasModel ? "提问、查资料，或描述要完成的工程任务…" : settings.presetsLoading ? "正在读取模型…" : "请先在「模型接入」中配置模型"} />
 
     <div className="composer-actions">
       <div className="composer-tools">
@@ -62,6 +62,11 @@ export default function Composer({ selection, setSelection, settings, reasoningE
         <IconButton icon="web" label="联网搜索" aria-pressed={webSearch} disabled={running}
           title={webSearch ? "联网搜索已开启，按需搜索" : "开启后按需联网搜索"}
           onClick={() => setWebSearch(enabled => !enabled)} />
+        <button type="button" className="composer-check" role="switch" aria-checked={modelCheck}
+          title={modelCheck ? "已开启，SolidWorks 模型交付后自动校核。点击关闭" : "自动核对 SolidWorks 成品与原始需求，校核不影响交付"}
+          disabled={running} onClick={() => onModelCheckChange(!modelCheck)}>
+          <span aria-hidden="true" />模型校核
+        </button>
       </div>
       <div className="composer-send-group">
         <ContextMeter usage={contextUsage} />

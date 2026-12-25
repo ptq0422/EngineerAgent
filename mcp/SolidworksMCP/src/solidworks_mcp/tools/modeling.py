@@ -1026,14 +1026,14 @@ class AddMateInput(CompatInput):
     entity_a: str | None = Field(
         default=None,
         description=(
-            "Named reference plane or axis on the first component, e.g. 'Front "
+            "Named reference plane, axis, or Origin for point-to-plane location on the first component, e.g. 'Front "
             "Plane'; defaults to 'Front Plane' when face_a is not given either"
         ),
     )
     entity_b: str | None = Field(
         default=None,
         description=(
-            "Named reference plane or axis on the second component; defaults "
+            "Named reference plane, axis, or Origin for point-to-plane location on the second component; defaults "
             "to 'Front Plane' when face_b is not given either"
         ),
     )
@@ -1042,20 +1042,20 @@ class AddMateInput(CompatInput):
         description=(
             "[x, y, z] in mm on a face of the first component, in that part's "
             "own coordinates (as it was modelled), instead of entity_a: e.g. a "
-            "point on a pin's round face for a concentric mate"
+            "point on a pin's cylindrical wall, never its axis or end face, for a concentric mate"
         ),
     )
     face_b: list[float] | None = Field(
         default=None,
         description=(
             "[x, y, z] in mm on a face of the second component, in its own "
-            "part coordinates, instead of entity_b"
+            "part coordinates, instead of entity_b. For cylindrical references use a wall point, not the center"
         ),
     )
     mate_type: str = Field(
         default="coincident",
         description=(
-            "coincident, concentric, perpendicular, parallel, tangent, "
+            "lock (whole components, no selectors), coincident, concentric, perpendicular, parallel, tangent, "
             "distance, angle, limit_distance, limit_angle, gear, screw or rack_pinion (rack first)"
         ),
     )
@@ -1074,8 +1074,8 @@ class AddMateInput(CompatInput):
     angle: float = Field(default=0.0, description="Angle in degrees, for an angle mate")
     minimum: float | None = Field(None, description="Limit lower bound in mm or degrees, inclusive")
     maximum: float | None = Field(None, description="Limit upper bound in mm or degrees, inclusive")
-    numerator: float | None = Field(None, description="Native gear ratio numerator")
-    denominator: float | None = Field(None, description="Native gear ratio denominator")
+    numerator: float | None = Field(None, description="Gear A tooth count or pitch diameter (same basis as B)")
+    denominator: float | None = Field(None, description="Gear B tooth count or pitch diameter (same basis as A)")
     travel_per_rev_mm: float | None = Field(None, description="Screw or rack travel per revolution in mm")
     reverse: bool = False
 
@@ -1103,6 +1103,10 @@ class AddMateInput(CompatInput):
 
     def model_post_init(self, __context: Any) -> None:
         self.mechanical()
+        if self.mate_type.strip().lower() == "lock" and any(
+            value is not None for value in (self.entity_a, self.entity_b, self.face_a, self.face_b)
+        ):
+            raise ValueError("A lock mate takes components only")
         if any(isinstance(reference, str) and not reference.strip()
                for reference in (self.component_a, self.component_b)):
             raise ValueError("component_a and component_b are required")
@@ -1113,8 +1117,13 @@ class AddMateInput(CompatInput):
             )
             if entity and face is not None:
                 raise ValueError(f"give entity_{side} or face_{side}, not both")
-            if face is not None and len(face) != 3:
+            if face is not None and (len(face) != 3 or not all(math.isfinite(v) for v in face)):
                 raise ValueError(f"face_{side} must be [x, y, z] in millimetres")
+
+
+class MateBatchInput(BaseModel):
+    assembly_path: str = Field(min_length=1)
+    mates: list[AddMateInput] = Field(min_length=1, max_length=16)
 
 
 class ReadMateInput(BaseModel):
@@ -1146,6 +1155,7 @@ class AngularDriveInput(BaseModel):
 
 
 class SolvePoseInput(ComponentDofInput):
+    passive_supports: bool = Field(default=False, description="Allow a temporary driver hold for passive supports on a read-only preview copy")
     angular_drive: AngularDriveInput | None = Field(default=None, description="Transient native angle drive for transmission tests on disposable assemblies")
     draft_probe: bool = Field(default=False, description="Pre-save probe of a new unsaved assembly only")
     limit_drive: LimitDriveInput | None = Field(default=None, description="Drive an existing mate dimension on a read-only inspection copy or new assembly probe")
@@ -2689,8 +2699,13 @@ async def register_modeling_tools(
         require_success(result, context="Failed to batch-insert components")
         data = result.data or {}
         ok = all(row["status"] == "success" for row in data["components"]) and not data["unmatched_components"] and not data.get("com_error")
+        position_unverified = data.get("position_unverified_count", 0)
+        message = ("Inserted all components; instance positions need follow-up verification"
+                   if ok and position_unverified else
+                   "Inserted and verified all components" if ok else
+                   "Some component insertions could not be confirmed")
         return {"status": "success" if ok else "error", **data,
-                "message": "Inserted and verified all components" if ok else "Some component insertions could not be confirmed"}
+                "message": message}
 
     async def mechanism(action, data=None):
         result = await adapter.mechanism({"action": action, **(data.model_dump() if data else {})})
@@ -2724,7 +2739,8 @@ async def register_modeling_tools(
 
     @mcp.tool()
     async def add_mate(input_data: AddMateInput) -> dict[str, Any]:
-        """Mate two components of the active assembly: coincident, concentric, parallel, perpendicular, tangent, distance, angle, limit_distance, limit_angle, gear, screw or rack_pinion.
+        """Mate two components of the active assembly. Use lock with components alone to preserve their relative pose.
+        Other types include coincident, concentric, parallel, perpendicular, tangent, distance, angle, limit_distance, limit_angle, gear, screw or rack_pinion.
         Limits need minimum, maximum and initial distance (mm) or angle (degrees). Gear uses numerator/denominator.
         Screw and rack_pinion use travel_per_rev_mm. For rack_pinion select the rack first.
 
@@ -2744,7 +2760,9 @@ async def register_modeling_tools(
         Returns:
             dict[str, Any]: The mate added.
         """
-        input_data = normalize_input(input_data, AddMateInput)
+        return await apply_mate(normalize_input(input_data, AddMateInput))
+
+    async def apply_mate(input_data: AddMateInput) -> dict[str, Any]:
         result = await adapter.add_mate(
             input_data.component_a,
             input_data.component_b,
@@ -2783,6 +2801,29 @@ async def register_modeling_tools(
             "mate": data,
             "execution_time": result.execution_time,
         }
+
+    @mcp.tool()
+    async def add_mates(input_data: MateBatchInput) -> dict[str, Any]:
+        """Apply ordered mates on the named open assembly. Stop on first failure, returning the committed prefix."""
+        import ntpath
+
+        batch = normalize_input(input_data, MateBatchInput)
+        expected = ntpath.normcase(ntpath.normpath(batch.assembly_path))
+        completed = []
+        for index, item in enumerate(batch.mates):
+            try:
+                active = await adapter.list_open_documents(active_only=True)
+                docs = [d for d in active.data or [] if d.get("is_active")] if active.is_success else []
+                if (not ntpath.isabs(expected) or len(docs) != 1
+                        or ntpath.normcase(ntpath.normpath(docs[0].get("path") or "")) != expected):
+                    raise ValueError("Active assembly changed before batch mate")
+                receipt = await apply_mate(item)
+            except Exception as exc:
+                receipt = {"status": "error", "message": str(exc)}
+            if receipt.get("status") != "success":
+                return {**receipt, "failed_index": index, "results": completed}
+            completed.append(receipt)
+        return {"status": "success", "results": completed, "count": len(completed)}
 
     @mcp.tool()
     async def set_component_state(input_data: SetComponentStateInput) -> dict[str, Any]:

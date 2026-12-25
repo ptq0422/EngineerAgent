@@ -25,6 +25,7 @@ import Button from "./ui/button";
 import IconButton from "./ui/icon-button";
 import { LiveActivity, OpenPartPreview, OpenPreview, markThreadRunning } from "../lib/chat-context";
 import { liveModelEntries, solidWorksResultFiles } from "./solidworks-result";
+import { currentTask, hasNativeMotion, replanningUnit } from "../lib/task-progress.mjs";
 import { WorkspaceBrowser, LocalFileContent } from "./workspace-browser";
 import { commitConversationDraft, conversationScope, conversationsKey, conversationTitle, restoreConversations,
   startConversationDraft, updateConversation } from "../lib/conversation-state.mjs";
@@ -40,6 +41,7 @@ import useCadDocument from "../hooks/use-cad-document";
 import useAttachments from "../hooks/use-attachments";
 import useLayout from "../hooks/use-layout";
 import { createChatAdapter } from "../lib/chat-adapter";
+import { readStoredMessages, referencesByMessage } from "../lib/chat-history.mjs";
 import useWorkbenchConnection from "../hooks/use-workbench-connection";
 import useThreadTasks from "../hooks/use-thread-tasks";
 import useDrawingComponentGroups from "../hooks/use-drawing-component-groups";
@@ -54,53 +56,36 @@ const defaultThreads = startConversationDraft({ list: [], projects: [] }, "initi
 
 
 function threadHistory(id) {
-  try {
-    const value = JSON.parse(localStorage.getItem(`engineering-chat:thread:${id}`) ?? "[]");
-    if (!Array.isArray(value)) return [];
-    return value.filter(message => {
+  return readStoredMessages(id).filter(message => {
+    if (!message || !Array.isArray(message.content)) return false;
       const noteId = message.metadata?.custom?.progressNoteId;
       return !noteId?.endsWith(":continuation:queued") &&
         !(noteId?.endsWith(":continuation:planning") && message.content?.[0]?.text?.startsWith("正在自动规划第 "));
-    }).map(message => ({ ...message, createdAt: new Date(message.createdAt) }));
-  } catch { return []; }
+  }).map(message => ({ ...message, createdAt: new Date(message.createdAt) }));
 }
 
-function savedMessage({ id, role, content, metadata, createdAt }) {
-  return { id, role, content: content.filter(part => part.type === "text"), metadata: { custom: metadata?.custom }, createdAt };
+function savedMessage({ id, role, content, metadata, createdAt }, references) {
+  const custom = references ? { ...metadata?.custom, inputReferences: references } : metadata?.custom;
+  return { id, role, content: content.filter(part => part.type === "text"), metadata: { custom }, createdAt };
 }
 
-// 跟随会话运行时保存历史，隐藏助手面板时也能保存已经完成的回复。
-function RememberHistory({ id, enabled, onTitle }) {
+function writeThreadHistory(id, messages, recorded) {
+  const references = referencesByMessage(messages, recorded);
+  const history = messages.map(message => savedMessage(message, references.get(message.id)));
+  const key = `engineering-chat:thread:${id}`;
+  const serialized = JSON.stringify(history);
+  if (localStorage.getItem(key) !== serialized) localStorage.setItem(key, serialized);
+}
+
+// 跟随会话运行时保存历史，切换会话后也能保存已经完成的回复。
+function RememberHistory({ id, enabled, saveHistory, onTitle }) {
   const messages = useAuiState(state => state.thread.messages);
   const running = useAuiState(state => state.thread.isRunning);
   useEffect(() => {
     if (!enabled || running || !messages.length) return;
-    try {
-      const history = messages.slice(-100).map(savedMessage);
-      const serialized = JSON.stringify(history);
-      const key = `engineering-chat:thread:${id}`;
-      if (localStorage.getItem(key) === serialized) return;
-      localStorage.setItem(key, serialized);
-      onTitle(id, conversationTitle(history.find(message => message.role === "user")));
-    } catch {}
-  }, [id, enabled, running, messages, onTitle]);
-  return null;
-}
-
-// 后台完成的对话（当前未打开）也把最终回复补写进本地历史。
-function PersistFinishedHistory({ id, enabled }) {
-  const messages = useAuiState(state => state.thread.messages);
-  const running = useAuiState(state => state.thread.isRunning);
-  useEffect(() => {
-    if (!enabled || running || !messages.length) return;
-    try {
-      const key = `engineering-chat:thread:${id}`;
-      const stored = JSON.parse(localStorage.getItem(key) ?? "[]");
-      if (Array.isArray(stored) && stored.length >= messages.length) return;
-      const history = messages.slice(-100).map(savedMessage);
-      localStorage.setItem(key, JSON.stringify(history));
-    } catch {}
-  }, [id, enabled, running, messages]);
+    saveHistory(messages);
+    onTitle?.(id, conversationTitle(messages.find(message => message.role === "user")));
+  }, [id, enabled, running, messages, onTitle, saveHistory]);
   return null;
 }
 
@@ -259,7 +244,7 @@ function Preview({ references, threadTasks, active, setActive, local, generatedC
         <div ref={playTrigger} inert={playing ? true : undefined} className="asset-title" data-tutorial-target="preview-header">
           <div className="asset-heading">
             <Icon name={partSnapshot ? "block" : empty ? "layers" : isDrawing ? "drawing" : "file"} />
-            {name && <small className="asset-context">{partSnapshot?.motion ? "运动实测" : partSnapshot ? "建模快照" : tutorialSample ? "内置教学示例" : isDrawing ? checked ? `DWG 已回读${issues ? " · " + issues + " 项未通过" : ""}` : "当前图纸" : "当前文件"}</small>}
+            {name && <small className="asset-context">{partSnapshot?.motion ? "运动视图" : partSnapshot ? "建模快照" : tutorialSample ? "内置教学示例" : isDrawing ? checked ? `DWG 已回读${issues ? " · " + issues + " 项未通过" : ""}` : "当前图纸" : "当前文件"}</small>}
             <h2 title={local?.path || name} aria-label={name}>
               <span className="asset-name-start">{nameStart || name || (generatedCad ? "正在加载图纸…" : emptyTitle)}</span>
               {nameEnd && <span className="asset-name-end">{nameEnd}</span>}
@@ -343,7 +328,7 @@ function Preview({ references, threadTasks, active, setActive, local, generatedC
           <span className="cad-color-key">{cadDisplay.mono ? "单色阅读" : "彩色审图"}</span>
         </div>}
       </div>
-      {review && reviewable && active && <TaskReviewDialog key={drawingTask.id} task={drawingTask}
+      {review && reviewable && active && <TaskReviewDialog key={drawingTask.id} task={drawingTask} tasks={threadTasks.tasks}
         threadId={threadId} currentVersion={threadTasks.parameters.version} refresh={threadTasks.refresh}
         view={review} setView={setReview} onClose={() => setReview(null)} />}
       <EntityInspector dock pickVersion={pickVersion} collapsed={collapsed} setCollapsed={setCollapsed}
@@ -444,6 +429,16 @@ export default function Workspace({ initialSettings, loadPresets, startTutorial 
     } catch {}
     setThreads(previous => commitConversationDraft(previous, id, title, updatedAt));
   }, []);
+  const updateConversationTitle = useCallback((id, title) => {
+    setThreads(previous => {
+      const target = previous.list.find(thread => thread.id === id);
+      if (!target) return previous;
+      const nextTitle = target.title || title;
+      if (!nextTitle || nextTitle === target.title) return previous;
+      return { ...previous, list: previous.list.map(thread => thread.id === id
+        ? { ...thread, title: nextTitle, updatedAt: Date.now() } : thread) };
+    });
+  }, []);
   useEffect(() => {
     let stored;
     try {
@@ -532,6 +527,8 @@ export default function Workspace({ initialSettings, loadPresets, startTutorial 
         <Conversation threadId={id} currentThread={scope.thread} state={threads} active={active}
           onDraftSend={threads.draft?.id === id ? onDraftSend : undefined}
           project={scope.project} binding={scope.binding} edit={setEditor}
+          onModelCheckChange={enabled => setThreads(previous => updateConversation(previous, id,
+            item => ({ ...item, solidworksRequirementReview: enabled })))}
           changeBinding={value => {
             setThreads(previous => updateConversation(previous, id, item => ({ ...item, binding: value })));
             if (value && active && tutorial?.threadId === id && tutorial.chapter === "intro" && tutorial.step === 0) {
@@ -544,17 +541,8 @@ export default function Workspace({ initialSettings, loadPresets, startTutorial 
             if (active && value) moveTutorial(id, 1, 2);
           }} settings={settings} reasoningEffort={reasoningEffort} setReasoningEffort={selectReasoning}
           tutorialState={tutorialState} workspaceRoot={workspaceRoot} revealChat={revealChat}
-          openFiles={() => setDrawer("files")}
           layout={layout} mobileView={mobileView} setMobileView={setMobileView} drawer={drawer} closeDrawer={closeDrawer} drawerDialog={active ? drawerDialog : { current: null }}
-          onTitle={(threadId, title) => setThreads(previous => {
-            const target = previous.list.find(thread => thread.id === threadId);
-            if (!target) return previous;
-            const updatedAt = Date.now();
-            const nextTitle = target.title || title;
-            if (target.updatedAt === updatedAt && nextTitle === target.title) return previous;
-            return { ...previous, list: previous.list.map(thread => thread.id === threadId
-              ? { ...thread, ...(nextTitle ? { title: nextTitle } : {}), updatedAt } : thread) };
-          })}
+          onTitle={active ? updateConversationTitle : undefined}
           switchThread={threadId => setThreads(previous => ({ ...previous, current: threadId, draft: null }))}
           newThread={projectId => {
             const newId = crypto.randomUUID();
@@ -594,8 +582,8 @@ function FilePanel(props) {
 }
 
 function Conversation({ threadId, currentThread, restored, selection, setSelection, settings, state, switchThread, newThread, remove, edit, onTitle, onDraftSend,
-  project, binding, changeBinding, layout, mobileView, setMobileView, drawer, closeDrawer, drawerDialog, reasoningEffort, setReasoningEffort,
-  tutorialState, workspaceRoot, revealChat, active, openFiles }) {
+  project, binding, changeBinding, onModelCheckChange, layout, mobileView, setMobileView, drawer, closeDrawer, drawerDialog, reasoningEffort, setReasoningEffort,
+  tutorialState, workspaceRoot, revealChat, active }) {
   const threadTasks = useThreadTasks(threadId);
   const [run, setRun] = useState(null);
   const [webSearch, setWebSearch] = useState(true);
@@ -603,22 +591,38 @@ function Conversation({ threadId, currentThread, restored, selection, setSelecti
   const [cadDisplay, setCadDisplay] = useState(defaultCadDisplay);
   const [referenceIntent, setReferenceIntent] = useState(0);
   const [history] = useState(() => restored ? threadHistory(threadId) : []);
+  const recordedReferences = useRef(new Map());
+  const saveHistory = useCallback(messages => {
+    try { writeThreadHistory(threadId, messages, recordedReferences.current); } catch {}
+  }, [threadId]);
   const [sampleOpen, setSampleOpen] = useState(false);
   const [previewChoice, setPreviewChoice] = useState(null);
   const partSnapshot = useMemo(() => {
     if (previewChoice?.kind === "file") return null;
+    const byId = new Map(threadTasks.tasks.map(task => [task.id, task]));
+    if (previewChoice?.partId === "_motion") {
+      const task = byId.get(previewChoice.taskId);
+      if (task?.thread === threadId && hasNativeMotion(task)) {
+        return { key: task.id + ":native", name: task.plan.outputTitle, motion: task };
+      }
+    }
+    const chosen = byId.get(previewChoice?.taskId);
+    const selectedId = chosen?.plan?.deliveryId ? chosen.id : currentTask(previewChoice?.taskId, byId)?.id;
     let latest = null;
     for (const task of threadTasks.tasks) {
-      if (task.thread !== threadId) continue;
+      if (task.thread !== threadId || (byId.get(task.continuation?.taskId)?.manualRetry &&
+          !(task.plan?.deliveryId && task.id === selectedId))) continue;
+      const retrying = replanningUnit(task);
       const motion = (task.status === "verifying" ? task.acceptanceProgress : task.result)?.motionStudies;
-      if (motion?.some(run => run.frames.length) && (task.status === "verifying" && !previewChoice ||
-          previewChoice?.taskId === task.id && previewChoice.partId === "_assembly")) {
+      if (!retrying && motion?.some(run => run.frames.length) && (task.status === "verifying" && !previewChoice ||
+          selectedId === task.id && previewChoice?.partId === "_assembly")) {
         return { key: task.id + ":motion", name: task.plan.outputTitle, motion: task };
       }
       for (const part of liveModelEntries(task)) {
+        if (retrying && [retrying, "_assembly"].includes(part.id)) continue;
         const preview = task.parallelProgress?.[part.id]?.preview;
         if (!preview?.version) continue;
-        const selected = previewChoice?.taskId === task.id && previewChoice.partId === part.id;
+        const selected = selectedId === task.id && previewChoice?.partId === part.id;
         const publishedAt = preview.publishedAt ?? 0;
         if (!selected && latest && latest.publishedAt >= publishedAt) continue;
         const snapshot = {
@@ -686,15 +690,18 @@ function Conversation({ threadId, currentThread, restored, selection, setSelecti
   }, [restored, folder, resolveFile, activeDwg?.kind, activeDwg?.id, activeDwg?.path, activeDwg?.root]);
 
   const adapter = useMemo(() => createChatAdapter({
-    threadId, selection, settings, reasoningEffort, references, attachments, folder, picked, resolveFile, onDraftSend,
+    threadId, selection, settings, reasoningEffort, references, attachments, folder, picked, resolveFile,
+    onDraftSend, recordedReferences, saveHistory,
     bindingId: binding?.id, projectBindingId: project?.binding?.id, projectDescription: project?.description, cadTemplate: currentThread.cadTemplate,
-    activeDwg, webSearch, setContextUsage,
+    activeDwg, activeModel: partSnapshot ? undefined : /\.(sldasm|sldprt)$/i.test(local?.path || "") ? local.path : undefined,
+    solidworksRequirementReview: Boolean(currentThread.solidworksRequirementReview),
+    webSearch, setContextUsage,
     clearAll, setRun, setActive, setLocal,
     setGeneratedCad: id => {
       if (id) setPreviewChoice({ kind: "file" });
       setGeneratedCad(id);
     }, setGeneratedName, rememberDwg, loadFolder,
-  }), [selection, reasoningEffort, folder, picked, resolveFile, attachments, binding?.id, project?.binding?.id, project?.description, local, generatedCad, activeDwg, currentThread.cadTemplate, settings, references, webSearch, threadId, onDraftSend, clearAll]);
+  }), [selection, reasoningEffort, folder, picked, resolveFile, attachments, binding?.id, project?.binding?.id, project?.description, local, partSnapshot, generatedCad, activeDwg, currentThread.cadTemplate, currentThread.solidworksRequirementReview, settings, references, webSearch, threadId, onDraftSend, saveHistory, clearAll]);
   const runtime = useLocalRuntime(adapter, { initialMessages: history });
 
   function openPreview(sample, localPath, drawingId = null, drawingName = null, moveFocus = true) {
@@ -748,7 +755,13 @@ function Conversation({ threadId, currentThread, restored, selection, setSelecti
       return true;
     }
     if (!["solidworks", "solidworks_mcp", "wps"].includes(task.kind)) return false;
-    if (liveModelEntries(task).length) return false;
+    if (hasNativeMotion(task)) {
+      setPreviewChoice({ taskId: task.id, partId: "_motion" });
+      showPreview();
+      return true;
+    }
+    // Automatic preview must not reopen a delivered part on the next batch's worker.
+    if (task.partBatch || liveModelEntries(task).length) return false;
     if (task.kind.startsWith("solidworks")) {
       const [file] = solidWorksResultFiles(task, threadId);
       if (!file || !/\.(sldprt|sldasm|slddrw|step|stp|pdf)$/i.test(file.name)) return false;
@@ -853,17 +866,10 @@ function Conversation({ threadId, currentThread, restored, selection, setSelecti
     resetLabel={currentThread.binding ? "清除对话目录" : undefined}
     choose={() => loadFolder("choose")} reset={() => loadFolder("reset")} refresh={() => loadFolder()} />;
   const drawerOpen = drawer === "nav" ? layout.navDrawer : drawer === "files";
-  // 验收模块要按绝对路径回读 COM：工作区条目是相对路径，任务产物已是绝对路径。
-  const acceptanceFile = local && /\.(sldprt|sldasm)$/i.test(local.name)
-    ? (/^[a-z]:[\\/]/i.test(local.path) ? local.path
-      : folder ? `${folder.replace(/[\\/]+$/, "")}/${local.path}` : "")
-    : "";
 
   return <AssistantRuntimeProvider runtime={runtime}>
     <TrackRunning id={threadId} />
-    {active
-      ? <RememberHistory id={threadId} enabled={restored} onTitle={onTitle} />
-      : <PersistFinishedHistory id={threadId} enabled={restored} />}
+    <RememberHistory id={threadId} enabled={restored} saveHistory={saveHistory} onTitle={active ? onTitle : undefined} />
     <LiveActivity.Provider value={{ run, setRun }}>
     <OpenPreview.Provider value={openPreview}>
     <OpenPartPreview.Provider value={openPartPreview}>
@@ -882,12 +888,12 @@ function Conversation({ threadId, currentThread, restored, selection, setSelecti
         {layout.agent && <WorkbenchPanel id={active ? "workbench-conversation" : undefined} panel="agent" width={layout.agentWidth} resize={layout.resize} resizable={!layout.mobile}>
           <AgentPanel referenceIntent={referenceIntent} threadId={threadId} threadTasks={threadTasks} selection={selection} setSelection={setSelection} settings={settings}
             reasoningEffort={reasoningEffort} setReasoningEffort={setReasoningEffort}
-            mobileView={layout.mobile ? mobileView : null} setMobileView={setMobileView} openFiles={openFiles}
+            mobileView={layout.mobile ? mobileView : null} setMobileView={setMobileView}
             references={references} attachments={attachments}
             attachmentBusy={attachmentBusy} attachmentError={attachmentError} onAttach={attachFiles} removeReference={removeReference}
+            modelCheck={Boolean(currentThread.solidworksRequirementReview)} onModelCheckChange={onModelCheckChange}
             onDelivered={loadFolder} webSearch={webSearch} setWebSearch={setWebSearch}
-            folderBusy={folderBusy} project={project}
-            folder={folder} files={files} acceptanceFile={acceptanceFile} resolveFile={resolveFile}
+            folderBusy={folderBusy}
             contextUsage={contextUsage}
             onStartTutorial={tutorialEnabled && !tutorial ? tutorialState.openEntry : undefined}
             onTutorial={tutorialEnabled ? () => selectTutorialChapter("chapters") : undefined}

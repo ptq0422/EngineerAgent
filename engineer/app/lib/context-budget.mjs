@@ -1,6 +1,6 @@
-export const CONTEXT_LIMIT = 200_000;
-export const COMPACTION_THRESHOLD = 150_000;
-export const COMPACTION_TARGET = 130_000;
+export const CONTEXT_LIMIT = 250_000;
+export const COMPACTION_THRESHOLD = 200_000;
+export const COMPACTION_TARGET = 180_000;
 
 export function formatTokens(value) {
   if (!Number.isFinite(value)) return "—";

@@ -9,6 +9,7 @@ import math
 import re
 import time
 from hashlib import sha256
+from itertools import groupby
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Lock
@@ -24,15 +25,17 @@ from starlette.exceptions import HTTPException
 
 from agent_activity import activity
 from file_preview import PDFIUM_LOCK
-from agent_knowledge import file_chunks, sections, validate_office_archive
-from agent_models import DEFAULT_MODEL, REQUEST_MODEL, model_configs
-from workspace_operations import scoped_path
+from agent_knowledge import file_chunks, sections
+from office_documents import OFFICE_SUFFIXES, PAGE_SIZE, read_office_blocks, validate_office_archive
+from agent_models import AGENT_TIMEOUT, DEFAULT_MODEL, REQUEST_MODEL, model_configs
+from model_retry import request_model_text
+from workspace_operations import read_text, scoped_path
 from cad_source_checks import SHEET_NAME, read_sheet_rules
 from engineering_parameters import source_unit
 
 IMAGE_FORMATS = ("PNG", "JPEG", "WEBP", "GIF", "BMP", "AVIF")
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".avif"}
-DOCUMENT_SUFFIXES = {".pdf", ".docx", ".xlsx"}
+DOCUMENT_SUFFIXES = OFFICE_SUFFIXES | {".pdf"}
 VISUAL_SUFFIXES = IMAGE_SUFFIXES | {".pdf", ".docx"}
 VISUAL_FILE_LIMIT = 20_000_000
 VISUAL_LIMIT = 4
@@ -203,6 +206,99 @@ def workspace_document_chunks(folder, relative):
     return []
 
 
+def workspace_office_sources(folder, selected, matches):
+    """Give requirement extraction and modeling the same bounded, labeled source text."""
+    root = Path(folder).resolve()
+    references, pages = [], []
+    remaining = 96_000
+    for relative in dict.fromkeys([*selected, *matches]):
+        limit = min(remaining, 96_000 if relative in selected else PAGE_SIZE)
+        if not limit:
+            pages.append({"path": relative, "next_offset": 0})
+            continue
+        try:
+            path = scoped_path(root, relative)
+            if path.suffix.lower() not in OFFICE_SUFFIXES:
+                continue
+            parts, next_offset = read_office_blocks(path, limit=limit)
+        except (ValueError, OSError) as exc:
+            pages.append({"path": relative, "error": str(exc) if isinstance(exc, ValueError) else "工作区文件不可用。"})
+            continue
+        content = "".join(text for _, text in parts)
+        if not content:
+            pages.append({"path": relative, "error": "没有可读取的正文或单元格。"})
+            continue
+        remaining -= len(content)
+        pages.append({"path": relative, "content": content, "next_offset": next_offset})
+        for label, group in groupby(parts, key=lambda part: part[0]):
+            references.append((f"{relative} · {label}", "".join(text for _, text in group).strip()))
+    return references, pages
+
+
+def chat_reference_documents(data_dir, owner, references, roots, provided=(), *, office_sections=None):
+    """Reopen archived and explicitly referenced documents using authorized workspace paths."""
+    roots = list(dict.fromkeys(Path(root).resolve() for root in roots if root))
+    supplied = {row["path"].replace("\\", "/").casefold(): row["content"] for row in provided
+                if isinstance(row, dict) and isinstance(row.get("path"), str) and isinstance(row.get("content"), str)}
+    documents = {}
+    remaining = 256_000
+    for ref in references:
+        path = ref.get("path")
+        if not isinstance(path, str) or not path or len(path) > 1024:
+            continue
+        path = path.replace("\\", "/")
+        key = path.casefold()
+        suffix = Path(path).suffix.casefold()
+        if key in documents or (suffix not in DOCUMENT_SUFFIXES and suffix not in {
+                ".txt", ".md", ".csv", ".tsv", ".json", ".xml", ".yaml", ".yml", ".toml", ".ini", ".log",
+                ".html", ".htm", ".css", ".svg", ".js", ".jsx", ".ts", ".tsx", ".py", ".sql", ".dxf",
+                ".c", ".h", ".cpp", ".hpp", ".java", ".rs", ".go", ".tex"}
+                and Path(path).name.casefold() not in {"readme", "makefile", "dockerfile"}):
+            continue
+        row = documents[key] = {"path": path}
+        if not remaining:
+            row["notice"] = "资料超过本轮读取上限。"
+            continue
+        content, offset = "", None
+        for root in roots:
+            try:
+                file = scoped_path(root, path)
+                if not file.is_file():
+                    continue
+                if suffix in OFFICE_SUFFIXES:
+                    blocks, offset = read_office_blocks(file, limit=remaining)
+                    content = "".join(text for _, text in blocks)
+                    if content and office_sections is not None:
+                        office_sections[path] = [
+                            (f"{path} · {label}", "".join(text for _, text in group).strip())
+                            for label, group in groupby(blocks, key=lambda part: part[0])
+                        ]
+                elif suffix == ".pdf":
+                    chunks = workspace_document_chunks(root, path)
+                    content = "\n\n".join(f"[{chunk['section']}]\n{chunk['text']}" for chunk in chunks)
+                else:
+                    content = read_text(file)["content"]
+                break
+            except (OSError, ValueError):
+                continue
+        if not content and (attachment := ref.get("attachmentId")):
+            try:
+                source = _cached_attachment(data_dir, owner, UUID(str(attachment)))
+                content = source.get("text") or source.get("review_text") or ""
+            except (OSError, ValueError):
+                pass
+        content = content or supplied.get(key, "")
+        if content.strip():
+            row["content"] = content[:remaining]
+            remaining -= len(row["content"])
+        if offset is not None or len(content) > len(row.get("content", "")) and content.strip():
+            row.update(next_offset=offset if offset is not None else len(row["content"]),
+                       notice="已读取部分正文，可按路径继续查阅。")
+        elif "content" not in row:
+            row["notice"] = "在当前工作区或归档中未读到正文，请核对文件路径或访问权限。"
+    return list(documents.values())
+
+
 def prepare_attachment(body, data_dir):
     name = body.name
     suffix = Path(name).suffix.lower()
@@ -248,7 +344,7 @@ def prepare_attachment(body, data_dir):
                     entry.unlink(missing_ok=True)
             (cache / f"{attachment_id}.json").write_text(
                 json.dumps({"path": f"上传/{name}", "images": images, "total": total,
-                            "sha256": sha256(content).hexdigest(),
+                            "sha256": sha256(content).hexdigest(), "text": text,
                             **({"review_text": text} if review_table else {}),
                             **({"numeric_cells": cells, "cell_units": units} if cells is not None else {}),
                             **acceptance}, ensure_ascii=False),
@@ -344,18 +440,22 @@ async def read_visual_sources(images, instruction, *, cad_drawing=False, review_
                 endpoint = "/chat/completions"
                 payload = {"model": request.model_name, "messages": messages}
             async with httpx.AsyncClient(timeout=90) as session:
-                response = await session.post(
-                    client.api_base.rstrip("/") + endpoint,
-                    headers={"Authorization": f"Bearer {client.api_key}"},
-                    json=payload,
-                )
-                response.raise_for_status()
-        result = response.json()
-        if responses:
-            raw = "".join(part["text"] for output in result["output"] if output["type"] == "message"
-                          for part in output["content"] if part["type"] == "output_text").strip()
-        else:
-            raw = result["choices"][0]["message"]["content"].strip()
+                async def recognize():
+                    response = await session.post(
+                        client.api_base.rstrip("/") + endpoint,
+                        headers={"Authorization": f"Bearer {client.api_key}"},
+                        json=payload,
+                    )
+                    response.raise_for_status()
+                    if not response.content.strip():
+                        return ""
+                    result = response.json()
+                    if responses:
+                        return "".join(part["text"] for output in result["output"] if output["type"] == "message"
+                                       for part in output["content"] if part["type"] == "output_text")
+                    return result["choices"][0]["message"]["content"]
+
+                raw = await request_model_text(recognize, AGENT_TIMEOUT)
         if raw.startswith("```") and raw.endswith("```"):
             raw = raw.split("\n", 1)[1].rsplit("```", 1)[0].strip()
         observations = Observations.model_validate_json(raw).observations

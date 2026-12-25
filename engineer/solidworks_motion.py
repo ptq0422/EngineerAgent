@@ -80,16 +80,17 @@ def _matches(a, b):
     )
 
 
-def _mate(mates, kind, names):
+def _mate(mates, kind, names, native_name=None):
     found = [
         m
         for m in mates
         if m.get("type") == kind
+        and (native_name is None or m.get("name") == native_name)
         and m.get("suppressed") is False
         and set(m.get("components", ())) == set(names)
     ]
     if len(found) != 1:
-        raise ValueError(f"无法唯一核实 {kind} 配合及两侧组件。")
+        raise ValueError(f"无法唯一核实 {kind} 配合 {native_name or ''} 及两侧组件。")
     return found[0]
 
 
@@ -173,21 +174,30 @@ def _binding(study, instances, mates, run, studies=()):
     driver = _instance(instances, study.driver, study.instance)
     fixed = _instance(instances, study.reference, study.reference_instance)
     run.update(driver=driver["name"], reference=fixed["name"])
+    names = run.get("driveMates", {})
+    if "driveMates" in run:
+        if (study.limit or study.drive_mode == "dimension") and not names.get("drive"):
+            raise ValueError("缺少已登记的原生驱动名称。")
+        if study.coupling and not names.get("coupling"):
+            raise ValueError("缺少已登记的原生传动配合名称。")
     if study.limit:
         kind = "limit_distance" if study.kind == "linear" else "limit_angle"
-        limit = _mate(mates, kind, (driver["name"], fixed["name"]))
+        limit = _mate(mates, kind, (driver["name"], fixed["name"]), names.get("drive"))
         if any(not math.isfinite(limit.get(k, math.nan)) for k in ("minimum", "maximum", "value")):
             raise ValueError("限位配合回读不完整。")
         run["limit"] = {
             **limit,
+            "native": {k: limit[k] for k in ("minimum", "maximum", "value")},
             "datumOffset": study.datum_offset,
             **{k: limit[k] - study.datum_offset for k in ("minimum", "maximum", "value")},
         }
         if abs(run["limit"]["value"] - study.initial) > (MM_EPS if study.kind == "linear" else DEG_EPS):
             raise ValueError("原生配合初值与计划不一致，无法建立运动零点。")
+        if any(abs(run["limit"][k] - v) > 1e-6 for k, v in (("minimum", study.start), ("maximum", study.end))):
+            raise ValueError("原生限位上下界与完整行程不一致。")
     if study.drive_mode == "dimension":
         kind = "distance" if study.kind == "linear" else "angle"
-        dimension = _mate(mates, kind, (driver["name"], fixed["name"]))
+        dimension = _mate(mates, kind, (driver["name"], fixed["name"]), names.get("drive"))
         if not math.isclose(
             dimension.get("value", math.nan), study.initial + study.datum_offset, abs_tol=1e-6
         ):
@@ -199,7 +209,7 @@ def _binding(study, instances, mates, run, studies=()):
     lead = 0
     if study.coupling:
         follower = _instance(instances, study.follower, study.follower_instance)
-        mate = _mate(mates, study.coupling, (driver["name"], follower["name"]))
+        mate = _mate(mates, study.coupling, (driver["name"], follower["name"]), names.get("coupling"))
         run.update(coupling=mate, follower=follower["name"], axis=study.axis)
         run["transmissionPlan"] = _transmission_plan(study, instances, mates, run, studies)
         run.update(requestedStrategy=study.strategy, strategy="transmission")
@@ -338,7 +348,9 @@ def _check(row, check, run, frames, assembly, study):
         limit = run.get("limit")
         if not limit or not re.search("限位|范围|区间|行程", name):
             return _report_gap(row, "缺少对应的原生限位。")
-        actual = [limit["minimum"], limit["maximum"]]
+        native_range = bool(re.search("原生|配合|面距|净距", name)) and bool(limit.get("native"))
+        bounds_source = limit["native"] if native_range else limit
+        actual = [bounds_source["minimum"], bounds_source["maximum"]]
         spec = rule["expected"].replace("−", "-").replace("°", "deg")
         match = re.fullmatch(
             r"(?:[A-Za-zθ]+\s*[=＝]\s*)?([+-]?[\d.]+)\s*(mm|deg)?\s*(?:至|到|~|～|—|-|[,，]|\s+)\s*([+-]?[\d.]+)\s*(mm|deg)?",
@@ -360,7 +372,8 @@ def _check(row, check, run, frames, assembly, study):
             "actual": actual,
             "unit": unit,
             "document": doc,
-            "measurement": f"原生配合 {limit['name']} 的上下界，已减去基准偏移 {study.datum_offset:g} {unit}",
+            "measurement": (f"原生配合 {limit['name']} 上下界，初值 {bounds_source['value']:g} {unit}"
+                            if native_range else f"原生配合 {limit['name']} 的上下界，已减去基准偏移 {study.datum_offset:g} {unit}"),
             "evidence": [
                 {
                     "id": run["id"] + ".limit",
@@ -699,6 +712,8 @@ async def _drive_pose(call, path, run, expected, target, *, draft=False):
         inputs["angular_drive"] = angular
     if draft:
         inputs["draft_probe"] = True
+    elif run.get("passiveSupports") and not limit and not policy:
+        inputs["passive_supports"] = True
     receipt = await call("set_component_pose", **inputs)
     drive = {"method": receipt.get("method", "SetTransformAndSolve3")}
     if policy:
@@ -810,7 +825,8 @@ async def _sample(study, run, manifest, reference, models, actuals, params, serv
                 dof = await call("get_component_dof", component=driver["name"])
             except Exception as exc:
                 dof = {"status": "unknown"}
-                blocker = blocker or f"约束回读失败 · {str(getattr(exc, 'detail', exc))[:160]}"
+                if driver.get("fixed") is not False or fixed.get("fixed") is not True:
+                    blocker = blocker or f"约束回读失败 · {str(getattr(exc, 'detail', exc))[:160]}"
             run["dof"] = dof
             if dof.get("status") == "unknown" or dof.get("fixed") is None:
                 run["constraintWarning"] = "驱动件的固定或约束状态未完整回读。"
@@ -822,6 +838,8 @@ async def _sample(study, run, manifest, reference, models, actuals, params, serv
                     "未核实驱动件参与的有效原生配合，沿指定方向移动不足以证明机构约束。"
                 )
             blocker = blocker or constraint_blocker(dof)
+            if driver.get("fixed") is True:
+                blocker = "驱动实例已固定。"
             errors = initial_errors(study, before)
             if errors:
                 run["initialErrors"] = errors
@@ -921,6 +939,7 @@ async def _sample(study, run, manifest, reference, models, actuals, params, serv
                         _miss_detail(frame, run["unit"]) if reached else transmission_failure(transmission)
                     )
                 frame["groups"] = group_readings(study, before, rows, actual, lead)
+                frame["fixedStates"] = {i["name"]: i.get("fixed") for i in rows}
                 for item in frame["groups"]:
                     if not item["passed"]:
                         frame["reached"] = False
@@ -1114,12 +1133,15 @@ async def inspect_motion(
             "snapshot": assembly.get("snapshot"),
             "solverTolerance": {"translationMm": MM_EPS, "angleDeg": DEG_EPS},
         }
+        if manifest["assembly"].get("driveMates") is not None:
+            run["driveMates"] = manifest["assembly"]["driveMates"].get(run["id"], {})
         runs.append(run)
         publish(f"核实 {study.name} 的初态、原生配合和约束")
         try:
             if manifest["assembly"].get("staticOnly"):
                 raise ValueError("已交付固定布局总装，需补建运动配合后再验收。")
             missing = manifest["assembly"].get("unavailableMotionTools", [])
+            missing = [name for name in missing if name != "get_component_dof"]
             if not study.coupling:
                 missing = [name for name in missing if name != "set_component_pose.angular_drive"]
             if missing:

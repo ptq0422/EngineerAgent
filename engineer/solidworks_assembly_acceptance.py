@@ -28,24 +28,229 @@ def bind_assembly(raw, reference, models, manifest):
     return instances, None
 
 
-def check_component_group(row, models, jobs):
-    """Count verified occurrences, never the number of files or planned quantities."""
-    group = re.sub(r"实例(?:总数|数量|数)$", "", row["parameter"]).strip()
-    parts = {key for key, job in jobs.items() if group and group in (
-        *job.get("instance_groups", ()), *job.get("targets", ()), key)}
+def _target_parts(target, jobs):
+    """Use exact document identities and declared aliases, never expected coordinates."""
+    if not target:
+        return set()
+    target = target.strip().casefold()
+    matches = set()
+    for key, job in jobs.items():
+        filename = job.get("filename", "")
+        names = (key, filename, PureWindowsPath(filename).stem, *job.get("targets", ()))
+        if any(name.casefold() == target for name in names):
+            matches.add(key)
+    return matches
+
+
+def check_component_types(row, models):
+    """Count distinct part files in the verified tree, including repeated insertions only once."""
     assemblies = [m for m in models.values() if m.get("instances")]
-    if not parts or len(assemblies) != 1:
-        return _reject(row, "assembly_scope", f"未能从装配清单唯一确定「{group}」的成员。")
+    if len(assemblies) != 1:
+        return _reject(row, "assembly_scope", "缺少唯一且已核验引用版本的总装实例清单。")
     assembly = assemblies[0]
-    members = [i for i in assembly["instances"] if i["part"] in parts]
-    if not members or any(i.get("suppressed") is not False for i in members):
-        return _reject(row, "component_state", "无法核对组内全部实例的抑制状态。")
+    files = {}
+    for instance in assembly["instances"]:
+        if instance.get("suppressed") is not False or not instance.get("file_path"):
+            return _reject(row, "component_state", "无法确认所有实例的抑制状态和引用文件。")
+        files.setdefault(PureWindowsPath(instance["file_path"]), []).append(instance["name"])
+    evidence = [{"id": f'{assembly["model"]}:file:{index}', "model": assembly["model"],
+                 "snapshot": assembly["snapshot"], "measurement": path.name, "instance": "、".join(names),
+                 "unit": "count", "actual": 1} for index, (path, names) in enumerate(files.items(), 1)]
+    return measured_acceptance(row, {"document": assembly["document"], "actual": len(files), "unit": "count",
+                                     "measurement": "按已核验的装配引用文件路径去重", "evidence": evidence})
+
+
+class OccurrenceIndex:
+    """Shared binding of requirement identities to version-checked, saved occurrences."""
+
+    def __init__(self, models, jobs, basis="", rows=()):
+        assemblies = [m for m in models.values() if m.get("instances")]
+        self.assembly = assemblies[0] if len(assemblies) == 1 else None
+        self.models, self.jobs, self.basis = models, jobs, basis or ""
+        self.members = self.assembly["instances"] if self.assembly else []
+        self.orders = []
+        self.rows = list(rows)
+        self.aliases = {}
+        for row in self.rows:
+            for order in row.get("orders", ()):
+                self.add_order(order)
+        # Older manifests stored the direction as prose and mixed role codes with group names.
+        for match in re.finditer(r"([XYZ])\s*轴?\s*(?:从|由)\s*([^，。；、\s]+?)\s*(?:指向|到|向)\s*([^，。；、\s]+)", self.basis):
+            axis, start, end = match.groups()
+            self.add_order({"axis": axis, "labels": [start, end], "quote": match[0]})
+        self._index_aliases()
+
+    def _index_aliases(self):
+        self.aliases.clear()
+        for row in self.rows:
+            if (row.get("rule") or {}).get("op") not in {"component_group_count", "component_origin"}:
+                continue
+            key = self._alias_key(row)
+            if key:
+                for order in self.orders:
+                    label = self._label(row, order)
+                    if label:
+                        self.aliases.setdefault(key, set()).add(label)
+
+    def _alias_key(self, row):
+        target = row.get("target")
+        role = (row.get("observation") or {}).get("occurrence")
+        if role:
+            return row.get("source"), target, role
+        if target and not _target_parts(target, self.jobs):
+            return row.get("source"), target
+
+    def add_order(self, order):
+        labels, quote, axis = order["labels"], order["quote"], order["axis"]
+        if (len(labels) < 2 or len(set(labels)) != len(labels)
+                or not re.search(r"(?<![A-Za-z])" + axis + r"(?![A-Za-z])", quote)
+                or not all(label and quote.count(label) == 1 for label in labels)):
+            return False
+        descending = bool(re.search(r"递减|由大到小|降序|负向|负方向|[−-]\s*" + axis, quote))
+        if not descending and not re.search(r"从|指向|依次|递增|由小到大|正向|正方向|升序|→|到", quote):
+            return False
+        if sorted(labels, key=quote.find, reverse=descending) != labels:
+            return False
+        if order not in self.orders:
+            self.orders.append(order)
+        return True
+
+    def propose(self, order):
+        """Only accept an ordered list backed by an explicit direction in the approved work order."""
+        quote = order["quote"]
+        if (not quote or quote not in self.basis or len(_target_parts(order["part"], self.jobs)) != 1
+                or not self.add_order(order)):
+            return False
+        self._index_aliases()
+        return True
+
+    @staticmethod
+    def _label(row, order):
+        explicit = (row.get("observation") or {}).get("occurrence")
+        if explicit in order["labels"]:
+            return explicit
+        names = {row.get("target"), row.get("group"), (row.get("observation") or {}).get("subject")}
+        matches = [label for label in order["labels"] if label in names or
+                   (len(label) > 1 and label in row["parameter"])]
+        return matches[0] if len(matches) == 1 else None
+
+    def resolve(self, row):
+        if not self.assembly:
+            return [], "缺少唯一且已核验引用版本的总装实例清单。"
+        target = row.get("target") or ""
+        occurrence = (row.get("observation") or {}).get("occurrence")
+        group = re.sub(r"实例(?:总数|数量|数)$", "", row["parameter"]).strip()
+        direct = _target_parts(target, self.jobs)
+        aliases = {key for key, job in self.jobs.items() if target and target in job.get("instance_groups", ())}
+        groups = {key for key, job in self.jobs.items() if any(
+            g in (row.get("group"), group) or g.removesuffix("实例") == group for g in job.get("instance_groups", ()))}
+        # A source table can identify a file even when the manifest only lists the group.
+        cells = [cell.strip().split("=", 1)[-1].strip() for cell in re.split(r"[|｜\t]", row.get("quote", ""))]
+        cited = set()
+        if target and target in cells:
+            for cell in cells:
+                if cell != target:
+                    cited.update(_target_parts(cell, self.jobs))
+        parts = direct or aliases or groups or cited or _target_parts(group, self.jobs)
+        if ((direct and groups and direct != groups) or (aliases and not aliases.issubset(parts))
+                or (not direct and len(cited) == 1 and not cited.issubset(parts))):
+            return [], "零件标识与实例组冲突。"
+        exact = [i for i in self.members if i["name"].casefold() == (occurrence or target).casefold()]
+        if exact:
+            if (len(exact) != 1 or (parts and exact[0]["part"] not in parts)
+                    or exact[0].get("suppressed") is not False):
+                return [], "实例名与引用零件不一致。"
+            return exact, "已核验的实例名"
+        members = [i for i in self.members if i["part"] in parts]
+        if not members or (len(parts) > 1 and (not groups or occurrence)):
+            return [], f"未唯一确定「{target or group}」对应的引用零件或组。"
+        if any(i.get("suppressed") is not False for i in members):
+            return [], "无法核对组内全部实例的抑制状态。"
+        if len(members) == 1:
+            return members, "唯一引用实例"
+        selected = {}
+        for order in self.orders:
+            if order.get("source") and order["source"] != row.get("source"):
+                continue
+            if order.get("part") and _target_parts(order["part"], self.jobs) != parts:
+                continue
+            labels = order["labels"]
+            label = self._label(row, order)
+            known = self.aliases.get(self._alias_key(row), set()) & set(labels)
+            if len(known) > 1 or (known and label and label not in known):
+                return [], "同一代号对应多项不同的实例身份。"
+            label = label or next(iter(known), None)
+            if not label:
+                continue
+            if len(parts) != 1 or len(labels) != len(members):
+                return [], "实例顺序与实际引用的成员数量不一致。"
+            axis = "XYZ".index(order["axis"])
+            ranked = []
+            for instance in members:
+                transform = _transform(instance, (0, 0, 0), (1, 0, 0))
+                if not transform or instance.get("dirty") is not False:
+                    return [], "缺少完整且已保存的实例变换。"
+                ranked.append((transform[0][axis], instance))
+            ranked.sort(key=lambda pair: pair[0])
+            if any(_near(a[0], b[0], 1e-6) for a, b in zip(ranked, ranked[1:])):
+                return [], "实例沿指定轴的原点重合，无法按顺序区分。"
+            instance = ranked[labels.index(label)][1]
+            selected[instance["name"]] = (instance, f'{order["quote"]} · {label} → {instance["name"]}')
+        if len(selected) == 1:
+            member, reason = next(iter(selected.values()))
+            return [member], reason
+        if selected:
+            return [], "不同方向依据给出的实例绑定不一致。"
+        named_alias = not direct and (aliases or cited) and target != group
+        # Older orders lack an explicit occurrence field. Never use an entire file's
+        # population when the label or manifest specifies a proper subgroup.
+        parent = (row.get("group") or "").removesuffix("实例")
+        subgroup = parent and parent in group and group != parent and group != target
+        for key in parts:
+            names = self.jobs[key].get("instance_groups", ())
+            if group in names and any(other != group and other.endswith(group) for other in names):
+                continue
+            if group in names and len(names) > 1 and group != target and len(parts) == 1:
+                subgroup = True
+        if (occurrence or row["rule"]["op"] == "component_origin" or named_alias or
+                (not row.get("observation") and subgroup)):
+            return [], "该测项需要区分同一零件的实例，请核对实例代号及有来源的方向约定。"
+        return members, "已核验的完整实例组"
+
+
+def check_component_group(row, models, jobs, assembly_basis="", *, index=None):
+    index = index or OccurrenceIndex(models, jobs, assembly_basis, [row])
+    members, reason = index.resolve(row)
+    if not members:
+        return _reject(row, "assembly_scope", reason)
+    assembly = index.assembly
     evidence = [{"model": assembly["model"], "snapshot": assembly["snapshot"], "instance": i["name"],
                  "id": f'{assembly["model"]}:{i["name"]}', "measurement": "装配树成员", "actual": 1,
                  "unit": "count", "part": i["part"]} for i in members]
     return measured_acceptance(row, {"document": assembly["document"], "actual": len(members),
-                                     "unit": "count", "measurement": f"按装配树中「{group}」的实例名去重",
+                                     "unit": "count", "measurement": f"按装配树实例名去重 · {reason}",
                                      "evidence": evidence})
+
+
+def end_face_binding(row, index):
+    """Recover a whole-component top/bottom datum only for an upright, unique component."""
+    rule = row.get("rule") or {}
+    if (row.get("frame") != "assembly" or rule.get("op") != "position" or rule.get("axis") != "Z"
+            or requires_pose(row) or "原点" in row["parameter"]):
+        return None
+    faces = re.findall("底面|顶面", row["parameter"])
+    if len(faces) != 1 or faces[0] not in row.get("quote", ""):
+        return None
+    members, _ = index.resolve(row)
+    if len(members) != 1:
+        return None
+    instance = members[0]
+    transform = _transform(instance, (0, 0, 0), (0, 0, 1))
+    if not transform or transform[1][2] < 0.99999999:
+        return None
+    return {"requirement": row["id"], "operation": "plane_position",
+            "left": {"part": instance["part"], "instance": instance["name"], "axis": "Z",
+                     "selector": "plane_min" if faces[0] == "底面" else "plane_max"}}
 
 
 def _shoulder(planes, facts, axis):
@@ -91,6 +296,41 @@ def _transform(instance, point, vector):
     if length < 1e-9:
         return None
     return [v + 1000*t for v, t in zip(rotate(point), data[9:12])], [v/length for v in direction]
+
+
+def check_component_origin(row, models, jobs, assembly_basis="", *, index=None):
+    index = index or OccurrenceIndex(models, jobs, assembly_basis, [row])
+    instances, reason = index.resolve(row)
+    if not instances:
+        return _reject(row, "assembly_scope", reason)
+    if len(instances) != 1 or row["rule"].get("instances") not in (None, 1):
+        return _reject(row, "assembly_scope", "单实例原点需要唯一绑定。")
+    assembly = index.assembly
+    instance = instances[0]
+    selected = [m for m in models.values() if m.get("part") == instance["part"]]
+    if len(selected) != 1:
+        return _reject(row, "assembly_scope", "未能唯一确定实例引用的零件。")
+    if problem := _component_problem(selected[0], instance):
+        return _reject(row, *problem)
+    transformed = _transform(instance, (0, 0, 0), (1, 0, 0))
+    if not transformed:
+        return _reject(row, "component_state", "未取得有效的实例刚体变换，无法确认原点。")
+    axis = row["rule"]["axis"]
+    reading = {"measurement": f"{instance['name']} 局部原点变换至总装后的 {axis} 坐标 · {reason}",
+               "actual": transformed[0]["XYZ".index(axis)], "unit": "mm"}
+    evidence = {**reading, "id": f'{assembly["model"]}:{instance["name"]}:origin:{axis}',
+                "model": assembly["model"], "snapshot": assembly["snapshot"], "instance": instance["name"],
+                "part": instance["part"], "configuration": instance["configuration"], "transform": instance["transform"]}
+    return measured_acceptance(row, {**reading, "document": assembly["document"], "evidence": [evidence]})
+
+
+def _component_problem(model, instance):
+    local, used = model.get("configuration"), instance.get("configuration")
+    if not local or not used or used != local:
+        return "configuration", f"{instance['name']} 配置未匹配，零件「{local or '未读取'}」，装配引用「{used or '未读取'}」。"
+    if instance.get("suppressed") is not False or instance.get("dirty") is not False:
+        return "component_state", (f"{instance['name']} 的抑制状态为 {instance.get('suppressed')}，"
+                                   f"未保存标记为 {instance.get('dirty')}。")
 
 
 def _entity(side, model, facts):
@@ -150,18 +390,26 @@ def interface_problem(row, binding, *, at_pose=False):
     op = binding["operation"]
     rule = row["rule"]
     text = row["parameter"] if row.get("constraint") else row["parameter"] + row["specification"]
-    if (re.search("过盈配合|禁止|不得|不重合|不贴合", row["parameter"] + row["specification"])
+    # "禁止轴向窜动" specifies axial restraint. Other prohibitions still need separate evidence.
+    statement = row["parameter"] + row["specification"]
+    if op == "axial_fixed":
+        statement = re.sub(r"(?:禁止|不得)\s*(?:发生|出现|产生|有)?\s*轴向(?:窜动|串动|移动|平移|位移)", "", statement)
+    if (re.search("过盈配合|禁止|不得|不重合|不贴合", statement)
             or re.search("自由度", text)
             or (op != "axial_fixed" and re.search("轴向固定|轴向锁定", row["parameter"]))
             or (not at_pose and requires_pose(row))):
         return "静态测量不能独立证明复合约束或运动状态。"
-    patterns = {"axial_fixed": "轴向固定|轴向锁定", "plane_position": "坐标|位置|起点|终点|端面|轴肩|台肩|杆端|末端", "diametral_clearance": "直径间隙|直径差|孔轴间隙", "radial_clearance": "径向间隙|单边间隙",
+    patterns = {"axial_fixed": "轴向固定|轴向锁定", "plane_position": "坐标|位置|起点|终点|端面|轴肩|台肩|杆端|末端|底面|顶面|上表面|下表面", "diametral_clearance": "直径间隙|直径差|孔轴间隙", "radial_clearance": "径向间隙|单边间隙",
                 "coaxial": "同轴|同心|共轴", "coplanar": "齐平|共面|重合|贴合",
-                "plane_distance": "间距|距离|间隙|间隔", "parallel": "平行", "perpendicular": "垂直|正交"}
+                "plane_distance": "间距|距离|间隙|间隔|净距|面距", "axial_overlap": "重叠|啮合长度",
+                "parallel": "平行", "perpendicular": "垂直|正交"}
     if (not re.search(patterns[op], text) or rule.get("instances") not in (None, 1)
             or (op == "plane_distance" and re.search("直径间隙|径向间隙|单边间隙|孔轴间隙", text))):
         return "关系类型与原始测项不符，或未覆盖全部实例。"
     sides = [s for s in (binding["left"], binding.get("right")) if s]
+    if op == "axial_overlap" and ([s["selector"] for s in sides] != ["hole", "boss"] or
+                                  not all(s.get("measurement_id") for s in sides)):
+        return "导向重叠需绑定导向孔和杆身的圆柱特征测项。"
     if op in {"plane_position", "coplanar", "axial_fixed", "plane_distance"} and any(
             not side.get("axis") or not side["selector"].startswith("plane_") for side in sides):
         return "端面关系需要绑定平面和局部轴。"
@@ -209,13 +457,9 @@ def check_interface(row, binding, actuals, models, *, at_pose=False):
         if len(selected) != 1 or len(matches) != 1:
             return gap("需唯一确定零件和装配实例，多个实例须分别绑定。")
         model, instance = selected[0], matches[0]
-        local, used = model.get("configuration"), instance.get("configuration")
-        if not local or not used or used != local:
-            return gap(f"{instance['name']} 配置未匹配，零件「{local or '未读取'}」，装配引用「{used or '未读取'}」。",
-                       "configuration")
-        if instance.get("suppressed") is not False or instance.get("dirty") is not False:
-            return gap(f"{instance['name']} 的抑制状态为 {instance.get('suppressed')}，未保存标记为 {instance.get('dirty')}。",
-                       "component_state")
+        if problem := _component_problem(model, instance):
+            code, detail = problem
+            return gap(detail, code)
         if op == "axial_fixed":
             local_axis = side.get("axis")
             vector = [int(k == local_axis) for k in "XYZ"]
@@ -226,6 +470,8 @@ def check_interface(row, binding, actuals, models, *, at_pose=False):
             continue
         fact = _entity(side, model, [f for f in actuals.values() if f["model"] == model["model"]])
         if not fact or model.get("incomplete"):
+            if side["selector"] == "plane_shoulder" and not fact:
+                return gap(f"{instance['name']} 未定位到两段同轴圆柱间的唯一台肩。若需板面，请绑定板特征并指定上表面或下表面。")
             return gap("缺少完整且唯一的圆柱面或端面，请核对局部轴与特征定位。")
         evidence.append({**fact, "instance": instance["name"], "assemblySnapshot": assembly["snapshot"],
                          "transform": instance.get("transform")})
@@ -282,6 +528,28 @@ def check_interface(row, binding, actuals, models, *, at_pose=False):
     angle = math.degrees(math.acos(min(1.0, abs(_dot(a, b)))))
     delta = [u-v for u, v in zip(p, q)]
     distance = abs(_dot(delta, a))
+    if op == "axial_overlap":
+        axis = row.get("axis") or rule.get("axis")
+        if not axis or angle > 1e-5 or abs(a["XYZ".index(axis)]) < 0.99999999:
+            return gap("两轴需平行于指定的装配轴。")
+        spans = []
+        for fact in evidence:
+            local = fact.get("axisIndex")
+            bounds = fact.get("rimBounds") or []
+            if local not in (0, 1, 2) or len(bounds) != 2 or len(fact.get("rims") or []) < 2:
+                return gap("缺少完整的孔口或杆身边界，无法测量导向重叠。")
+            ends = []
+            for value in bounds:
+                point = list(fact["axisPoint"])
+                point[local] = value
+                transformed = _transform(fact, point, fact["vector"])
+                if not transformed:
+                    return gap("边界缺少有效的实例变换。")
+                ends.append(transformed[0]["XYZ".index(axis)])
+            fact["assemblySpanMm"] = sorted(ends)
+            spans.append(fact["assemblySpanMm"])
+        length = min(s[1] for s in spans) - max(s[0] for s in spans)
+        return measured(max(0, length), f"实测孔口与杆身两端变换到装配 {axis} 轴后的区间交集")
     if op in {"parallel", "perpendicular"}:
         target = 90 if (op == "perpendicular") != (normals == 1) else 0
         value, unit, method = abs(angle-target), "deg", "装配坐标系下角度偏差"

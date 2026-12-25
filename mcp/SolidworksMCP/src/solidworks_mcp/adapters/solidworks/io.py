@@ -46,6 +46,7 @@ _MATE_TYPES: dict[str, int] = {
     "tangent": 4,
     "distance": 5,
     "angle": 6,
+    "lock": 16,  # swMateLOCK
 }
 
 
@@ -555,6 +556,34 @@ def _apply_component_state(model, assembly, target, before, fixed, flexible, sel
             raise ValueError("SolidWorks refused to change the solving mode; only a sub-assembly can be flexible.")
 
 
+def _origin_distance_flip(names, entities, poses, distance):
+    """Preserve the signed side of the support plane at the saved pose."""
+    indices = [default_entities.default_index(entity) for entity in entities]
+    i = indices.index(3)
+    plane = indices[1-i]
+    if plane not in (0, 1, 2) or not set(names) <= poses.keys():
+        raise ValueError("Origin distance requires a default plane and readable component poses")
+    point, base = poses[names[i]], poses[names[1-i]]
+    # Front, Top, Right have local normals +Z, +Y, +X respectively.
+    offset = 3 * (2 - plane)
+    signed = sum((point[9+k] - base[9+k]) * base[offset+k] for k in range(3)) * 1000
+    if not math.isclose(abs(signed), distance, abs_tol=1e-5):
+        raise ValueError("Origin distance does not match the saved component positions")
+    return signed < 0
+
+
+def _select_component_origin(adapter, model, feature, component_name, append):
+    """Select the component's origin point in assembly context, not the sketch feature."""
+    sketch = _sw_type_info.flagged(feature, "IFeature").GetSpecificFeature2()
+    points = _sw_type_info.flagged(sketch, "ISketch").GetSketchPoints2()
+    if not points or len(points) != 1:
+        raise LookupError(f"No unique origin point on {component_name}")
+    manager = _sw_type_info.flagged(model.SelectionManager, "ISelectionMgr")
+    point = _sw_type_info.flagged(points[0], "ISketchPoint")
+    if not point.Select4(append, manager.CreateSelectData()):
+        raise LookupError(f"Cannot select the origin of {component_name}")
+
+
 def _select_component_face(
     adapter: Any,
     model: Any,
@@ -562,7 +591,8 @@ def _select_component_face(
     component_name: str,
     point: list[float],
     append: bool,
-) -> None:
+    mate_type: str,
+) -> list[float] | None:
     """Select the face of ``component`` at ``point`` (its part coordinates, mm).
 
     Only that component's faces are searched, so coincident surfaces of two
@@ -583,13 +613,8 @@ def _select_component_face(
     from .face_selection import FaceEdgeSelector
 
     selector = FaceEdgeSelector(adapter)
-    try:
-        face = selector.face_at_point(selector.component_faces(component), point)
-    except LookupError as exc:
-        raise Exception(
-            f"Face not found on {component_name} at {list(point)} mm (part "
-            f"coordinates): {exc}"
-        ) from exc
+    axial = mate_type in {"concentric", "gear", "screw"} or (mate_type == "rack_pinion" and append)
+    face, wall = selector.mate_face(selector.component_faces(component), point, axial)
     sel_mgr = _sw_type_info.flagged(model.SelectionManager, "ISelectionMgr")
     select_data = adapter._attempt(lambda: sel_mgr.CreateSelectData(), default=None)
     handle = _sw_type_info.flagged(face.handle, "IEntity")
@@ -597,6 +622,7 @@ def _select_component_face(
         raise Exception(
             f"Failed to select the face of {component_name} at {list(point)} mm"
         )
+    return wall
 
 
 def _byref_int() -> Any:
@@ -787,10 +813,36 @@ def _component_pairs(adapter: Any, assembly: Any, *, require_readable: bool = Fa
         dispatch. A component whose dispatch cannot be wrapped is reported
         as ``("<unnamed>", None)`` so callers still see the correct count.
     """
-    components = adapter._attempt(lambda: assembly.GetComponents(True), default=None)
+    components, read_error = adapter._attempt_with_error(lambda: assembly.GetComponents(True))
     if not isinstance(components, (list, tuple)):
+        # Pywin32 may marshal an empty SAFEARRAY from GetComponents as None.
+        # Confirm that case with IAssemblyDoc::GetComponentCount so a failed
+        # inventory read cannot silently masquerade as an empty assembly.
+        count, count_error = adapter._attempt_with_error(lambda: assembly.GetComponentCount(True))
+        if isinstance(count, int) and not isinstance(count, bool) and count == 0:
+            return []
         if require_readable:
-            raise ValueError("Could not read the current assembly's component inventory.")
+            returned = "None" if components is None else f"{type(components).__name__} {components!r}"
+            details = []
+            if read_error is not None:
+                details.append(f"GetComponents(True) raised {type(read_error).__name__}: {read_error}")
+            else:
+                details.append(f"GetComponents(True) returned {returned}")
+            if count_error is not None:
+                details.append(f"GetComponentCount(True) raised {type(count_error).__name__}: {count_error}")
+            else:
+                details.append(f"GetComponentCount(True) returned {count!r}")
+            raise ValueError("Could not read the current assembly's component inventory. " + ". ".join(details))
+        return []
+
+    if read_error is not None:
+        # Defensive: _attempt_with_error should return None when it raises, but
+        # retain the failure if an adapter supplies both a value and an error.
+        if require_readable:
+            raise ValueError(
+                "Could not read the current assembly's component inventory. "
+                f"GetComponents(True) raised {type(read_error).__name__}: {read_error}"
+            )
         return []
 
     pairs: list[tuple[str, Any]] = []
@@ -1600,15 +1652,6 @@ class SolidWorksIOMixin:
             raise Exception(f"Template not found: {path}")
         return path
 
-    def _activate_new_model(self, model: Any) -> str:
-        adapter = self._adapter(self)
-        title = self._read_model_title(model)
-        if getattr(adapter, "_background_instance", False):
-            activated = adapter.swApp.ActivateDoc3(title, False, 0, _byref_int())
-            if activated is None or self._read_model_title(activated) != title:
-                raise RuntimeError(f"Could not activate hidden document {title!r}")
-        return title
-
     def _read_model_title(self, model: Any) -> str:
         """Read a model title regardless of COM exposing method or property.
 
@@ -1968,7 +2011,7 @@ class SolidWorksIOMixin:
 
             adapter._attempt(lambda: _sw_type_info.flag_doc(model, 1), default=0)
             adapter.currentModel = model
-            title = self._activate_new_model(model)
+            title = self._read_model_title(model)
             properties: dict[str, Any] = {"created": datetime.now().isoformat()}
             if unit_token is not None:
                 # A units failure must not lose the part that was just made;
@@ -2045,7 +2088,7 @@ class SolidWorksIOMixin:
 
             adapter._attempt(lambda: _sw_type_info.flag_doc(model, 2), default=0)
             adapter.currentModel = model
-            title = self._activate_new_model(model)
+            title = self._read_model_title(model)
             return SolidWorksModel(
                 path="",
                 name=title,
@@ -2127,7 +2170,7 @@ class SolidWorksIOMixin:
 
             adapter._attempt(lambda: _sw_type_info.flag_doc(model, 3), default=0)
             adapter.currentModel = model
-            title = self._activate_new_model(model)
+            title = self._read_model_title(model)
             if not explicit:
                 _apply_unit_system(adapter, model, "mm")
             return SolidWorksModel(
@@ -2494,7 +2537,8 @@ class SolidWorksIOMixin:
             os.makedirs(os.path.dirname(resolved) or ".", exist_ok=True)
             prepare_drawing_output(adapter, adapter.currentModel)
             returned = adapter.currentModel.SaveAs3(
-                resolved, SAVE_AS_CURRENT_VERSION, SAVE_AS_COPY
+                resolved, SAVE_AS_CURRENT_VERSION,
+                SAVE_AS_COPY | SAVE_AS_SILENT if resolved.lower().endswith(".sldasm") else SAVE_AS_COPY
             )
             if not os.path.isfile(resolved) or not os.path.getsize(resolved):
                 errors, warnings = _byref_int(), _byref_int()
@@ -3231,6 +3275,25 @@ class SolidWorksIOMixin:
             for path in paths:
                 if Path(path).suffix.casefold() not in {".sldprt", ".sldasm"} or not os.path.isfile(path):
                     raise ValueError(f"Expected an existing part or assembly: {path}")
+            # SolidWorks can resolve an AddComponents3 path to an already-open
+            # document with the same filename from a different folder. Open the
+            # exact target first when that ambiguity exists, matching the single-
+            # insert path and preserving the user's other open documents.
+            open_paths = [
+                adapter._attempt(lambda doc=doc: adapter._get_attr_or_call(doc, "GetPathName"), default=None)
+                for doc in _open_documents(adapter)
+            ]
+            preload_paths = []
+            for path in paths:
+                basename = ntpath.basename(path).casefold()
+                has_conflict = any(
+                    existing and ntpath.basename(existing).casefold() == basename
+                    and not _same_document_path(existing, path)
+                    for existing in open_paths
+                )
+                if has_conflict and not any(_same_document_path(path, loaded) for loaded in preload_paths):
+                    _load_document_by_path(adapter, path, 2 if path.lower().endswith(".sldasm") else 1)
+                    preload_paths.append(path)
             positions = [tuple(float(row[axis]) for axis in ("x", "y", "z")) for row in components]
             transforms = []
             for x, y, z in positions:
@@ -3249,17 +3312,57 @@ class SolidWorksIOMixin:
                 translation = tuple(float(v) * 1000 for v in transform[9:12]) if isinstance(transform, (tuple, list)) and len(transform) >= 12 else None
                 available.append((name, actual_path, translation))
             rows = []
-            for path, position in zip(paths, positions, strict=True):
+            pending = []
+            for request_index, (path, position) in enumerate(zip(paths, positions, strict=True)):
                 matching = [index for index, (_, actual, _) in enumerate(available) if _same_document_path(actual, path)]
                 placed = next((index for index in matching if available[index][2] is not None
                                and all(abs(a - b) <= 1e-3 for a, b in zip(available[index][2], position, strict=True))), None)
                 if placed is None:
-                    rows.append({"file_path": path, "status": "error", "error": "Could not confirm a new instance at the requested path and position."})
+                    pending.append((request_index, path, position))
                     continue
                 name, actual_path, _ = available.pop(placed)
-                rows.append({"file_path": actual_path, "component": name, "status": "success",
-                             "position": dict(zip(("x", "y", "z"), position, strict=True))})
+                rows.append({"request_index": request_index, "file_path": actual_path, "component": name,
+                             "status": "success", "position": dict(zip(("x", "y", "z"), position, strict=True)),
+                             "position_verified": True})
+
+            # AddComponents3 can complete while SolidWorks returns incomplete or stale
+            # component transforms. If the full count and exact path multiset agree,
+            # report insertion as successful and expose the missing position check.
+            # Never use this fallback when COM reported an error or any component/path
+            # is missing, since that could hide a genuinely partial insertion.
+            expected_delta = len(components)
+            exact_batch_present = (
+                com_error is None
+                and len(after) - len(before) == expected_delta
+                and len(available) == len(pending)
+                and all(
+                    sum(_same_document_path(actual, path) for _, actual, _ in available)
+                    == sum(_same_document_path(requested, path) for _, requested, _ in pending)
+                    for _, path, _ in pending
+                )
+            )
+            if pending and exact_batch_present:
+                for request_index, path, position in pending:
+                    match = next((index for index, (_, actual, _) in enumerate(available)
+                                  if _same_document_path(actual, path)), None)
+                    if match is None:
+                        break
+                    name, actual_path, _ = available.pop(match)
+                    rows.append({"request_index": request_index, "file_path": actual_path, "component": name,
+                                 "status": "success", "position": dict(zip(("x", "y", "z"), position, strict=True)),
+                                 "position_verified": False,
+                                 "warning": "Inserted and matched by exact file path; SolidWorks did not return a verifiable instance transform."})
+
+            rows.sort(key=lambda row: row["request_index"])
+            for row in rows:
+                row.pop("request_index", None)
+            for request_index, path, _ in pending:
+                if not any(row.get("file_path") and _same_document_path(row["file_path"], path)
+                           and row.get("position_verified") is False for row in rows):
+                    rows.append({"file_path": path, "status": "error",
+                                 "error": "Could not confirm a new instance at the requested path and position."})
             return {"components": rows, "components_before": len(before), "components_after": len(after),
+                    "position_unverified_count": sum(row.get("position_verified") is False for row in rows),
                     "unmatched_components": [name for name, _, _ in available],
                     **({"com_error": str(com_error)} if com_error is not None else {})}
 
@@ -3327,7 +3430,9 @@ class SolidWorksIOMixin:
         adapter = self._adapter(self)
         mate_key = str(mate_type).strip().lower()
         import json
-        from .mechanism import TYPES, create_mechanical, describe_mate, mate_difference, correct_screw_pitch
+        from .mechanism import (
+            TYPES, create_mechanical, describe_mate, mate_difference, correct_screw_pitch, reciprocal_gear_write,
+        )
         if mate_key in TYPES and not mechanical:
             return AdapterResult(status=AdapterResultStatus.ERROR, error="Missing mechanical mate parameters")
         if mate_key not in _MATE_TYPES and mate_key not in TYPES:
@@ -3348,70 +3453,103 @@ class SolidWorksIOMixin:
                 ),
             )
 
-        def _create_mate() -> dict[str, Any]:
+        def _create_mate(gear_write=None) -> dict[str, Any]:
             from .rebuild_inspector import collect_rebuild_issues
 
             model, assembly, identity, inventory = _active_assembly_inventory(adapter)
             first = resolve_component(component_a, inventory, identity)
             second = resolve_component(component_b, inventory, identity)
             names = [first[0], second[0]]
+            origin_mate = any(point is None and default_entities.default_index(entity) == 3
+                              for entity, point in ((entity_a, face_a), (entity_b, face_b)))
+            if origin_mate and (mate_key not in {"distance", "coincident"} or
+                                face_a is not None or face_b is not None):
+                raise ValueError("Origin points require a distance or coincident mate to a default plane")
             if names[0] == names[1]:
                 raise ValueError(f"Both mate references resolve to {names[0]!r} in {identity!r}.")
             mates_before = _assembly_mate_features(adapter, model)
+            resolved_faces = {}
 
             adapter._attempt(lambda: model.ClearSelection2(True), default=None)
-            for index, ((component_name, _, wrapped), entity_name, point) in enumerate(
-                zip((first, second), (entity_a, entity_b), (face_a, face_b))
-            ):
-                if point is not None:
-                    _select_component_face(
-                        adapter, model, wrapped, component_name, point, index > 0
-                    )
-                    continue
-                # A default plane is found in the component's own tree, in
-                # any language (#262, fixed in 2.2.0).
-                local_name = default_entities.entity_name(
-                    adapter, entity_name, owner=wrapped
-                )
-                feature = adapter._attempt(
-                    lambda w=wrapped, e=local_name: w.FeatureByName(e), default=None
-                )
-                if feature is None:
-                    raise Exception(
-                        f"'{entity_name}' not found on {component_name}. "
-                        "Only named tree features (reference planes and axes) "
-                        "can be selected here."
-                    )
-                flagged = _as_com(adapter, feature, "IFeature")
-                if flagged is None or not adapter._attempt(
-                    lambda f=flagged, a=index > 0: f.Select2(a, 0), default=False
+            if mate_key != "lock":
+                for index, ((component_name, _, wrapped), entity_name, point) in enumerate(
+                    zip((first, second), (entity_a, entity_b), (face_a, face_b))
                 ):
-                    raise Exception(
-                        f"Failed to select '{entity_name}' on {component_name}"
+                    if point is not None:
+                        field = "face_b" if index else "face_a"
+                        try:
+                            wall = _select_component_face(
+                                adapter, model, wrapped, component_name, point, index > 0, mate_key
+                            )
+                        except LookupError as exc:
+                            failure = {"code": "MATE_FACE_NOT_FOUND", "mate": mate_key, "field": field,
+                                       "component": component_name, "partPointMm": point, "rollback": "not_needed",
+                                       "reason": str(exc)}
+                            raise ValueError("MATE_FAILURE " + json.dumps(failure, ensure_ascii=False)) from exc
+                        if wall is not None:
+                            resolved_faces[field] = {"component": component_name, "axisPointMm": point, "wallPointMm": wall}
+                        continue
+                    # A default plane is found in the component's own tree, in
+                    # any language (#262, fixed in 2.2.0).
+                    local_name = default_entities.entity_name(
+                        adapter, entity_name, owner=wrapped
                     )
+                    feature = adapter._attempt(
+                        lambda w=wrapped, e=local_name: w.FeatureByName(e), default=None
+                    )
+                    if feature is None:
+                        raise Exception(
+                            f"'{entity_name}' not found on {component_name}. "
+                            "Only named tree features (reference planes and axes) "
+                            "can be selected here."
+                        )
+                    if default_entities.default_index(entity_name) == 3:
+                        _select_component_origin(adapter, model, feature, component_name, index > 0)
+                        continue
+                    flagged = _as_com(adapter, feature, "IFeature")
+                    if flagged is None or not adapter._attempt(
+                        lambda f=flagged, a=index > 0: f.Select2(a, 0), default=False
+                    ):
+                        raise Exception(
+                            f"Failed to select '{entity_name}' on {component_name}"
+                        )
 
-            selected = adapter._attempt(
-                lambda: model.SelectionManager.GetSelectedObjectCount2(-1), default=0
-            )
-            if selected != 2:
-                raise Exception(
-                    f"Expected 2 selected entities for the mate, got {selected}"
+                selected = adapter._attempt(
+                    lambda: model.SelectionManager.GetSelectedObjectCount2(-1), default=0
                 )
+                if selected != 2:
+                    raise Exception(
+                        f"Expected 2 selected entities for the mate, got {selected}"
+                    )
 
             transforms_before = _component_transforms(adapter, assembly)
+            flip = origin_mate and _origin_distance_flip(
+                names, (entity_a, entity_b), transforms_before, distance if mate_key == "distance" else 0
+            )
             status = _byref_int()
             verified = None
-            if mate_key in TYPES:
+            if mate_key == "lock":
+                from .com_utils import dispatch_array
+
+                if (mates_before is None or not set(names) <= transforms_before.keys()
+                        or face_a is not None or face_b is not None):
+                    raise ValueError("Lock requires two readable components and no face selectors")
+                data = _sw_type_info.flagged(assembly.CreateMateData(_MATE_TYPES["lock"]), "ILockMateFeatureData")
+                data.EntitiesToMate = dispatch_array([first[2], second[2]])
+                mate = assembly.CreateMate(data)
+                error_status = None
+            elif mate_key in TYPES:
                 if mates_before is None:
                     raise ValueError("Cannot verify existing mates")
-                mate = create_mechanical(assembly, model.SelectionManager, mate_key, _MATE_ALIGNMENTS[align_key], mechanical)
+                mate = create_mechanical(assembly, model.SelectionManager, mate_key, _MATE_ALIGNMENTS[align_key],
+                                         gear_write or mechanical)
                 error_status = None
             else:
                 mate = adapter._attempt(
                     lambda: assembly.AddMate5(
                         _MATE_TYPES[mate_key],
                         _MATE_ALIGNMENTS[align_key],
-                        False,  # Flip
+                        flip,
                         distance / 1000.0,  # Distance (m)
                         distance / 1000.0,  # upper limit
                         distance / 1000.0,  # lower limit
@@ -3435,13 +3573,30 @@ class SolidWorksIOMixin:
             issues = collect_rebuild_issues(adapter, model) if not rejected else []
             errors = [issue.feature for issue in issues if not issue.is_warning]
             mismatch = None
-            if mechanical and rebuilt and not rejected:
+            retry_write = None
+            if (mechanical or mate_key == "lock" or origin_mate) and rebuilt and not rejected:
                 after = _assembly_mate_features(adapter, model) or {}
                 added = set(after) - set(mates_before or {})
                 if len(added) == 1:
                     label = next(iter(added))
                     verified = adapter._attempt(lambda: describe_mate(adapter, after[label], label))
-                mismatch = mate_difference(mate_key, names, mechanical, verified)
+                if mate_key == "lock":
+                    from .mechanism import _unchanged_pose
+
+                    if (not verified or verified.get("type") != "lock"
+                            or verified.get("suppressed") is not False
+                            or set(verified.get("components", ())) != set(names)
+                            or not _unchanged_pose(transforms_before, _component_transforms(adapter, assembly))):
+                        mismatch = {"code": "LOCK_MISMATCH", "mate": "lock", "components": names}
+                elif origin_mate:
+                    from .mechanism import _unchanged_pose
+
+                    mismatch = mate_difference(mate_key, names,
+                                               {"value": distance} if mate_key == "distance" else {}, verified)
+                    if not mismatch and not _unchanged_pose(transforms_before, _component_transforms(adapter, assembly)):
+                        mismatch = {"code": "ORIGIN_MATE_MOVED", "mate": mate_key, "components": names}
+                else:
+                    mismatch = mate_difference(mate_key, names, mechanical, verified)
                 if (not errors and mismatch and mate_key == "screw"
                         and mismatch["field"] == "travel_per_rev_mm" and verified
                         and verified.get("reverse") is mechanical["reverse"]):
@@ -3450,6 +3605,8 @@ class SolidWorksIOMixin:
                         mismatch = mate_difference(mate_key, names, mechanical, verified)
                     except Exception as exc:
                         mismatch["correctionError"] = str(exc)[:160]
+                if not errors and mismatch and mate_key == "gear" and gear_write is None:
+                    retry_write = reciprocal_gear_write(names, mechanical, verified)
                 if mismatch:
                     errors.append("Native mate readback differs from the requested definition")
             # swAddMateError_e reports 1 for success on this build (measured:
@@ -3461,7 +3618,8 @@ class SolidWorksIOMixin:
                         reason = "The mate conflicts with existing constraints. Check the selected entities and earlier mates."
                     message = f"SolidWorks rejected the {mate_key} mate (error status {error_status!r}). {reason}"
                 else:
-                    message = "SolidWorks did not rebuild the assembly after adding the mate."
+                    message = ("Native mate verification failed after rebuild." if rebuilt and mismatch
+                               else "SolidWorks did not rebuild the assembly after adding the mate.")
                     if errors:
                         message += " Failing features: " + ", ".join(errors[:5]) + "."
                 def rejection(rollback):
@@ -3471,7 +3629,8 @@ class SolidWorksIOMixin:
                         **detail, "rollback": rollback, "alignment": align_key,
                         "reverse": (mechanical or {}).get("reverse"),
                         "readReverse": (verified or {}).get("reverse"),
-                        "references": [mate_entity_label(entity_a, face_a), mate_entity_label(entity_b, face_b)],
+                        "references": names if mate_key == "lock" else [
+                            mate_entity_label(entity_a, face_a), mate_entity_label(entity_b, face_b)],
                     }, ensure_ascii=False) + " " + message
                 mates_after = _assembly_mate_features(adapter, model)
                 removed = (mates_before is not None and mates_after is not None
@@ -3483,6 +3642,14 @@ class SolidWorksIOMixin:
                 positions = _component_transforms(adapter, assembly)
                 same_positions = set(names) <= transforms_before.keys() and transforms_before == positions
                 if restored and same_positions:
+                    if retry_write:
+                        # The second readback must match the ORIGINAL request.
+                        result = _create_mate(gear_write=retry_write)
+                        result["native"]["correction"] = {
+                            "method": "reciprocal_gear_write", "before": mismatch,
+                            "writtenPair": [retry_write["numerator"], retry_write["denominator"]],
+                        }
+                        return result
                     raise RuntimeError(f"{rejection('restored')} The previous mates and component placements were restored.")
                 raise RuntimeError(f"{rejection('partial')} The prior mate list was restored. Rebuild or placement could not be verified.")
 
@@ -3495,14 +3662,16 @@ class SolidWorksIOMixin:
             # An empty snapshot means no transform could be read, which is
             # not the same as "nothing moved" - report it as unknown rather
             # than as a negative result the caller would read as fact.
-            comparable = bool(transforms_before and transforms_after)
+            comparable = bool(transforms_before and transforms_before.keys() == transforms_after.keys()
+                              and len(transforms_before) == len(inventory))
             return {
                 "native": verified,
+                **({"resolvedFaces": resolved_faces} if resolved_faces else {}),
                 "mate_type": mate_key,
                 "alignment": align_key,
                 "components": names,
                 "component_paths": [first[1], second[1]],
-                "entities": [
+                "entities": names if mate_key == "lock" else [
                     mate_entity_label(entity_a, face_a),
                     mate_entity_label(entity_b, face_b),
                 ],
@@ -3655,6 +3824,9 @@ class SolidWorksIOMixin:
                     config = adapter._attempt(lambda: component.ReferencedConfiguration, default=None)
                     if isinstance(config, str) and config:
                         item["configuration"] = config
+                    fixed = adapter._attempt(lambda: adapter._get_attr_or_call(component, "IsFixed"), default=None)
+                    if fixed is not None:
+                        item["fixed"] = bool(fixed)
                     suppressed = adapter._attempt(lambda: adapter._get_attr_or_call(component, "IsSuppressed"), default=None)
                     if suppressed is not None:
                         item["suppressed"] = bool(suppressed)

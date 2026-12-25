@@ -58,6 +58,13 @@ $targets = foreach ($listener in $listeners) {
         Get-CimInstance Win32_Process -Filter "ProcessId=$($owner.ParentProcessId)"
     }
     $pattern = $patterns[[int]$listener.LocalPort]
+    # The Python backend can own a foreground SolidWorks session. Stop only
+    # the verified uvicorn listener, never its desktop application children.
+    if ($listener.LocalPort -eq $AgentPort -and $owner.Name -eq 'python.exe' -and
+        ($owner.CommandLine -match $pattern -or ($parent -and $parent.CreationDate -le $owner.CreationDate -and $parent.CommandLine -match $pattern))) {
+        $owner
+        continue
+    }
     if ($parent -and $parent.CreationDate -le $owner.CreationDate -and $parent.CommandLine -match $pattern) {
         $parent
     } elseif ($owner.CommandLine -match $pattern) {
@@ -71,6 +78,11 @@ foreach ($target in ($targets | Sort-Object ProcessId -Unique)) {
     if ($PSCmdlet.ShouldProcess("$($target.Name) (PID $($target.ProcessId))", 'Stop workbench process tree')) {
         $current = Get-CimInstance Win32_Process -Filter "ProcessId=$($target.ProcessId)"
         if (-not $current -or $current.CreationDate -ne $target.CreationDate) { continue }
+        if ($target.Name -eq 'python.exe') {
+            Stop-Process -Id $target.ProcessId
+            Write-Output "Stopped workbench agent (PID $($target.ProcessId))."
+            continue
+        }
         & taskkill.exe /PID $target.ProcessId /T /F | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "Could not stop workbench process $($target.ProcessId)." }
         Write-Output "Stopped workbench process $($target.ProcessId)."

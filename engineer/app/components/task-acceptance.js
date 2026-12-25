@@ -2,10 +2,11 @@
 
 import dynamic from "next/dynamic";
 import Icon from "./ui-icon";
+import ModelCheckReport from "./model-check-report";
 import Badge from "./ui/badge";
 import Button from "./ui/button";
 import { useState } from "react";
-import { reviewed, solidWorksAcceptanceState, solidWorksAssemblyChecks } from "../lib/task-progress.mjs";
+import { isStaticAssembly, reviewed, solidWorksAcceptanceState, solidWorksAssemblyChecks } from "../lib/task-progress.mjs";
 import EmptyState from "./ui/empty-state";
 import { cadDelivery } from "./cad-delivery.mjs";
 
@@ -73,11 +74,14 @@ function checkStatus(kind, result) {
 }
 
 export function hasTaskAcceptance(task) {
+  if (task.modelCheck) return true;
+  if (isStaticAssembly(task)) return task.status === "completed" && solidWorksAssemblyChecks(task).length > 0;
+  if (task.plan?.motionTask && !task.result?.motionStudies?.length) return false;
   if (task.kind === "solidworks" || task.kind === "solidworks_mcp") {
     if (task.projectBlock?.rows?.length) return true;
     if (task.result?.diagnosticOnly) return false;
     return task.status === "verifying" || task.status === "completed" &&
-      (Array.isArray(task.result?.requirementAcceptance) || solidWorksAssemblyChecks(task).length > 0);
+      (task.result?.requirementAcceptance?.length > 0 || solidWorksAssemblyChecks(task).length > 0);
   }
   return ["create", "modify"].includes(task.kind) && (task.status === "completed" || validationFailed(task));
 }
@@ -336,12 +340,26 @@ function ReviewAction({ task, rows, state }) {
   </section>;
 }
 
+export function SolidWorksConditions({ conditions = [] }) {
+  if (!conditions.length) return null;
+  return <section aria-label="单位与公差说明">
+    <h4>单位与公差说明</h4>
+    <p>以下约定用于比较适用的测项，不单独计入验收。</p>
+    <ul>{conditions.map(({ target, parameter, specification, source, quote }, index) =>
+      <li key={index}>{target && target + " · "}{parameter} <strong>{specification}</strong>
+        {source && <small> · {source}</small>}
+        {quote && <details><summary>查看原文</summary>{quote}</details>}
+      </li>)}</ul>
+  </section>;
+}
+
 function liveRows(task) {
   return task.acceptanceProgress?.rows ?? (task.plan?.modelRequirements?.parameters || [])
     .map(row => ({ ...row, status: row.criteria ? "criteria" : "pending" }));
 }
 
 export function AcceptanceProgress({ task }) {
+  if (task.plan?.motionTask || isStaticAssembly(task)) return null;
   if (task.status !== "verifying" || !["solidworks", "solidworks_mcp"].includes(task.kind)) return null;
   const rows = liveRows(task).filter(row => row.status !== "criteria");
   const done = rows.filter(row => !["pending", "checking"].includes(row.status)).length;
@@ -375,7 +393,7 @@ function SolidWorksTaskAcceptance({ task }) {
       status: check.passed === true ? "passed" : check.passed === false ? "failed" : "missing",
     }));
   });
-  const rows = [...nativeRows, ...(live ? liveRows(task) : task.result?.requirementAcceptance ?? task.projectBlock?.rows ?? [])];
+  const rows = isStaticAssembly(task) ? nativeRows : [...nativeRows, ...(live ? liveRows(task) : task.result?.requirementAcceptance ?? task.projectBlock?.rows ?? [])];
   const methods = new Map(), issues = new Map();
   for (const { inspection } of rows) {
     if (!inspection) continue;
@@ -395,13 +413,14 @@ function SolidWorksTaskAcceptance({ task }) {
   const formatReading = reading => taskValue(typeof reading === "number" ? Number(reading.toFixed(6)) : reading);
   return <div className="task-acceptance" aria-label="必要参数验收">
     <AcceptanceProgress task={task} />
+    <SolidWorksConditions conditions={task.plan?.modelRequirements?.conditions} />
     {task.projectBlock && <p className="task-warning">仅展示版本核对通过的零件初检记录。
       本次工程尚未完成，{task.projectBlock.interfaces} 项装配接口与 {task.projectBlock.studies} 项运动工况等待核验。</p>}
     {(live ? task.acceptanceProgress : task.result)?.motionStudies?.length > 0 &&
       <SolidWorksMotion task={task} />}
     {rows.length ? <>
       <div className="task-report-counts" aria-label="验收统计">
-        {Object.entries(verdicts).filter(([key]) => !live || counts[key]).map(([key, [label, tone]]) => <Badge key={key} tone={tone}>{label} {counts[key]}</Badge>)}
+        {Object.entries(verdicts).filter(([key]) => (!live && key !== "criteria") || counts[key]).map(([key, [label, tone]]) => <Badge key={key} tone={tone}>{label} {counts[key]}</Badge>)}
       </div>
       {!live && methods.size > 0 && <section className="sw-inspection-methods" aria-label="参数验收分析">
         {[["name", "验收方法", methods], ["issue", "待复核原因", issues]].map(([field, title, items]) =>
@@ -427,22 +446,36 @@ function SolidWorksTaskAcceptance({ task }) {
           <tbody>{visible.map((row, index) => {
             const state = solidWorksAcceptanceState(row);
             const [label, tone] = verdicts[state];
+            const acceptedByAgent = state === "passed" && row.reviewCorrection?.action === "accept";
+            const original = row.reviewCorrection?.before;
+            const countUnit = row.rule?.op === "component_type_count" ? "种" : "个";
             return <tr key={row.id ?? index}>
               <td>{row.target || "—"}{row.document && <small>{row.document}</small>}</td>
               <th scope="row">{row.parameter}{row.id && <small>{[row.id, row.inspection?.name].filter(Boolean).join(" · ")}</small>}</th>
               <td>{row.specification}{row.comparison?.unit && <small>
-                单位 {row.comparison.unit === "count" ? "个" : row.comparison.unit}
+                单位 {row.comparison.unit === "count" ? countUnit : row.comparison.unit}
               </small>}{row.comparison?.tolerance != null && <small>
                 允许偏差 ±{row.comparison.tolerance} {row.comparison.toleranceUnit ?? row.comparison.unit}
               </small>}</td>
-              <td>{row.actual == null ? "—" : [formatReading(row.actual), row.unit === "count" ? "个" : row.unit]
+              <td>{acceptedByAgent && <small>原始测量记录</small>}
+                {row.actual == null ? "—" : [formatReading(row.actual), row.unit === "count" ? countUnit : row.unit]
                 .filter(Boolean).join(" ")}{row.measurement && <small>{row.measurement}</small>}
                 {row.instancesChecked?.map((item, i) => <small key={i}>
                   {item.measurement} · {formatReading(item.actual)} · {item.passed == null ? "待复核" : item.passed ? "通过" : "不符"}
                 </small>)}
                 {row.observations && <small>取样 {row.observations.map(formatReading).join("、")}</small>}</td>
-              <td><Badge tone={tone}>{state === "failed" && typeof row.actual === "number" ? "实测超差" : label}</Badge>
+              <td><Badge tone={tone}>{acceptedByAgent ? "智能体复核通过" :
+                state === "failed" && typeof row.actual === "number" ? "实测超差" : label}</Badge>
                 {row.detail && <small>{row.detail}</small>}
+                {row.reviewCorrection && row.reviewCorrection.action !== "accept" && <small>已按复核后的绑定重新计算</small>}
+                {row.agentReview && <small>{acceptedByAgent ? "判定理由" : "智能体复核"} · {row.agentReview}</small>}
+                {acceptedByAgent && original && <small>原判定 · {verdicts[original.status]?.[0]}</small>}
+                {acceptedByAgent && (original?.detail || original?.inspectionErrors?.length > 0) && <details>
+                  <summary>查看原判定依据</summary>
+                  {original.detail && <small>{original.detail}</small>}
+                  {original.inspectionErrors?.map((error, i) => <small key={i}>{error}</small>)}
+                </details>}
+                {row.reviewError && <small>{row.reviewError}</small>}
                 {row.inspection?.nextStep && <small>建议补测 · {row.inspection.nextStep}</small>}
                 {row.inspectionErrors?.map((error, i) => <small key={i}>{error}</small>)}</td>
               <td>{row.source}<small>{row.quote}</small>
@@ -453,7 +486,7 @@ function SolidWorksTaskAcceptance({ task }) {
                     {item.configuration && <span>配置 {item.configuration} · </span>}
                     {item.instance && <strong>{item.instance} · </strong>}
                     {item.supportingRims?.length > 0 && <span>相邻柱面 {item.supportingRims.join("、")} · </span>}
-                    {item.measurement} · {formatReading(item.actual)} {item.unit === "count" ? "个" : item.unit}
+                    {item.measurement} · {formatReading(item.actual)} {item.unit === "count" ? countUnit : item.unit}
                   </small>)}
                 </details>}
                 {[row.comparison?.unitSource, row.comparison?.toleranceSource].map((basis, basisIndex) =>
@@ -468,6 +501,12 @@ function SolidWorksTaskAcceptance({ task }) {
 }
 
 export default function TaskAcceptance({ task }) {
+  if (task.modelCheck) return <>
+    <ModelCheckReport key={task.id} report={task.modelCheck} />
+    {solidWorksAssemblyChecks(task).length > 0 && <details className="task-history">
+      <summary>建模时的原生检查</summary><SolidWorksTaskAcceptance task={task} />
+    </details>}
+  </>;
   if (task.kind === "solidworks" || task.kind === "solidworks_mcp") return <SolidWorksTaskAcceptance task={task} />;
   return <DrawingTaskAcceptance task={task} />;
 }

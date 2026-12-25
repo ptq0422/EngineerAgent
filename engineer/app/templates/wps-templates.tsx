@@ -1,14 +1,13 @@
 "use client";
 
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import EngineeringPanel from "../components/engineering-panel";
+import { WpsTaskReview } from "../components/engineering-panel";
 import ToolCallList, { fetchChatActivity } from "../components/tool-call-card";
 import OpenOutput from "../lib/open-output";
 import Badge from "../components/ui/badge";
 import Button from "../components/ui/button";
 import EmptyState from "../components/ui/empty-state";
 import Icon from "../components/ui-icon";
-import { openTaskReview } from "../components/task-timeline";
 import type { TemplateThread } from "./page";
 
 type Template = { id: string; title: string; size?: number };
@@ -37,7 +36,6 @@ export default function WpsTemplates({ thread, bind }: { thread: TemplateThread 
   const [feedback, setFeedback] = useState("");
   const [error, setError] = useState("");
   const uploadForm = useRef<HTMLDetailsElement>(null);
-  const taskSection = useRef<HTMLElement>(null);
   const selected = thread?.wpsTemplate || "";
   const bound = library?.templates.find(item => item.id === selected);
   const term = query.trim().toLocaleLowerCase();
@@ -186,10 +184,8 @@ export default function WpsTemplates({ thread, bind }: { thread: TemplateThread 
           {task && <div className="template-wps-result">
             <strong role="status">{task.status === "completed" ? "任务已完成" : task.engineeringTask ? "任务单已保存" : "副本已就绪"}</strong>
             {task.title && <p className="resource-muted">使用模板 {task.title}</p>}
-            {task.engineeringTask && thread && <Button size="sm" icon="task" data-tutorial-target="wps-review" onClick={() => {
-              taskSection.current?.scrollIntoView({ block: "start" });
-              openTaskReview(task.engineeringTask, thread.id);
-            }}>核对任务单</Button>}
+            {task.engineeringTask && thread && <WpsTaskReview key={task.engineeringTask.id}
+              taskId={task.engineeringTask.id} threadId={thread.id} />}
             {task.verified && <p>WPS 工作流校验通过</p>}
             {task.previewUrl && <iframe className="word-preview" src={task.previewUrl} title="Word 成品预览" data-tutorial-target="wps-preview" />}
             {task.verified && !task.previewUrl && <p>可下载 Word 成品查看。</p>}
@@ -208,8 +204,5 @@ export default function WpsTemplates({ thread, bind }: { thread: TemplateThread 
     </div>
     {feedback && <p className="resource-feedback success" role="status">{feedback}</p>}
     {error && <p className="resource-feedback error" role="alert">{error}</p>}
-    {thread && <section ref={taskSection} className="resource-surface wps-engineering">
-      <EngineeringPanel threadId={thread.id} kind="wps" refreshKey={task?.id} />
-    </section>}
   </section>;
 }

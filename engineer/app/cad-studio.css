@@ -384,7 +384,7 @@
   .dock-controls { padding-block:4px; }
 }
 /* Reading surface. Keep dimensions, code and annotations in their own fonts. */
-.cad-workspace .agent-mode-body:not(.agent-mode-acceptance),.drawing-dock {
+.cad-workspace .agent-mode-body,.drawing-dock {
   -webkit-font-smoothing:antialiased; text-rendering:optimizeLegibility;
 }
 .cad-workspace .agent-panel .messages {

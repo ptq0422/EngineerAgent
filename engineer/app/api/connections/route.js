@@ -60,7 +60,8 @@ export async function POST(request) {
       { type: "text", text: "What is the dominant color of the image? Reply with only one English color word." },
       { type: "image_url", image_url: { url: "data:image/png;base64," + blueSample } },
     ] : "这是一条连接测试。请只回复 OK。";
-    const result = await requestUpstream(value, mode, [{ role: "user", content }], request.signal, vision ? 60_000 : 15_000);
+    const result = await requestUpstream(value, mode, [{ role: "user", content }], request.signal, vision ? 60_000 : 15_000,
+      undefined, undefined, { probe: true });
     if (result.error) return Response.json({ error: result.error }, { status: 502 });
     if (vision && !/^(?:["'`*\s]*blue["'`*.!\s]*|蓝色[。\s]*)$/i.test(result.text.trim())) {
       return Response.json({ error: "接口返回了文字，但未正确识别测试图片。请核对模型 ID 及该接口是否接受 image_url 图片输入。" }, { status: 422 });

@@ -8,7 +8,7 @@ type Instance = {
   pid: number; created: number; visible: boolean; worker: number | null; task: string | null;
   state: "busy" | "idle" | "closing" | "external"; idleSeconds: number | null;
 };
-type Snapshot = { limit: number; instances: Instance[]; results?: { pid: number; status: string; message: string }[] };
+type Snapshot = { limit: number; instances: Instance[] };
 const labels = { busy: "使用中", idle: "空闲", closing: "正在关闭", external: "外部状态未知" };
 
 async function loadInstances(action?: object, signal?: AbortSignal): Promise<Snapshot> {
@@ -51,49 +51,40 @@ export default function SolidWorksInstances() {
     return () => { controller.abort(); window.clearInterval(timer); };
   }, []);
 
-  async function submit(action: object, fallback: string) {
+  async function saveLimit(selected: number) {
     mutation.current = true;
     generation.current++;
     setBusy(true);
     setMessage("");
     setError("");
     try {
-      const updated = await loadInstances(action);
+      const updated = await loadInstances({ action: "limit", limit: selected });
       setData(updated);
       setLimit(null);
-      setMessage(updated.results?.length ? updated.results.map(row => `PID ${row.pid} · ${row.message}`).join("\n") : fallback);
+      setMessage(`并行实例上限已设为 ${updated.limit}。`);
     } catch (err) { setError((err as Error).message); }
     finally { mutation.current = false; setBusy(false); }
   }
 
-  function close(row: Instance) {
-    if (window.confirm(`关闭 SolidWorks 实例 PID ${row.pid}？请先保存该实例中打开的文档。`)) {
-      void submit({ action: "close", pid: row.pid, created: row.created }, "已提交关闭请求。");
-    }
-  }
-
   const selected = limit ?? data?.limit ?? 2;
-  const idle = data?.instances.filter(row => row.state === "idle").length ?? 0;
   return <section className="resource-surface preference-card settings-wide" id="solidworks-instances">
     <h2><Icon name="monitor" />SolidWorks 实例</h2>
+    <p className="resource-muted">SolidWorks 仅在前台运行。普通任务共用一个主实例，工作台不会关闭主实例或外部实例。</p>
+    <p className="resource-muted">多零件、静态建模等并行任务按需启动额外实例。上限包含主实例。额外实例空闲约两分钟且文档均已保存时，系统会自动关闭。</p>
     <form className="resource-form resource-actions preference-unit-form" onSubmit={event => {
-      event.preventDefault(); void submit({ action: "limit", limit: selected }, `后台实例上限已设为 ${selected}。`);
+      event.preventDefault(); void saveLimit(selected);
     }}>
-      <label>后台实例上限 <select value={selected} disabled={!data || busy} onChange={event => setLimit(Number(event.target.value))}>
+      <label>并行实例上限 <select value={selected} disabled={!data || busy} onChange={event => setLimit(Number(event.target.value))}>
         {[1, 2, 3, 4].map(value => <option key={value} value={value}>{value}</option>)}
       </select></label>
       <Button type="submit" disabled={!data || selected === data.limit || busy}>保存上限</Button>
-      <Button type="button" disabled={busy || idle === 0}
-        onClick={() => void submit({ action: "reclaim" }, "当前没有可回收的空闲后台实例。")}>回收空闲实例</Button>
     </form>
     <div className="sw-instance-table">
-      <table><thead><tr><th>PID</th><th>归属</th><th>状态</th><th>当前任务</th><th>操作</th></tr></thead>
+      <table><thead><tr><th>PID</th><th>归属</th><th>状态</th><th>当前任务</th></tr></thead>
         <tbody>{data?.instances.map(row => <tr key={`${row.pid}:${row.created}`}>
-          <td>{row.pid}</td><td>{row.worker ? `系统执行器 ${row.worker}` : row.visible ? "外部前台" : "外部后台"}</td>
+          <td>{row.pid}</td><td>{row.worker === 1 ? "主实例" : row.worker ? `额外实例 ${row.worker}` : "外部实例"}</td>
           <td>{labels[row.state]}{row.idleSeconds != null && ` · ${row.idleSeconds} 秒`}</td>
           <td>{row.task || "—"}</td>
-          <td><Button size="sm" disabled={busy || row.state === "busy" || row.state === "closing"}
-            aria-label={`关闭 PID ${row.pid}`} onClick={() => close(row)}>关闭</Button></td>
         </tr>)}</tbody>
       </table>
     </div>

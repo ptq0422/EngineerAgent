@@ -3,8 +3,6 @@
 import asyncio
 import json
 import logging
-import re
-import ssl
 from functools import wraps
 from contextvars import ContextVar
 from uuid import uuid4
@@ -15,10 +13,11 @@ from starlette.exceptions import HTTPException
 from openjiuwen.core.foundation.tool import LocalFunction, ToolCard
 from openjiuwen.core.runner import Runner
 from openjiuwen.core.single_agent import AgentCard, ReActAgent, ReActAgentConfig
-from openjiuwen.core.single_agent.rail.base import AgentRail
+from openjiuwen.core.single_agent.rail.base import AgentRail, MODEL_VISIBLE_OUTPUT_EMITTED_KEY
 
 from agent_models import AGENT_TIMEOUT, DEFAULT_MODEL, REQUEST_MODEL, channel_unavailable_message, model_configs
 from agent_activity import activity
+from model_retry import EmptyModelResponse, PLANNING_DEADLINE, temporary_model_failure, wait_for_model_retry
 from context_budget import CONTEXT_LIMIT, CONTEXT_LIMIT_ERROR, ContextBudget
 
 logger = logging.getLogger(__name__)
@@ -26,7 +25,6 @@ TEXT_STREAM = ContextVar("text_stream", default=None)
 CONTEXT_USAGE = ContextVar("context_usage", default=None)
 DEFAULT_REACT_ITERATIONS = 20
 EXTENDED_REACT_ITERATIONS = 30
-PLANNING_DEADLINE = ContextVar("planning_deadline", default=None)
 
 
 class NoInputs(BaseModel):
@@ -43,39 +41,36 @@ class ModelTemporarilyUnavailable(HTTPException):
         super().__init__(503, f"模型 {model} 的上游服务暂时不可用。")
 
 
-def temporary_model_failure(error):
-    """Whether an upstream failure is worth retrying rather than reporting.
+class ModelRetryRail(AgentRail):
+    """Retry the current LLM step only. The runner retains completed tool results."""
 
-    Gateways fail in ways the SDK does not type as connection errors: a TLS
-    record can break mid-stream, and Cloudflare answers 522/524 when the origin
-    is slow. Those are transient too, so any 5xx counts, not just the handful
-    of codes the SDK names.
-    """
-    seen = set()
-    while error is not None and id(error) not in seen:
-        seen.add(id(error))
-        if (isinstance(error, (ConnectionError, TimeoutError, ssl.SSLError))
-                or type(error).__name__ in {"APIConnectionError", "APITimeoutError", "ConnectError",
-                                           "ConnectTimeout", "ReadTimeout", "ReadError", "WriteError",
-                                           "PoolTimeout", "RemoteProtocolError", "SSLError",
-                                           "InternalServerError"}
-                or re.search(r"\b(?:APIConnectionError|APITimeoutError|SSLError)\b|\bConnection error\."
-                             r"|get_channel_failed|no_available_channel|no available channel|request timed out"
-                             r"|server_error|overloaded_error|service temporarily unavailable"
-                             r"|record layer failure|UNEXPECTED_EOF|SSLV3_ALERT", str(error), re.I)):
-            return True
-        status = getattr(error, "status_code", None)
-        if isinstance(status, int) and (status in {408, 429} or 500 <= status <= 599):
-            return True
-        if re.search(r"(?:Error code:|API returned error)\s*(?:408|429|5\d{2})\b", str(error), re.I):
-            return True
-        # Some gateways wrap a transient upstream failure in a generic HTTP 400.
-        if re.search(r"(?:Error code:|API returned error)\s*400\b", str(error), re.I) and re.search(
-            r"""['"]message['"]\s*:\s*['"]Upstream request failed[.'"]""", str(error), re.I
-        ):
-            return True
-        error = error.__cause__ or error.__context__ or getattr(error, "cause", None)
-    return False
+    def __init__(self, deadline):
+        super().__init__()
+        self.deadline = deadline
+        self.failure = None
+
+    async def on_model_exception(self, ctx):
+        # Streaming agents may wrap exceptions in an answer with result_type=error.
+        self.failure = ctx.exception
+        # The runner caps finalization at one call and discards uncommitted tool chunks.
+        if ctx.extra.get("_finalizing_max_iterations") or ctx.extra.get(MODEL_VISIBLE_OUTPUT_EMITTED_KEY):
+            return
+        if await wait_for_model_retry(ctx.exception, ctx.retry_attempt, self.deadline):
+            self.failure = None
+            ctx.request_retry()
+
+
+class EngineeringAgent(ReActAgent):
+    @staticmethod
+    def _raise_for_model_response_error(message, **kwargs):
+        # Enter the same retry loop before ReAct can append a synthetic user
+        # message and consume another tool iteration for an empty answer.
+        ReActAgent._raise_for_model_response_error(message, **kwargs)
+        content = message.content.strip() if isinstance(message.content, str) else message.content
+        if not message.tool_calls and not content:
+            if message.finish_reason in {"content_filter", "refusal", "safety"}:
+                raise ValueError("Model declined the request")
+            raise EmptyModelResponse()
 
 
 class PlanningTimeout(HTTPException):
@@ -129,7 +124,7 @@ class StrictInputFunction(LocalFunction):
         try:
             # Validate raw arguments before the SDK's coercive schema formatter.
             json.dumps(inputs, allow_nan=False)
-            self.input_model.model_validate(inputs)
+            validated = self.input_model.model_validate(inputs)
         except ValidationError as exc:
             field = exc.errors(include_input=False, include_url=False)[0]
             location = ".".join(map(str, field["loc"]))
@@ -137,7 +132,10 @@ class StrictInputFunction(LocalFunction):
         except (TypeError, ValueError):
             message = "工作单参数必须是合法 JSON，数值必须有限。"
         else:
-            return await super().invoke(inputs, **kwargs)
+            # JSON Schema loses Pydantic default_factory. Supply only missing
+            # top-level defaults before the SDK can materialize them as null.
+            defaults = validated.model_dump(mode="json", by_alias=True, exclude_none=True)
+            return await super().invoke({**defaults, **inputs}, **kwargs)
         with activity("tool", self.name) as event:
             event.update(status="failed", detail=message[:600])
         return {"error": message}
@@ -150,7 +148,7 @@ def ability(function, description, parameters, *, strict_input=False):
             result = await function(*args, **kwargs)
             if isinstance(result, dict) and result.get("error"):
                 event["status"] = "failed"
-                if function.__name__ in {"plan_solidworks_operations", "revise_solidworks_operations",
+                if function.__name__ in {"plan_solidworks_parallel", "plan_solidworks_operations", "revise_solidworks_operations",
                                          "submit_solidworks_unit"}:
                     event["detail"] = str(result["error"])[:600]
                 if function.__name__ in {"create_drawing", "revise_drawing_plan", "patch_drawing_draft",
@@ -184,7 +182,7 @@ async def run_react(query, instructions, *tools, max_iterations=DEFAULT_REACT_IT
         client, request = model_configs(model_name)
     except (KeyError, ValueError) as exc:
         raise HTTPException(503, f"请检查本地模型配置（{model_name}）。") from exc
-    agent = ReActAgent(card=AgentCard(
+    agent = EngineeringAgent(card=AgentCard(
         id=uuid4().hex, name="engineering_assistant", description="工程工作台助手",
     )).configure(ReActAgentConfig(
         model_client_config=client, model_config_obj=request,
@@ -219,9 +217,12 @@ async def run_react(query, instructions, *tools, max_iterations=DEFAULT_REACT_IT
 
     agent.set_final_request_check(check_context)
     registered = []
+    retry_rail = ModelRetryRail(deadline)
     argument_rail = RepeatedToolArgumentsRail(completed)
+    timeout = asyncio.timeout_at(deadline)
     event = {}
     try:
+        await agent.register_rail(retry_rail)
         await agent.register_rail(argument_rail)
         for item in tools:
             registration = Runner.resource_mgr.add_tool(item)
@@ -229,7 +230,7 @@ async def run_react(query, instructions, *tools, max_iterations=DEFAULT_REACT_IT
                 raise RuntimeError("Engineering tool registration failed")
             registered.append(item.card.id)
             agent.ability_manager.add(item.card)
-        async with asyncio.timeout_at(deadline):
+        async with timeout:
             with activity("model", request.model_name) as event:
                 inputs = {"query": query, "conversation_id": uuid4().hex}
                 sink = TEXT_STREAM.get()
@@ -248,14 +249,18 @@ async def run_react(query, instructions, *tools, max_iterations=DEFAULT_REACT_IT
                 output = answer.get("output")
                 if answer.get("truncated_by_max_iterations") or output == "Max iterations reached without completion":
                     raise ReActIterationLimit(max_iterations)
+                if answer.get("result_type") == "error":
+                    if retry_rail.failure is not None:
+                        raise retry_rail.failure
+                    raise RuntimeError("Model stream returned an error")
                 if not isinstance(output, str) or not output.strip():
                     raise ModelTemporarilyUnavailable(request.model_name)
         return output.strip()
-    except TimeoutError as exc:
-        raise PlanningTimeout() from exc
     except HTTPException:
         raise
     except Exception as exc:
+        if isinstance(exc, TimeoutError) and (timeout.expired() or retry_rail.failure is None):
+            raise PlanningTimeout() from exc
         logger.error("ReAct request failed for %s (%s)", request.model_name, type(exc).__name__)
         if temporary_model_failure(exc):
             error = ModelTemporarilyUnavailable(request.model_name)
@@ -266,3 +271,4 @@ async def run_react(query, instructions, *tools, max_iterations=DEFAULT_REACT_IT
         for tool_id in registered:
             Runner.resource_mgr.remove_tool(tool_id)
         await agent.unregister_rail(argument_rail)
+        await agent.unregister_rail(retry_rail)
