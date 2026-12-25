@@ -66,8 +66,8 @@ export function SolidWorksFilePreview({ file, variant, label }) {
 }
 
 export function isBuildInspection(task) {
-  return !task.modelCheck && task.kind?.startsWith("solidworks") && (isStaticAssembly(task) ||
-    (!task.plan?.modelRequirements?.parameters?.length && !task.result?.requirementAcceptance?.length && !task.result?.motionAcceptance));
+  return !task.modelCheck && task.kind?.startsWith("solidworks") &&
+    (!task.plan?.modelRequirements?.parameters?.length && !task.result?.requirementAcceptance?.length && !task.result?.motionAcceptance);
 }
 
 export function inspectionLabel(task) {
@@ -81,14 +81,14 @@ export default function SolidWorksResult({ task, threadId, onAcceptance }) {
   const files = solidWorksResultFiles(task, threadId);
   const primary = files[0];
   const isStatic = isStaticAssembly(task);
-  const checks = isStatic ? [] : task.result?.requirementAcceptance;
+  const checks = task.result?.requirementAcceptance;
   const states = checks?.map(solidWorksAcceptanceState) ?? [];
   states.push(...solidWorksAssemblyChecks(task).map(({ result }) =>
     result?.verdict === "pass" ? "passed" : ["fail", "failed"].includes(result?.verdict) ? "failed" : "missing"));
   const object = task.plan?.parallelBuild ? "模型" : "必要参数";
   const delivered = task.plan.motionTask ? "运动总装已交付" : isStatic ? "静态总装已交付" : "3D 总装已交付";
   const status = task.result?.modelDelivery || (isStatic && task.result?.assemblyReference) ? delivered
-    : isStatic ? undefined : task.modelCheck ? "模型已交付" : states.includes("failed") ? `${object}验收未通过`
+    : task.modelCheck ? "模型已交付" : states.includes("failed") ? `${object}验收未通过`
     : states.includes("missing") ? `${object}验收待复核`
     : states.includes("passed") ? `${object}验收通过` : undefined;
   const motion = task.result?.motionAcceptance?.status;
@@ -96,7 +96,8 @@ export default function SolidWorksResult({ task, threadId, onAcceptance }) {
   const meta = [checking ? "后台校核中" : checkSummary(task.modelCheck), files.length > 1 && "共 " + files.length + " 个文件",
     task.result?.modelDelivery?.staticOnly ? "固定布局 · 运动配合待补建" :
       motion && ({ passed: "运动验收通过", failed: "运动验收未通过", incomplete: "运动待复核" })[motion],
-    !motion && task.result?.modelDelivery && states.includes("failed") && "有建模检查未通过"
+    isStatic && ({ passed: "静态验收通过", failed: "静态验收未通过", incomplete: "静态验收待复核" })[task.result?.projectAcceptance?.status],
+    !motion && !task.result?.projectAcceptance && task.result?.modelDelivery && states.includes("failed") && "有建模检查未通过"
   ].filter(Boolean).join(" · ") || undefined;
   return <ArtifactCard name={primary?.name || task.plan.outputTitle || "SolidWorks 执行报告"}
     kind={primary?.kind || "file"} meta={meta} status={status} downloadHref={primary?.url}

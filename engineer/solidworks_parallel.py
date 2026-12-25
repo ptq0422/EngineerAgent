@@ -11,7 +11,6 @@ from pathlib import Path, PureWindowsPath
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
-from pydantic.json_schema import SkipJsonSchema
 from starlette.exceptions import HTTPException
 
 from agent_activity import activity_unit
@@ -67,7 +66,7 @@ class ParallelPart(BaseModel):
     filename: str = Field(description="唯一的 .sldprt 文件名，含扩展名。")
     requirements: str = Field(min_length=1, max_length=8000, description="零件材料、尺寸、公差、基准和必需特征。")
     targets: list[str] = Field(default_factory=list, max_length=100,
-        description="用户资料中该零件的别名。")
+        description="本零件在必要参数表中的 target 原名，含所属局部特征的目标名。不得填写共享接口或其他零件。")
     instance_groups: list[str] = Field(default_factory=list, max_length=32,
         description="按来源列明所属的装配计数组名，例如前盖、后盖均属于端盖。组名不替代零件目标。")
     quantity: int = Field(default=1, ge=1, le=40, description="总装中该零件的用量，同一零件文件只建模一次。")
@@ -101,7 +100,7 @@ class InterfaceRule(BaseModel):
 
 class StaticAssembly(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    interfaces: SkipJsonSchema[list[InterfaceRule]] = Field(default_factory=list, max_length=200,
+    interfaces: list[InterfaceRule] = Field(default_factory=list, max_length=200,
         description="跨零件静态测项。间隙按左孔右轴，端面按局部轴极值。不得用静态结果证明运动或约束自由度。")
     filename: str = Field(description="总装 .sldasm 文件名，含扩展名。")
     requirements: str = Field(min_length=1, max_length=10000, description="基准、方向、位置、配合和出图要求。")
@@ -119,7 +118,7 @@ class SolidWorksParallelPlan(BaseModel):
     parts: list[ParallelPart] = Field(min_length=2, max_length=32)
     shared_requirements: str = Field(min_length=1, max_length=12000, description="跨零件共用的尺寸、坐标系、接口和资料依据。")
     assembly: ParallelAssembly | None = None
-    acceptance_bindings: SkipJsonSchema[list[SolidWorksAcceptanceBinding]] = Field(default_factory=list, max_length=80)
+    acceptance_bindings: list[SolidWorksAcceptanceBinding] = Field(default_factory=list, max_length=80)
 
 
 class StaticBuildPlan(SolidWorksParallelPlan):
@@ -586,6 +585,7 @@ async def plan_unit(job, manifest, catalog, *, components=(), recovery=None):
         return {"status": "planned"}
 
     context = {"job": job, "shared_requirements": manifest["shared_requirements"],
+               "solidworks_requirements": manifest.get("solidworks_requirements", {}),
                "engineering_parameters": manifest.get("engineering_parameters", []),
                "task_list": task_list,
                **({"reference_documents": [
@@ -607,7 +607,7 @@ async def plan_unit(job, manifest, catalog, *, components=(), recovery=None):
                "schemas": [tool_definition(scope[name]) for name in sorted(delivered)]}
     instructions = (
         "只完成当前 SolidWorks 工作单。保留已确认的尺寸、材料、基准、接口和单位，长度用毫米。"
-        "按原始资料与当前工作单建模，保留共用接口规格，为特征提供有意义的名称。"
+        "按 solidworks_requirements.parameters 中适用于当前零件或总装的规格建模。保留同一接口的共享规格。成品特征节点用 measurement_ids 登记该特征整体对应的测项 ID。零件和总装由后台统一验收。"
         "先确定完整模型需要完成的特征，用一次 find_solidworks_tools(names=[...]) 补齐必需工具 schema。"
         "如已提供的定义仍在上下文中，直接使用。只补读会影响当前模型的设计依据。"
         '工具参数提交一个完整 JSON 对象，operations 是有序数组。每个节点填写唯一 id、tool 和符合该工具 schema 的 arguments。'

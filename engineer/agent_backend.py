@@ -77,8 +77,8 @@ from solidworks_project import advances_delivery, project_source, revised_projec
 from engineering_tasks import digest as saved_file_digest
 from solidworks_trace import CURRENT_TRACE, SolidWorksTrace
 from solidworks_tools import DRAWING_WRITE_TOOLS, LOFT_TERMINAL_GUIDANCE, default_assembly_drawing
-from document_sources import (VISUAL_LIMIT, ChatAttachment, chat_reference_documents, load_visuals, prepare_attachment,
-                              read_visual_sources, source_catalog, workspace_office_sources,
+from document_sources import (DOCUMENT_SUFFIXES, VISUAL_LIMIT, ChatAttachment, chat_reference_documents, load_visuals, prepare_attachment,
+                              read_visual_sources, source_catalog, workspace_document_chunks, workspace_office_sources,
                               workspace_visuals)
 from web_visuals import web_visuals
 from cad_plan_contract import operation_field_guide
@@ -107,8 +107,10 @@ from solidworks_acceptance import SolidWorksAcceptanceRequest, run_operation
 from solidworks_acceptance_workflow import AcceptanceWorkflowRequest, run_acceptance
 from solidworks_evidence import acceptance_sources, pin_acceptance
 from solidworks_authoring_skills import STATIC_ASSEMBLY_GUIDANCE, guidance as authoring_guidance, planning_guidance
-from solidworks_requirement_plan import (conversation_references, current_modeling_stage, modeling_scope_for,
-                                         request_text, scope_output_error)
+from solidworks_inspection_skills import guidance as inspection_guidance
+from solidworks_requirement_plan import (conversation_references, current_modeling_stage, file_references, measurement_table,
+                                         partition_requirements, plan_solidworks_requirements, prepare_static,
+                                         request_text, scope_output_error, split_constraints)
 from solidworks_model_check import check_request
 from context_budget import compact_capability_index
 from workflow_routing import JOINT_FAMILY, SOLIDWORKS_EDIT_GUIDANCE, SubmissionAction, WorkflowBatchSubmission, WORKFLOW_NAMES
@@ -1538,7 +1540,7 @@ async def replan_solidworks_task(task, models, *, repair_order=None):
     body = ChatRequest(user_id=task["owner"], thread_id=task["thread"], workspace_path=plan["outputFolder"],
                        project_path=origin.get("project_path"), project_description=origin.get("project_description", ""),
                        attachment_ids=origin.get("attachment_ids", []), web_search=False,
-                       solidworks_requirement_review=task.get("checkAfterDelivery") or plan.get("solidworksRequirementReview", False),
+                       solidworks_requirement_review=bool(task.get("checkAfterDelivery") or plan.get("modelCheckRequest")),
                        visual_paths=origin.get("visual_paths", []), workspace=origin.get("workspace"),
                        messages=origin.get("requests") or [{"role": "user", "content": origin.get("content") or plan["outputTitle"]}])
     token = REQUEST_MODEL.set(profile)
@@ -2027,7 +2029,7 @@ async def _plan_chat(body, origin, audit, *, continuation=None, workflow_action=
             attach_trace(payload, "\n".join(request_turns), parent)
             payload["requestEvidence"] = assess_request(payload)
         if family == "solidworks":
-            payload["solidworksRequirementReview"] = body.solidworks_requirement_review
+            payload["solidworksRequirementReview"] = True
             if modeling_scope and (not continuation or scoped_continuation):
                 stage = current_modeling_stage(modeling_scope)
                 if parallel := payload.get("parallelBuild"):
@@ -2047,10 +2049,21 @@ async def _plan_chat(body, origin, audit, *, continuation=None, workflow_action=
                         "titles": [stage["title"] for stage in modeling_scope["stages"]],
                         "current": modeling_scope["current"],
                     }, autoAdvance=True)
-            if ((payload.get("parallelBuild") or {}).get("assembly") or
-                    (any(op["tool"] == "create_assembly" for op in payload.get("operations", ()))
-                     and any(name.lower().endswith(".sldasm") for name in payload.get("outputNames", ())))):
+            payload["modelRequirements"] = context["solidworks_requirements"]
+            if (payload.get("parallelBuild") or {}).get("assembly") and not payload.get("mechanicalProject"):
+                payload["motionIntent"] = context.get("solidworks_motion_intent", {"parameters": []})
+                try:
+                    prepare_static(payload)
+                except ValueError as exc:
+                    return {"error": str(exc)}
+            elif ((not continuation or scoped_continuation)
+                  and any(op["tool"] == "create_assembly" for op in payload.get("operations", ()))
+                  and any(name.lower().endswith(".sldasm") for name in payload.get("outputNames", ()))):
+                payload["motionIntent"] = context.get("solidworks_motion_intent", {"parameters": []})
                 payload["stageKind"] = "static"
+            elif context.get("solidworks_motion_intent", {}).get("parameters"):
+                payload["modelRequirements"] = {**payload["modelRequirements"], "parameters": [
+                    *payload["modelRequirements"]["parameters"], *context["solidworks_motion_intent"]["parameters"]]}
             if body.solidworks_requirement_review and payload.get("stageKind") != "diagnostic" and sw_action_name != "solidworks_drawing":
                 payload["modelCheckRequest"] = check_request(
                     history, model_sources, instruction, stage=current_modeling_stage(modeling_scope) if modeling_scope else None)
@@ -2133,7 +2146,7 @@ async def _plan_chat(body, origin, audit, *, continuation=None, workflow_action=
             executable, _ = server_config(ENGINEER)
             if not executable.is_file():
                 return {"error": "请先在工程服务端配置 SOLIDWORKS_MCP_EXE。"}
-            await prepare_modeling_inputs()
+            await prepare_solidworks_requirements()
             if modeling_scope and len(modeling_scope["stages"]) > 1:
                 return {"error": "请用 plan_solidworks_operations 提交当前阶段，供后续阶段复用已保存成果。",
                         "solidworks_modeling_stage": context["solidworks_modeling_stage"]}
@@ -2471,14 +2484,14 @@ async def _plan_chat(body, origin, audit, *, continuation=None, workflow_action=
         if guard := plan_guard("solidworks"):
             return guard
         try:
-            await prepare_modeling_inputs()
+            await prepare_solidworks_requirements()
             if modeling_scope and (len(modeling_scope["stages"]) > 1 or current_modeling_stage(modeling_scope)["reference_parts"]):
                 return {"error": "请用 plan_solidworks_operations 提交当前阶段，并按清单复用已保存的零件。",
                         "solidworks_modeling_stage": context["solidworks_modeling_stage"]}
             manifest = static_plan_manifest({
                 "output_title": output_title, "parts": parts, "shared_requirements": shared_requirements,
                 "assembly": assembly, "acceptance_bindings": acceptance_bindings or [],
-            }, ())
+            }, context["solidworks_requirements"]["parameters"])
             if parallel_only:
                 if assembly:
                     raise HTTPException(422, "本轮只交付独立零件，请去掉总装。")
@@ -2610,7 +2623,7 @@ async def _plan_chat(body, origin, audit, *, continuation=None, workflow_action=
             if pins_active:
                 async with service("solidworks") as client:
                     expected_document = await active_document(client, tool)
-            await prepare_modeling_inputs()
+            await prepare_solidworks_requirements()
         except SolidWorksPlanError as exc:
             solidworks_plan_error = exc.detail
             logger.info("SolidWorks plan rejected at %s: %s", exc.step, exc.detail)
@@ -3149,25 +3162,55 @@ async def _plan_chat(body, origin, audit, *, continuation=None, workflow_action=
         return result
 
     model_sources = []
-    modeling_inputs_ready = False
 
-    async def prepare_modeling_inputs():
-        nonlocal modeling_scope, modeling_inputs_ready
-        if modeling_inputs_ready:
+    def solidworks_requirement_workflow():
+        if continuation:
+            return "continuation"
+        if native_drawing:
+            return "drawing"
+        if sw_action_name == "solidworks_edit":
+            return "edit"
+        if sw_action_name == "solidworks_assembly":
+            return "assembly"
+        return "part"
+
+    async def prepare_solidworks_requirements():
+        nonlocal modeling_scope
+        if "solidworks_requirements" in context:
             return
+        if continuation and "modelRequirements" in continuation["task"]["plan"] and not (scoped_continuation and modeling_scope):
+            requirements = continuation["task"]["plan"]["modelRequirements"]
+            context["solidworks_requirements"] = measurement_table(requirements)
+            if modeling_scope:
+                context["solidworks_modeling_stage"] = current_modeling_stage(modeling_scope)
+            return
+
         files = {row["path"]: row["content"] for row in context.get("workspace_files", ())
                  if isinstance(row, dict) and isinstance(row.get("path"), str)
                  and isinstance(row.get("content"), str)}
+        dwg_sources = dict.fromkeys(path for path in files if Path(path).suffix.casefold() == ".dwg")
         document_paths = dict.fromkeys(body.visual_paths)
-        for ref in conversation_references(history):
-            path = ref.get("path")
-            if isinstance(path, str) and Path(path).suffix.casefold() in OFFICE_SUFFIXES:
+        for reference in [*file_references(request_turns), *conversation_references(history)]:
+            path = reference.get("path")
+            if isinstance(path, str) and Path(path).suffix.casefold() == ".dwg":
+                dwg_sources[path] = None
+            elif isinstance(reference.get("cadId"), str):
+                dwg_sources[reference["cadId"]] = None
+            elif isinstance(path, str) and Path(path).suffix.casefold() in DOCUMENT_SUFFIXES:
                 document_paths[path] = None
+            elif (isinstance(path, str) and path not in files
+                  and Path(path).suffix.casefold() in {".txt", ".md", ".csv", ".json"}):
+                result = await manage_workspace_files("read", path)
+                if "content" in result:
+                    files[path] = result["content"]
+        if body.active_dwg and use_active_dwg:
+            dwg_sources[body.active_dwg] = None
+
         snapshot = continuation["task"]["parameters"] if continuation else parameter_snapshot["rows"]
         references = [(row.get("source") or "已确认工程参数", f"{row['name']}：{row['value']} {row['unit']}".rstrip())
                       for row in snapshot]
         for path, content in files.items():
-            if Path(path).suffix.casefold() != ".dwg":
+            if path not in dwg_sources:
                 references.extend(office_sections.get(path) or [(path, content)])
         if office_sections:
             context["solidworks_workspace_documents"] = [row for row in documents if row["path"] in office_sections]
@@ -3188,19 +3231,41 @@ async def _plan_chat(body, origin, audit, *, continuation=None, workflow_action=
                     event["status"] = "failed"
             references.extend(office_refs)
             context.setdefault("solidworks_workspace_documents", []).extend(pages)
+        for path in document_paths:
+            if path not in files and Path(path).suffix.casefold() == ".pdf":
+                chunks = await asyncio.to_thread(workspace_document_chunks, await workspace_source_root(), path)
+                references.extend((f"{path} · {row['section']}", row["text"]) for row in chunks)
         references.extend((f"{row['path']} · {row['location']}", row["detail"])
                           for row in visual_observations if row["status"] == "observed")
+        for source in dwg_sources:
+            reading = await inspect_solidworks_dwg(source)
+            if "entities" in reading:
+                dimensions = [row for row in reading["entities"] if "dimension" in row.get("type", "").casefold()]
+                if dimensions:
+                    references.append((f"{source} · DWG 标注", json.dumps(
+                        {"unitCode": reading["unitCode"], "dimensions": dimensions}, ensure_ascii=False)))
+
         if body.project_description:
             references.append(("项目说明", body.project_description))
         model_sources.extend(references)
-        if not modeling_scope and not continuation:
-            messages = [{**row, "content": request_text(row["content"])} for row in history]
-            modeling_scope = await modeling_scope_for(instruction, messages, references, solidworks_saved_tasks)
-        if modeling_scope:
-            context["solidworks_modeling_stage"] = current_modeling_stage(modeling_scope)
-            if len(modeling_scope["stages"]) > 1:
-                context["solidworks_stage_position"] = {"current": modeling_scope["current"], "total": len(modeling_scope["stages"])}
-        modeling_inputs_ready = True
+
+        async def lookup(query):
+            return await standards(StandardsQuery(query=query, kind="all"))
+
+        table = await plan_solidworks_requirements(
+            latest_request, [row["content"] for row in history if row["role"] == "user"],
+            references=references, search_standards=lookup,
+            conversation=[{**row, "content": request_text(row["content"])} for row in history],
+            modeling_scope=modeling_scope, previous_outputs=solidworks_saved_tasks,
+            workflow=solidworks_requirement_workflow(),
+        )
+        if scope := table.pop("modelingScope", None):
+            modeling_scope = scope
+            context["solidworks_modeling_stage"] = current_modeling_stage(scope)
+            if len(scope["stages"]) > 1:
+                context["solidworks_stage_position"] = {"current": scope["current"], "total": len(scope["stages"])}
+        context["solidworks_requirements"], context["solidworks_motion_intent"] = partition_requirements(
+            split_constraints(table))
 
     async def search_components(query="", library=None, offset=0, spec="", queries=None):
         request = ComponentSearch(query=query, spec=spec, library=library, offset=offset, queries=queries or [])
@@ -3433,7 +3498,7 @@ async def _plan_chat(body, origin, audit, *, continuation=None, workflow_action=
         next_stage = not repair_order and advances_delivery(previous)
         context["continuation"] = continuation["progress"]
         context["engineering_parameters"] = {"version": previous["parameterVersion"], "rows": previous["parameters"]}
-        await prepare_modeling_inputs()
+        await prepare_solidworks_requirements()
         try:
             with activity("step", "load_continuation_tools"):
                 catalog = await solidworks_catalog_for_turn()
@@ -3629,11 +3694,17 @@ async def _plan_chat(body, origin, audit, *, continuation=None, workflow_action=
         "DOCX 插图另用 inspect_workspace_images 识读。"
     )
     solidworks_instructions = workspace_read_instructions + (
+        "装配轴向固定用 axial_fixed，端面贴合用 coplanar，分别绑定两侧 plane_min/plane_max/plane_shoulder 与局部轴。"
+        "solidworks_motion_intent 只保留设计意图，无须绑定、提交工况或追问仅运动阶段需要的数据。"
         "已提供 solidworks_modeling_stage 时，只提交清单中 parts 和 assemblies 的模型，按清单代号保存。"
         "reference_parts 只引用已保存文件。参数表缺项时可按原资料补读清单对象，不能据此扩充清单。"
         "有 solidworks_stage_position 时用 plan_solidworks_operations 提交本阶段，后续阶段及进度由后台管理。"
-        "直接按原始需求、工程参数和资料建模，落实尺寸、公差、工艺、材料与接口。单位按原文换算，必要输入冲突或缺失时澄清。"
-        "无需生成测项、绑定验收编号或安排交付后校核。"
+        "先读取 solidworks_requirements.parameters，将表中适用于当前任务的明确参数原样落实到几何、材料、接口或约束。"
+        "参数表只列可核对的测项与条件，原始需求中的工艺限制和建模方式仍须遵守。"
+        "specification 和 quote 保留原文，comparison 记录明确的单位和公差，conditions 保存单位和公差依据。"
+        "工具需要其他单位时可按已确认单位换算。明确来源冲突或必需值仍缺失时，请按澄清流程核对。"
+        "rule 是程序编译的测量计划。对形成成品孔组、圆角等的节点填写 measurement_ids，"
+        "只登记该特征完整覆盖的测项 ID，子组与整组不一致时不填。禁止将 P 编号写入共享规格 acceptance_bindings。"
         "为影响必要参数的特征和草图指定能体现其实际用途的名称，便于保存后定位原生尺寸。"
         "用户要求依据规范库或设计知识库且表中缺少相关依据时，可用 search_standards 补查原文。"
         "新建圆盘、圆环和均布通孔轮毂优先走 create_solidworks_part 复验流程。"
@@ -3691,6 +3762,7 @@ async def _plan_chat(body, origin, audit, *, continuation=None, workflow_action=
         "不要在列表内嵌套 edge_ids，也不要把 edges 整组边对象作为参数。多个实体时先 list_bodies，逐实体查询后再按实际几何挑边。"
         "放样主体先用 list_edges 识别顶底轮廓的锐边，排除光顺接缝；选面会处理整圈边，应先核对整个边界。"
         "FeatureFillet3 返回成功但没有新增特征，按几何构建失败处理；先核对边组和局部曲率，保留已确认的半径。"
+        f"\n{inspection_guidance('assembly')}\n"
         "一次提交本阶段完整 SolidWorks 任务图。按实际依赖用 depends_on 和 $result 串联节点，按需要保存零件、装配体和工程图。"
         "若本轮需从零创建两个或更多独立零件，优先调用 plan_solidworks_parallel。先从用户、附件和资料核实规格，把跨件接口、共同坐标系和公差写入共享要求。"
         "共用一个曲面母型的零件，在共享要求固定来源可追溯的截面分组、平面、闭合轮廓的点序和收口规则，供各执行器直接复用。"
@@ -3969,7 +4041,7 @@ async def _plan_chat(body, origin, audit, *, continuation=None, workflow_action=
                 *cad_tools, clarification_tool, standards_tool, *web_tools, max_iterations=7,
             )
         elif solidworks_only:
-            await prepare_modeling_inputs()
+            await prepare_solidworks_requirements()
             reply = await run_react(
                 json.dumps(context, ensure_ascii=False), solidworks_prompt,
                 *solidworks_tools, workspace_tool, workspace_file_tool, workspace_visual_tool,
@@ -4013,7 +4085,7 @@ async def _plan_chat(body, origin, audit, *, continuation=None, workflow_action=
         if plan_guard(family):
             return ""
         if family == "solidworks":
-            await prepare_modeling_inputs()
+            await prepare_solidworks_requirements()
         planned_inputs = []
         predecessors = set()
         predecessor = dependencies.get(family)
@@ -4055,6 +4127,8 @@ async def _plan_chat(body, origin, audit, *, continuation=None, workflow_action=
         elif family != "solidworks":
             remaining_context.pop("solidworks_tool_schemas", None)
             remaining_context.pop("solidworks_capabilities", None)
+            remaining_context.pop("solidworks_requirements", None)
+            remaining_context.pop("solidworks_motion_intent", None)
             remaining_context.pop("solidworks_modeling_stage", None)
             remaining_context.pop("solidworks_stage_position", None)
         if family == "solidworks" and solidworks_plan_error:

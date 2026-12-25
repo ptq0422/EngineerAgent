@@ -192,7 +192,6 @@ async def inspection_service(task, name):
 
 
 def deferred_requirements(task):
-    # Older batch plans may already have a compiled list of parameters.
     plan = task["plan"]
     if (task["kind"] == "solidworks_mcp" and is_part_batch(plan) and (is_final_delivery_stage(plan) or plan.get("modelingScope"))
             and plan.get("solidworksRequirementReview", True)):
@@ -952,6 +951,8 @@ async def execute_task(task):
                 if parameters or motions or result.get("assemblyReference"):
                     native_motion = bool(motions and plan.get("motionTask"))
                     requirement_review = bool(parameters) and not native_motion and plan.get("solidworksRequirementReview", True)
+                    if motions and not native_motion:
+                        result["requirementAcceptance"] = []
                     if requirement_review:
                         result["requirementAcceptance"] = unavailable_acceptance(parameters, "模型已保存，参数验收尚未完成。")
                     if result.get("assemblyReference"):
@@ -982,7 +983,7 @@ async def execute_task(task):
                         except Exception as exc:
                             logger.warning("Native motion preview unavailable", exc_info=True)
                             result["nativePreview"] = {"runs": [], "error": str(getattr(exc, "detail", exc))[:240]}
-                    elif requirement_review and (parameters or motions):
+                    elif not native_motion and (requirement_review or motions):
                         report_progress("3D 总装已交付，正在核对成品参数" if result.get("modelDelivery") else "正在读取成品参数")
                         result["requirementAcceptance"] = await verify_solidworks_requirements(
                             task, parameters if requirement_review else [], result, artifact_path, app,
@@ -1036,8 +1037,9 @@ async def checkpoint_assembly(task, result, artifact_path):
     result.update(primaryFile=str(primary), filename=primary.name,
                   modelDelivery={"status":"delivered", "digest":ref["digest"],
                                  "staticOnly":bool((result.get("assemblyPlacement") or {}).get("staticOnly"))})
-    if not plan.get("motionTask") and "modelRequirements" in plan:
-        result["projectAcceptance"] = acceptance_summary(plan, result)
+    if not plan.get("motionTask"):
+        if "modelRequirements" in plan:
+            result["projectAcceptance"] = acceptance_summary(plan, result)
         if motion := motion_summary(plan, result):
             result["motionAcceptance"] = motion
     STORE.checkpoint(task, result, artifact_path)

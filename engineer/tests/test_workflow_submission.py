@@ -142,7 +142,8 @@ class WorkflowPlanningTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual("planned", status["status"])
             return "已规划"
 
-        with (patch.object(app, "run_react", model), patch.object(app, "server_config", return_value=(template, [])),
+        with (patch.object(app, "plan_solidworks_requirements", AsyncMock(return_value={"parameters": [], "conditions": []})),
+              patch.object(app, "run_react", model), patch.object(app, "server_config", return_value=(template, [])),
               patch.object(app, "part_template", return_value=template), patch("workflow_intent.workflow_steps") as rules):
             result = await app.chat(body)
         rules.assert_not_called()

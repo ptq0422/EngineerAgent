@@ -132,11 +132,11 @@ test("a generated file with a save error has no successful export step", () => {
   assert.equal(taskState(task).tone, "warning");
 });
 
-test("static assembly status ignores old acceptance results but preserves delivery errors", () => {
+test("static assembly status displays acceptance results but preserves delivery errors", () => {
   for (const [status, label] of [["failed", "验收未通过"], ["incomplete", "验收待复核"]]) {
     const task = { kind: "solidworks_mcp", status: "completed", plan: { stageKind: "static" },
       result: { projectAcceptance: { status } } };
-    assert.equal(taskState(task).label, "已完成");
+    assert.equal(taskState(task).label, label);
     assert.equal(taskState({ ...task, plan: { stageKind: "motion" } }).label, label);
     task.result.saveError = "保存失败";
     assert.equal(taskState(task).label, "保存异常");

@@ -39,7 +39,7 @@ export function taskState(task) {
   if (status === "completed" && task.result?.saveError) return { label: "保存异常", tone: "warning", icon: "alert" };
   if (status === "completed" && task.result?.diagnosticOnly)
     return { label: "诊断完成", tone: "neutral", icon: "task" };
-  const acceptance = status === "completed" && !isStaticAssembly(task) && task.result?.projectAcceptance?.status;
+  const acceptance = status === "completed" && task.result?.projectAcceptance?.status;
   if (acceptance === "failed")
     return { label: "验收未通过", tone: "danger", icon: "alert" };
   if (acceptance === "incomplete")

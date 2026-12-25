@@ -16,7 +16,6 @@ from uuid import uuid4
 
 from jsonschema import validators
 from pydantic import BaseModel, Field
-from pydantic.json_schema import SkipJsonSchema
 from starlette.exceptions import HTTPException
 
 from agent_activity import activity
@@ -256,7 +255,7 @@ class SolidWorksOperation(BaseModel):
         '工具使用 input_data 时，将 file_path 放入 input_data。'
     ))
     description: str = Field(default="", max_length=100)
-    measurement_ids: SkipJsonSchema[list[str] | None] = Field(default=None, max_length=200,
+    measurement_ids: list[str] | None = Field(default=None, max_length=200,
         description="由此特征整体形成的成品测项 ID。仅用于定位，保存后独立实测。")
     phase: str | None = Field(default=None, description="可选的界面阶段短语，同一组步骤共用，如“成形摇杆帽”。仅展示，不参与执行。")
     depends_on: list[str] | None = Field(default=None,
@@ -273,7 +272,7 @@ class SolidWorksSequence(BaseModel):
     operations: list[SolidWorksOperation] = Field(min_length=1)
     expected_document: str | None = Field(default=None, max_length=1500)
     final_verification: dict[str, Any] = Field(default_factory=dict, description="已明确的最终验收预期值，使用 verify_model 的 input_data 格式。")
-    acceptance_bindings: SkipJsonSchema[list[SolidWorksAcceptanceBinding]] = Field(default_factory=list, max_length=80, description="将已有规格规则绑定到保存副本的测量项。共享规格只填规则 ID。")
+    acceptance_bindings: list[SolidWorksAcceptanceBinding] = Field(default_factory=list, max_length=80, description="将已有规格规则绑定到保存副本的测量项。共享规格只填规则 ID。")
     delivery_progress: SolidWorksDeliveryProgress | None = Field(default=None, description="分阶段时填写完整任务标题及当前序号。用于通知、自动规划和执行下一阶段。")
 
 

@@ -6,7 +6,7 @@ import ModelCheckReport from "./model-check-report";
 import Badge from "./ui/badge";
 import Button from "./ui/button";
 import { useState } from "react";
-import { isStaticAssembly, reviewed, solidWorksAcceptanceState, solidWorksAssemblyChecks } from "../lib/task-progress.mjs";
+import { reviewed, solidWorksAcceptanceState, solidWorksAssemblyChecks } from "../lib/task-progress.mjs";
 import EmptyState from "./ui/empty-state";
 import { cadDelivery } from "./cad-delivery.mjs";
 
@@ -75,7 +75,6 @@ function checkStatus(kind, result) {
 
 export function hasTaskAcceptance(task) {
   if (task.modelCheck) return true;
-  if (isStaticAssembly(task)) return task.status === "completed" && solidWorksAssemblyChecks(task).length > 0;
   if (task.plan?.motionTask && !task.result?.motionStudies?.length) return false;
   if (task.kind === "solidworks" || task.kind === "solidworks_mcp") {
     if (task.projectBlock?.rows?.length) return true;
@@ -359,7 +358,7 @@ function liveRows(task) {
 }
 
 export function AcceptanceProgress({ task }) {
-  if (task.plan?.motionTask || isStaticAssembly(task)) return null;
+  if (task.plan?.motionTask) return null;
   if (task.status !== "verifying" || !["solidworks", "solidworks_mcp"].includes(task.kind)) return null;
   const rows = liveRows(task).filter(row => row.status !== "criteria");
   const done = rows.filter(row => !["pending", "checking"].includes(row.status)).length;
@@ -393,7 +392,7 @@ function SolidWorksTaskAcceptance({ task }) {
       status: check.passed === true ? "passed" : check.passed === false ? "failed" : "missing",
     }));
   });
-  const rows = isStaticAssembly(task) ? nativeRows : [...nativeRows, ...(live ? liveRows(task) : task.result?.requirementAcceptance ?? task.projectBlock?.rows ?? [])];
+  const rows = [...nativeRows, ...(live ? liveRows(task) : task.result?.requirementAcceptance ?? task.projectBlock?.rows ?? [])];
   const methods = new Map(), issues = new Map();
   for (const { inspection } of rows) {
     if (!inspection) continue;
@@ -503,8 +502,8 @@ function SolidWorksTaskAcceptance({ task }) {
 export default function TaskAcceptance({ task }) {
   if (task.modelCheck) return <>
     <ModelCheckReport key={task.id} report={task.modelCheck} />
-    {solidWorksAssemblyChecks(task).length > 0 && <details className="task-history">
-      <summary>建模时的原生检查</summary><SolidWorksTaskAcceptance task={task} />
+    {(task.result?.requirementAcceptance?.length > 0 || solidWorksAssemblyChecks(task).length > 0) && <details className="task-history" open>
+      <summary>建模验收</summary><SolidWorksTaskAcceptance task={task} />
     </details>}
   </>;
   if (task.kind === "solidworks" || task.kind === "solidworks_mcp") return <SolidWorksTaskAcceptance task={task} />;

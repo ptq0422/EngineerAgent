@@ -63,7 +63,7 @@ export default function Composer({ selection, setSelection, settings, reasoningE
           title={webSearch ? "联网搜索已开启，按需搜索" : "开启后按需联网搜索"}
           onClick={() => setWebSearch(enabled => !enabled)} />
         <button type="button" className="composer-check" role="switch" aria-checked={modelCheck}
-          title={modelCheck ? "已开启，SolidWorks 模型交付后自动校核。点击关闭" : "自动核对 SolidWorks 成品与原始需求，校核不影响交付"}
+          title={modelCheck ? "已开启，SolidWorks 模型交付后自动校核。点击关闭" : "额外校核 SolidWorks 成品。关闭时仍会进行建模前需求分析和建模验收"}
           disabled={running} onClick={() => onModelCheckChange(!modelCheck)}>
           <span aria-hidden="true" />模型校核
         </button>

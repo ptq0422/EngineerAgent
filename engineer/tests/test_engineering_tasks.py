@@ -2246,13 +2246,14 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(plan['template']['digest'], json.loads(metadata.read_text(encoding='utf-8'))['templateDigest'])
         self.assertEqual(b'original-template', document.read_bytes())
 
-    async def test_solidworks_models_without_waiting_for_feature_extraction(self):
+    async def test_solidworks_plans_with_source_backed_parameters_before_independent_check(self):
         self.mock_route('solidworks_part')
         template = self.root / "part.prtdot"
         template.write_bytes(b"part template")
 
         async def modeling(query, _instructions, *tools, **_):
-            self.assertNotIn("solidworks_requirements", json.loads(query))
+            rows = json.loads(query)["solidworks_requirements"]["parameters"]
+            self.assertEqual(["6 mm"], [row["specification"] for row in rows])
             model = next(tool for tool in tools if tool.__name__ == "create_solidworks_part")
             self.assertEqual("planned", (await model("法兰模型", 20, 5, bore_diameter=6))["status"])
             return "草稿已提交"
@@ -2267,7 +2268,16 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                                                   "长度单位 mm。默认长度公差 ±0.05 mm。半径公式 R=外径/2。轴向厚度 8。"
                                                   "T06 直齿圆柱齿轮。无真实加工根部圆角。无修形。"
                                                   "轴向键槽 +X 侧。加工圆角 R2。切口 Y=±4。沿 Z 穿透全件。"}])
-        with (patch("solidworks_model_check._ask_inspector", AsyncMock()) as extract,
+        async def analyze(query, *_args, **_kwargs):
+            sources = json.loads(query)["sources"]
+            key = next(k for k, row in sources.items() if "中心孔 6 mm" in row["text"])
+            row = {"source_id": key, "quote": "中心孔 6 mm", "parameter": "中心孔直径",
+                   "specification": "6 mm", "unit": "mm", "quantity": "length",
+                   "observation": {"subject": "中心孔", "reading": "孔径", "kind": "geometry"}}
+            return json.dumps({"parameters": [row, {**row, "specification": "16 mm"}], "conditions": [], "orders": []})
+
+        with (patch("solidworks_requirement_plan.run_react", analyze),
+              patch("solidworks_model_check._ask_inspector", AsyncMock()) as extract,
               patch.object(self.app, "run_react", AsyncMock(side_effect=modeling)),
               patch.object(self.app, "ability", lambda fn, *_: fn),
               patch.object(self.app, "server_config", return_value=(template, [])),
@@ -2276,7 +2286,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             response = await self.app.chat(body)
         extract.assert_not_awaited()
         plan = response["engineeringTask"]["plan"]
-        self.assertNotIn("modelRequirements", plan)
+        self.assertEqual(["6 mm"], [r["specification"] for r in plan["modelRequirements"]["parameters"]])
         sources = str(plan["modelCheckRequest"]["sources"])
         self.assertIn("中心孔 6 mm", sources)
         self.assertIn("材质 6061-T6", sources)
@@ -2307,7 +2317,9 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             source, workbook = next((key, row["text"]) for key, row in context["sources"].items()
                                     if "参数.xlsx" in row["label"])
             self.assertIn(parts[-1], workbook)
-            self.assertNotIn("stage", context)
+            if "stage" in context:
+                self.assertIn(context["stage"]["title"], [stage["title"] for stage in stages])
+                return json.dumps({"parameters": [], "conditions": [], "orders": []})
             self.assertTrue(context["conversation"][1]["role"] == "assistant")
             self.assertTrue(context["conversation"][2]["content"].endswith(first_stage))
             return json.dumps({"stages": stages})
@@ -2326,7 +2338,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             stage = stages[context["solidworks_stage_position"]["current"] - 1]
             assemblies = stage.get("assemblies", [])
             self.assertEqual(stage["parts"], context["solidworks_modeling_stage"]["parts"])
-            self.assertNotIn("solidworks_requirements", context)
+            self.assertIn("solidworks_requirements", context)
             submit = next(tool for tool in tools if tool.__name__ == "plan_solidworks_operations")
             if "continuation" not in context:
                 extra = await submit(stage["title"], operations([*stage["parts"], parts[-1]]))
@@ -2786,8 +2798,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             task = (await self.app.chat(body))["engineeringTask"]
         self.assertEqual("awaiting_confirmation", task["status"])
         self.assertEqual("static", task["plan"]["stageKind"])
-        self.assertNotIn("motionIntent", task["plan"])
-        self.assertNotIn("modelRequirements", task["plan"])
+        self.assertEqual([], task["plan"]["motionIntent"]["parameters"])
+        self.assertEqual([], task["plan"]["modelRequirements"]["parameters"])
         self.assertIn("modelCheckRequest", task["plan"])
         self.assertEqual(6, len(task["plan"]["operations"]))
 
@@ -2854,7 +2866,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("engineeringTask", result)
         self.assertFalse((self.root / "note.txt").exists())
 
-    async def test_parameter_document_drives_one_parallel_plan_without_requirement_review(self):
+    async def test_parameter_document_drives_one_parallel_plan_with_independent_check_off(self):
         from openpyxl import Workbook
 
         names = "Bed YBeam Column Arm ZBeam YRail YBlock Saddle XBlock XRail XBeam".split()
@@ -2868,6 +2880,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
 
         async def plan(query, instructions, *tools, **kwargs):
             context = json.loads(query)
+            self.assertIn("solidworks_requirements", context)
             self.assertEqual(names, context["requested_part_ids"])
             self.assertIn("A12=XBeam | B12=110", context["solidworks_workspace_documents"][0]["content"])
             actions = {tool.name: tool.func for tool in tools}
@@ -2891,6 +2904,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         task, = result["engineeringTasks"]
         self.assertEqual("solidworks_mcp", task["kind"])
         self.assertEqual("awaiting_confirmation", task["status"])
+        self.assertTrue(task["plan"]["solidworksRequirementReview"])
+        self.assertNotIn("modelCheckRequest", task["plan"])
         self.assertEqual(names, [row["id"] for row in task["plan"]["parallelBuild"]["parts"]])
         self.assertIsNone(task["plan"]["parallelBuild"]["assembly"])
         self.assertNotIn("DWG", result["text"])
@@ -2988,12 +3003,12 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def test_implicit_solidworks_batch_uses_the_modeling_planner(self):
         self.mock_route("solidworks_part")
         request = "基于文档给出的参数帮我分3次完成零件的构建任务"
-        scope = AsyncMock(return_value=None)
+        analysis = AsyncMock(return_value={"parameters": [], "conditions": [], "orders": []})
         catalog = AsyncMock(side_effect=HTTPException(503, "SolidWorks MCP unavailable"))
 
         async def model(query, instructions, *tools, **kwargs):
             self.assertEqual("solidworks_part", json.loads(query)["action"])
-            scope.assert_awaited_once()
+            analysis.assert_awaited_once()
             actions = {tool.name: tool.func for tool in tools}
             self.assertNotIn("create_drawing", actions)
             submissions = {"create_solidworks_part", "plan_solidworks_parallel", "plan_solidworks_operations",
@@ -3013,14 +3028,14 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
 
         body = self.app.ChatRequest(user_id=self.owner, thread_id="A", request_id="implicit-sw-batch", solidworks_requirement_review=True,
             workspace_path=str(self.root), messages=[{"role": "user", "content": request}])
-        with (patch.object(self.app, "modeling_scope_for", scope),
+        with (patch.object(self.app, "plan_solidworks_requirements", analysis),
               patch.object(self.app, "catalog_for", catalog), patch.object(self.app, "run_react", model)):
             task = (await self.app.chat(body))["engineeringTask"]
-        scope.assert_awaited_once()
+        analysis.assert_awaited_once()
         catalog.assert_awaited_once()
         self.assertEqual("solidworks_mcp", task["kind"])
         self.assertEqual("awaiting_confirmation", task["status"])
-        self.assertNotIn("modelRequirements", task["plan"])
+        self.assertEqual([], task["plan"]["modelRequirements"]["parameters"])
         self.assertIn("modelCheckRequest", task["plan"])
         self.assertEqual(["base", "pin"], [part["id"] for part in task["plan"]["parallelBuild"]["parts"]])
 
@@ -3107,7 +3122,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             workspace_path=str(self.root), messages=[{"role": "user", "content": "继续下一阶段"}])
         scope = {"stages": [{"title": "加工安装孔", "parts": ["finish"], "reference_parts": ["base"]}]}
         with (
-            patch("solidworks_requirement_plan.run_react", AsyncMock(return_value=json.dumps(scope))),
+            patch("solidworks_requirement_plan.run_react", AsyncMock(side_effect=[json.dumps(scope),
+                json.dumps({"parameters": [], "conditions": [], "orders": []})])),
             patch.object(self.app, "catalog_for", AsyncMock(return_value=catalog)),
             patch.object(self.app, "inspect_saved_model", inspection),
             patch.object(self.app, "ability", lambda fn, *_: fn),

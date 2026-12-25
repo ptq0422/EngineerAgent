@@ -109,8 +109,8 @@ function ProjectProgress({ task, build, progress, finished }) {
     : runs.length && runs.length === motions.length && runs.every(r => r.status === "passed") ? "passed"
     : task.status === "completed" || staticOnly ? "incomplete" : runs.length ? "active" : "waiting");
   const active = replanningUnit(task) || ["queued", "executing", "verifying"].includes(task.status);
-  const terminal = isStatic ? null : receipt.projectAcceptance?.status || (task.status === "completed" ? "incomplete" : null);
-  const staticComplete = isStatic && !blocked && (delivered || task.status === "completed");
+  const terminal = receipt.projectAcceptance?.status || (!isStatic && task.status === "completed" ? "incomplete" : null);
+  const staticComplete = isStatic && !terminal && !blocked && (delivered || task.status === "completed");
   const state = (done, ready) => done ? "passed" : !ready ? "waiting" : blocked ? "failed" : active ? "active" : "waiting";
   const motionTask = task.plan.motionTask;
   const stages = [
@@ -118,7 +118,7 @@ function ProjectProgress({ task, build, progress, finished }) {
     [motionTask ? "运动总装" : isStatic ? "静态总装" : "总装", state(checked, saved)],
     ["3D 交付", state(delivered, !!checked)],
     ...(!isStatic && motions.length ? [["运动验收", motionState]] : []),
-    ...(!isStatic ? [[motionTask ? "结果汇总" : "工程验收", terminal || state(false, delivered)]] : []),
+    ...(!isStatic || task.plan.modelRequirements || terminal ? [[isStatic ? "静态验收" : motionTask ? "结果汇总" : "工程验收", terminal || state(false, delivered)]] : []),
   ];
   const faults = [...(project.failures || []), ...(assembly.faults || [])];
   const history = project.history || [];
@@ -413,6 +413,10 @@ export default function SolidWorksParallelProgress({ task, showPlan = false, bef
     {task.solidworksRetryTargets?.length > 0 && !task.dependencyPending && !replanningUnit(task) &&
       <small>重试会重新规划并执行所选项，复用其他已完成的零件。{build.assembly && "零件齐备后继续总装。"}</small>}
     {showPlan && <details><summary>共享设计要求</summary><p>{build.shared_requirements}</p></details>}
+    {showPlan && build.staticDeferred && <details className="sw-motion-plan">
+      <summary>静态验收待复核</summary>
+      {Object.entries(build.staticDeferred).map(([id, reason]) => <p key={id}>{id} · {reason}</p>)}
+    </details>}
     {showPlan && isStaticAssembly(task) && <details className="sw-motion-plan">
       <summary>静态总装交付后可选运动任务</summary>
       {task.plan.motionIntent?.parameters?.map(row => <p key={row.id}>{row.id} · {row.parameter}　{row.specification}</p>)}
