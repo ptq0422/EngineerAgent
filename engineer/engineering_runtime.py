@@ -43,7 +43,7 @@ logger = logging.getLogger(__name__)
 ROOT = Path(os.environ.get('ENGINEER_TASK_ROOT') or Path(__file__).resolve().parent / '.data' / 'engineering').resolve()
 STORE = TaskStore(ROOT)
 JOBS = {}
-CHECK_JOBS = {}
+PART_REVIEW_JOBS = {}
 FAILURE_NOTE_JOBS = {}
 CONTINUATION_JOBS = {}
 CHAT_JOBS = {}
@@ -179,11 +179,11 @@ async def inspection_service(task, name):
         while WORKERS.limit == 1 and plan.get("deliveryId") and await asyncio.to_thread(STORE.delivery_busy, task):
             await asyncio.sleep(1)
         exclude = (1,) if WORKERS.limit > 1 else ()
-        async with WORKERS.lease("分批建模校核", exclude=exclude) as worker:
+        async with WORKERS.lease("分批建模复验", exclude=exclude) as worker:
             async with app.service(name, solidworks_worker=worker) as client:
                 yield client
     elif plan.get("parallelBuild"):
-        async with WORKERS.lease("模型校核") as worker:
+        async with WORKERS.lease("零件复验") as worker:
             async with app.service(name, solidworks_worker=worker) as client:
                 yield client
     else:
@@ -225,61 +225,16 @@ async def finish_part_review(task):
         STORE.change(task["owner"], task["id"], publish)
 
 
-async def finish_model_check(task, extraction, profile):
-    import agent_backend as app
-    from solidworks_model_check import run_model_check
-
-    owner, key = task['owner'], task['id']
-    result = task['result']
-
-    def publish(row):
-        if row.get('modelCheck', {}).get('status') == 'running' and row['revision'] == task['revision']:
-            row['modelCheck'] = report
-
-    report = {'status': 'stopped'}
-    try:
-        features = await extraction if extraction is not None else None
-        request = STORE.staged_check_request(task) if task.get("checkAfterDelivery") else task['plan']['modelCheckRequest']
-        files = result.get('files') or [result.get('savedPath') or task_artifact(task, app.DATA)]
-        with solidworks_task('模型校核'):
-            report = await run_model_check(request, files, partial(inspection_service, task), app.tool,
-                                           profile=profile, extracted=features, evidence=result)
-    except Exception:
-        logger.warning('Model check failed for %s', key, exc_info=True)
-        report = {'status': 'failed', 'detail': '模型校核未完成，可在对话中引用文件重新校核。'}
-    finally:
-        STORE.change(owner, key, publish)
-
-
-def start_check(task, extraction=None):
-    from agent_models import REQUEST_MODEL
+def start_part_review(task):
     key = task['id']
-    profile = task["plan"].get("repairProfile") or REQUEST_MODEL.get()
-
-    async def inspect():
-        jobs = []
-        if task.get("modelCheck", {}).get("status") == "running":
-            jobs.append(finish_model_check(task, extraction, profile))
-        if task.get("backgroundReview") == "running":
-            jobs.append(finish_part_review(task))
-        if len(jobs) == 1:
-            await jobs[0]
-        else:
-            await asyncio.gather(*jobs)
-
-    job = contextvars.Context().run(asyncio.create_task, inspect(), name='model-check-' + key)
-    CHECK_JOBS[key] = job
+    job = contextvars.Context().run(asyncio.create_task, finish_part_review(task), name='part-review-' + key)
+    PART_REVIEW_JOBS[key] = job
 
     def done(finished):
-        if CHECK_JOBS.get(key) is finished:
-            CHECK_JOBS.pop(key)
-        if extraction is not None:
-            if not extraction.done():
-                extraction.cancel()
-            elif not extraction.cancelled():
-                extraction.exception()
+        if PART_REVIEW_JOBS.get(key) is finished:
+            PART_REVIEW_JOBS.pop(key)
         if not finished.cancelled() and (error := finished.exception()):
-            logger.error('Cannot publish model check for %s', key, exc_info=error)
+            logger.error('Cannot publish part review for %s', key, exc_info=error)
 
     job.add_done_callback(done)
 
@@ -288,32 +243,14 @@ async def run(task):
     labels = {"automatic": "自动重试", "manual": "手动重试", "recovery": "服务恢复后自动续跑"}
     while task['status'] == 'queued':
         events = ()
-        extraction = None
-        batch = task["kind"] == "solidworks_mcp" and is_batch(task["plan"])
         try:
-            if not batch and (request := task['plan'].get('modelCheckRequest')):
-                from agent_models import REQUEST_MODEL
-                from solidworks_model_check import extract_features
-                extraction = contextvars.Context().run(asyncio.create_task,
-                    extract_features(request, task['plan'].get('repairProfile') or REQUEST_MODEL.get()),
-                    name='model-features-' + task['id'])
             with task_activity(task, labels.get(task.get('nextAttempt'), "自动执行" if task.get('autoExecute') else "确认执行")) as events:
                 await execute_task(task)
-            if extraction is not None:
-                completed = STORE.get(task['owner'], task['id'])
-                if completed.get('modelCheck', {}).get('status') == 'running':
-                    start_check(completed, extraction)
-                    extraction = None
         except asyncio.CancelledError:
             stopped = STORE.get(task['owner'], task['id'])
             if not stopped.get('stopRequestedAt'):
                 remember_failure_note(stopped, events)
             raise
-        finally:
-            if extraction is not None:
-                if not extraction.done():
-                    extraction.cancel()
-                await asyncio.gather(extraction, return_exceptions=True)
         task = STORE.get(task['owner'], task['id'])
         if task['status'] == 'completed' and task['kind'] == 'solidworks_mcp':
             record_solidworks_completion(task)
@@ -322,9 +259,8 @@ async def run(task):
             spawn_solidworks_continuation(task)
             if task['status'] != 'completed':
                 return
-        if (batch and task["status"] == "completed" and
-                (task.get("modelCheck", {}).get("status") == "running" or task.get("backgroundReview") == "running")):
-            start_check(task)
+        if task["status"] == "completed" and task.get("backgroundReview") == "running":
+            start_part_review(task)
         if note := remember_failure_note(task, events):
             spawn_failure_note(task, note)
     for dependent in STORE.queued_dependents(task):
@@ -396,8 +332,6 @@ async def _plan_solidworks_continuation(task):
             with activity("step", "prepare_continuation"):
                 params = {"version": task["parameterVersion"], "rows": task["parameters"]}
                 plan = await asyncio.to_thread(parallel_retry_plan, task, params, unit, digest)
-                if task.get("checkAfterDelivery"):
-                    plan["modelCheckRequest"] = STORE.staged_check_request(task)
         else:
             with activity("step", "prepare_continuation"):
                 models = await asyncio.to_thread(continuation_models, task)
@@ -510,7 +444,7 @@ def solidworks_completion_text(task):
             passed, failed, missing = (states.count(state) for state in ("passed", "failed", "missing"))
             return f"{summary}\n\n**必要参数验收** · 通过 {passed} 项，实测不符 {failed} 项，待复核 {missing} 项。"
         return summary
-    if not delivery.get("modelChecks") or task.get("checkAfterDelivery") or "solidworksRequirementReview" in task["plan"]:
+    if not delivery.get("modelChecks") or "solidworksRequirementReview" in task["plan"]:
         return summary
     messages = [summary, "### 验收结果"]
     names = {"bounding_box_mm": "包围盒尺寸（X × Y × Z）", "component_count": "组件实例数",
@@ -1270,7 +1204,7 @@ async def deliver(task, result):
     import agent_backend as app
     plan = task['plan']
     path = task_artifact(task, app.DATA)
-    check = {"modelCheck": {"status": "running"}} if task.get("checkAfterDelivery") or plan.get("modelCheckRequest") else {}
+    check = {}
     if task["kind"] == "cad_component":
         STORE.state(task, "completed", result={**result, "filename": "项目组件创建记录.json",
                                                "savedPath": result["projectComponents"][0]["path"]}, error=None)
@@ -1317,14 +1251,12 @@ async def deliver(task, result):
 
 def stop_inspection(row):
     row.pop("backgroundReview", None)
-    if row.get("modelCheck", {}).get("status") == "running":
-        row["modelCheck"] = {"status": "stopped"}
 
 
 async def recover():
     import agent_backend as app
-    for task in STORE.running_checks():
-        if task['id'] not in CHECK_JOBS:
+    for task in STORE.running_part_reviews():
+        if task['id'] not in PART_REVIEW_JOBS:
             STORE.change(task['owner'], task['id'], stop_inspection)
     for task in STORE.all_unfinished():
         if (job := JOBS.get(task['id'])) is not None and not job.done():
@@ -1387,7 +1319,7 @@ def stop_thread(owner, thread):
 
         STORE.change(owner, key, mark)
         now_stopping.append(key)
-        jobs.update(job for job in (worker if task['status'] != 'completed' else None, CHECK_JOBS.get(key), CONTINUATION_JOBS.get(key)) if job)
+        jobs.update(job for job in (worker if task['status'] != 'completed' else None, PART_REVIEW_JOBS.get(key), CONTINUATION_JOBS.get(key)) if job)
         for note_id, note in task.get('failureNotes', {}).items():
             if note['status'] == 'pending' and (job := FAILURE_NOTE_JOBS.get(note_id)):
                 jobs.add(job)
@@ -1448,8 +1380,6 @@ async def prepare_dependent_motion(task, body):
                                               app.service, app.tool, source_id=source["id"],
                                               expected_digest=reference.get("digest"),
                                               planning_context=planning_context)
-        if spec := task["plan"].get("modelCheckRequest"):
-            plan["modelCheckRequest"] = {**spec, "request": note, "sources": [*spec["sources"], ["运动说明", note]]}
         if pending["drawing"]:
             add_motion_drawing(plan, params, pending["bom"])
     except MotionInputNeeded as exc:
@@ -1500,6 +1430,9 @@ async def request(body: TaskRequest):
             present_live_preview_times(task, app.DATA)
             task['dependencyPending'] = STORE.is_dependency_pending(task)
             if task["kind"] in {"solidworks", "solidworks_mcp"}:
+                # Hide retired reports and source material in older records.
+                task.pop("modelCheck", None)
+                task.pop("checkAfterDelivery", None)
                 task["plan"].pop("modelCheckRequest", None)
                 task["solidworksRetryTargets"] = retry_targets(task)
             failure_notes = task.pop("failureNotes", {})

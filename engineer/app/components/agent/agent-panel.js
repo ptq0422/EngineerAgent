@@ -24,9 +24,9 @@ const desktopModes = [{ id: "chat", label: "对话", icon: "chat" }];
 const mobileModes = [{ id: "preview", label: "图纸", icon: "drawing" }, ...desktopModes];
 
 // 右侧智能体面板：头部、消息列表、工程任务、输入区，任务数据在此拉取一次向下共享。
-export default function AgentPanel({ referenceIntent, threadId, selection, setSelection, settings, reasoningEffort, setReasoningEffort, folderBusy,
+export default function AgentPanel({ wpsTemplate, addReference, referenceIntent, threadId, selection, setSelection, settings, reasoningEffort, setReasoningEffort, folderBusy,
   openSettings, references, attachments, attachmentBusy, attachmentError, onAttach, removeReference,
-  onDelivered, threadTasks, modelCheck, onModelCheckChange, webSearch, setWebSearch, contextUsage,
+  onDelivered, threadTasks, webSearch, setWebSearch, contextUsage,
   onStartTutorial, onTutorial, mobileView, setMobileView }) {
   const running = useAuiState(state => state.thread.isRunning);
   const aui = useAui();
@@ -37,7 +37,7 @@ export default function AgentPanel({ referenceIntent, threadId, selection, setSe
     .filter(run => run?.status === "running");
   const pending = threadTasks.tasks.filter(task => !task.reportOutdated && activeTaskStatuses.includes(task.status)).length;
   const backgroundRunning = threadTasks.tasks.some(task => !task.stopRequestedAt &&
-    (["queued", "executing", "verifying"].includes(task.status) || task.modelCheck?.status === "running" ||
+    (["queued", "executing", "verifying"].includes(task.status) ||
       task.backgroundReview === "running" || task.continuation?.status === "planning")) ||
     threadTasks.conversationNotes?.some(note => note.status === "pending");
   const stopRequest = useRef(false);
@@ -124,12 +124,11 @@ export default function AgentPanel({ referenceIntent, threadId, selection, setSe
             run={{ ...run, startedAt: run.events[0]?.startedAt }} label={run.model} progress />)}
         </div>
         {stopFeedback}
-        <Composer selection={selection} setSelection={setSelection} settings={settings} folderBusy={folderBusy}
+        <Composer wpsTemplate={wpsTemplate} addReference={addReference} tasks={threadTasks.tasks} threadId={threadId} selection={selection} setSelection={setSelection} settings={settings} folderBusy={folderBusy}
           reasoningEffort={reasoningEffort} setReasoningEffort={setReasoningEffort} visible={mode === "chat"}
           running={running} references={references} removeReference={removeReference}
           canStop={canStop} stopping={stopping} onStop={stopConversation}
           attachmentBusy={attachmentBusy} attachmentError={attachmentError} onAttach={onAttach}
-          modelCheck={modelCheck} onModelCheckChange={onModelCheckChange}
           webSearch={webSearch} setWebSearch={setWebSearch}
           contextUsage={contextUsage} />
       </div>

@@ -27,6 +27,7 @@ DASHSCOPE_PROFILE = (
     "DASHSCOPE_API_KEY",
 )
 CLAUDE_GATEWAY_PROFILE = ("OpenAI", "https://synai996.space/v1", "ENGINEER_CLAUDE_GATEWAY_API_KEY")
+OPENKUN_PROFILE = ("OpenAI", os.getenv("QWEN4_MAX_BASE_URL", "https://api.openkun.xyz/v1"), "QWEN4_MAX_API_KEY")
 PROFILES = {
     "gpt-6.1-sol": ("OpenAI", "https://synai996.space/v1", "ENGINEER_GATEWAY_API_KEY"),
     "gpt-6.2-sol": ("OpenAI", "https://synai996.space/v1", "ENGINEER_GATEWAY_API_KEY"),
@@ -34,7 +35,9 @@ PROFILES = {
     "claude-sonnet-5-5": CLAUDE_GATEWAY_PROFILE,
     "deepseek-flash": ("DeepSeek", "https://api.deepseek.com/v1", "DEEPSEEK_API_KEY"),
     "qwen3.8-flash": DASHSCOPE_PROFILE,
-    "qwen4-max": DASHSCOPE_PROFILE,
+    "qwen4-max": OPENKUN_PROFILE,
+    "kimi-k3": OPENKUN_PROFILE,
+    "kimi-k3.1-pro": OPENKUN_PROFILE,
 }
 
 

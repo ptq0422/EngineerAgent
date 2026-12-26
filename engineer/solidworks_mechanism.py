@@ -10,17 +10,31 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from solidworks_motion_plan import MechanismSpec
 
 
-class AssemblyVerification(BaseModel):
+class VerifyModelInput(BaseModel):
+    """与 SolidWorks MCP 的 VerifyModelInput 对齐。直接填写验收字段，不嵌套 input_data。"""
+
+    model_config = ConfigDict(extra="forbid")
+    mass_kg: float | None = Field(None, description="预期质量，kg")
+    volume_mm3: float | None = Field(None, description="预期体积，mm³")
+    bounding_box_mm: tuple[float, float, float] | None = Field(None, description="整模包围盒 XYZ 尺寸，mm")
+    feature_count: int | None = Field(None, ge=0, description="建模特征数，不含草图和默认基准")
+    solid_body_count: int | None = Field(None, ge=0, description="零件实体数")
+    component_count: int | None = Field(None, ge=0, description="总装顶层组件数")
+    mate_count: int | None = Field(None, ge=0, description="总装未压缩配合数")
+    no_interference: bool | None = Field(None, description="总装是否要求无干涉")
+    relative_tolerance: float = Field(0.01, ge=0, description="质量和体积的相对误差")
+    length_tolerance_mm: float = Field(0.1, ge=0, description="包围盒各轴允许误差，mm")
+
+    def explicit_inputs(self):
+        return self.model_dump(mode="json", exclude_none=True, exclude_unset=True)
+
+
+class AssemblyVerification(VerifyModelInput):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
-    bounding_box_mm: tuple[float, float, float] | None = None
     mass_kg: float | None = Field(None, ge=0)
     volume_mm3: float | None = Field(None, ge=0)
     length_tolerance_mm: float | None = Field(None, ge=0)
     relative_tolerance: float | None = Field(None, ge=0)
-    component_count: int | None = Field(None, ge=0)
-    feature_count: int | None = Field(None, ge=0)
-    solid_body_count: int | None = Field(None, ge=0)
-    mate_count: int | None = Field(None, ge=0)
     no_interference: Literal[True] = True
 
     @field_validator("bounding_box_mm", mode="before")

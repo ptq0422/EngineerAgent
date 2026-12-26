@@ -99,12 +99,23 @@ def instance_limit(directory: Path) -> int:
     return parallel_worker_count()
 
 
-def save_instance_limit(directory: Path, value: int):
+def analysis_limit(directory: Path) -> int:
+    try:
+        value = int((directory / "analysis-limit").read_text(encoding="ascii"))
+        if 1 <= value <= 4:
+            return value
+    except (FileNotFoundError, ValueError):
+        pass
+    return 3
+
+
+def save_instance_limit(directory: Path, value: int, *, analysis=False):
     directory.mkdir(parents=True, exist_ok=True)
-    pending = directory / f"worker-limit-{uuid4().hex}.pending"
+    name = "analysis-limit" if analysis else "worker-limit"
+    pending = directory / f"{name}-{uuid4().hex}.pending"
     try:
         pending.write_text(str(value), encoding="ascii")
-        pending.replace(directory / "worker-limit")
+        pending.replace(directory / name)
     finally:
         pending.unlink(missing_ok=True)
 

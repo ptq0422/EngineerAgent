@@ -216,12 +216,13 @@ def plane_readings(planes, add):
         if len(normal or ()) != 3 or len(point or ()) != 3:
             continue
         name = f"平面 {face.get('id')}（{face.get('feature') or face.get('body') or '实体'}）"
-        meta = {"entity": face.get("id"), "feature": face.get("feature"), "point": point}
+        meta = {"entity": face.get("id"), "feature": face.get("feature"), "body": face.get("body"), "point": point}
         add(f"{name}单位法向", normal, "", "平面几何", "normal", vector=normal, **meta)
         axis = max(range(3), key=lambda i: abs(normal[i]))
         if all(abs(normal[i]) < 1e-6 for i in range(3) if i != axis) and abs(normal[axis]) > 0.999999:
             coordinate = "XYZ"[axis]
-            add(f"{name}{coordinate} 坐标", point[axis], "mm", "平面几何", f"position_{coordinate}", **meta)
+            add(f"{name}{coordinate} 坐标", point[axis], "mm", "平面几何", f"position_{coordinate}",
+                normalSign=1 if normal[axis] > 0 else -1, **meta)
 
 
 def _arc_angles(items, center, axis, ring, add):

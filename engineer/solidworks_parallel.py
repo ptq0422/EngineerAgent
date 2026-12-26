@@ -36,7 +36,7 @@ from solidworks_graph import compile_graph, group_native_calls
 from solidworks_live_preview import LivePartPreview, live_mesh_path
 from solidworks_tools import (
     AssemblyDraftDiscarded,
-    CHECKPOINT_FEATURES, COMMON_PART_TOOLS, ELLIPSE_SECTION_GUIDANCE, GUARDED_BODY_TOOLS, LOFT_TERMINAL_GUIDANCE, PLANE_REFERENCE_GUIDANCE,
+    CHECKPOINT_FEATURES, CIRCLE_INPUT_GUIDANCE, COMMON_PART_TOOLS, ELLIPSE_SECTION_GUIDANCE, GUARDED_BODY_TOOLS, LOFT_TERMINAL_GUIDANCE, PLANE_REFERENCE_GUIDANCE,
     check_result, open_inspection_copy, SAVE_TOOLS, SolidWorksOperation, SolidWorksToolQuery,
     catalog_for, capability_index, execute_sequence, is_transport_error, output_name, read_resume, resume_manifest,
     same_document, search_catalog, tool_input_properties, solidworks_output_folder, solidworks_output_paths, stage_checks_passed, tool_definition,
@@ -605,8 +605,19 @@ async def plan_unit(job, manifest, catalog, *, components=(), recovery=None):
                                     for item in components],
                "available_tools": capability_index(scope),
                "schemas": [tool_definition(scope[name]) for name in sorted(delivered)]}
+    if not components and job.get("id") and job.get("filename"):
+        local = select_part_rows(job, context["solidworks_requirements"].get("parameters", []), [], {})
+        context["feature_measurements"] = [
+            {"id": row["id"], "type": row["rule"].get("measurementType") or row["rule"]["op"], "axis": row["rule"].get("axis"),
+             "subject": (row.get("observation") or {}).get("subject"), "parameter": row["parameter"]}
+            for row in local if row.get("id") and ((row.get("rule") or {}).get("op") == "count" or
+            (row.get("rule") or {}).get("measurementType") in
+            {"feature_span", "feature_height", "hole_depth", "distance", "diameter", "position"})]
     instructions = (
         "只完成当前 SolidWorks 工作单。保留已确认的尺寸、材料、基准、接口和单位，长度用毫米。"
+        "逐项核对 feature_measurements。主体跨度、台高绑定实际生成该主体或凸台的特征，孔深绑定切孔特征，"
+        "count 数量项绑定形成该组的全部成品特征，按 instanceLabels 核对范围，分步成形时各相关节点登记同一数量 ID。"
+        "两基准间距绑定两侧所属特征。用 measurement_ids 填原 ID，不绑定到草图、重命名、保存或其他零件。"
         "按 solidworks_requirements.parameters 中适用于当前零件或总装的规格建模。保留同一接口的共享规格。成品特征节点用 measurement_ids 登记该特征整体对应的测项 ID。零件和总装由后台统一验收。"
         "先确定完整模型需要完成的特征，用一次 find_solidworks_tools(names=[...]) 补齐必需工具 schema。"
         "如已提供的定义仍在上下文中，直接使用。只补读会影响当前模型的设计依据。"
@@ -648,7 +659,7 @@ async def plan_unit(job, manifest, catalog, *, components=(), recovery=None):
            "仅核对初态的静态规格。"
            "总装保存后由后台生成选定的工程图和 PDF，无须查询或提交绘图工具。" if components else
            '草图节点 id 和 sketch_name 分开指定，退出草图后通过 {"$result":"sk1#/sketch/name"} 引用 id 为 sk1 的实际草图名。' +
-           PLANE_REFERENCE_GUIDANCE +
+           CIRCLE_INPUT_GUIDANCE + PLANE_REFERENCE_GUIDANCE +
            "实体放样先统一所有截面的世界坐标、同源轮廓、起点、绕向和边段对应，再按高程单调排列。"
            "采用凸多边形外偏置时，分型面可在基准草图中用 add_sketch_entities 的 rounded_polygon，"
            "其余截面用 create_section_profiles 的同一顶点数组。引用工具返回的实际草图名。"

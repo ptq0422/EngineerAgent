@@ -65,6 +65,7 @@ select { max-width: 63%; font-size: var(--font-size-base); }
 .connection-fields legend { padding: 0; margin-bottom: 2px; color: var(--text-primary); font-size: var(--font-size-sm); font-weight: 600; }
 .model-profile-picker { display: grid; gap: var(--space-2); padding: 12px; border: 1px solid var(--border-subtle); border-radius: var(--radius-md); background: var(--surface-subtle); font-size: var(--font-size-sm); font-weight: 600; }
 .model-profile-picker select { width: 100%; max-width: 100%; font-weight: 400; }
+.model-profile-picker small { color: var(--text-secondary); font-weight: 400; line-height: 1.5; }
 .connection-form label { display: grid; gap: var(--space-2); color: var(--text-primary); font-size: var(--font-size-sm); font-weight: 550; }
 .connection-form input:not([type=checkbox]) { width: 100%; border: 1px solid var(--border-default); border-radius: var(--radius-md); padding: 9px 11px; color: inherit; background: var(--surface-panel); font: inherit; font-weight: 400; }
 .connection-form .clear-key { display: flex; align-items: center; }
@@ -966,24 +967,9 @@ body { background: var(--surface-page); color: var(--text-primary); }
 .composer-tools .ui-icon-button[aria-pressed="true"] { color: var(--brand-strong); background: var(--brand-soft); }
 .composer-tools .ui-icon { width: 18px; height: 18px; }
 .composer-tools > :first-child .ui-icon { width: 22px; height: 22px; }
-.composer-check {
-  display: inline-flex; align-items: center; flex: none; gap: 5px; min-height: 30px; padding: 0 7px;
-  border: 0; border-radius: var(--radius-pill); background: transparent; color: var(--text-secondary);
-  white-space: nowrap; font-size: var(--font-size-sm); cursor: pointer;
-}
-.composer-check:hover { background: var(--surface-hover); }
-.composer-check[aria-checked="true"] { color: var(--brand-strong); background: var(--brand-soft); }
-.composer-check:disabled { cursor: default; opacity: .65; }
-.composer-check > span { width: 23px; padding: 2px; background: var(--text-quaternary); border-radius: 12px; }
-.composer-check > span::before { content: ""; display: block; width: 10px; height: 10px; border-radius: 50%; background: white; }
-.composer-check[aria-checked="true"] > span { background: var(--brand); }
-.composer-check[aria-checked="true"] > span::before { transform: translateX(9px); }
-@media (prefers-reduced-motion: no-preference) { .composer-check > span::before { transition: transform var(--transition-fast); } }
-@media (forced-colors: active) { .composer-check > span { outline: 1px solid; } .composer-check > span::before { background: ButtonText; } }
 @container (max-width: 380px) {
   .composer-tools { flex-wrap: wrap; }
   .composer-tools .composer-model-effort { display: none; }
-  .composer-check { padding: 0 4px; gap: 3px; font-size: var(--font-size-xs); }
 }
 .composer-tools .composer-model { display: flex; min-width: 0; max-width: 220px; }
 .composer-model .composer-model-trigger {
@@ -1854,6 +1840,7 @@ body { background: var(--surface-page); color: var(--text-primary); }
 .task-review-dialog::backdrop { background: rgb(10 25 32 / 48%); backdrop-filter: blur(3px); }
 .engineering-review-dialog { width: min(760px, calc(100vw - 32px)); border-radius: 18px; }
 .engineering-review-dialog--parallel { width: min(1100px, calc(100vw - 32px)); }
+[data-model-acceptance] { width: min(1440px, calc(100vw - 32px)); }
 .workflow-confirmation-trigger {
   display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto; gap: 10px;
   align-items: center; padding: 14px; width: 100%; text-align: left; font-size: var(--font-size-base);
@@ -2037,28 +2024,6 @@ body { background: var(--surface-page); color: var(--text-primary); }
 .sw-acceptance-progress progress { flex: 1 0 100%; min-width: 0; height: 6px; accent-color: var(--brand); }
 .task-review-content > .sw-acceptance-progress { margin-bottom: var(--space-3); }
 .task-review-summary, .task-acceptance { display: grid; gap: var(--space-3); }
-.model-check-report { container-type: inline-size; font-size: var(--font-size-sm); overflow-wrap: anywhere; }
-.model-check-report .task-report-counts button { padding: 6px 10px; border-radius: var(--radius-pill); }
-.model-check-report .task-report-counts button[aria-pressed="true"] {
-  border-color: var(--brand); background: var(--brand-soft); color: var(--brand-strong);
-}
-.model-check-report h4 { margin: 18px 0 6px; }
-.model-check-report small, .model-check-report p { color: var(--text-secondary); font-weight: 400; }
-.model-check-report details { border-top: 1px solid var(--border-default); }
-.model-check-report summary, .model-check-detail > div {
-  display: grid; grid-template-columns: 1fr 1fr auto; align-items: center; gap: 6px 12px; padding: 10px;
-}
-.model-check-report summary { cursor: pointer; }
-.model-check-report summary:hover { background: var(--surface-hover); }
-.model-check-report summary strong::before { content: "▸"; color: var(--text-secondary); margin-right: 6px; }
-.model-check-report details[open] strong::before { content: "▾"; }
-.model-check-detail { padding: 8px 12px; background: var(--surface-subtle); border-radius: var(--radius-md); }
-.model-check-detail > div { padding: 6px 0; }
-.model-check-detail small { grid-column: 1 / -1; }
-@container (max-width: 440px) {
-  .model-check-report summary, .model-check-detail > div { grid-template-columns: minmax(0, 1fr) auto; }
-  .model-check-report .ui-badge { grid-column: 2; grid-row: 1 / 3; }
-}
 .task-version, .task-report-counts {
   display: flex; flex-wrap: wrap; align-items: center; gap: 5px 10px;
   font-size: var(--font-size-xs); color: var(--text-secondary);
@@ -2421,6 +2386,10 @@ html:has(.resource-page) { scrollbar-gutter: stable; }
 .confirmation-scroll table small { display: block; color: var(--text-tertiary); font-weight: 400; }
 .confirmation-scroll tbody th { font-weight: 500; }
 .model-acceptance-table :is(th, td) { vertical-align: top; }
+.confirmation-scroll td.requirement-source { min-width: 18ch; }
+.confirmation-scroll .requirement-source > small { color: var(--text-tertiary); font-size: 0.9em; }
+.confirmation-scroll .requirement-source > span { display: block; white-space: pre-wrap; font-variant-numeric: tabular-nums; }
+.confirmation-scroll .requirement-source > small + span { margin-top: 4px; }
 .model-acceptance-table .ui-badge { white-space: nowrap; }
 .model-acceptance-table td:nth-child(5), .model-acceptance-table td:last-child { min-width: 11ch; }
 @container (max-width: 344px) {

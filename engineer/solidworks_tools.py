@@ -23,6 +23,7 @@ from agent_outputs import INTERMEDIATE_FOLDER, OUTPUT_FOLDERS, output_subfolder
 from engineering_tasks import digest, is_part_batch
 from solidworks_evidence import SolidWorksAcceptanceBinding, acceptance_verdict, expectation_result, read_bound_expectations
 from solidworks_graph import result_dependencies
+from solidworks_mechanism import VerifyModelInput
 from solidworks_snapshot import capture_model_snapshot
 from solidworks_motion_source import check_motion_instances, require_motion_layout
 from workflow_intent import solidworks_drawing_requested
@@ -114,6 +115,10 @@ SKETCH_REFERENCE_GUIDANCE = (
     '局部切除和阵列种子要核对材料去除侧，保留主体包络。切除后主体丢失时从切除前重新规划。'
 )
 
+CIRCLE_INPUT_GUIDANCE = (
+    "add_circle 的 input_data 必须分别填写草图局部坐标 center_x、center_y 和半径 radius（毫米），禁止用 center 数组。"
+    '批量轮廓的 entities 每个圆也遵循此规则，例如 {"tool":"add_circle","params":{"center_x":12,"center_y":8,"radius":3}}。'
+)
 PLANE_REFERENCE_GUIDANCE = (
     SKETCH_REFERENCE_GUIDANCE +
     "create_reference_plane 返回 plane.name。本任务新建的基准面通过 "
@@ -238,6 +243,7 @@ STAGE_INVENTORY = {
     "features": ("list_features", {"input_data": {"max_assembly_depth": 0}}, ("features",), 70),
 }
 BODY_INVENTORY_TIMEOUT = 60
+GEOMETRY_INSPECTION_TIMEOUT = 240
 DEFAULT_EXECUTOR_TOOL_TIMEOUT = 10 * 60
 TRANSPORT_ERROR = re.compile(
     r"stdio 连接失败|connection (?:closed|reset|refused|lost)|broken pipe|closedresourceerror|"
@@ -271,7 +277,8 @@ class SolidWorksSequence(BaseModel):
     output_title: str = Field(min_length=1, max_length=120)
     operations: list[SolidWorksOperation] = Field(min_length=1)
     expected_document: str | None = Field(default=None, max_length=1500)
-    final_verification: dict[str, Any] = Field(default_factory=dict, description="已明确的最终验收预期值，使用 verify_model 的 input_data 格式。")
+    final_verification: VerifyModelInput = Field(
+        default_factory=VerifyModelInput, description="只填已明确的最终验收预期值，直接填写字段，禁止嵌套 input_data。")
     acceptance_bindings: list[SolidWorksAcceptanceBinding] = Field(default_factory=list, max_length=80, description="将已有规格规则绑定到保存副本的测量项。共享规格只填规则 ID。")
     delivery_progress: SolidWorksDeliveryProgress | None = Field(default=None, description="分阶段时填写完整任务标题及当前序号。用于通知、自动规划和执行下一阶段。")
 
@@ -505,15 +512,32 @@ def validate_arguments(tool, arguments, *, allow_unresolved=False):
         if extras:
             raise HTTPException(422, "create_shell 不支持字段 " + "、".join(sorted(extras))
                                 + "。用 faces 指定要移除的面；空列表会保留封闭外壳。")
+    if tool["name"] in {"add_sketch_entities", "create_extruded_profile", "create_cut_profile"}:
+        validate_circle_entities(inputs)
     if tool["name"] == "add_sketch_entities":
         validate_rounded_polygon(inputs, "rounded_polygon.vertices")
     elif tool["name"] == "create_section_profiles" and isinstance(inputs.get("sections"), list):
         for index, section in enumerate(inputs["sections"], start=1):
             if isinstance(section, dict):
+                validate_circle_entities(section, f"sections[{index - 1}].")
                 label = f"第 {index} 个截面"
                 if isinstance(section.get("sketch_name"), str):
                     label += f"「{section['sketch_name']}」"
                 validate_rounded_polygon(section, f"{label}的 rounded_polygon.vertices")
+
+
+def validate_circle_entities(profile, prefix=""):
+    entities = profile.get("entities")
+    if not isinstance(entities, list):
+        return
+    for index, entity in enumerate(entities):
+        if not isinstance(entity, dict) or entity.get("tool") != "add_circle":
+            continue
+        params = entity.get("params")
+        if isinstance(params, dict) and set(params) == {"$result"}:
+            continue
+        if not isinstance(params, dict) or "center" in params or not {"center_x", "center_y", "radius"} <= params.keys():
+            raise HTTPException(422, f"{prefix}entities[{index}].params：{CIRCLE_INPUT_GUIDANCE}")
 
 
 def validate_rounded_polygon(profile, field):
@@ -2098,6 +2122,8 @@ async def read_checkpoint_section(client, tool, copy, section, query, *, wait_se
         wait_seconds = DEFAULT_EXECUTOR_TOOL_TIMEOUT
     elif name == "list_bodies":
         wait_seconds = BODY_INVENTORY_TIMEOUT
+    elif name in {"inspect_geometry", "list_faces", "list_edges"} and wait_seconds is None:
+        wait_seconds = GEOMETRY_INSPECTION_TIMEOUT
     elif name == "verify_model":
         wait_seconds = 90
     options = {"wait_seconds": wait_seconds} if wait_seconds else {}

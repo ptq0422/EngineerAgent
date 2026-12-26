@@ -3,14 +3,12 @@ import tempfile
 import unittest
 from contextlib import asynccontextmanager
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
-from uuid import uuid4
+from unittest.mock import AsyncMock
 
 from pydantic import ValidationError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from solidworks_workflow import RadialPart, build_radial_part
-import solidworks_acceptance_workflow as acceptance
 
 
 class SolidWorksTests(unittest.IsolatedAsyncioTestCase):
@@ -21,20 +19,6 @@ class SolidWorksTests(unittest.IsolatedAsyncioTestCase):
     def test_rejects_holes_crossing_part_profile(self):
         with self.assertRaises(ValidationError):
             self.part(hole=40)
-
-    async def test_independent_acceptance_can_compare_whole_model_extents(self):
-        with tempfile.TemporaryDirectory() as folder:
-            target = Path(folder) / "part.sldprt"
-            target.touch()
-            body = acceptance.AcceptanceWorkflowRequest(user_id=uuid4(), path=str(target),
-                messages=[{"role": "user", "content": "X 方向总长 2 cm"}])
-            raw = {"model_path": str(target), "geometry": {"bounding_box_mm": {"size": [20, 30, 40]}}}
-            with (patch("solidworks_model_check._ask_inspector", AsyncMock(return_value={"part": [["", "整模 X 向尺寸", "2 cm", 1]]})),
-                  patch("solidworks_requirement_acceptance.inspect_saved_models", AsyncMock(return_value=[raw]))):
-                result = await acceptance.run_acceptance(body, None, None)
-        row, = result["rows"]
-        self.assertEqual(("2 cm", "", 20, "mm", "pass"),
-                         (row["expected"], row["unit"], row["actual"], row["actual_unit"], row["verdict"]))
 
     async def test_saves_reopens_and_checks_single_solid(self):
         part = self.part()

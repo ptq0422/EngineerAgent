@@ -17,7 +17,7 @@ from solidworks_tools import (active_document, apply_repair_proposal, concentric
                               rectangle_profile_repair, resume_info, reuse_principal_plane,
                               review_operations, rounding_edge_reference, search_catalog, stage_body_evidence, validate_sequence, verify_body_change)
 from workflow_intent import workflow_intent
-from solidworks_tools import SolidWorksSequence, SolidWorksToolQuery, normalize_plane_arguments, tool_definition
+from solidworks_tools import SolidWorksSequence, SolidWorksToolQuery, normalize_plane_arguments, tool_definition, validate_arguments
 from solidworks_tools import body_reference_arguments, guarded_targets, unique_native_output_paths
 from solidworks_tools import is_intermediate_output, primary_solidworks_file, solidworks_output_paths
 
@@ -34,6 +34,39 @@ def call(step, tool, **arguments):
 
 
 class SolidWorksToolTests(unittest.IsolatedAsyncioTestCase):
+    async def test_final_verification_uses_flat_mcp_expectations(self):
+        from solidworks_tools import read_saved_checks
+
+        expected = {"bounding_box_mm": [264, 144, 38], "solid_body_count": 1, "length_tolerance_mm": 0.1}
+        plan = dict(output_title="XS-842", operations=[call("verify", "verify_model", input_data=expected)])
+        self.assertEqual({}, SolidWorksSequence(**plan).final_verification.explicit_inputs())
+        for invalid in ({"input_data": expected}, {"bounding_box_mm": [264, 144]}, {"mate_count": -1},
+                        {"relative_tolerance": -0.1}, {"volume": 1}):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                SolidWorksSequence(**plan, final_verification=invalid)
+        verification = SolidWorksSequence(**plan, final_verification=expected).final_verification
+        read = AsyncMock(return_value={"verdict": "pass"})
+        await read_saved_checks(read, True, verification.explicit_inputs(), [])
+        read.assert_awaited_once_with("verify_model", {"input_data": expected})
+
+    def test_batch_circles_require_separate_center_coordinates(self):
+        for name in ("create_extruded_profile", "create_cut_profile", "add_sketch_entities", "create_section_profiles"):
+            with self.subTest(tool=name):
+                tool = {"name": name, "schema": {"type": "object"}}
+                circles = [{"tool": "add_circle", "params": {"center": [x, 60], "radius": r}}
+                           for x, r in [(-59, 39), (52, 45)]]
+                profile = {"entities": circles}
+                inputs = {"sections": [profile]} if name == "create_section_profiles" else profile
+                for i, circle in enumerate(circles):
+                    with self.assertRaisesRegex(HTTPException, rf"entities\[{i}\].*center_x.*center_y"):
+                        validate_arguments(tool, {"input_data": inputs})
+                    params = circle["params"]
+                    params["center_x"], params["center_y"] = params.pop("center")
+                validate_arguments(tool, {"input_data": inputs})
+                del circles[1]["params"]["center_y"]
+                with self.assertRaisesRegex(HTTPException, "center_y"):
+                    validate_arguments(tool, {"input_data": inputs})
+
     def test_shell_does_not_silently_ignore_an_unregistered_face_selector(self):
         catalog = {"create_shell": {"name": "create_shell", "schema": {"type": "object"}}}
         bad = call("shell", "create_shell", input_data={"thickness": 2.4, "face_points": [[0, 0, 0]]})

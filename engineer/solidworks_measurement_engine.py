@@ -51,10 +51,23 @@ def magnitude_parameter(name):
     return bool(re.search(r"幅值|振幅|绝对值|\bmagnitude\b", name, re.I))
 
 
+_NUMERIC_GLYPHS = str.maketrans("−－＋０１２３４５６７８９．", "--+0123456789.")
+
+
+def numeric_glyphs(text):
+    """One character in, one out so a matched excerpt can be sliced from the original."""
+    return text.translate(_NUMERIC_GLYPHS)
+
+
+def numeric_text(text):
+    # Only join a unary sign to its number. Keep ±, ranges and units distinct.
+    return re.sub(r"(?<![\d.])([+-])[ \t\u00a0\u3000]+(?=\d)", r"\1", numeric_glyphs(text))
+
+
 def boundary_specification(name, axis, spec):
     # A pair of named end coordinates is distinct from a permitted scalar range.
     if axis and re.search("两侧边界|两端边界|左右边界|上下边界", name):
-        explicit = f"{axis}={spec.replace('−', '-')}"
+        explicit = f"{axis}={numeric_text(spec)}"
         if _AXIS_BOUNDS.fullmatch(explicit) or _SYMMETRIC_BOUNDARY.fullmatch(explicit):
             return explicit
     return spec
@@ -68,16 +81,44 @@ def hole_pattern_operation(name):
             return "hole_spacing_angle"
 
 
+def _span_dimension(name):
+    """Only external extents, never a local wall, pitch, offset or cavity."""
+    if re.search(r"孔|槽|齿|壁厚|局部|截面|间隙|距|偏移|相对|标高|差|深度|总高|整模|包围盒|周长|弧长|斜长", name):
+        return False
+    return bool(re.search(r"[长宽厚高]度|跨度|[长宽厚高]\s*(?:$|[（(])|[XYZ]\s*(?:向|方向|轴向)\s*(?:外形)?尺寸", name, re.I))
+
+
+def _measurement_type(row):
+    """Interpret legacy dimensions only when no explicit method was supplied."""
+    kind = row.get("measurementType") or row.get("measurement_type")
+    name = row["parameter"]
+    if kind:
+        return kind
+    if row.get("wholeModel") or re.search("整模|包围盒|外包尺寸", name):
+        return "model_span"
+    if _span_dimension(name):
+        return "feature_height" if re.search("凸台|圆柱|轴段|台高", name + (row.get("group") or "")) else "feature_span"
+    return None
+
+
 def compile_rule(row, parameters=()):
     """Compile only selection and comparison instructions. Never use the nominal to select faces."""
     name = row["parameter"]
     observed = (row.get("observation") or {}).get("kind")
+    method = _measurement_type(row)
     comparison = row.get("comparison") or {}
     spec = comparison.get("expected", row["specification"])
+    if not re.search(r"材料|材质|牌号|material", name, re.I):
+        spec = numeric_text(spec)
     role = expected_evidence(row)
     axis = row.get("axis")
     if not axis and (match := re.search(r"(?<![a-z])([xyz])(?![a-z])", name, re.I)):
         axis = match[1].upper()
+    if not axis and method in {"feature_span", "feature_height"}:
+        reading = (row.get("observation") or {}).get("reading", "")
+        directions = set(re.findall(r"([XYZ])\s*(?:方向|向|轴)", reading.upper()))
+        if len(directions) == 1:
+            axis = directions.pop()
     if (bounds := boundary_specification(name, axis, spec)) != spec:
         spec, role = bounds, f"boundary_{axis}"
     if role and role.startswith(("position_", "boundary_")):
@@ -96,8 +137,11 @@ def compile_rule(row, parameters=()):
     subgroup = re.search(r"左(?!右)|(?<!左)右|前(?!后)|(?<!前)后|第\s*[一二三四五六七八九十\d]+", name)
     if len(count_rules) == 1 and not instances and not count and not (subgroup and subgroup[0] not in group):
         linked = count_rules[0]
+        labels = linked.get("instanceLabels", [])
+        individual = any(re.search(rf"(?<![A-Za-z0-9]){re.escape(label)}(?![A-Za-z0-9])", name, re.I)
+                         for label in labels)
         value = linked["comparison"].get("expected", linked["specification"])
-        if match := re.fullmatch(r"([1-9]\d*)\s*(?:个|件|齿)?", value):
+        if not individual and (match := re.fullmatch(r"([1-9]\d*)\s*(?:个|件|齿)?", value)):
             instances = int(match[1])
     op = "scalar"
     if row.get("directMeasurement"):
@@ -134,7 +178,8 @@ def compile_rule(row, parameters=()):
         op = "mass"
     elif re.fullmatch(r"(?:模型|整模|总装|总|零件)?(?:体积|volume)", name, re.I):
         op = "volume_mm3"
-    elif axis and (row.get("wholeModel") or re.search(r"整模|包围盒|外包尺寸", name)) and not role:
+    elif axis and method == "model_span" and not role and (
+            row.get("wholeModel") or not (row.get("measurementType") or row.get("measurement_type"))):
         op = "bbox"
     elif role and role.startswith("boundary_"):
         op = "interval"
@@ -149,6 +194,13 @@ def compile_rule(row, parameters=()):
             ("同轴|共轴|同心", "coaxial"), ("垂直", "perpendicular"), ("平行", "parallel"),
             ("贯通|贯穿|穿透|沿.*穿", "through"), ("齐平|共面", "coplanar"),
         ) if re.search(pattern, name + spec)), "direction" if signed_direction(spec) else "relation")
+    elif method in {"feature_span", "feature_height", "hole_depth", "distance"} and (
+            row.get("measurementType") or row.get("measurement_type")):
+        op, role = "scalar", None
+    elif method == "diameter":
+        op, role = "diameter", "diameter"
+    elif method == "position" and axis:
+        op, role = "position", f"position_{axis}"
     elif axis and (role == f"position_{axis}" or re.search(r"起点|终点|中心|坐标|下端|上端|孔位", name)) and not re.search(r"间距|中心距|角度|夹角", name):
         op = "position"
         role = f"position_{axis}"
@@ -161,11 +213,13 @@ def compile_rule(row, parameters=()):
     probes = []
     if op in HOLE_PATTERNS or op in {"diameter", "radius", "count", "position", "point", "interval", "through", "coaxial",
               "grid", "axis", "slot_side", "radial_extension", "angular_spacing", "direction"} or re.search(
-                  "齿宽|齿.*轴向起点", name):
+                  "齿宽|齿.*轴向起点", name) or (
+            op == "scalar" and method in {"feature_height", "hole_depth"}):
         probes += ["cylinders", "circular_edges"]
     if op in {"position", "interval", "through", "perpendicular", "parallel", "coplanar", "direction",
               "radial_extension", "slot_side"} or role == "keyway_count" or (
-            op == "scalar" and re.search("厚|距|深|长|宽|高", name)):
+            op == "scalar" and (method in {"feature_span", "feature_height", "hole_depth", "distance"}
+                                or re.search("厚|距|深|长|宽|高|跨度", name))):
         probes.append("planes")
     if op == "axis" and axis:
         spec = axis
@@ -183,7 +237,12 @@ def compile_rule(row, parameters=()):
                   "toleranceUnit": deviation_unit or comparison.get("toleranceUnit") or unit or comparison.get("unit")}
     if magnitude_parameter(name) and op in {"position", "component_origin", "scalar", "dimension"}:
         scalar["magnitude"] = True
+    if op in {"diameter", "position"}:
+        method = op
+    elif op != "bbox" and (op != "scalar" or method == "model_span"):
+        method = None
     return {"op": op, "target": row.get("target", ""), "expected": spec,
+            **({"measurementType": method} if method else {}),
             "unit": comparison.get("unit"), "tolerance": comparison.get("tolerance"),
             "toleranceUnit": comparison.get("toleranceUnit"), "sections": probes, "role": role,
             "axis": axis, "group": group, "instances": instances, "quantifier": "all" if instances else "single",
@@ -200,7 +259,7 @@ _POINT = re.compile(rf"[（(]\s*({_NUMBER})\s*[,，]\s*({_NUMBER})\s*[,，]\s*({
 _SYMMETRIC_BOUNDARY = re.compile(rf"([XYZ])\s*[=＝]\s*±\s*{_QUANTITY}", re.I)
 _AXIS_BOUNDS = re.compile(rf"([XYZ])\s*[=＝]\s*{_QUANTITY}\s*(?:至|到|~|～)\s*{_QUANTITY}", re.I)
 _AXIS_POSITION = re.compile(rf"([XYZ])\s*[=＝]\s*{_QUANTITY}", re.I)
-_SIGNED_DIRECTION = re.compile(r"(?:沿|向|朝)?\s*([+＋−-])\s*([XYZ])\s*(?:侧|方向|轴|向)?", re.I)
+_SIGNED_DIRECTION = re.compile(r"(?:沿|向|朝)?\s*([+＋−－-])\s*([XYZ])\s*(?:侧|方向|轴|向)?", re.I)
 _SPATIAL = re.compile(r"贯穿|贯通|穿透|同轴|共轴|同心|平行|垂直|相切|对称|齐平|重合|共面|方位|朝向|延伸方向|中心线方向|合并|through all|coaxial", re.I)
 
 def signed_direction(value):
@@ -225,7 +284,7 @@ def _near(actual, wanted, allowed):
 
 
 def compare_specification(specification, actual, unit, *, specified_unit=None, tolerance=None, tolerance_unit=None):
-    expected = specification.strip().replace("−", "-")
+    expected = specification.strip() if isinstance(actual, str) else numeric_text(specification.strip())
     if isinstance(actual, (list, tuple)):
         if match := _AXIS_BOUNDS.fullmatch(expected):
             _, low, first_unit, high, last_unit = match.groups()
@@ -296,7 +355,7 @@ def compare_specification(specification, actual, unit, *, specified_unit=None, t
 
 def expected_evidence(row):
     name = row["parameter"]
-    specification = (row.get("comparison") or {}).get("expected", row["specification"])
+    specification = numeric_text((row.get("comparison") or {}).get("expected", row["specification"]))
     subject = f"{row.get('target', '')} {name}"
     if re.search(r"数量|个数|槽数|孔数|数目|count|quantity", name, re.I):
         if re.search(r"键槽|keyway|keyseat", subject, re.I):
@@ -787,6 +846,89 @@ def _hole_pattern(row, candidates, features):
     return _group(row, [_item(f, value, unit, method) for f, value in zip(walls, values)], walls)
 
 
+def _feature_span(row, facts, model, feature):
+    """Identify endpoints solely by the bound feature and direction, before comparing the nominal."""
+    rule = row["rule"]
+    if rule.get("instances") not in (None, 1):
+        return None
+    local = [f for f in facts if f.get("feature") == feature]
+    if len({f.get("body") for f in local if f.get("body")}) > 1:
+        return None
+    axis = rule.get("axis")
+    candidates = []
+    if model.get("completePlanes") and axis:
+        planes = [f for f in local if f["kind"] == "平面几何" and f["role"] == f"position_{axis}"
+                  and f["unit"] == "mm"]
+        # A cut can split a side into coplanar faces. Do not guess among multiple steps.
+        sides = {(p["actual"], p.get("normalSign")): p for p in planes}
+        if len(sides) == 2:
+            lower, upper = sorted(sides.values(), key=lambda p: p["actual"])
+            if lower.get("normalSign") == -1 and upper.get("normalSign") == 1:
+                candidates.append((axis, lower["actual"], upper["actual"], [lower, upper], "相对外平面"))
+
+    # A merged cylindrical boss may own only its top plane. Both closed rims
+    # belong to the same measured outer wall, including the rim at its base.
+    walls = [f for f in local if f.get("wall") == "boss"]
+    if model.get("completeTopology") and len(walls) == 1 and walls[0].get("rimBounds"):
+        wall = walls[0]
+        direction = "XYZ"[wall["axisIndex"]]
+        if direction == axis or (not axis and (rule.get("measurementType") == "feature_height"
+                                              or re.search("厚|高|轴向", row["parameter"]))):
+            lo, hi = wall["rimBounds"]
+            candidates.append((direction, lo, hi, [wall], "外圆柱面两端圆边"))
+    if not candidates:
+        return None
+    direction, lo, hi, evidence, method = candidates[0]
+    if (not math.isfinite(hi - lo) or hi <= lo or
+            any((d, a, b) != (direction, lo, hi) for d, a, b, _, _ in candidates[1:])):
+        return None
+    label = f"{feature} · {direction} 向{method}（{lo:g} 至 {hi:g} mm），跨度 {hi-lo:g} mm"
+    return _group(row, [_item(evidence[0], hi - lo, "mm", label)], evidence)
+
+
+def _local_measurement(row, candidates, model, features):
+    rule = row["rule"]
+    if (not features or not all(features) or model.get("incomplete")
+            or row.get("frame") in {"assembly", "motion"}):
+        return None
+    method = rule.get("measurementType") or _measurement_type(row)
+    if method in {"feature_span", "feature_height"} and len(features) == 1:
+        return _feature_span(row, candidates, model, features[0])
+    axis = rule.get("axis")
+    if not axis or not model.get("completePlanes"):
+        return None
+    planes = [f for f in candidates if f.get("feature") in features and f["kind"] == "平面几何"
+              and f["role"] == f"position_{axis}" and f["unit"] == "mm"]
+    if method == "distance" and len(features) == 2 and len(planes) == 2:
+        if {p["feature"] for p in planes} == set(features):
+            result = _calculate("distance", planes)
+            if result:
+                return _group(row, [_item(planes[0], *result, f"{axis} 向两基准平面间距")], planes)
+    if method != "hole_depth" or not model.get("completeTopology") or len(features) != 1:
+        return None
+    walls = [f for f in candidates if f.get("feature") in features and f.get("wall") == "hole"]
+    if len(walls) != (rule.get("instances") or 1) or len(planes) != len(walls):
+        return None
+    items, evidence = [], []
+    for wall in walls:
+        if wall.get("axisIndex") != "XYZ".index(axis) or not wall.get("rimBounds"):
+            return None
+        lo, hi = wall["rimBounds"]
+        # Only simple flat-bottomed holes. Do not infer depth from a through bore or stepped wall.
+        if not wall.get("body") or not wall.get("axisPoint"):
+            return None
+        bottoms = [p for p in planes if p.get("body") == wall["body"]
+                   and (p["actual"], p.get("normalSign")) in {(lo, 1), (hi, -1)}
+                   and p.get("point") and math.hypot(*(p["point"][i] - wall["axisPoint"][i]
+                       for i in range(3) if i != wall["axisIndex"])) < wall["actual"] / 2]
+        if len(bottoms) != 1:
+            return None
+        planes = [p for p in planes if p is not bottoms[0]]
+        evidence.append(bottoms[0])
+        items.append(_item(wall, hi - lo, "mm", f"{axis} 向孔壁 {wall['entity']} 两端圆边坐标差"))
+    return _group(row, items, walls + evidence)
+
+
 def automatic(row, actuals, models):
     rule = row["rule"]
     scope = model_scope(rule, models)
@@ -795,6 +937,9 @@ def automatic(row, actuals, models):
     model = models[scope[0]]
     features = model.get("locators", {}).get(row["id"], [])
     candidates = [f for f in actuals.values() if f["model"] == scope[0]]
+    if rule["op"] == "scalar":
+        if result := _local_measurement(row, candidates, model, features):
+            return result
     if rule["op"] in HOLE_PATTERNS:
         if features and model.get("completeTopology") and not model.get("incomplete"):
             return _hole_pattern(row, candidates, features)

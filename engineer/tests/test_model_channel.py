@@ -30,7 +30,7 @@ class ModelChannelTests(unittest.IsolatedAsyncioTestCase):
 
         token = REQUEST_MODEL.set("qwen4-max")
         try:
-            with patch.dict("os.environ", {"DASHSCOPE_API_KEY": "test"}), \
+            with patch.dict("os.environ", {"QWEN4_MAX_API_KEY": "test"}), \
                  patch.object(Runner, "run_agent", AsyncMock(side_effect=AssertionError("non-stream call"))), \
                  patch.object(Runner, "run_agent_streaming", stream):
                 result = await run_react("绘图", "绘图", ability(create_drawing, "规划", NoInputs))
@@ -93,15 +93,28 @@ class ModelChannelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual('{"query":"门"}{"query":"窗"}', different.arguments)
         self.assertEqual('{"query":"门"}', valid.arguments)
 
-    def test_qwen4_max_reuses_the_existing_dashscope_connection(self):
-        with patch.dict("os.environ", {"DASHSCOPE_API_KEY": "test"}):
+    def test_qwen4_max_uses_an_independent_connection(self):
+        with patch.dict("os.environ", {"DASHSCOPE_API_KEY": "flash", "QWEN4_MAX_API_KEY": "max"}):
             flash, _ = model_configs("qwen3.8-flash")
             flagship, request = model_configs("qwen4-max")
             self.assertIn("qwen4-max", available_models())
-        self.assertEqual(flash.client_provider, flagship.client_provider)
-        self.assertEqual(flash.api_base, flagship.api_base)
-        self.assertEqual(flash.api_key, flagship.api_key)
+        self.assertEqual("DashScope", flash.client_provider)
+        self.assertEqual("OpenAI", flagship.client_provider)
+        self.assertNotEqual(flash.api_base, flagship.api_base)
+        self.assertNotEqual(flash.api_key, flagship.api_key)
         self.assertEqual("qwen4-max", request.model_name)
+
+    def test_kimi_models_share_qwen4_max_gateway(self):
+        with patch.dict("os.environ", {"QWEN4_MAX_API_KEY": "shared"}, clear=True):
+            flagship, _ = model_configs("qwen4-max")
+            for name in ("kimi-k3", "kimi-k3.1-pro"):
+                with self.subTest(model=name):
+                    self.assertIn(name, available_models())
+                    client, request = model_configs(name)
+                    self.assertEqual(flagship.client_provider, client.client_provider)
+                    self.assertEqual(flagship.api_base, client.api_base)
+                    self.assertEqual(flagship.api_key, client.api_key)
+                    self.assertEqual(name, request.model_name)
 
     def test_responses_mode_applies_to_the_affected_gateway_only(self):
         with patch.dict("os.environ", {"ENGINEER_GATEWAY_API_KEY": "test", "DASHSCOPE_API_KEY": "test"}):
@@ -135,7 +148,7 @@ class ModelChannelTests(unittest.IsolatedAsyncioTestCase):
             )):
                 return {"text": (await model.invoke("测试")).content}
 
-        with patch.dict("os.environ", {"ENGINEER_GATEWAY_API_KEY": "test", "DASHSCOPE_API_KEY": "test"}):
+        with patch.dict("os.environ", {"ENGINEER_GATEWAY_API_KEY": "test", "QWEN4_MAX_API_KEY": "test"}):
             caps = json.loads((await health(None)).body)["reasoningEfforts"]
             self.assertEqual(["low", "medium", "high", "xhigh"], caps["gpt-6.2-sol"])
             self.assertNotIn("qwen4-max", caps)

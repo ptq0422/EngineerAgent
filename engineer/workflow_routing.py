@@ -14,7 +14,7 @@ SubmissionAction = Literal[
     "motion_selected", "motion_retest",
     "wps_document", "wps_report", "wps_template",
 ]
-WorkflowAction = Literal[SubmissionAction, "cad_inspect", "cad_review", "solidworks_inspect", "solidworks_batch_read",
+WorkflowAction = Literal[SubmissionAction, "cad_inspect", "cad_review", "solidworks_batch_read",
                          "workspace", "workspace_write", "research", "chat"]
 MAX_WORKFLOW_STEPS = 8
 JOINT_FAMILY = {
@@ -89,7 +89,7 @@ ROUTING_PROMPT = (
     "默认返回一个 chat 步骤。解释、建议、比较、查阅文件内容或模型尺寸只读回答。单纯检索用 research，只读文件管理用 workspace，只有用户明确要求写入、移动、复制或删除工作区文件才用 workspace_write。"
     "若用户正在回答 pendingRequest 的问题，置 continue_previous 为真，并按 pendingRequest 原文列出待规划的步骤。否则仅 request 是本轮指令。最近对话、文件、任务状态仅帮助理解指代，不得从中恢复未要求的操作。"
     "根据目标产物判断，参考资料、已打开的文件、否定和举例都不是交付要求。先查资料再建模等查询是规划的输入，合成一步并保留完整原文。"
-    "批量只读盘点多个已存模型用 solidworks_batch_read，对已有模型明确要求模型校核、核对参数与需求、参数验收用 solidworks_inspect。建模后校核用建模步骤加依赖该步骤的 solidworks_inspect。新建一个零件用 solidworks_part，新建多个独立零件合并为一个 solidworks_parallel 并提取 part_ids，分阶段构建用 solidworks_part。明确要求新建装配体才用 solidworks_assembly。"
+    "批量只读盘点多个已存模型用 solidworks_batch_read。建模任务包含参数验收。新建一个零件用 solidworks_part，新建多个独立零件合并为一个 solidworks_parallel 并提取 part_ids，分阶段构建用 solidworks_part。明确要求新建装配体才用 solidworks_assembly。"
     "只有交付文档才用 WPS，参数文档作为建模依据时不得生成 WPS 任务。"
     "CAD 新建用 cad_create，修改已有 DWG 用 cad_edit，按新版 Excel 修订用 cad_revision，只读分析用 cad_inspect，图面复核用 cad_review。"
     f"{SOLIDWORKS_EDIT_GUIDANCE}"
@@ -97,6 +97,10 @@ ROUTING_PROMPT = (
     "未选模型但确实要求给机构添加运动，也用 motion_selected，后端会询问来源。复测已有运动用 motion_retest。"
     "静态建模、总装和静态验收均不添加运动效果。行程、转角、可动方向等仅作设计条件。"
     "仅当本轮明确要求实际添加运动或求解时才另列 motion_selected，不能从附件、历史任务或否定表述推断。"
+    "编制工程设计说明书、工程验收报告、参考已有文档仿写或局部修订文档统一用 wps_template，不必显式提到模板。"
+    "明确不用模板或只对当前打开 DWG 做专项核对时仍按原文档或报告路径。"
+    "用户明确按模板编写、填充工程文档时用 wps_template。根据历史任务、模型验收结果写报告是文档交付，不要重新验收或修改模型。"
+    "仅选择模板、询问写法或拿文档作为建模依据时不得提交文档任务。"
     "讨论运动原理、可行性或获取建议属于 chat。WPS 区分新文档、核对报告、模板填充。使用当前 DWG 时设置 use_active_dwg。"
     "用户选中的文件只用于判断来源。明确指定先后次序或需要前面产物时填 after，互不相关的任务留空。"
     "不同交付物逐项列出，例如同时交付 DWG、三维模型和说明书是三个独立步骤。"

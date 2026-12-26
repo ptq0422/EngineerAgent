@@ -4,7 +4,6 @@ import { useOpenPartPreview } from "../lib/chat-context";
 import Button from "./ui/button";
 import ArtifactCard from "./artifact-card";
 import { WorkbenchPreviewButton } from "./file-preview";
-import { checkSummary } from "./model-check-report";
 import { hasNativeMotion, isStaticAssembly, solidWorksAcceptanceState, solidWorksAssemblyChecks } from "../lib/task-progress.mjs";
 
 const modelKinds = ["sldprt", "sldasm", "step", "stp"];
@@ -66,12 +65,11 @@ export function SolidWorksFilePreview({ file, variant, label }) {
 }
 
 export function isBuildInspection(task) {
-  return !task.modelCheck && task.kind?.startsWith("solidworks") &&
+  return task.kind?.startsWith("solidworks") &&
     (!task.plan?.modelRequirements?.parameters?.length && !task.result?.requirementAcceptance?.length && !task.result?.motionAcceptance);
 }
 
 export function inspectionLabel(task) {
-  if (task.modelCheck) return "查看校核";
   return isBuildInspection(task) ? "查看建模检查" : "查看验收";
 }
 
@@ -88,12 +86,11 @@ export default function SolidWorksResult({ task, threadId, onAcceptance }) {
   const object = task.plan?.parallelBuild ? "模型" : "必要参数";
   const delivered = task.plan.motionTask ? "运动总装已交付" : isStatic ? "静态总装已交付" : "3D 总装已交付";
   const status = task.result?.modelDelivery || (isStatic && task.result?.assemblyReference) ? delivered
-    : task.modelCheck ? "模型已交付" : states.includes("failed") ? `${object}验收未通过`
+    : states.includes("failed") ? `${object}验收未通过`
     : states.includes("missing") ? `${object}验收待复核`
     : states.includes("passed") ? `${object}验收通过` : undefined;
   const motion = task.result?.motionAcceptance?.status;
-  const checking = task.partBatch && task.modelCheck?.status === "running";
-  const meta = [checking ? "后台校核中" : checkSummary(task.modelCheck), files.length > 1 && "共 " + files.length + " 个文件",
+  const meta = [files.length > 1 && "共 " + files.length + " 个文件",
     task.result?.modelDelivery?.staticOnly ? "固定布局 · 运动配合待补建" :
       motion && ({ passed: "运动验收通过", failed: "运动验收未通过", incomplete: "运动待复核" })[motion],
     isStatic && ({ passed: "静态验收通过", failed: "静态验收未通过", incomplete: "静态验收待复核" })[task.result?.projectAcceptance?.status],

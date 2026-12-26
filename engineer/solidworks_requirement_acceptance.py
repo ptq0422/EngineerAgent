@@ -361,6 +361,12 @@ async def accept_required_parameters(parameters, files, service, tool, *, invent
             elif not row.get("directMeasurement"):
                 requirement = row.get("id") or len(remaining) + 1
                 rule = row.get("rule") or compile_rule(row, parameters)
+                # Older tasks may have a scalar rule without any geometry probes.
+                if rule.get("op") == "scalar" and not rule.get("measurementType"):
+                    updated = compile_rule(row, parameters)
+                    if updated.get("measurementType") and updated["op"] == "scalar":
+                        rule = {**rule, "measurementType": updated["measurementType"], "axis": updated["axis"],
+                                "sections": list(dict.fromkeys([*rule.get("sections", []), *updated["sections"]]))}
                 remaining[requirement] = {**row, "id": requirement, "rule": rule, "evidence_kind": rule["role"]}
                 positions[requirement] = index
             else:

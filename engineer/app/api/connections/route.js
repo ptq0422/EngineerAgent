@@ -1,10 +1,11 @@
 import { NextResponse } from "next/server";
-import { cookieName, getConnections, modelProfiles, saveConnection } from "../../lib/connections";
+import { cookieName, getConnections, modelProfiles, publicSettings, saveConnection } from "../../lib/connections";
+import { modelChoices } from "../../lib/model-choices";
 import { requestUpstream } from "../../lib/upstream";
 
 const blueSample = "iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAIAAADYYG7QAAAAY0lEQVR4nM3OMQEAMAyAMIZ/z91fAyUK8mAokRiJkRiJkRiJkRiJkRiJkRiJkRiJkRiJkRiJkRiJkRiJkRiJkRiJkRiJkRiJkRiJkRiJkRiJkRiJkRiJkRiJkRiJkRiJ8TqwfUfjAV+0enjUAAAAAElFTkSuQmCC";
 
-export async function GET(request) {
+async function availablePresets(request) {
   const agent = process.env.ENGINEER_AGENT_URL;
   let health;
   try {
@@ -15,9 +16,12 @@ export async function GET(request) {
     }
   } catch {}
   const presets = Array.isArray(health?.models) ? health.models.filter(name => typeof name === "string") : [];
-  return Response.json({ presets, preferredPreset: typeof health?.model === "string" ? health.model : undefined,
-    reasoningEfforts: health?.reasoningEfforts },
-    { headers: { "Cache-Control": "no-store" } });
+  return { presets, preferredPreset: typeof health?.model === "string" ? health.model : undefined,
+    reasoningEfforts: health?.reasoningEfforts };
+}
+
+export async function GET(request) {
+  return Response.json(await availablePresets(request), { headers: { "Cache-Control": "no-store" } });
 }
 
 export async function POST(request) {
@@ -28,7 +32,7 @@ export async function POST(request) {
     return Response.json({ error: "请在本机工作台中保存设置。" }, { status: 403 });
   }
   const body = await request.json().catch(() => null);
-  if (!["model", "agent"].includes(body?.mode)) {
+  if (!["model", "agent", "analysis"].includes(body?.mode)) {
     return Response.json({ error: "无效的接入类型。" }, { status: 400 });
   }
   const id = request.cookies.get(cookieName)?.value;
@@ -38,7 +42,14 @@ export async function POST(request) {
   const current = mode === "model" ? modelProfiles(connections).find(entry => entry.id === profileId) : connections.agent;
   if (profileId && !current) return Response.json({ error: "这条模型配置已失效，请刷新页面。" }, { status: 409 });
   let value;
-  if (body.reset !== true) {
+  if (mode === "analysis") {
+    value = body.profileId;
+    const presets = typeof value === "string" && value.startsWith("preset/") ? await availablePresets(request) : {};
+    const choices = modelChoices({ ...publicSettings(connections), ...presets });
+    if (typeof value !== "string" || (value && !choices.some(choice => choice.value === `model:${value}`))) {
+      return Response.json({ error: "请选择已接入且可用的模型。" }, { status: 400 });
+    }
+  } else if (body.reset !== true) {
     const text = field => typeof body[field] === "string" ? body[field].trim() : "";
     const raw = text("url");
     const url = raw.length <= 2048 ? URL.parse(raw) : null;
@@ -53,7 +64,7 @@ export async function POST(request) {
     }
     value = { url: url.href, key, ...(mode === "model" ? { name } : {}) };
   }
-  if (body.test === true || (mode === "model" && body.test === "vision")) {
+  if (mode !== "analysis" && (body.test === true || (mode === "model" && body.test === "vision"))) {
     if (!value) return Response.json({ error: "请先填写连接配置。" }, { status: 400 });
     const vision = body.test === "vision";
     const content = vision ? [

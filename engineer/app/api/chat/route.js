@@ -1,5 +1,5 @@
 import { hasSample, samples } from "../../lib/samples";
-import { cookieName, getConnections, presetModel, resolveConnection } from "../../lib/connections";
+import { analysisModel, cookieName, getConnections, presetModel, resolveConnection } from "../../lib/connections";
 import { requestUpstream } from "../../lib/upstream";
 import { usableContext } from "../../lib/workspace-files";
 import { isId } from "../../lib/wps-library";
@@ -141,10 +141,10 @@ async function chat(request, user, signal = request.signal, onDelta, onActivity,
     { onDelta, onActivity, onHeartbeat, onPhase, attachmentIds, visualPaths, activityId: local && isId(body.activityId) ? body.activityId : undefined,
       webSearch: local && body.webSearch !== false,
       reasoningEffort: local && preset ? body.reasoningEffort : undefined,
-      modelProfile: preset, threadId: body.threadId, requestId: body.requestId, cadTemplate: body.cadTemplate, modelConfig: local && model ? connection || undefined : undefined, projectDescription, projectPath, workspacePath: workspacePath || workspaceRoot, activeDwg: typeof body.activeDwg === "string" && body.activeDwg.length <= 1500
+      analysisModel: local ? analysisModel(connections) : undefined,
+      modelProfile: preset, threadId: body.threadId, requestId: body.requestId, cadTemplate: body.cadTemplate, wpsContext: body.wpsContext, modelConfig: local && model ? connection || undefined : undefined, projectDescription, projectPath, workspacePath: workspacePath || workspaceRoot, activeDwg: typeof body.activeDwg === "string" && body.activeDwg.length <= 1500
       ? body.activeDwg : undefined, activeModel: typeof body.activeModel === "string" && body.activeModel.length <= 1500
-      && /\.(sldasm|sldprt)$/i.test(body.activeModel) ? body.activeModel : undefined,
-      solidworksRequirementReview: local && body.solidworksRequirementReview === true });
+      && /\.(sldasm|sldprt)$/i.test(body.activeModel) ? body.activeModel : undefined });
   if (result.error) return respond({ error: result.error, retryable: false, retryReason: result.retryReason }, result.status === 413 ? 413 : 502);
   const marker = /\[\[file:(cad|wps|solidworks)\]\]/g;
   const fileId = model ? Array.from(result.text.matchAll(marker)).at(-1)?.[1] : result.fileId;

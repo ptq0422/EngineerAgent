@@ -56,10 +56,11 @@ export default function useWorkbenchConnection(initialSettings, loadPresets) {
     try { localStorage.setItem(reasoningKey, effort); } catch {}
   }
 
-  function connectionSaved(next, _mode, reset, profileId) {
+  function connectionSaved(next, mode, reset, profileId) {
     const updated = { ...next, presets: settings.presets, preferredPreset: settings.preferredPreset,
       reasoningEfforts: settings.reasoningEfforts, presetsLoading: settings.presetsLoading };
     setSettings(updated);
+    if (mode === "analysis") return;
     const target = `model:${profileId}`;
     if (!reset) selectConnection(target);
     else if (selection === target) selectConnection(defaultSelection(updated));

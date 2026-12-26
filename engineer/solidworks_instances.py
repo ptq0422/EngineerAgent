@@ -15,14 +15,14 @@ from typing import Literal
 from pydantic import BaseModel, Field
 from starlette.exceptions import HTTPException
 
-from solidworks_background import (LAST_USED, SOLIDWORKS_SESSIONS, _created, launch_worker,
+from solidworks_background import (LAST_USED, SOLIDWORKS_SESSIONS, _created, analysis_limit, launch_worker,
                                    managed_workers, remember_worker, save_instance_limit)
 
 logger = logging.getLogger(__name__)
 
 
 class SolidWorksInstanceRequest(BaseModel):
-    action: Literal["list", "limit"] = "list"
+    action: Literal["list", "limit", "analysis-limit"] = "list"
     limit: int | None = Field(default=None, ge=1, le=4)
 
 
@@ -217,7 +217,8 @@ class SolidWorksInstances:
                      "idle" if worker else "external")
             idle = max(0, int(time() - LAST_USED.get(worker, row["created"]))) if state == "idle" else None
             rows.append({**row, "worker": worker, "task": title, "state": state, "idleSeconds": idle})
-        return {"limit": pool.limit, "instances": sorted(rows, key=lambda row: (row["worker"] is None, row["worker"] or row["pid"]))}
+        return {"limit": pool.limit, "analysisLimit": analysis_limit(directory),
+                "instances": sorted(rows, key=lambda row: (row["worker"] is None, row["worker"] or row["pid"]))}
 
     async def reclaim(self, directory, rows, pool, connections):
         for row in rows:
@@ -242,6 +243,9 @@ class SolidWorksInstances:
 
     async def request(self, body, directory, pool, connections):
         if body.action == "list":
+            return await self.list(directory, pool)
+        if body.action == "analysis-limit" and body.limit is not None:
+            await asyncio.to_thread(save_instance_limit, directory, body.limit, analysis=True)
             return await self.list(directory, pool)
         if body.action != "limit" or body.limit is None:
             raise HTTPException(422, "请选择 1–4 个并行实例。")

@@ -1,3 +1,4 @@
+import { wpsContext, withWpsDefault } from "./wps-references.mjs";
 import { cadAttachmentIds } from "./cad-attachments.mjs";
 import { chatMessages, referencesByMessage } from "./chat-history.mjs";
 // 聊天运行时适配器：把一次对话请求（含工作区上下文、附件、流式增量）收敛成一个生成器。
@@ -11,8 +12,8 @@ import { modelChoices } from "./model-choices";
 export function createChatAdapter({
   threadId, selection, settings, reasoningEffort, references, attachments, folder, picked, resolveFile,
   onDraftSend, recordedReferences, saveHistory,
-  bindingId, projectBindingId, projectDescription, cadTemplate, activeDwg, activeModel,
-  solidworksRequirementReview = false, webSearch, setContextUsage,
+  bindingId, projectBindingId, projectDescription, cadTemplate, wpsTemplate, activeDwg, activeModel,
+  webSearch, setContextUsage,
   clearAll, setRun, setActive, setLocal,
   setGeneratedCad, setGeneratedName, rememberDwg, loadFolder,
 }) {
@@ -25,7 +26,7 @@ export function createChatAdapter({
       const userMessageId = userMessage?.id;
       const inputs = referencesByMessage(messages, recordedReferences.current);
       if (userMessage && (references.length || !inputs.has(userMessageId))) {
-        inputs.set(userMessageId, references.map(({ content, ...reference }) => reference));
+        inputs.set(userMessageId, withWpsDefault(references, wpsTemplate).map(({ content, ...reference }) => reference));
       }
       recordedReferences.current = inputs;
       const inputReferences = inputs.get(userMessageId) ?? [];
@@ -78,8 +79,7 @@ export function createChatAdapter({
           visualAttachmentIds: attachments.filter(file => !/\.xlsx$/i.test(file.path)).map(file => file.attachmentId).filter(Boolean),
           activeDwg: activeDwg?.kind === "workspace" ? activeDwg.path : activeDwg?.id,
           activeModel,
-          solidworksRequirementReview,
-          threadId, requestId: userMessageId, cadTemplate: cadTemplate || null, workspaceId: bindingId, projectWorkspaceId: projectBindingId,
+          threadId, requestId: userMessageId, wpsContext: wpsContext(inputReferences), cadTemplate: cadTemplate || null, workspaceId: bindingId, projectWorkspaceId: projectBindingId,
           projectDescription,
           webSearch },
         };

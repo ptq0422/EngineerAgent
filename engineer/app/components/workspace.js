@@ -527,8 +527,6 @@ export default function Workspace({ initialSettings, loadPresets, startTutorial 
         <Conversation threadId={id} currentThread={scope.thread} state={threads} active={active}
           onDraftSend={threads.draft?.id === id ? onDraftSend : undefined}
           project={scope.project} binding={scope.binding} edit={setEditor}
-          onModelCheckChange={enabled => setThreads(previous => updateConversation(previous, id,
-            item => ({ ...item, solidworksRequirementReview: enabled })))}
           changeBinding={value => {
             setThreads(previous => updateConversation(previous, id, item => ({ ...item, binding: value })));
             if (value && active && tutorial?.threadId === id && tutorial.chapter === "intro" && tutorial.step === 0) {
@@ -582,7 +580,7 @@ function FilePanel(props) {
 }
 
 function Conversation({ threadId, currentThread, restored, selection, setSelection, settings, state, switchThread, newThread, remove, edit, onTitle, onDraftSend,
-  project, binding, changeBinding, onModelCheckChange, layout, mobileView, setMobileView, drawer, closeDrawer, drawerDialog, reasoningEffort, setReasoningEffort,
+  project, binding, changeBinding, layout, mobileView, setMobileView, drawer, closeDrawer, drawerDialog, reasoningEffort, setReasoningEffort,
   tutorialState, workspaceRoot, revealChat, active }) {
   const threadTasks = useThreadTasks(threadId);
   const [run, setRun] = useState(null);
@@ -692,16 +690,15 @@ function Conversation({ threadId, currentThread, restored, selection, setSelecti
   const adapter = useMemo(() => createChatAdapter({
     threadId, selection, settings, reasoningEffort, references, attachments, folder, picked, resolveFile,
     onDraftSend, recordedReferences, saveHistory,
-    bindingId: binding?.id, projectBindingId: project?.binding?.id, projectDescription: project?.description, cadTemplate: currentThread.cadTemplate,
+    bindingId: binding?.id, projectBindingId: project?.binding?.id, projectDescription: project?.description, cadTemplate: currentThread.cadTemplate, wpsTemplate: currentThread.wpsTemplate,
     activeDwg, activeModel: partSnapshot ? undefined : /\.(sldasm|sldprt)$/i.test(local?.path || "") ? local.path : undefined,
-    solidworksRequirementReview: Boolean(currentThread.solidworksRequirementReview),
     webSearch, setContextUsage,
     clearAll, setRun, setActive, setLocal,
     setGeneratedCad: id => {
       if (id) setPreviewChoice({ kind: "file" });
       setGeneratedCad(id);
     }, setGeneratedName, rememberDwg, loadFolder,
-  }), [selection, reasoningEffort, folder, picked, resolveFile, attachments, binding?.id, project?.binding?.id, project?.description, local, partSnapshot, generatedCad, activeDwg, currentThread.cadTemplate, currentThread.solidworksRequirementReview, settings, references, webSearch, threadId, onDraftSend, saveHistory, clearAll]);
+  }), [selection, reasoningEffort, folder, picked, resolveFile, attachments, binding?.id, project?.binding?.id, project?.description, local, partSnapshot, generatedCad, activeDwg, currentThread.cadTemplate, currentThread.wpsTemplate, settings, references, webSearch, threadId, onDraftSend, saveHistory, clearAll]);
   const runtime = useLocalRuntime(adapter, { initialMessages: history });
 
   function openPreview(sample, localPath, drawingId = null, drawingName = null, moveFocus = true) {
@@ -886,12 +883,11 @@ function Conversation({ threadId, currentThread, restored, selection, setSelecti
           cadDisplay={cadDisplay} setCadDisplay={setCadDisplay} tasks={threadTasks.tasks}
           componentBinding={project?.binding?.id ?? binding?.id} />
         {layout.agent && <WorkbenchPanel id={active ? "workbench-conversation" : undefined} panel="agent" width={layout.agentWidth} resize={layout.resize} resizable={!layout.mobile}>
-          <AgentPanel referenceIntent={referenceIntent} threadId={threadId} threadTasks={threadTasks} selection={selection} setSelection={setSelection} settings={settings}
+          <AgentPanel wpsTemplate={currentThread.wpsTemplate} addReference={addReference} referenceIntent={referenceIntent} threadId={threadId} threadTasks={threadTasks} selection={selection} setSelection={setSelection} settings={settings}
             reasoningEffort={reasoningEffort} setReasoningEffort={setReasoningEffort}
             mobileView={layout.mobile ? mobileView : null} setMobileView={setMobileView}
             references={references} attachments={attachments}
             attachmentBusy={attachmentBusy} attachmentError={attachmentError} onAttach={attachFiles} removeReference={removeReference}
-            modelCheck={Boolean(currentThread.solidworksRequirementReview)} onModelCheckChange={onModelCheckChange}
             onDelivered={loadFolder} webSearch={webSearch} setWebSearch={setWebSearch}
             folderBusy={folderBusy}
             contextUsage={contextUsage}

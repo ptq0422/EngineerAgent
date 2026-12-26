@@ -27,7 +27,7 @@ class WorkflowSubmissionTests(unittest.TestCase):
         self.assertEqual(["base.sldprt", "bracket.sldprt"], submission.selected_files)
 
     def test_chat_and_read_only_actions_cannot_submit_a_build_workflow(self):
-        for action in ("chat", "solidworks_inspect", "workspace"):
+        for action in ("chat", "solidworks_batch_read", "workspace"):
             with self.subTest(action=action), self.assertRaises(ValueError):
                 WorkflowSubmission(action=action, user_request="Look up the model dimensions")
 
@@ -75,7 +75,7 @@ class WorkflowPlanningTests(unittest.IsolatedAsyncioTestCase):
 
         async def model(query, instructions, *tools, **kwargs):
             context = json.loads(query)
-            calls.append(context.get("action", "router"))
+            calls.append((context.get("action", "router"), app.REQUEST_MODEL.get()))
             self.assertIn("solidworks_edit", instructions)
             self.assertNotIn("solidworks_repair", instructions)
             if "schema" in context:
@@ -94,9 +94,18 @@ class WorkflowPlanningTests(unittest.IsolatedAsyncioTestCase):
             ]})
             return "请指定源总装文件。"
 
-        with patch.object(app, "run_react", model), patch("chat_workflows.recovery_plan") as recovery:
-            result = await app.chat(self.body(request))
-        self.assertEqual(["router", "chat", "solidworks_edit"], calls)
+        async def analyze(*args, **kwargs):
+            calls.append(("analysis", app.REQUEST_MODEL.get()))
+            return {"parameters": [], "conditions": []}
+
+        body = self.body(request)
+        body.model_profile, body.analysis_model = "main", "light"
+        with (patch.object(app, "run_react", model), patch("chat_workflows.recovery_plan") as recovery,
+              patch.object(app, "available_models", return_value=["main", "light"]),
+              patch.object(app, "plan_solidworks_requirements", analyze)):
+            result = await app.invoke_request(body, app.chat)
+        self.assertEqual([("router", "light"), ("chat", "main"), ("analysis", "light"),
+                          ("solidworks_edit", "main")], calls)
         self.assertIn("workflowClarification", result)
         self.assertNotIn("engineeringTasks", result)
         recovery.assert_not_called()
@@ -106,7 +115,7 @@ class WorkflowPlanningTests(unittest.IsolatedAsyncioTestCase):
         for action, request, mode in (("solidworks_resume", "按原规格续建中断工程", "resume"),
                                       ("solidworks_retest", "只复测静态总装", "inspect")):
             route = json.dumps({"steps": [{"action": action, "request": request}]})
-            plan = {"outputTitle": request, "modelCheckRequest": {"request": request}}
+            plan = {"outputTitle": request}
             with (self.subTest(action=action), patch.object(app, "run_react", return_value=route),
                   patch("chat_workflows.project_source", return_value=project),
                   patch("chat_workflows.recovery_plan", return_value=plan) as recovery):
@@ -150,6 +159,33 @@ class WorkflowPlanningTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(["create", "solidworks", "wps"], [row["kind"] for row in result["engineeringTasks"]])
         self.assertTrue(all("dependsOn" not in row["plan"] for row in result["engineeringTasks"]))
         app.spawn.assert_not_called()
+
+    async def test_intent_model_is_scoped_to_routing(self):
+        request = "什么是公差？"
+        custom = app.RequestModel(url="https://example.org/v1", name="small", key="test")
+        for selected, expected in [("light", "light"), (custom, custom.model_dump()), (None, "main")]:
+            body = self.body(request)
+            body.model_profile, body.reasoning_effort = "main", "high"
+            body.analysis_model = selected
+            calls = []
+
+            async def model(query, instructions, *tools, **kwargs):
+                context = json.loads(query)
+                calls.append((context.get("action", "router"), app.REQUEST_MODEL.get(),
+                              app.REQUEST_REASONING_EFFORT.get()))
+                if "schema" in context:
+                    if selected == custom:
+                        raise TimeoutError
+                    return json.dumps({"steps": [{"action": "chat", "request": request}]})
+                return "公差是允许的变动量。"
+
+            with (self.subTest(selected=selected), patch.object(app, "run_react", model),
+                  patch.object(app, "available_models", return_value=["main", "light"]),
+                  patch.object(app, "reasoning_efforts", return_value=["high"]),
+                  patch("chat_workflows.reasoning_efforts", return_value=["low"])):
+                await app.invoke_request(body, app.chat)
+                self.assertEqual([("router", expected, None if selected == custom else "low"),
+                                  ("chat", "main", "high")], calls)
 
     async def test_invalid_route_and_chat_never_fall_back_to_keyword_dispatch(self):
         request = "请用 AutoCAD 画一张图，同时编写 WPS 报告"

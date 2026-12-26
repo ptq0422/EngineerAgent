@@ -34,7 +34,11 @@ export function saveConnection(id, mode, value, profileId) {
     connections.models = [...models];
     if (index >= 0) connections.models.splice(index, 1, ...(value ? [{ ...value, id: profileId }] : []));
     else if (value) connections.models.push({ ...value, id: profileId });
+    if (!value && connections.analysisProfileId === profileId) delete connections.analysisProfileId;
     delete connections.model;
+  } else if (mode === "analysis") {
+    if (value) connections.analysisProfileId = value;
+    else delete connections.analysisProfileId;
   } else if (value) connections.agent = value;
   else delete connections.agent;
   const token = readStoredConnections(id) ? id : randomUUID();
@@ -48,10 +52,20 @@ export function resolveConnection(connections, mode, profileId) {
   return { url: process.env.MODEL_BASE_URL || openai, name: process.env.MODEL_NAME, key: process.env.MODEL_API_KEY };
 }
 
+export function analysisModel(connections) {
+  const id = connections.analysisProfileId;
+  if (!id) return undefined;
+  const preset = presetModel(id);
+  if (preset) return preset;
+  const model = resolveConnection(connections, "model", id);
+  if (model?.name && model.key) return { url: model.url, name: model.name, key: model.key };
+}
+
 export function publicSettings(connections) {
   const model = resolveConnection(connections, "model");
   const agent = connections.agent;
   return {
+    analysisProfileId: connections.analysisProfileId || "",
     modelDefaults: { url: openai, name: "" },
     defaultModel: model.name && model.key ? { id: "default", name: model.name } : null,
     models: modelProfiles(connections).map(({ id, name, url, key }) => ({ id, name, url, keySet: Boolean(key), override: true })),

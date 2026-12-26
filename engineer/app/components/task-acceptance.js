@@ -2,7 +2,7 @@
 
 import dynamic from "next/dynamic";
 import Icon from "./ui-icon";
-import ModelCheckReport from "./model-check-report";
+import { sourceReference, specificationQuote } from "../lib/solidworks-requirements.mjs";
 import Badge from "./ui/badge";
 import Button from "./ui/button";
 import { useState } from "react";
@@ -74,7 +74,6 @@ function checkStatus(kind, result) {
 }
 
 export function hasTaskAcceptance(task) {
-  if (task.modelCheck) return true;
   if (task.plan?.motionTask && !task.result?.motionStudies?.length) return false;
   if (task.kind === "solidworks" || task.kind === "solidworks_mcp") {
     if (task.projectBlock?.rows?.length) return true;
@@ -339,15 +338,23 @@ function ReviewAction({ task, rows, state }) {
   </section>;
 }
 
-export function SolidWorksConditions({ conditions = [] }) {
+export function RequirementSourceCell({ row }) {
+  const quote = specificationQuote(row);
+  return <td className="requirement-source">
+    {row.source && <small>{sourceReference(row.source)}</small>}
+    {(quote !== "—" || !row.source) && <span>{quote}</span>}
+  </td>;
+}
+
+export function SolidWorksConditions({ conditions = [], commonTarget }) {
   if (!conditions.length) return null;
   return <section aria-label="单位与公差说明">
     <h4>单位与公差说明</h4>
     <p>以下约定用于比较适用的测项，不单独计入验收。</p>
     <ul>{conditions.map(({ target, parameter, specification, source, quote }, index) =>
-      <li key={index}>{target && target + " · "}{parameter} <strong>{specification}</strong>
-        {source && <small> · {source}</small>}
-        {quote && <details><summary>查看原文</summary>{quote}</details>}
+      <li key={index}>{target && target !== commonTarget && target + " · "}{parameter} <strong>{specification}</strong>
+        {source && <small> · {sourceReference(source)}</small>}
+        {quote && quote !== specification && <small>原文　{quote}</small>}
       </li>)}</ul>
   </section>;
 }
@@ -371,6 +378,7 @@ export function AcceptanceProgress({ task }) {
 
 function SolidWorksTaskAcceptance({ task }) {
   const [filter, setFilter] = useState(null);
+  const requirementsById = new Map((task.plan?.modelRequirements?.parameters || []).filter(row => row.id).map(row => [row.id, row]));
   const live = task.status === "verifying";
   const checkLabels = {
     component_count: "总装实例数量", no_interference: "总装无干涉", bounding_box_mm: "包围盒", volume_mm3: "体积", mass_kg: "质量",
@@ -440,9 +448,10 @@ function SolidWorksTaskAcceptance({ task }) {
       </section>}
       <div className="confirmation-scroll model-acceptance-table" tabIndex={0} role="region" aria-label="必要参数对比">
         <table>
-          <thead><tr>{["对象", "必要参数", "要求规格", "模型实测", "判定", "依据"].map(text =>
+          <thead><tr>{["对象", "必要参数", "要求规格", "模型实测", "判定", "来源与规格原文", "实测依据"].map(text =>
             <th scope="col" key={text}>{text}</th>)}</tr></thead>
           <tbody>{visible.map((row, index) => {
+            const requirement = requirementsById.get(row.id) || row;
             const state = solidWorksAcceptanceState(row);
             const [label, tone] = verdicts[state];
             const acceptedByAgent = state === "passed" && row.reviewCorrection?.action === "accept";
@@ -477,7 +486,8 @@ function SolidWorksTaskAcceptance({ task }) {
                 {row.reviewError && <small>{row.reviewError}</small>}
                 {row.inspection?.nextStep && <small>建议补测 · {row.inspection.nextStep}</small>}
                 {row.inspectionErrors?.map((error, i) => <small key={i}>{error}</small>)}</td>
-              <td>{row.source}<small>{row.quote}</small>
+              <RequirementSourceCell row={requirement} />
+              <td>{!row.evidence?.length && "—"}
                 {row.evidence?.length > 0 && <details>
                   <summary>查看 {row.evidence.length} 条模型读数</summary>
                   {row.evidence.map((item, i) => <small key={item.id ?? i}>
@@ -488,9 +498,7 @@ function SolidWorksTaskAcceptance({ task }) {
                     {item.measurement} · {formatReading(item.actual)} {item.unit === "count" ? countUnit : item.unit}
                   </small>)}
                 </details>}
-                {[row.comparison?.unitSource, row.comparison?.toleranceSource].map((basis, basisIndex) =>
-                  basis && (basis.source !== row.source || basis.quote !== row.quote) &&
-                    <small key={basisIndex}>{basis.source} · {basis.quote}</small>)}</td>
+              </td>
             </tr>;
           })}</tbody>
         </table>
@@ -500,12 +508,6 @@ function SolidWorksTaskAcceptance({ task }) {
 }
 
 export default function TaskAcceptance({ task }) {
-  if (task.modelCheck) return <>
-    <ModelCheckReport key={task.id} report={task.modelCheck} />
-    {(task.result?.requirementAcceptance?.length > 0 || solidWorksAssemblyChecks(task).length > 0) && <details className="task-history" open>
-      <summary>建模验收</summary><SolidWorksTaskAcceptance task={task} />
-    </details>}
-  </>;
   if (task.kind === "solidworks" || task.kind === "solidworks_mcp") return <SolidWorksTaskAcceptance task={task} />;
   return <DrawingTaskAcceptance task={task} />;
 }

@@ -8,7 +8,7 @@ type Instance = {
   pid: number; created: number; visible: boolean; worker: number | null; task: string | null;
   state: "busy" | "idle" | "closing" | "external"; idleSeconds: number | null;
 };
-type Snapshot = { limit: number; instances: Instance[] };
+type Snapshot = { limit: number; analysisLimit: number; instances: Instance[] };
 const labels = { busy: "使用中", idle: "空闲", closing: "正在关闭", external: "外部状态未知" };
 
 async function loadInstances(action?: object, signal?: AbortSignal): Promise<Snapshot> {
@@ -22,6 +22,7 @@ async function loadInstances(action?: object, signal?: AbortSignal): Promise<Sna
 export default function SolidWorksInstances() {
   const [data, setData] = useState<Snapshot | null>(null);
   const [limit, setLimit] = useState<number | null>(null);
+  const [analysisLimit, setAnalysisLimit] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
@@ -51,22 +52,24 @@ export default function SolidWorksInstances() {
     return () => { controller.abort(); window.clearInterval(timer); };
   }, []);
 
-  async function saveLimit(selected: number) {
+  async function saveLimit(selected: number, analysis = false) {
     mutation.current = true;
     generation.current++;
     setBusy(true);
     setMessage("");
     setError("");
     try {
-      const updated = await loadInstances({ action: "limit", limit: selected });
+      const updated = await loadInstances({ action: analysis ? "analysis-limit" : "limit", limit: selected });
       setData(updated);
-      setLimit(null);
-      setMessage(`并行实例上限已设为 ${updated.limit}。`);
+      if (analysis) setAnalysisLimit(null);
+      else setLimit(null);
+      setMessage(analysis ? `需求分析并发数已设为 ${updated.analysisLimit}。` : `并行实例上限已设为 ${updated.limit}。`);
     } catch (err) { setError((err as Error).message); }
     finally { mutation.current = false; setBusy(false); }
   }
 
   const selected = limit ?? data?.limit ?? 2;
+  const analysis = analysisLimit ?? data?.analysisLimit ?? 3;
   return <section className="resource-surface preference-card settings-wide" id="solidworks-instances">
     <h2><Icon name="monitor" />SolidWorks 实例</h2>
     <p className="resource-muted">SolidWorks 仅在前台运行。普通任务共用一个主实例，工作台不会关闭主实例或外部实例。</p>
@@ -78,6 +81,15 @@ export default function SolidWorksInstances() {
         {[1, 2, 3, 4].map(value => <option key={value} value={value}>{value}</option>)}
       </select></label>
       <Button type="submit" disabled={!data || selected === data.limit || busy}>保存上限</Button>
+    </form>
+    <p className="resource-muted">分零件建模和分零件总装建模时，每个任务默认同时分析 3 批需求。此设置从下一次分析生效，不占用 SolidWorks 实例。</p>
+    <form className="resource-form resource-actions preference-unit-form" onSubmit={event => {
+      event.preventDefault(); void saveLimit(analysis, true);
+    }}>
+      <label>需求分析并发数 <select value={analysis} disabled={!data || busy} onChange={event => setAnalysisLimit(Number(event.target.value))}>
+        {[1, 2, 3, 4].map(value => <option key={value} value={value}>{value}</option>)}
+      </select></label>
+      <Button type="submit" disabled={!data || analysis === data.analysisLimit || busy}>保存并发数</Button>
     </form>
     <div className="sw-instance-table">
       <table><thead><tr><th>PID</th><th>归属</th><th>状态</th><th>当前任务</th></tr></thead>

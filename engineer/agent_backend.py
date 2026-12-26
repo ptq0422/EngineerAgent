@@ -93,10 +93,10 @@ from document_sources import load_parameter_sources
 from wps_document_workflow import (DocumentPlan, ReportPlan, plan_new_document, plan_source_report,
                                    plan_template_document)
 from solidworks_workflow import RadialPart, part_template, server_config
-from solidworks_background import instance_limit, watch_session
+from solidworks_background import analysis_limit, instance_limit, watch_session
 from solidworks_instances import SolidWorksInstanceRequest, SolidWorksInstances
 from solidworks_parallel import WORKERS, StaticBuildPlan, static_plan_manifest
-from solidworks_tools import (DEFAULT_PLANNING_TOOLS, ELLIPSE_SECTION_GUIDANCE, EXPLICIT_DOCUMENT_START, GUARDED_BODY_TOOLS, MAX_TOOL_QUERY, PLANE_REFERENCE_GUIDANCE, SKETCH_REFERENCE_GUIDANCE, SolidWorksOperation, SolidWorksSequence, SolidWorksToolQuery, active_document, capability_index, catalog_for,
+from solidworks_tools import (CIRCLE_INPUT_GUIDANCE, DEFAULT_PLANNING_TOOLS, ELLIPSE_SECTION_GUIDANCE, EXPLICIT_DOCUMENT_START, GUARDED_BODY_TOOLS, MAX_TOOL_QUERY, PLANE_REFERENCE_GUIDANCE, SKETCH_REFERENCE_GUIDANCE, SolidWorksOperation, SolidWorksSequence, SolidWorksToolQuery, active_document, capability_index, catalog_for,
                               SolidWorksPlanError, inspect_saved_model, inspect_saved_models,
                               search_catalog, stage_body_evidence,
                               revise_pending_operations, solidworks_output_paths, tool_definition, validate_guarded_sequence, validate_sequence)
@@ -104,14 +104,12 @@ from solidworks_graph import compile_graph, result_dependencies, group_native_ca
 from engineering_runtime import MAX_SOLIDWORKS_CONTINUATIONS
 from file_preview import uploaded_preview
 from solidworks_acceptance import SolidWorksAcceptanceRequest, run_operation
-from solidworks_acceptance_workflow import AcceptanceWorkflowRequest, run_acceptance
 from solidworks_evidence import acceptance_sources, pin_acceptance
 from solidworks_authoring_skills import STATIC_ASSEMBLY_GUIDANCE, guidance as authoring_guidance, planning_guidance
 from solidworks_inspection_skills import guidance as inspection_guidance
 from solidworks_requirement_plan import (conversation_references, current_modeling_stage, file_references, measurement_table,
                                          partition_requirements, plan_solidworks_requirements, prepare_static,
                                          request_text, scope_output_error, split_constraints)
-from solidworks_model_check import check_request
 from context_budget import compact_capability_index
 from workflow_routing import JOINT_FAMILY, SOLIDWORKS_EDIT_GUIDANCE, SubmissionAction, WorkflowBatchSubmission, WORKFLOW_NAMES
 from agent_outputs import conversation_directory, delivery_directory, drawing_title_for_delivery, open_location, output_directory, pick_folder, publish_output
@@ -346,7 +344,16 @@ class RequestModel(BaseModel):
     key: str = Field(max_length=4096, repr=False)
 
 
+class WpsChatContext(BaseModel):
+    baseId: UUID | None = None
+    templateId: UUID | None = None
+    threadTemplateId: UUID | None = None
+    taskIds: list[UUID] = Field(default_factory=list, max_length=8)
+
+
 class ChatRequest(BaseModel):
+    wps_context: WpsChatContext | None = None
+    analysis_model: str | RequestModel | None = Field(default=None, repr=False)
     model_profile: str | None = Field(default=None, max_length=100)
     reasoning_effort: ReasoningEffort | None = None
     stream: bool = False
@@ -365,7 +372,6 @@ class ChatRequest(BaseModel):
     visual_paths: list[str] = Field(default_factory=list, max_length=8)
     active_dwg: str | None = Field(default=None, max_length=1500)
     active_model: str | None = Field(default=None, max_length=1500)
-    solidworks_requirement_review: bool = False
     web_search: bool = True
 
 
@@ -1473,6 +1479,7 @@ async def request_continuation_plan(request_plan, planned_tasks, task_id):
 
 
 BATCH_GUIDANCE = (
+    CIRCLE_INPUT_GUIDANCE +
     "压力角作全局数值记录时，用 PressureAngle_deg 和纯数字，例如 20。角度尺寸另按核实的单位绑定。"
     "坐标转换引用退出后的草图须含构造几何或实际轮廓。只需投影时可在编辑状态引用 create_sketch 返回的真实名称。"
     "独立滚珠先用 list_bodies 核对，再用 move_copy_body 围绕实测轴心旋转复制。齿槽这类特征可用 pattern_circular。"
@@ -1540,7 +1547,6 @@ async def replan_solidworks_task(task, models, *, repair_order=None):
     body = ChatRequest(user_id=task["owner"], thread_id=task["thread"], workspace_path=plan["outputFolder"],
                        project_path=origin.get("project_path"), project_description=origin.get("project_description", ""),
                        attachment_ids=origin.get("attachment_ids", []), web_search=False,
-                       solidworks_requirement_review=bool(task.get("checkAfterDelivery") or plan.get("modelCheckRequest")),
                        visual_paths=origin.get("visual_paths", []), workspace=origin.get("workspace"),
                        messages=origin.get("requests") or [{"role": "user", "content": origin.get("content") or plan["outputTitle"]}])
     token = REQUEST_MODEL.set(profile)
@@ -1577,6 +1583,22 @@ async def replan_solidworks_task(task, models, *, repair_order=None):
         })
     finally:
         TEXT_STREAM.reset(stream)
+        REQUEST_REASONING_EFFORT.reset(effort_token)
+        REQUEST_MODEL.reset(token)
+
+
+@contextmanager
+def analysis_model_scope(model):
+    if not model:
+        yield
+        return
+    if isinstance(model, str) and model not in available_models():
+        raise HTTPException(422, "轻量级模型已不可用，请在模型接入设置中重新选择。")
+    token = REQUEST_MODEL.set(model.model_dump() if isinstance(model, RequestModel) else model)
+    effort_token = REQUEST_REASONING_EFFORT.set(None)
+    try:
+        yield
+    finally:
         REQUEST_REASONING_EFFORT.reset(effort_token)
         REQUEST_MODEL.reset(token)
 
@@ -2064,11 +2086,6 @@ async def _plan_chat(body, origin, audit, *, continuation=None, workflow_action=
             elif context.get("solidworks_motion_intent", {}).get("parameters"):
                 payload["modelRequirements"] = {**payload["modelRequirements"], "parameters": [
                     *payload["modelRequirements"]["parameters"], *context["solidworks_motion_intent"]["parameters"]]}
-            if body.solidworks_requirement_review and payload.get("stageKind") != "diagnostic" and sw_action_name != "solidworks_drawing":
-                payload["modelCheckRequest"] = check_request(
-                    history, model_sources, instruction, stage=current_modeling_stage(modeling_scope) if modeling_scope else None)
-            else:
-                payload.pop("modelCheckRequest", None)
             if isinstance(profile := REQUEST_MODEL.get(), str):
                 payload.setdefault("repairProfile", profile)
         planned_tasks[family] = {"kind": kind, "plan": payload}
@@ -2547,7 +2564,8 @@ async def _plan_chat(body, origin, audit, *, continuation=None, workflow_action=
         if _legacy_stage_options.get("resume_task_id"):
             return {"error": "已取消从失败任务的保存点继续执行。可以以已保存的模型文件为输入创建新任务。"}
         solidworks_draft = {"output_title": output_title, "operations": deepcopy(operations), "expected_document": expected_document,
-                            "final_verification": final_verification or {}, "delivery_progress": delivery_progress,
+                            "final_verification": {} if final_verification is None else final_verification,
+                            "delivery_progress": delivery_progress,
                             "acceptance_bindings": acceptance_bindings or []}
         rejected_solidworks_node = None
         catalog = {}
@@ -2643,6 +2661,8 @@ async def _plan_chat(body, origin, audit, *, continuation=None, workflow_action=
             field = "/".join(map(str, first["loc"]))
             solidworks_plan_error = f"SolidWorks 任务单 {field}：{first['msg']}"
             loc = first["loc"]
+            if loc == ("final_verification", "input_data"):
+                solidworks_plan_error = "final_verification 多嵌套了一层 input_data，请直接填写其内部验收字段并重新提交任务单。"
             if len(loc) >= 2 and loc[0] == "operations" and isinstance(loc[1], int):
                 invalid = solidworks_draft["operations"][loc[1]]
                 if isinstance(invalid, dict) and isinstance(invalid.get("id"), str):
@@ -2663,6 +2683,7 @@ async def _plan_chat(body, origin, audit, *, continuation=None, workflow_action=
                   "project_path": body.project_path, "project_description": body.project_description}
         if modeling_scope:
             origin.update(visual_paths=body.visual_paths, workspace=body.workspace)
+        verification = sequence.final_verification.explicit_inputs()
         payload = {
             "outputTitle": sequence.output_title, "operations": operations, "taskGraph": task_graph, "expectedDocument": expected_document,
             "nativeDrawingRequested": native_drawing,
@@ -2671,7 +2692,7 @@ async def _plan_chat(body, origin, audit, *, continuation=None, workflow_action=
             "pinActive": pins_active, "outputNames": output_names, "outputFolder": folder, "organizeOutputs": True,
             "inputFolder": source_workspace or folder,
             "continuationRequest": origin,
-            **({"finalVerification": sequence.final_verification} if sequence.final_verification else {}),
+            **({"finalVerification": verification} if verification else {}),
             **({"acceptanceBindings": [row.model_dump(exclude_none=True) for row in sequence.acceptance_bindings]}
                if sequence.acceptance_bindings else {}),
             **({"deliveryProgress": sequence.delivery_progress.model_dump(), "autoAdvance": True}
@@ -3161,17 +3182,23 @@ async def _plan_chat(body, origin, audit, *, continuation=None, workflow_action=
             }
         return result
 
-    model_sources = []
-
     def solidworks_requirement_workflow():
+        if scoped_continuation and modeling_scope:
+            stage = current_modeling_stage(modeling_scope)
+            if stage["assemblies"]:
+                return "assembly"
+            if len(stage["parts"]) > 1:
+                return "parallel"
         if continuation:
             return "continuation"
+        if sw_action_name == "solidworks_parallel":
+            return "parallel"
+        if sw_action_name == "solidworks_assembly":
+            return "assembly"
         if native_drawing:
             return "drawing"
         if sw_action_name == "solidworks_edit":
             return "edit"
-        if sw_action_name == "solidworks_assembly":
-            return "assembly"
         return "part"
 
     async def prepare_solidworks_requirements():
@@ -3247,18 +3274,26 @@ async def _plan_chat(body, origin, audit, *, continuation=None, workflow_action=
 
         if body.project_description:
             references.append(("项目说明", body.project_description))
-        model_sources.extend(references)
 
         async def lookup(query):
             return await standards(StandardsQuery(query=query, kind="all"))
 
-        table = await plan_solidworks_requirements(
-            latest_request, [row["content"] for row in history if row["role"] == "user"],
-            references=references, search_standards=lookup,
-            conversation=[{**row, "content": request_text(row["content"])} for row in history],
-            modeling_scope=modeling_scope, previous_outputs=solidworks_saved_tasks,
-            workflow=solidworks_requirement_workflow(),
-        )
+        workflow = solidworks_requirement_workflow()
+        analysis_options = {}
+        if workflow in {"parallel", "assembly"}:
+            directory = DATA / "solidworks"
+            scope_key = sha256(f"{body.user_id}/{body.thread_id}".encode()).hexdigest()
+            analysis_options = dict(concurrency=analysis_limit(directory),
+                                    checkpoint_dir=directory / "requirement-batches" / scope_key,
+                                    requested_parts=sw_step.part_ids if sw_step else [])
+        with analysis_model_scope(body.analysis_model):
+            table = await plan_solidworks_requirements(
+                latest_request, [row["content"] for row in history if row["role"] == "user"],
+                references=references, search_standards=lookup,
+                conversation=[{**row, "content": request_text(row["content"])} for row in history],
+                modeling_scope=modeling_scope, previous_outputs=solidworks_saved_tasks,
+                workflow=workflow, **analysis_options,
+            )
         if scope := table.pop("modelingScope", None):
             modeling_scope = scope
             context["solidworks_modeling_stage"] = current_modeling_stage(scope)
@@ -3704,7 +3739,10 @@ async def _plan_chat(body, origin, audit, *, continuation=None, workflow_action=
         "specification 和 quote 保留原文，comparison 记录明确的单位和公差，conditions 保存单位和公差依据。"
         "工具需要其他单位时可按已确认单位换算。明确来源冲突或必需值仍缺失时，请按澄清流程核对。"
         "rule 是程序编译的测量计划。对形成成品孔组、圆角等的节点填写 measurement_ids，"
-        "只登记该特征完整覆盖的测项 ID，子组与整组不一致时不填。禁止将 P 编号写入共享规格 acceptance_bindings。"
+        "feature_span、feature_height 绑定形成目标主体或凸台的特征，hole_depth 绑定切孔特征，"
+        "distance 登记到两个基准特征。model_span 为整件测项，不挂到局部特征。"
+        "count 数量项按 instanceLabels 核对范围，绑定形成该组的全部成品特征，分步成形时各相关节点登记同一数量 ID。"
+        "其他测项只登记该特征完整覆盖的 ID，子组与整组不一致时不填。禁止将 P 编号写入共享规格 acceptance_bindings。"
         "为影响必要参数的特征和草图指定能体现其实际用途的名称，便于保存后定位原生尺寸。"
         "用户要求依据规范库或设计知识库且表中缺少相关依据时，可用 search_standards 补查原文。"
         "新建圆盘、圆环和均布通孔轮毂优先走 create_solidworks_part 复验流程。"
@@ -4277,11 +4315,6 @@ async def _plan_chat(body, origin, audit, *, continuation=None, workflow_action=
             draft = planned_tasks[family]
             if family == "solidworks" and solidworks_dwg_readings:
                 draft["plan"]["dwgReferences"] = list(solidworks_dwg_readings.values())
-                if check := draft["plan"].get("modelCheckRequest"):
-                    for dwg in solidworks_dwg_readings.values():
-                        dims = [item for item in dwg.get("entities", ()) if "dimension" in str(item.get("type")).lower()]
-                        if dims:
-                            check["sources"].append([dwg["source"] + " · DWG 标注", json.dumps(dims, ensure_ascii=False)])
             if draft["kind"] == "solidworks_mcp":
                 plan = draft["plan"]
                 bindings = plan.pop("acceptanceBindings", [])
@@ -4641,10 +4674,6 @@ async def solidworks_acceptance(body: SolidWorksAcceptanceRequest):
     return await run_operation(body, service, tool)
 
 
-async def solidworks_acceptance_workflow(body: AcceptanceWorkflowRequest):
-    return await run_acceptance(body, service, tool)
-
-
 async def ensure_solidworks(worker=1):
     return await SOLIDWORKS_INSTANCES.ensure(DATA / "solidworks", worker, desktop_executable("solidworks"), WORKERS)
 
@@ -4692,12 +4721,12 @@ async def lifespan(app):
     finally:
         maintenance.cancel()
         await asyncio.gather(maintenance, return_exceptions=True)
-        from engineering_runtime import CHECK_JOBS, CONTINUATION_JOBS, FAILURE_NOTE_JOBS, JOBS
+        from engineering_runtime import PART_REVIEW_JOBS, CONTINUATION_JOBS, FAILURE_NOTE_JOBS, JOBS
         pending = [job for job in JOBS.values() if not job.done()]
         for job in pending:
             job.cancel()
         await asyncio.gather(*pending, return_exceptions=True)
-        notes = [*FAILURE_NOTE_JOBS.values(), *CONTINUATION_JOBS.values(), *CHECK_JOBS.values()]
+        notes = [*FAILURE_NOTE_JOBS.values(), *CONTINUATION_JOBS.values(), *PART_REVIEW_JOBS.values()]
         for note in notes:
             note.cancel()
         await asyncio.gather(*notes, return_exceptions=True)
@@ -4712,7 +4741,6 @@ app = Starlette(
         Route("/file-preview", preview_file, methods=["POST"]),
         Route("/solidworks-tools", solidworks_tool_directory, methods=["POST"]),
         Route("/solidworks-op", endpoint(SolidWorksAcceptanceRequest, solidworks_acceptance), methods=["POST"]),
-        Route("/solidworks-acceptance", endpoint(AcceptanceWorkflowRequest, solidworks_acceptance_workflow), methods=["POST"]),
         Route("/solidworks-instances", endpoint(SolidWorksInstanceRequest, solidworks_instances), methods=["POST"]),
         Route("/chat", endpoint(ChatRequest, chat), methods=["POST"]),
         Route("/chat-attachment", endpoint(ChatAttachment, extract_chat_attachment), methods=["POST"]),

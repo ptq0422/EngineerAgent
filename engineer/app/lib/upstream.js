@@ -50,8 +50,8 @@ async function requestOnce(connection, mode, messages, signal, timeout, workspac
       body: JSON.stringify(model ? { model: name, messages, ...(context.onDelta && { stream: true }) } : {
         messages, thread_id: context.threadId || "initial", request_id: context.requestId || "", cad_template: context.cadTemplate || null, model_config_override: context.modelConfig, ...(workspace && { workspace }), ...(context.projectDescription && { project_description: context.projectDescription }),
         ...(localUserId && { user_id: localUserId, model_profile: context.modelProfile, stream: Boolean(context.onActivity || context.onHeartbeat), activity_id: context.activityId, workspace_path: context.workspacePath, project_path: context.projectPath, active_dwg: context.activeDwg, active_model: context.activeModel,
-          web_search: context.webSearch, reasoning_effort: context.reasoningEffort,
-          solidworks_requirement_review: context.solidworksRequirementReview === true,
+          wps_context: context.wpsContext, web_search: context.webSearch, reasoning_effort: context.reasoningEffort,
+          analysis_model: context.analysisModel,
           attachment_ids: context.attachmentIds, visual_paths: context.visualPaths }),
       }),
     });

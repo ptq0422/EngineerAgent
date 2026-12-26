@@ -171,7 +171,16 @@ def ability(function, description, parameters, *, strict_input=False):
     return LocalFunction(card=card, func=observed)
 
 
-async def run_react(query, instructions, *tools, max_iterations=DEFAULT_REACT_ITERATIONS, completed=None):
+def _response_format(output_schema):
+    if output_schema is None:
+        return None
+    return {"type": "json_schema", "json_schema": {
+        "name": output_schema.get("title") or "structured_output", "schema": output_schema, "strict": True,
+    }}
+
+
+async def run_react(query, instructions, *tools, max_iterations=DEFAULT_REACT_ITERATIONS, completed=None,
+                    output_schema=None):
     now = asyncio.get_running_loop().time()
     deadline = min(PLANNING_DEADLINE.get() or now + AGENT_TIMEOUT, now + AGENT_TIMEOUT)
     if deadline <= now:
@@ -180,6 +189,9 @@ async def run_react(query, instructions, *tools, max_iterations=DEFAULT_REACT_IT
     model_name = selected if isinstance(selected, str) else DEFAULT_MODEL
     try:
         client, request = model_configs(model_name)
+        response_format = _response_format(output_schema)
+        if response_format:
+            request = request.model_copy(update={"response_format": response_format})
     except (KeyError, ValueError) as exc:
         raise HTTPException(503, f"请检查本地模型配置（{model_name}）。") from exc
     agent = EngineeringAgent(card=AgentCard(

@@ -39,7 +39,6 @@ class TaskStore:
         self.path = self.root / 'tasks.sqlite3'
         with self.connect() as db:
             db.execute('CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, owner TEXT, thread TEXT, request_key TEXT, document TEXT, UNIQUE(owner,thread,request_key))')
-            db.execute('CREATE TABLE IF NOT EXISTS staged_model_checks (task_id TEXT PRIMARY KEY, request TEXT NOT NULL)')
             db.execute('CREATE TABLE IF NOT EXISTS solidworks_deliveries (id TEXT PRIMARY KEY, owner TEXT, thread TEXT, titles TEXT)')
             db.execute('''CREATE TABLE IF NOT EXISTS cad_requests (
                 id INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT, thread TEXT, request_key TEXT, document TEXT)''')
@@ -98,14 +97,9 @@ class TaskStore:
             status = 'awaiting_confirmation'
             conversation_intro = ""
         delivery = None
-        check_request = None
         if kind == 'solidworks_mcp' and plan.get('deliveryProgress'):
             progress = plan['deliveryProgress']
             plan = {**plan, 'autoAdvance': True}
-            if is_batch(plan):
-                check_request = plan.pop('modelCheckRequest', None)
-                if check_request:
-                    plan.pop('solidworksRequirementReview', None)
             if not plan.get('deliveryId'):
                 plan['deliveryId'] = str(uuid4())
                 delivery = (plan['deliveryId'], str(owner), thread, json.dumps(progress['titles'], ensure_ascii=False))
@@ -120,8 +114,6 @@ class TaskStore:
                 project["id"] = task["id"]
         if kind == 'solidworks_mcp' and is_part_batch(plan):
             task['partBatch'] = True
-        if check_request:
-            task['checkAfterDelivery'] = True
         task['events'].append({'at': now(), 'status': status})
         if conversation_intro:
             task['conversationIntro'] = conversation_intro
@@ -133,8 +125,6 @@ class TaskStore:
             row = db.execute('SELECT document FROM tasks WHERE owner=? AND thread=? AND request_key=?',
                              (str(owner), thread, request_key)).fetchone()
             return json.loads(row['document'])
-        if check_request:
-            db.execute('INSERT INTO staged_model_checks VALUES (?,?)', (task['id'], json.dumps(check_request, ensure_ascii=False)))
         project = task["plan"].get("mechanicalProject", {})
         part_repair = not project and task["plan"].get("staticRepair")
         if project.get("parent") or part_repair:
@@ -166,12 +156,6 @@ class TaskStore:
                     record['events'].append({'at': now(), 'status': 'superseded'})
                     db.execute('UPDATE tasks SET document=? WHERE id=?', (json.dumps(record, ensure_ascii=False), item['id']))
         return task
-
-    def staged_check_request(self, task):
-        with self.connect() as db:
-            row = db.execute("SELECT request FROM staged_model_checks c JOIN tasks t ON t.id=c.task_id "
-                             "WHERE t.id=? AND t.owner=?", (task["id"], str(task["owner"]))).fetchone()
-        return json.loads(row["request"]) if row else task["plan"].get("modelCheckRequest")
 
     def get(self, owner, task_id):
         with self.connect() as db:
@@ -389,10 +373,9 @@ class TaskStore:
                 OR json_extract(document, '$.continuation.status')='planning') LIMIT 1""",
                 (task["owner"], task["thread"], task["plan"]["deliveryId"])).fetchone() is not None
 
-    def running_checks(self):
+    def running_part_reviews(self):
         with self.connect() as db:
-            rows = db.execute("""SELECT document FROM tasks WHERE json_extract(document, '$.modelCheck.status')='running'
-                OR json_extract(document, '$.backgroundReview')='running'""")
+            rows = db.execute("""SELECT document FROM tasks WHERE json_extract(document, '$.backgroundReview')='running'""")
             return [json.loads(row['document']) for row in rows]
 
     def stoppable_in_thread(self, owner, thread):
@@ -400,7 +383,6 @@ class TaskStore:
             rows = db.execute("""SELECT document FROM tasks WHERE owner=? AND thread=? AND (
                 json_extract(document, '$.status') IN ('queued', 'executing', 'verifying')
                 OR json_extract(document, '$.continuation.status')='planning'
-                OR json_extract(document, '$.modelCheck.status')='running'
                 OR json_extract(document, '$.backgroundReview')='running'
                 OR EXISTS (SELECT 1 FROM json_each(document, '$.failureNotes')
                            WHERE json_extract(value, '$.status')='pending'))""", (str(owner), thread)).fetchall()

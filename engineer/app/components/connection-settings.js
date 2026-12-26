@@ -4,6 +4,7 @@ import Button from "./ui/button";
 import Icon from "./ui-icon";
 import IconButton from "./ui/icon-button";
 import { useRef, useState } from "react";
+import { modelChoices } from "../lib/model-choices";
 
 function ConnectionForm({ mode, current, onSaved, pending, setPending }) {
   const model = mode === "model";
@@ -83,13 +84,39 @@ export default function ConnectionSettings({ settings, onSaved, onModelConfigure
   const [editing, setEditing] = useState("");
   const [version, setVersion] = useState(0);
   const [notice, setNotice] = useState("");
+  const [analysisStatus, setAnalysisStatus] = useState("");
+  const choices = modelChoices(settings);
+  const analysisId = settings.analysisProfileId || "";
   const current = mode === "agent" ? settings.agent :
     settings.models.find(profile => profile.id === editing) ?? settings.modelDefaults;
+
+  async function selectAnalysisModel(profileId) {
+    setPending("analysis");
+    setAnalysisStatus("正在保存…");
+    try {
+      const response = await fetch("/api/connections", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode: "analysis", profileId }),
+      });
+      const result = await response.json();
+      if (!response.ok) {
+        setAnalysisStatus(result.error || "保存失败，请重试。");
+        return;
+      }
+      onSaved(result.settings, "analysis");
+      setAnalysisStatus(profileId ? "已保存，下次意图识别或需求分析时生效。" : "已恢复跟随对话模型。");
+    } catch {
+      setAnalysisStatus("无法连接本地服务，请重试。");
+    } finally {
+      setPending("");
+    }
+  }
 
   return <>
     <button type="button" className="settings-toggle icon-label" data-tutorial-target="connect" aria-label="模型接入" aria-haspopup="dialog" title="管理大模型连接配置" onClick={() => {
       saved.current = false;
       setNotice("");
+      setAnalysisStatus("");
       setVersion(value => value + 1);
       dialog.current.showModal();
     }}><Icon name="cpu" /><span>模型接入</span></button>
@@ -103,6 +130,22 @@ export default function ConnectionSettings({ settings, onSaved, onModelConfigure
           <IconButton icon="close" label="关闭模型接入设置" disabled={pending} onClick={() => dialog.current.close()} />
         </div>
         <p className="settings-note" id="settings-description">配置加密保存在本地服务中。使用同一浏览器打开此工作台，重启后也可继续使用。</p>
+        <div className="model-profile-picker">
+          <label htmlFor="analysis-model">轻量级模型</label>
+          <select id="analysis-model" aria-describedby="analysis-model-help" value={analysisId}
+            disabled={Boolean(pending || settings.presetsLoading)} onChange={event => selectAnalysisModel(event.target.value)}>
+            <option value="">跟随对话模型</option>
+            {analysisId && !choices.some(item => item.value === `model:${analysisId}`) &&
+              <option disabled value={analysisId}>已选模型暂不可用</option>}
+            {choices.map(({ value, name }) => {
+              const id = value.slice("model:".length);
+              const custom = settings.models.find(item => item.id === id);
+              return <option key={id} value={id}>{name} · {custom ? new URL(custom.url).host : id === "default" ? "默认" : "预设"}</option>;
+            })}
+          </select>
+          <small id="analysis-model-help">用于意图识别、SolidWorks 需求分析和局部纠错。主对话、建模及参数验收仍使用对话模型。</small>
+          {analysisStatus && <small role="status">{analysisStatus}</small>}
+        </div>
         {mode === "model" && <label className="model-profile-picker">模型配置
           <select value={editing} disabled={pending} onChange={event => { setEditing(event.target.value); setNotice(""); }}>
             <option value="">新增模型</option>
@@ -111,6 +154,7 @@ export default function ConnectionSettings({ settings, onSaved, onModelConfigure
         </label>}
         <ConnectionForm key={`${mode}-${editing}-${version}`} mode={mode} current={current}
           pending={pending} setPending={setPending} onSaved={(next, savedMode, reset, profileId) => {
+            setAnalysisStatus(reset && analysisId === profileId ? "轻量级模型已恢复跟随对话模型。" : "");
             saved.current = savedMode === "model" && !reset;
             if (savedMode === "model") setEditing(reset ? "" : profileId);
             onSaved(next, savedMode, reset, profileId);

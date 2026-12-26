@@ -2,6 +2,7 @@
 
 import { Fragment, useEffect, useId, useRef, useState } from "react";
 import CadVisualReview from "./cad-visual-review";
+import { requirementView } from "../lib/solidworks-requirements.mjs";
 import SolidWorksToolDirectory from "./solidworks-tool-directory";
 import SolidWorksParallelProgress from "./solidworks-parallel-progress";
 import SolidWorksRetry from "./solidworks-retry";
@@ -18,7 +19,7 @@ import ToolCallList from "./tool-call-card";
 import { solidWorksFirstFailure, solidWorksReviewSteps } from "../lib/solidworks-review";
 import useThreadTasks, { activeTaskStatuses } from "../hooks/use-thread-tasks";
 import { WebReferences } from "./web-reference";
-import TaskAcceptance, { AcceptanceProgress, CadDeliveryStatus, hasTaskAcceptance, SolidWorksConditions, TaskVersion, taskValue } from "./task-acceptance";
+import TaskAcceptance, { AcceptanceProgress, CadDeliveryStatus, hasTaskAcceptance, RequirementSourceCell, SolidWorksConditions, TaskVersion, taskValue } from "./task-acceptance";
 import TaskReviewSummary, { modificationScopes } from "./task-review-summary";
 import { templateProfileSummary } from "../lib/cad-template-profile";
 import { TaskExecutionTime } from "./engineering-time";
@@ -135,27 +136,28 @@ function AnnotationTable({ geometry }) {
 
 function SolidWorksRequirements({ requirements, title = "必要建模参数" }) {
   const { parameters, notice } = requirements;
+  const { rows, target, source, unit } = requirementView(parameters);
+  const summary = [target && "对象 " + target, unit && "尺寸单位 " + unit, source && "来源 " + source].filter(Boolean);
   return <section aria-label={title}>
     <h4>{title}</h4>
     {notice && <p>{notice}</p>}
-    <SolidWorksConditions conditions={requirements.conditions} />
+    {summary.length > 0 && <p>{summary.join("　·　")}</p>}
+    <SolidWorksConditions conditions={requirements.conditions} commonTarget={target} />
     {requirements.rejected?.map((item, i) => <p key={i}>来源待核对 · {item.parameter} · {item.reason}</p>)}
     {parameters.length ? <div className="confirmation-scroll" role="region" tabIndex={0} aria-label="必要建模参数表">
       <table>
-        <thead><tr><th scope="col">对象</th><th scope="col">参数</th><th scope="col">规格</th><th scope="col">来源</th></tr></thead>
-        <tbody>{parameters.map(({ id, target, parameter, specification, source, quote, criteria, comparison, rule }) =>
-          <tr key={id ?? JSON.stringify([target, parameter, specification, source, quote])}>
-            <td>{target || "—"}</td>
+        <thead><tr>{!target && <th scope="col">对象</th>}<th scope="col">参数</th><th scope="col">规格</th>
+          <th scope="col">来源与规格原文</th></tr></thead>
+        <tbody>{rows.map(({ id, target: owner, parameter, specification, criteria, comparison, rule }, index) =>
+          <tr key={id || index}>
+            {!target && <td>{owner || "—"}</td>}
             <th scope="row">{parameter}{id && <small>{id}</small>}</th>
             <td>{specification}{rule?.instances > 1 && <small>逐一核对 {rule.instances} 处</small>}{criteria && <small>验收条件</small>}
-              {comparison?.unit && <small>单位 {comparison.unit === "count"
+              {comparison?.unit && comparison.unit !== unit && <small>单位 {comparison.unit === "count"
                 ? (rule?.op === "component_type_count" ? "种" : "个") : comparison.unit}</small>}
               {comparison?.tolerance != null && <small>允许偏差 ±{comparison.tolerance}{" "}
                 {comparison.toleranceUnit ?? comparison.unit}</small>}</td>
-            <td>{source}<small>{quote}</small>
-              {[comparison?.unitSource, comparison?.toleranceSource].map((basis, index) =>
-                basis && (basis.source !== source || basis.quote !== quote) &&
-                  <small key={index}>{basis.source} · {basis.quote}</small>)}</td>
+            <RequirementSourceCell row={rows[index]} />
           </tr>
         )}</tbody>
       </table>
@@ -236,6 +238,7 @@ export function TaskReviewDialog({ task, tasks = [], threadId, currentVersion, v
   }, [task.id, view]);
 
   return <dialog data-cad-acceptance={acceptance && ["create", "modify"].includes(task.kind) || undefined}
+    data-model-acceptance={acceptance && solidworks || undefined}
     data-cad-review={["create", "modify"].includes(task.kind) || undefined}
     className={`task-review-dialog engineering-review-dialog${task.plan.parallelBuild ? " engineering-review-dialog--parallel" : ""}`}
     ref={dialog} aria-labelledby={titleId} data-tutorial-task={task.id}
@@ -243,8 +246,7 @@ export function TaskReviewDialog({ task, tasks = [], threadId, currentVersion, v
     <div className="task-review-frame">
       <header className="task-review-header">
         <div>
-          <span className="task-review-context">{acceptance && task.modelCheck ? "模型校核智能体"
-            : acceptance && isBuildInspection(task) ? "建模检查" : task.plan.motionTask ? (acceptance ? "运动验收" : "运动任务单")
+          <span className="task-review-context">{acceptance && isBuildInspection(task) ? "建模检查" : task.plan.motionTask ? (acceptance ? "运动验收" : "运动任务单")
             : task.plan.staticRepair ? (acceptance ? "修复验收" : "静态修复工单")
             : task.plan.stageKind === "static" ? "静态建模任务单"
             : acceptance ? (solidworks ? "模型验收" : "图纸验收") : "任务单"}</span>
@@ -377,6 +379,7 @@ function ResultRow({ task, threadId, currentVersion, onAcceptance }) {
     <span className="result-icon"><Icon name={wps ? "file" : "drawing"} /></span>
     <div className="result-description">
       <div className="result-name" title={name}>{name}</div>
+      {wps && task.result?.draft && <small className="task-warning">草稿 · {task.result.reviewWarnings.length} 项待复核，请查看任务单</small>}
       {!wps && <CadDeliveryStatus task={task} compact />}
       {task.reportOutdated && <small className="task-warning">历史报告，仅适用于修订前的图纸</small>}
       {!wps && <TaskVersion task={task} currentVersion={currentVersion} result showDesktop={cadResult} />}
@@ -385,8 +388,8 @@ function ResultRow({ task, threadId, currentVersion, onAcceptance }) {
     </div>
     <div className="result-actions" data-tutorial-artifact={task.result?.cadId}>
       {wps
-        ? <WorkbenchPreviewButton name={name} path={task.result?.savedPath} url={fileUrl + "&preview=1"}
-            tutorialTarget="wps-result-open" />
+        ? (task.plan.planVersion === 2 && !task.result?.preview ? null : <WorkbenchPreviewButton name={name} path={task.result?.savedPath} url={fileUrl + "&preview=1"}
+            tutorialTarget="wps-result-open" />)
         : <Button variant={cadResult ? "secondary" : "ghost"} size="sm" icon="eye" aria-label={"预览 " + name}
             aria-controls="workbench-preview" onClick={() => openTaskDrawing(task, threadId, name)}>预览</Button>}
       {!wps && <Button icon="task" size="sm" aria-haspopup="dialog" data-tutorial-target="acceptance-open"
@@ -700,14 +703,27 @@ function Plan({ task, threadId, refresh, currentVersion, closeReview, showSucces
         </tr>)}</tbody>
       </table></div>
       : <>
+      {plan.planVersion === 2 && <section aria-label="WPS 编制与检查">
+        <h4>{plan.mode === "revise" ? "修改底稿" : "编制文档"} · {plan.template?.name}</h4>
+        <p>{plan.selectionReason} · {plan.replacements.length} 处编辑</p>
+        {task.result?.quality && <p>{task.result.draft ? "草稿已生成，需复核" : "文件校验通过"} · {task.result.quality.tables} 张表 · {task.result.quality.images} 幅图
+          {task.result.quality.pages ? " · 预览 " + task.result.quality.pages + " 页" : " · 无可用预览"}</p>}
+        {(task.result?.reviewWarnings ?? plan.reviewWarnings)?.length > 0 && <details open>
+          <summary>待核对事项</summary>
+          <ul>{(task.result?.reviewWarnings ?? plan.reviewWarnings).map((warning, i) => <li key={i}>{warning}</li>)}</ul>
+        </details>}
+      </section>}
       {plan.projectSources?.length > 0 && <details><summary>项目资料 · {plan.projectSources.length}</summary>
-        <ul>{plan.projectSources.map(source => <li key={source.id}>{source.path} · {source.section}</li>)}</ul>
+        <ul>{plan.projectSources.map(source => <li key={source.id}>{source.id} · {source.path} · {source.section}</li>)}</ul>
       </details>}
       <section aria-label="设计文档章节"><h4>设计文档章节</h4>
         {plan.replacements.map((row, index) => <details className="wps-section" key={index}>
-          <summary>{row.section || row.old_text}{row.source_ids?.length > 0 && <small>{row.source_ids.join(" · ")}</small>}</summary>
-          <small>{row.old_text ? `模板位置 · ${row.old_text}` : "追加到模板末尾"}</small>
-          <p>{row.new_text || "（清空）"}</p>
+          <summary>{row.target && row.target + " · "}{row.section || row.old_text || ({text:"段落", rows:"表格", acceptance:"验收表", image:"插图"})[row.op]}{row.source_ids?.length > 0 && <small>{row.source_ids.join(" · ")}</small>}</summary>
+          <small>{row.target ? row.style : row.old_text ? `模板位置 · ${row.old_text}` : "追加到模板末尾"}</small>
+          {row.rows?.length ? <div className="confirmation-scroll"><table>
+            <caption>从第 {row.row} 行起替换 {row.count} 行</caption>
+            <tbody>{row.rows.map((cells, i) => <tr key={i}>{cells.map((value, j) => <td key={j}>{value}</td>)}</tr>)}</tbody>
+          </table></div> : <p>{row.image_id ? plan.images[row.image_id]?.name : row.new_text || "（清空）"}</p>}
         </details>)}
       </section>
     </>)}
@@ -891,7 +907,7 @@ export default function EngineeringPanel({ threadId, onDelivered, tasks: threadT
           <TaskStatus task={task} />
           <Icon name="chevron" />
         </button>
-        {task.kind.startsWith("solidworks") && (task.modelCheck || task.status === "verifying" ||
+        {task.kind.startsWith("solidworks") && (task.status === "verifying" ||
           (task.status === "executing" && task.parallelProgress?._model?.preview)) &&
           <div className="sw-task-list-actions">
             <SolidWorksLiveButton task={task} />

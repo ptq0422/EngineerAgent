@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { rowSources } from "../lib/solidworks-requirements.mjs";
 import dynamic from "next/dynamic";
 import { useOpenPartPreview } from "../lib/chat-context";
 import Icon from "./ui-icon";
@@ -59,7 +60,7 @@ export function MotionRequirements({ rows = [], motion }) {
         return <div key={row.id} className="sw-motion-binding">
           <span><b>{row.id}</b>　{row.parameter}</span>
           <strong>{row.specification}{unit && !String(row.specification).includes(unit) && !/°/.test(row.specification) ? " " + unit : ""}</strong>
-          {row.source && <small>{row.source}</small>}
+          {row.source && <small>{rowSources(row)}</small>}
           {deferred[row.id] && <small>待复核 · {deferred[row.id]}</small>}
         </div>;
       })}

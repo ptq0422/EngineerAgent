@@ -4,7 +4,7 @@ import asyncio
 import json
 from pathlib import Path
 import re
-from uuid import NAMESPACE_URL, uuid5
+from uuid import uuid4
 
 from starlette.exceptions import HTTPException
 
@@ -12,7 +12,11 @@ from agent_activity import activity
 from agent_models import DEFAULT_MODEL, REQUEST_MODEL, REQUEST_REASONING_EFFORT, reasoning_efforts
 from agent_react import TEXT_STREAM
 from engineering_tasks import digest
-from solidworks_model_check import CAPABILITIES, VERDICTS, check_request, run_model_check
+from workflow_intent import conversation_only
+from workflow_routing import WorkflowStep
+from wps_engineering_context import evidence_sources, select_tasks
+from wps_template_resolver import resolve, wants_template
+from wps_document_assets import prepare_assets
 from solidworks_project import project_source, recovery_plan
 from solidworks_requirement_plan import conversation_references, request_text
 from workflow_routing import JOINT_FAMILY, ROUTING_PROMPT, WorkflowRouting, validate_steps
@@ -20,7 +24,7 @@ from workspace_search import find_workspace_files
 
 
 MOTION_QUESTION = "运动任务还需要确认。"
-SPECIAL = {"motion_selected", "motion_retest", "cad_inspect", "cad_review", "solidworks_inspect", "solidworks_resume",
+SPECIAL = {"motion_selected", "motion_retest", "cad_inspect", "cad_review", "solidworks_resume",
            "solidworks_retest", "wps_template"}
 
 
@@ -61,14 +65,6 @@ async def _motion_context(app, body):
     files.update((row["path"], row) for row in documents)
     return {"planningConversation": history, "planningDocuments": list(files.values()),
             "planningWorkspacePath": body.workspace_path, "planningProjectPath": body.project_path}
-
-
-async def _check_context(app, body, request, params, *, motion_only=False, context=None):
-    context = context or await _motion_context(app, body)
-    refs = [(d["path"], d.get("content")) for d in context.get("planningDocuments", ())]
-    refs.extend((p.get("source") or "工程参数", f"{p['name']} {p['value']} {p['unit']}") for p in params["rows"])
-    refs.append(("项目说明", body.project_description))
-    return check_request(context["planningConversation"], refs, request, motion_only=motion_only)
 
 
 def _task_files(tasks, suffixes):
@@ -194,7 +190,8 @@ async def route_chat(body, origin, audit, *, submitted_steps=None):
             prompt = body.messages[-2]
             if prompt.role == "assistant" and prompt.content.startswith((MOTION_QUESTION, app.WORKFLOW_CONFIRMATION)):
                 pending = app.pending_request(body.messages[:-2])
-        source, steps = await _semantic_steps(app, body, origin, refs, tasks, project, pending)
+        with app.analysis_model_scope(body.analysis_model):
+            source, steps = await _semantic_steps(app, body, origin, refs, tasks, project, pending)
         if source is not origin:
             if source.request_id:
                 audit.key = source.request_id
@@ -205,6 +202,18 @@ async def route_chat(body, origin, audit, *, submitted_steps=None):
             origin = source
             text = request_text(origin.content)
             refs = list(dict.fromkeys([*refs, *_references(origin, {".sldasm", ".sldprt", ".docx", ".dwg", ".xlsx"})]))
+    context = body.wps_context
+    selected = (context and (context.templateId or context.threadTemplateId or context.taskIds or context.baseId)
+                or any(ref.lower().endswith(".docx") for ref in refs))
+    if len(steps) <= 1:
+        action = steps[0].action if steps else "chat"
+        if action in {"wps_template", "wps_document", "wps_report"} and conversation_only(text):
+            steps = []
+        elif (action in {"chat", "wps_document", "wps_report", "workspace_write", "wps_template"}
+              and not (steps and steps[0].use_active_dwg) and wants_template(text, selected, action)):
+            steps = [WorkflowStep(action="wps_template", request=text)]
+        elif action == "wps_template" and re.search("不用模板|无需模板|不使用模板", text):
+            steps = [WorkflowStep(action="wps_document", request=text)]
     if not steps:
         return await app._plan_chat(body, origin, audit, workflow_action="chat")
     families = [JOINT_FAMILY.get(step.action) for step in steps]
@@ -226,19 +235,8 @@ async def route_chat(body, origin, audit, *, submitted_steps=None):
         if step.after is not None and prior is None:
             replies.append(_question(f"前置步骤尚未生成任务单，暂缓「{request}」。"))
             return
-        if prior and action == "solidworks_inspect" and prior[1] in ("solidworks", "solidworks_mcp"):
-            plan = prior[2]
-            check = await _check_context(app, body, request, params,
-                                         motion_only=bool(plan.get("motionTask") or plan.get("pendingMotion")))
-            if original := plan.get("modelCheckRequest"):
-                check["stage"] = original.get("stage")
-                check["sources"].extend(pair for pair in original["sources"] if pair not in check["sources"])
-            plan["modelCheckRequest"] = check
-            plan["solidworksRequirementReview"] = True
-            outputs[index] = prior
-            return
         if prior and action in {"workspace_write", "workspace", "research", "chat", "cad_inspect",
-                                "cad_review", "solidworks_inspect", "solidworks_batch_read"}:
+                                "cad_review", "solidworks_batch_read"}:
             # Immediate tools cannot consume a draft as if its files already existed.
             replies.append(_question(f"「{request}」需要等待前置任务实际完成，请在完成后再发起。"))
             return
@@ -274,11 +272,6 @@ async def route_chat(body, origin, audit, *, submitted_steps=None):
                     return
                 if subsequent_drawing:
                     add_motion_drawing(payload, params, bom)
-            if body.solidworks_requirement_review:
-                payload["modelCheckRequest"] = await _check_context(app, body, request, params, motion_only=True,
-                    context=payload if payload.get("planningConversation") else None)
-                if isinstance(profile := REQUEST_MODEL.get(), str):
-                    payload["repairProfile"] = profile
             entry = (key, "solidworks_mcp", payload, prior[0] if prior else None)
             batch.append(entry)
             outputs[index] = entry
@@ -296,25 +289,36 @@ async def route_chat(body, origin, audit, *, submitted_steps=None):
                 return
             mode = "resume" if action == "solidworks_resume" else "inspect"
             payload = await asyncio.to_thread(recovery_plan, target, params, mode, digest)
-            if body.solidworks_requirement_review or action in {"solidworks_retest", "motion_retest"}:
-                if not payload.get("modelCheckRequest"):
-                    payload["modelCheckRequest"] = await _check_context(app, body, request, params,
-                                                                         motion_only=bool(payload.get("motionTask")))
-            else:
-                payload.pop("modelCheckRequest", None)
             entry = (key, "solidworks_mcp", payload, prior[0] if prior else None)
             batch.append(entry)
             outputs[index] = entry
             return
-        if action in {"cad_inspect", "cad_review", "solidworks_inspect"}:
-            replies.append(await _read_workflow(app, body, action, request, refs, tasks))
+        if action in {"cad_inspect", "cad_review"}:
+            replies.append(await _read_cad_workflow(app, body, action, refs))
             return
         if action == "wps_template":
-            template = await asyncio.to_thread(_source_file, body, request, [p for p in refs if p.lower().endswith(".docx")], tasks, {".docx"})
-            if not template:
-                replies.append(_question("请引用要填充的 DOCX 模板，或在模板库选中模板后编制。"))
+            previous = app.STORE.for_request(body.user_id, body.thread_id, audit.key)
+            if len(steps) == 1 and len(previous) == 1 and previous[0]["kind"] == "wps":
+                entry = (key, "wps", previous[0]["plan"], None)
+                batch.append(entry)
+                outputs[index] = entry
                 return
-            payload = await _template_plan(app, body, template, request, key)
+            try:
+                docx = [p for p in refs if p.lower().endswith(".docx")]
+                image_refs = _references(origin, {".png", ".jpg", ".jpeg"})
+                match = await asyncio.to_thread(_source_file, body, request, docx, tasks, {".docx"})
+                if docx and not match:
+                    raise HTTPException(404, "引用的 DOCX 不可用，请在当前工作区重新选择。")
+                template = await asyncio.to_thread(resolve, app.WPS_ROOT, body, tasks, request, match)
+                template[2]["imageRefs"] = image_refs
+                sources = select_tasks(body, tasks, request)
+                evidence = await asyncio.to_thread(evidence_sources, sources)
+                payload = await _template_plan(app, body, template, request, evidence, sources)
+            except (HTTPException, ValueError) as exc:
+                if isinstance(exc, HTTPException) and exc.status_code not in (404, 409, 422):
+                    raise
+                replies.append(_question(str(exc.detail) if isinstance(exc, HTTPException) else str(exc)))
+                return
             entry = (key, "wps", payload, prior[0] if prior else None)
             batch.append(entry)
             outputs[index] = entry
@@ -442,7 +446,7 @@ def add_motion_drawing(plan, params, bom):
     plan["mechanicalProject"]["revision"] = revision(plan, params)
 
 
-async def _read_workflow(app, body, action, request, refs, tasks):
+async def _read_cad_workflow(app, body, action, refs):
     if action == "cad_review":
         return _question("请在已验收图纸的任务卡打开「图面复核」，预览要送审的全图或局部，并选择审图模型。")
     if action == "cad_inspect":
@@ -456,47 +460,34 @@ async def _read_workflow(app, body, action, request, refs, tasks):
             source=source, workspace_path=body.workspace_path or body.project_path))
         report = result["analysis"]
         return _question(f"已分析 {report['sourceName']}。可从图纸画布的「分析图纸」查看或下载 Excel 报告。")
-    model = await asyncio.to_thread(_source_file, body, request, [p for p in refs if p.lower().endswith((".sldasm", ".sldprt"))],
-                                    tasks, {".sldasm", ".sldprt"}, active=body.active_model)
-    if not model:
-        return _question("请打开或引用要校核的 SolidWorks 零件或总装。")
-    path, _, source = model
-    spec = await _check_context(app, body, request, app.STORE.parameters(body.user_id, body.thread_id))
-    evidence = (source or {}).get("result") or {}
-    files = [path]
-    if path.suffix.lower() == ".sldasm":
-        files.extend(p["path"] for p in evidence.get("parts", ()))
-    try:
-        with activity("step", "模型校核智能体 · 只读核对成品参数"):
-            result = await run_model_check(spec, files, app.service, app.tool, evidence=evidence)
-    except Exception:
-        return _question("模型校核未完成，请核对需求资料和模型文件后重试。")
-    if not result["rows"]:
-        return _question(f"{path.name} 未找到明确的对照规格。请给出目标参数或引用需求文件。")
-    lines = [f"**模型校核 · {path.name}**", " · ".join(f"{VERDICTS[k]} {v}" for k, v in result["counts"].items() if v)]
-    for kind, label in CAPABILITIES.items():
-        group = [r for r in result["rows"] if r["capability"] == kind]
-        if group:
-            lines.append(f"\n**{label}**")
-        for row in group:
-            actual = "、".join(f"{c['actual']} {c.get('unit', '')}" for c in row.get('checks', ()) if c.get('actual') is not None)
-            detail = row.get('detail') or next((c['detail'] for c in row.get('checks', ()) if c.get('detail')), '')
-            lines.append("- " + " · ".join(filter(None, [VERDICTS[row['status']], row['target'], row['parameter'],
-                         row['specification'], f"实测 {actual}" if actual else '', detail, row['source']])))
-    return _question("\n".join(lines))
 
 
-async def _template_plan(app, body, template, request, key):
+async def _template_plan(app, body, template, request, evidence, sources):
     import shutil
     from wps_document_workflow import plan_template_document
 
-    path, root, _ = template
-    task_id = uuid5(NAMESPACE_URL, f"{body.user_id}/{body.thread_id}/{key}")
+    path, title, info = template
+    root = body.project_path or body.workspace_path
+    # A concurrent replay must never overwrite the published task's working file.
+    task_id = uuid4()
     copy = app.WPS_ROOT / "tasks" / str(task_id) / "document.docx"
-    copy.parent.mkdir(parents=True, exist_ok=True)
-    pinned = app.STORE.pin(path)
+    copy.parent.mkdir(parents=True, exist_ok=False)
+    pinned = await asyncio.to_thread(app.STORE.pin, path)
+    if pinned["digest"] != info["digest"]:
+        raise HTTPException(409, "模板或底稿已更新，请重新规划。")
     await asyncio.to_thread(shutil.copyfile, pinned["snapshot"], copy)
+    info["request"] = request
+    images, references, warnings = await asyncio.to_thread(prepare_assets, body, sources, evidence, info, copy.parent)
+    info.pop("reference", None)
+    info.pop("imageRefs", None)
+    info.update(images=images, references=references, warnings=warnings)
     word = app.WordRequest(task_id=task_id, user_id=body.user_id, thread_id=body.thread_id, instruction=request,
-                           template_title=path.name, project_path=str(root), workspace_path=str(root),
+                           template_title=title[:100], project_path=str(root) if root else None,
+                           workspace_path=body.workspace_path or (str(root) if root else None),
                            project_description=body.project_description)
-    return await plan_template_document(word, root=app.WPS_ROOT, store=app.STORE, run_react=app.run_react, draft_only=True)
+    payload = await plan_template_document(word, root=app.WPS_ROOT, store=app.STORE, run_react=app.run_react,
+                                           draft_only=True, evidence=evidence, structured=info)
+    payload["template"]["name"] = title
+    if info.get("id"):
+        payload["template"]["id"] = info["id"]
+    return payload

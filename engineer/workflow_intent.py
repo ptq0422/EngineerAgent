@@ -105,7 +105,7 @@ def parallel_requested(text):
         return False
     return bool(named_parts(text) or re.search(
         r"(?:创建|建立|新建|建模|制作|构建|绘制)\s*(?:零件)?[\u4e00-\u9fff]{1,8}(?:、|和|及)[\u4e00-\u9fff]{1,8}"
-        r"|并行|批量|分别(?:创建|建立|建模|制作)|(?:多个|多种|多件|多|(?:[两二三四五六七八九十]+|[2-9]|\d{2,})[个种件])零件"
+        r"|分零件建模|并行|批量|分别(?:创建|建立|建模|制作)|(?:多个|多种|多件|多|(?:[两二三四五六七八九十]+|[2-9]|\d{2,})[个种件])零件"
         r"|(?:分\d+次|分批).{0,12}零件", text))
 
 
@@ -116,6 +116,19 @@ def motion_command(text):
 def workspace_management(text):
     return bool(re.search(r"工作区|项目文件|项目目录", text) and re.search(
         r"整理|复制|移动(?!副)|改名|重命名|删除|恢复|(?:新建|创建)(?:文件夹|目录|文本)|写入", text))
+
+
+def template_delivery(text):
+    if conversation_only(text) or re.search(r"(?:不要|不用|无需|不套用|跳过).{0,8}(?:模板|报告|文档|说明书)", text):
+        return False
+    if requests_document(text):
+        return True
+    if re.search(r"建模|绘制|画图|出图|CAD模板|图框|创建.{0,10}(?:模型|零件|图纸)", text, re.I):
+        return False
+    return bool(re.search(
+        r"(?:生成|编制|编写|撰写|填写|填充|做一份|出一份|出个|写一份|出).{0,28}(?:报告|说明书|文档|验收表)"
+        r"|(?:模板|验收结果).{0,15}(?:填充|填写|编制|做一份|出一份|来一份)"
+        r"|(?:填写|填充).{0,8}模板", text))
 
 
 def action_hint(text, *, assembly=False, active_dwg=False, project=False):
@@ -150,8 +163,6 @@ def action_hint(text, *, assembly=False, active_dwg=False, project=False):
         return "solidworks_assembly"
     if re.search(r"(?:重新|重试|复用|继续|续建|恢复).{0,12}(?:工程|总装|装配|建模|保存点)|续建", t) and not model_edit:
         return "solidworks_resume"
-    if re.search(r"(?:模型校核|校核.{0,24}(?:模型|总装|装配体|零件|SLDASM|SLDPRT)|参数验收|验收.{0,24}(?:SLDASM|SLDPRT|SolidWorks|模型|总装|装配体|零件)|(?:模型|总装|装配体|零件)验收)", t, re.I) and not _BUILD.search(t) and not model_edit:
-        return "solidworks_inspect"
     if (re.search(r"(?:模板|模版).{0,24}(?:填|编制|替换)|(?:填|套用).{0,20}(?:模板|模版)", t)
             or (re.search(r"(?:模板|模版).{0,24}(?:生成|写)", t) and requests_document(t))) and re.search(
                 r"WPS|Word|DOCX|报告|文档|说明书", t, re.I):
@@ -171,7 +182,7 @@ def action_hint(text, *, assembly=False, active_dwg=False, project=False):
         return "cad_create"
     if model_edit and (assembly or project or re.search(r"SolidWorks|\.sld(?:asm|prt)|零件|模型|导轨|滑块|总装|装配体", t, re.I)):
         return "solidworks_edit"
-    if re.search(r"(?:新建|创建|生成|完成|做|建|进行|执行|开始|组装|装配|保存|继续|组装成).{0,25}(?:总装|装配体)", t):
+    if re.search(r"分零件(?:静态)?总装建模|(?:新建|创建|生成|完成|做|建|进行|执行|开始|组装|装配|保存|继续|组装成).{0,25}(?:总装|装配体)", t):
         return "solidworks_assembly"
     if (re.search(r"建模|构建|拉伸|挤出|创建|新建|建立|生成|建一个|建个|建一|做一|绘制|制作|设计|画|建成|做个|build|create", t, re.I)
             and re.search(r"Solid\s*Works|(?<![a-z])SW(?![a-z])|三维|SLDPRT|零件|建模", without_input_documents(t), re.I)):
@@ -222,7 +233,7 @@ def workflow_steps(text, **context):
         else:
             if 1 <= len(steps) <= MAX_WORKFLOW_STEPS:
                 # A preparatory lookup is performed by the planner with its read tools.
-                if len(steps) > 1 and all(step.action in {"research", "cad_inspect", "solidworks_inspect"} for step in steps[:-1]):
+                if len(steps) > 1 and all(step.action in {"research", "cad_inspect"} for step in steps[:-1]):
                     return [WorkflowStep(action=steps[-1].action, request=text)]
                 if all(step.action.startswith("wps_") for step in steps) and re.match(r"导出|保存|另存", steps[-1].request):
                     return [WorkflowStep(action=steps[0].action, request=text)]
