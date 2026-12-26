@@ -1,0 +1,34 @@
+.page {
+  position: fixed;
+  inset: 0;
+  background: radial-gradient(ellipse at 50% 36%, #fff, #e9edf3);
+  color: #192334;
+  font-family: "Segoe UI", "Microsoft YaHei", sans-serif;
+}
+.page :global(.model), .page :global(.model-surface) { position: absolute; inset: 0; width: 100%; height: 100%; }
+.page canvas { cursor: grab; touch-action: none; }
+.page canvas:active { cursor: grabbing; }
+.bar {
+  position: absolute;
+  inset: auto 0 max(6vh, env(safe-area-inset-bottom), 24px);
+  margin: auto;
+  width: min(630px, calc(100% - 32px));
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 11px 12px 11px 24px;
+  background: rgb(255 255 255 / 94%);
+  border: 1px solid #ccd4e0;
+  border-radius: 32px;
+  backdrop-filter: blur(20px);
+  box-shadow: 0 10px 40px #24395416, 0 2px 5px #24395409;
+  box-sizing: border-box;
+}
+.bar:focus-within { border-color: #a4b4cd; }
+.field { flex: 1; min-width: 0; }
+.field span { display: block; font-size: 12px; color: #586c89; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.field input { width: 100%; font: inherit; font-size: 16px; line-height: 24px; color: inherit; border: none; background: none; outline: none; padding: 0; }
+.field input::placeholder { color: #788497; }
+.bar button { width: 40px; height: 40px; display: grid; place-items: center; color: white; background: #233452; border-radius: 50%; border: none; cursor: pointer; }
+.bar button:hover { background: #36568b; }
+.bar button:disabled { background: #d2d9e4; cursor: default; }

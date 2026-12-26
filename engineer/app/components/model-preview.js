@@ -31,7 +31,9 @@ function componentName(object, components) {
   return chain[0];
 }
 
-export default function ModelPreview({ url, format = "sample", components, selected, onSelect, rememberView = false, onStatusChange }) {
+export default function ModelPreview({ url, format = "sample", components, selected, onSelect, rememberView = false, onStatusChange, live = false }) {
+  const assetUrl = live ? null : url;
+  const updateMesh = useRef(null);
   const host = useRef(null);
   const highlight = useRef(null);
   const select = useRef(onSelect);
@@ -51,16 +53,22 @@ export default function ModelPreview({ url, format = "sample", components, selec
     setPickable(false);
     highlight.current = null;
     let renderer;
-    try { renderer = new THREE.WebGLRenderer({ antialias: true }); }
+    try { renderer = new THREE.WebGLRenderer({ antialias: true, alpha: live }); }
     catch { setStatus("当前浏览器无法启用 WebGL。"); return; }
 
     const controller = new AbortController();
     const scene = new THREE.Scene();
-    scene.background = new THREE.Color("#edf0f6");
+    scene.background = live ? null : new THREE.Color("#edf0f6");
     scene.add(new THREE.HemisphereLight(0xffffff, 0x8d98b0, 2.2));
     const light = new THREE.DirectionalLight(0xffffff, 3);
     light.position.set(3, 6, 4);
-    scene.add(light, new THREE.GridHelper(12, 24, 0xa9b3cb, 0xd5dbea));
+    const grid = new THREE.GridHelper(12, 24, live ? 0xbcc8d9 : 0xa9b3cb, 0xd5dbea);
+    if (live) {
+      grid.material.transparent = true;
+      grid.material.opacity = 0.48;
+      scene.fog = new THREE.Fog(0xeff2f7, 9, 17);
+    }
+    scene.add(light, grid);
     const camera = new THREE.PerspectiveCamera(40, 1, 0.1, 100);
     camera.position.set(5, 4, 6);
     const controls = new OrbitControls(camera, renderer.domElement);
@@ -88,7 +96,44 @@ export default function ModelPreview({ url, format = "sample", components, selec
     });
     resize.observe(container);
 
-    const asset = fetch(url, { signal: controller.signal }).then(response => {
+    let liveFrame = null;
+    if (live) {
+      setStatus("");
+      updateMesh.current = (source, signal) => {
+        const swap = frame => {
+          if (liveFrame) { scene.remove(liveFrame); dispose(liveFrame); }
+          liveFrame = frame;
+          if (frame) scene.add(frame);
+          draw();
+          setStatus("");
+        };
+        if (!source) return swap(null);
+        fetch(source, { signal }).then(response => {
+          if (!response.ok) throw new Error();
+          return response.arrayBuffer();
+        }).then(bytes => {
+          if (signal.aborted) return;
+          const geometry = new STLLoader().parse(bytes);
+          geometry.center();
+          geometry.computeBoundingBox();
+          const size = geometry.boundingBox.getSize(new THREE.Vector3());
+          const scale = 5 / Math.max(size.x, size.y, size.z);
+          if (!Number.isFinite(scale)) { geometry.dispose(); throw new Error(); }
+          const frame = new THREE.Mesh(geometry, new THREE.MeshStandardMaterial({
+            color: 0x7994be, metalness: 0.16, roughness: 0.49, fog: false,
+          }));
+          frame.rotation.x = -Math.PI / 2;
+          frame.scale.setScalar(scale);
+          frame.position.y = size.z * scale / 2 + 0.02;
+          frame.add(new THREE.LineSegments(new THREE.EdgesGeometry(geometry, 24),
+            new THREE.LineBasicMaterial({ color: 0x354c6a, transparent: true, opacity: 0.6, fog: false })));
+          if (!liveFrame) { controls.target.y = frame.position.y; controls.update(); }
+          swap(frame);
+        }).catch(() => { if (!signal.aborted) setStatus("无法加载三维预览"); });
+      };
+    }
+    if (!live) {
+    const asset = fetch(assetUrl, { signal: controller.signal }).then(response => {
       if (!response.ok) throw new Error("文件无法读取");
       return format === "sample" ? response.json() : response.arrayBuffer();
     });
@@ -155,6 +200,7 @@ export default function ModelPreview({ url, format = "sample", components, selec
       draw();
       setStatus("");
     }).catch(() => { if (!controller.signal.aborted) setStatus("无法加载三维示例文件。"); });
+    }
 
     // 点选：只在按下与抬起几乎同位时才算点击，拖动旋转不会误选。
     function enablePicking(model, frame) {
@@ -209,6 +255,7 @@ export default function ModelPreview({ url, format = "sample", components, selec
     return () => {
       if (rememberView) savedView.current = { position: camera.position.clone(), target: controls.target.clone() };
       controller.abort();
+      updateMesh.current = null;
       highlight.current = null;
       resize.disconnect();
       controls.dispose();
@@ -216,11 +263,18 @@ export default function ModelPreview({ url, format = "sample", components, selec
       renderer.dispose();
       renderer.domElement.remove();
     };
-  }, [url, format, components, rememberView]);
+  }, [assetUrl, format, components, rememberView, live]);
+
+  useEffect(() => {
+    if (!live) return;
+    const controller = new AbortController();
+    updateMesh.current?.(url, controller.signal);
+    return () => controller.abort();
+  }, [live, url]);
 
   return <div className="model">
     <div ref={host} className="model-surface" />
-    {status && <p role="status">{status}</p>}
+    {!live && status && <p role="status">{status}</p>}
     {!status && pickable && <p className="model-pick-hint">单击零件读取参数</p>}
     {!status && !pickable && onSelect && format === "stl" &&
       <p className="model-pick-hint">STL 网格不含零部件名，无法点选映射</p>}

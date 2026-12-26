@@ -96,6 +96,7 @@ from solidworks_workflow import RadialPart, part_template, server_config
 from solidworks_background import analysis_limit, instance_limit, watch_session
 from solidworks_instances import SolidWorksInstanceRequest, SolidWorksInstances
 from solidworks_parallel import WORKERS, StaticBuildPlan, static_plan_manifest
+from live_modeling.runtime import LiveModeling
 from solidworks_tools import (CIRCLE_INPUT_GUIDANCE, DEFAULT_PLANNING_TOOLS, ELLIPSE_SECTION_GUIDANCE, EXPLICIT_DOCUMENT_START, GUARDED_BODY_TOOLS, MAX_TOOL_QUERY, PLANE_REFERENCE_GUIDANCE, SKETCH_REFERENCE_GUIDANCE, SolidWorksOperation, SolidWorksSequence, SolidWorksToolQuery, active_document, capability_index, catalog_for,
                               SolidWorksPlanError, inspect_saved_model, inspect_saved_models,
                               search_catalog, stage_body_evidence,
@@ -4711,6 +4712,9 @@ async def http_error(request, error):
     return JSONResponse(chat_error(error), status_code=error.status_code)
 
 
+LIVE = LiveModeling(DATA / "live", WORKERS, service, tool, authorize)
+
+
 @asynccontextmanager
 async def lifespan(app):
     await WORKERS.set_limit(instance_limit(DATA / "solidworks"))
@@ -4720,6 +4724,7 @@ async def lifespan(app):
         yield
     finally:
         maintenance.cancel()
+        await LIVE.shutdown()
         await asyncio.gather(maintenance, return_exceptions=True)
         from engineering_runtime import PART_REVIEW_JOBS, CONTINUATION_JOBS, FAILURE_NOTE_JOBS, JOBS
         pending = [job for job in JOBS.values() if not job.done()]
@@ -4736,6 +4741,7 @@ app = Starlette(
     lifespan=lifespan,
     routes=[
         Route("/health", health),
+        *LIVE.routes(endpoint),
         Route("/tasks", endpoint(TaskRequest, task_request), methods=["POST"]),
         Route("/task-file", file_request, methods=["POST"]),
         Route("/file-preview", preview_file, methods=["POST"]),
