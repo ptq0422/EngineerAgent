@@ -77,6 +77,13 @@ class DimensionRebuildTests(unittest.IsolatedAsyncioTestCase):
                     rebuilt.append((current, values[current]))
                     return mode != "inactive_rebuild_failed" or current != "WithHole" or values[current] != 0.02
 
+                def attempt(action, default=None):
+                    # The adapter probes both property and method forms of the active configuration.
+                    try:
+                        return action()
+                    except AttributeError:
+                        return default
+
                 model = SimpleNamespace(
                     Parameter=lambda _: Dimension(),
                     GetActiveConfiguration=lambda: SimpleNamespace(Name=current),
@@ -88,7 +95,7 @@ class DimensionRebuildTests(unittest.IsolatedAsyncioTestCase):
                 adapter = SimpleNamespace(
                     currentModel=model,
                     _adapter=lambda _: adapter,
-                    _attempt=lambda action, default=None: action(),
+                    _attempt=attempt,
                     _handle_com_operation=lambda _, action: action(),
                 )
                 with (patch.object(io, "string_array", side_effect=tuple),
