@@ -28,8 +28,10 @@ npm run dev -- --port 3047
 ```powershell
 git submodule update --init -- agent-core
 cd agent-core
-uv sync --locked --no-dev --python 3.12
+uv sync --locked --no-dev --python 3.12 --extra chromadb
 ```
+
+资源库使用 openJiuwen Core 的两个 SimpleKnowledgeBase。首次正文搜索会通过现有百炼 Embedding 配置建立本地索引，后续按文件摘要增量同步。新索引保存在 `engineer/.data/knowledge-chroma/`，旧的 `standards-index.json` 不再读写。若需完整重建，请在工作台停止后将新索引目录移至备份位置，再启动并分别检索两个库。
 
 ## 启动本机联调
 
