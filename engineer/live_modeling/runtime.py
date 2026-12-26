@@ -41,6 +41,7 @@ class Session:
         self.turn = None
         self.seen = monotonic()
         self.worker = None
+        self.generation = 0
 
     def publish(self, status=None):
         if status is not None:
@@ -53,11 +54,15 @@ class Session:
                     mesh=self.part.mesh, failed=self.failed)
 
     def stop(self):
+        self.generation += 1
         while not self.queue.empty():
             self.queue.get_nowait()
         if self.turn:
             self.turn.stop()
             self.publish("正在停止…")
+        elif self.part.history:
+            self.busy = False
+            self.publish("已停止")
 
     async def events(self):
         while not self.closed:
@@ -130,8 +135,11 @@ class Session:
                                         self.busy = not self.queue.empty()
                                         self.publish("")
                                     while not self.closed:
-                                        if command:
-                                            await self.execute(command)
+                                        if command and command[0] == self.generation:
+                                            await self.execute(command[1])
+                                        elif command:
+                                            self.busy = not self.queue.empty()
+                                            self.publish("已停止")
                                         command = None
                                         try:
                                             command = await asyncio.wait_for(self.queue.get(), 45)
@@ -189,7 +197,7 @@ class LiveModeling:
             elif s.queue.full():
                 raise HTTPException(429, "等待执行的指令过多")
             else:
-                s.queue.put_nowait(text)
+                s.queue.put_nowait((s.generation, text))
                 s.busy = True
                 s.publish()
         return s.state()

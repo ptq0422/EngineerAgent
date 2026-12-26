@@ -41,7 +41,8 @@ class Part:
         return self.history[self.index]
 
     async def call(self, operation, **params):
-        return check_result(await self.tool(self.client, operation, input_data=params, wait_seconds=150))
+        arguments = {"input_data": params} if params or operation == "list_model_dimensions" else {}
+        return check_result(await self.tool(self.client, operation, **arguments, wait_seconds=150))
 
     async def guard(self, expected=None):
         if not same_document(await active_document(self.client, self.tool), expected or str(self.path)):
@@ -101,6 +102,9 @@ class Part:
         self.dirty = False
 
     async def preview(self, operation):
+        # SolidWorks SaveAs can export just the selected faces after a cut.
+        await self.guard()
+        await self.call("set_selection", clear=True)
         key = uuid4().hex
         snapshot = LivePartPreview(self.folder / (key + ".stl"), self.tool, lambda _: None)
         await snapshot.snapshot(self.client, self.catalog, operation, 1, str(self.path))

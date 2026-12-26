@@ -90,6 +90,7 @@ export default function ModelPreview({ url, format = "sample", components, selec
       const { clientWidth: width, clientHeight: height } = container;
       if (!width || !height) return;
       camera.aspect = width / height;
+      if (live) camera.zoom = Math.min(1, camera.aspect * 0.81);
       camera.updateProjectionMatrix();
       renderer.setSize(width, height);
       draw();
@@ -132,13 +133,12 @@ export default function ModelPreview({ url, format = "sample", components, selec
         }).catch(() => { if (!signal.aborted) setStatus("无法加载三维预览"); });
       };
     }
-    if (!live) {
-    const asset = fetch(assetUrl, { signal: controller.signal }).then(response => {
+    const asset = live ? null : fetch(assetUrl, { signal: controller.signal }).then(response => {
       if (!response.ok) throw new Error("文件无法读取");
       return format === "sample" ? response.json() : response.arrayBuffer();
     });
 
-    if (format !== "sample") asset.then(async bytes => {
+    if (format !== "sample") asset?.then(async bytes => {
       let model;
       if (format === "stl") {
         const geometry = new STLLoader().parse(bytes);
@@ -172,7 +172,7 @@ export default function ModelPreview({ url, format = "sample", components, selec
       if (controller.signal.aborted) return;
       setStatus(`${format === "stl" ? "无法显示 SolidWorks 导出的网格" : "无法加载 GLB"}：${error.message || "未知原因"}`);
     });
-    else asset.then(({ radius, bore, boltCircle, boltRadius, boltCount, thickness, hubRadius, hubHeight }) => {
+    else asset?.then(({ radius, bore, boltCircle, boltRadius, boltCount, thickness, hubRadius, hubHeight }) => {
       if (controller.signal.aborted) return;
       const material = new THREE.MeshStandardMaterial({ color: "#677db8", roughness: 0.4, metalness: 0.2 });
       const profile = (outer, inner) => {
@@ -200,7 +200,6 @@ export default function ModelPreview({ url, format = "sample", components, selec
       draw();
       setStatus("");
     }).catch(() => { if (!controller.signal.aborted) setStatus("无法加载三维示例文件。"); });
-    }
 
     // 点选：只在按下与抬起几乎同位时才算点击，拖动旋转不会误选。
     function enablePicking(model, frame) {

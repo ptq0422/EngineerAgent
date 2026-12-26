@@ -29,6 +29,6 @@
 .field span { display: block; font-size: 12px; color: #586c89; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .field input { width: 100%; font: inherit; font-size: 16px; line-height: 24px; color: inherit; border: none; background: none; outline: none; padding: 0; }
 .field input::placeholder { color: #788497; }
-.bar button { width: 40px; height: 40px; display: grid; place-items: center; color: white; background: #233452; border-radius: 50%; border: none; cursor: pointer; }
+.bar button { width: 40px; height: 40px; padding: 0; display: grid; place-items: center; color: white; background: #233452; border-radius: 50%; border: none; cursor: pointer; }
 .bar button:hover { background: #36568b; }
 .bar button:disabled { background: #d2d9e4; cursor: default; }
