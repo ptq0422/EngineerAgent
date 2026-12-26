@@ -3,11 +3,12 @@
 import { useEffect, useRef, useState } from "react";
 import ModelPreview from "../components/model-preview";
 import styles from "./live.module.css";
+import Files, { liveContext } from "./files";
 
-async function control(action, session, text) {
+async function control(action, session, text, pick) {
   const response = await fetch("/api/live", {
     method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ action, session, text }), keepalive: action === "close",
+    body: JSON.stringify({ action, session, text, pick, context: action === "start" ? liveContext() : undefined }), keepalive: action === "close",
   });
   const body = await response.json();
   if (!response.ok) throw new Error(body.error || body.detail || "连接失败");
@@ -18,6 +19,10 @@ export default function Live() {
   const [state, setState] = useState({});
   const [attempt, retry] = useState(0);
   const [text, setText] = useState("");
+  const [picked, select] = useState(null);
+  const [messages, setMessages] = useState([]);
+  const sequence = useRef(0);
+  const pick = picked && picked.mesh === state.mesh ? picked : null;
   const [error, setError] = useState("");
   const [previewError, setPreviewError] = useState("");
   const input = useRef(null);
@@ -70,28 +75,39 @@ export default function Live() {
     sending.current = true;
     setError("");
     try {
-      await control(stop ? "stop" : "send", state.session, query);
-      if (!stop) setText(value => value === text ? "" : value);
+      await control(stop ? "stop" : "send", state.session, query, stop ? undefined : pick || undefined);
+      if (!stop) {
+        const message = { id: ++sequence.current, query, kind: pick?.kind };
+        setMessages(items => [...items.slice(-4), message]);
+        setText(value => value === text ? "" : value);
+        select(null);
+      }
     } catch (e) { setError(e.message); }
     finally { sending.current = false; input.current?.focus(); }
   }
 
   const mesh = state.mesh && `/api/live?session=${state.session}&mesh=${state.mesh}`;
   const stop = state.busy && !text.trim() && !state.failed;
-  const status = error || previewError || state.status;
+  const status = error || previewError || state.status || (state.mesh && !state.native ? "简化预览，暂不支持点选" : "");
   return <main className={styles.page}>
-    <ModelPreview url={mesh} format="stl" live rememberView onStatusChange={setPreviewError} />
+    <ModelPreview url={mesh} format="stl" live rememberView onStatusChange={setPreviewError}
+      selected={pick} onSelect={value => { select(value); input.current?.focus(); }} />
+    <Files state={state} />
+    <ol className={styles.messages} aria-label="最近指令">
+      {messages.map(m => <li key={m.id} title={m.query}>{m.kind && <b>{m.kind === "edge" ? "边" : "面"}</b>}{m.query}</li>)}
+    </ol>
     <form className={styles.bar} onSubmit={e => { e.preventDefault(); send(stop); }}>
       <div className={styles.field}>
+        {pick && <span className={styles.picked}>{pick.kind === "edge" ? "已选边" : "已选面"} · {pick.point.map(n => +n.toFixed(2)).join(", ")} mm · Esc 取消</span>}
         {status && <span role="status" title={status}>{status}</span>}
         <input ref={input} autoFocus aria-label="建模指令" autoComplete="off"
           value={text} maxLength={4000} onChange={e => setText(e.target.value)}
           onKeyDown={e => {
             if (e.nativeEvent.isComposing) return;
-            if (e.key === "Escape" && state.busy) send(true);
+            if (e.key === "Escape") { if (pick) select(null); else if (state.busy) send(true); }
             if (e.key === "Enter" && !text.trim() && !state.failed) e.preventDefault();
           }}
-          placeholder={state.failed ? "按回车新建会话" : "描述你想创建或修改的模型…"} />
+          placeholder={state.failed ? "按回车重试" : pick ? (pick.kind === "face" ? "例如，在这里打直径 6 的通孔" : "例如，倒圆角 2 mm") : "描述你想创建或修改的模型…"} />
       </div>
       <button type="submit" disabled={!state.failed && (!state.session || (!stop && !text.trim()))}
         aria-label={state.failed ? "重新连接" : stop ? "停止执行" : "发送指令"}>

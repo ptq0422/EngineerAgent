@@ -2050,7 +2050,16 @@ class PyWin32Adapter(
         start_time = time.time()
         logger.debug("COM {} started", operation_name)
 
+        # Suppress per-dispatch UI processing only within a live-session call.
+        # File operations need the regular SolidWorks message pump.
+        live_call = os.getenv("ENGINEER_SW_LIVE") == "1" and operation_name not in {
+            "open_model", "close_model", "create_part", "save_file",
+        }
+        app = self.swApp if live_call else None
+        previous = self._attempt(lambda: app.CommandInProgress) if app is not None else None
         try:
+            if previous is not None:
+                app.CommandInProgress = True
             result = operation_func(*operation_args, **operation_kwargs)
             execution_time = time.time() - start_time
             self.update_metrics(execution_time, True)
@@ -2090,6 +2099,8 @@ class PyWin32Adapter(
                 execution_time=execution_time,
             )
         finally:
+            if previous is not None:
+                app.CommandInProgress = previous
             # After the timing above, so execution_time stays the call itself.
             self.refresh_point_marks()
             _settle_after(operation_name)

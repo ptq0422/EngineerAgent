@@ -6,6 +6,7 @@ import dynamic from "next/dynamic";
 import ConnectionSettings from "./connection-settings";
 import { TaskReviewDialog } from "./engineering-panel";
 import DwgPreview from "./dwg-preview";
+import LiveLaunch from "./live-launch";
 import CadPlayback from "./cad-playback";
 import { inspectDrawing } from "../lib/cad-inspection.mjs";
 import { cadSequence } from "../lib/cad-sequence.mjs";
@@ -101,7 +102,7 @@ function TrackRunning({ id }) {
 
 function Preview({ references, threadTasks, active, setActive, local, generatedCad, generatedName, partSnapshot, onReference, onImport,
   analysis, analysisBusy, analysisError, analyzeCurrentDwg, threadId, cadDisplay, setCadDisplay, tasks, componentBinding,
-  tutorialSample, openSample, closeSample }) {
+  tutorialSample, openSample, closeSample, bindingId }) {
   const [entityResult, setEntityResult] = useState(null);
   const [selectedEntity, setSelectedEntity] = useState(null);
   const [visibleLayer, setVisibleLayer] = useState("");
@@ -251,6 +252,7 @@ function Preview({ references, threadTasks, active, setActive, local, generatedC
             </h2>
           </div>
           <div className="asset-actions" role="group" aria-label="预览工具">
+            <LiveLaunch thread={threadId} binding={bindingId} local={local} snapshot={partSnapshot} />
             {sequence && <Button size="sm" className="cad-play-trigger" icon="playRing" title={sequence.live ? "查看绘制过程" : "绘图回放"}
               aria-label={sequence.live ? "绘制中" : "绘图回放"} onClick={() => showSequence(true)}><span>{sequence.live ? "绘制中" : "绘图回放"}</span></Button>}
             {isDrawing && <CadDrawingTools value={cadDisplay} onChange={setCadDisplay}
@@ -879,7 +881,7 @@ function Conversation({ threadId, currentThread, restored, selection, setSelecti
           generatedName={generatedName} onReference={referenceInChat} onImport={importDwg} tutorialSample={sampleOpen}
           openSample={openTutorialSample} closeSample={() => setSampleOpen(false)}
           analysis={sampleOpen || partSnapshot ? null : cadAnalysis} analysisBusy={analysisBusy} analysisError={sampleOpen || partSnapshot ? "" : analysisError}
-          analyzeCurrentDwg={analyzeCurrentDwg} threadId={threadId}
+          analyzeCurrentDwg={analyzeCurrentDwg} threadId={threadId} bindingId={binding?.id}
           cadDisplay={cadDisplay} setCadDisplay={setCadDisplay} tasks={threadTasks.tasks}
           componentBinding={project?.binding?.id ?? binding?.id} />
         {layout.agent && <WorkbenchPanel id={active ? "workbench-conversation" : undefined} panel="agent" width={layout.agentWidth} resize={layout.resize} resizable={!layout.mobile}>

@@ -32,3 +32,50 @@
 .bar button { width: 40px; height: 40px; padding: 0; display: grid; place-items: center; color: white; background: #233452; border-radius: 50%; border: none; cursor: pointer; }
 .bar button:hover { background: #36568b; }
 .bar button:disabled { background: #d2d9e4; cursor: default; }
+.launch {
+  pointer-events: auto;
+  display: inline-flex; align-items: center; gap: 7px; isolation: isolate; position: relative;
+  min-height: 33px; border-radius: 10px; padding: 0 12px; white-space: nowrap; text-decoration: none;
+  background: linear-gradient(115deg,#132b53 8%,#154995 65%,#2555b6);
+  color: #f4fbff; border: 1px solid #518dce;
+  box-shadow: inset 0 1px #90e9ff40, 0 3px 10px #205aaa26; font-size: 13px;
+  transition: box-shadow .18s, transform .18s;
+}
+.launch::after { content: ""; position: absolute; inset: auto 14% -1px; height: 1px; background: linear-gradient(90deg,transparent,#76ffff,transparent); }
+.launch svg:first-child { filter: drop-shadow(0 0 4px #59deff99); }
+.launch b { font-weight: 600; letter-spacing: .045em; }
+.launch:hover { transform: translateY(-1px); color: white; box-shadow: inset 0 1px #77eeff66, 0 4px 14px #2579e648; }
+.files { position: absolute; top: 20px; left: 20px; z-index: 4; }
+.dismiss { position: fixed; inset: 0; }
+.toggle,.panel,.messages li {
+  border: 1px solid #c0cdde99; background: #ffffffc4; backdrop-filter: blur(16px);
+  box-shadow: 0 5px 20px #263f6412; color: #243956;
+}
+.toggle { position: relative; border-radius: 13px; padding: 10px 14px; font-size: 14px; font-weight: 550; display: flex; align-items: center; gap: 8px; cursor: pointer; }
+.toggle:hover,.toggle[aria-expanded=true] { background: #fff; }
+.files svg { width: 17px; height: 17px; flex: none; }
+.panel { position: absolute; top: calc(100% + 10px); width: min(360px,calc(100vw - 40px)); padding: 18px; border-radius: 18px; background: #ffffffed; font-size: 14px; }
+.panel strong,.panel small { display: block; overflow-wrap: anywhere; }
+.panel small { margin: 6px 0 14px; color: #65758b; }
+.panel nav { display: flex; gap: 10px; border-bottom: 1px solid #dce4ec; padding-bottom: 12px; margin-bottom: 10px; }
+.panel button,.panel a { cursor: pointer; padding: 0; background: transparent; color: #2058a1; text-decoration: none; border: 0; font-size: 13px; }
+.panel nav a:last-child { margin-left: auto; }
+.panel section { max-height: min(48vh,420px); overflow: auto; }
+.panel section > * { width: 100%; display: flex; gap: 9px; padding: 9px 8px; align-items: center; color: #213758; border-radius: 9px; text-align: left; }
+.panel section span { text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
+.panel section div { color: #78869a; font-size: 13px; }
+.panel section :is(button,a):hover,.panel [aria-current=true] { background: #e8f1ff; color: #125ebe; }
+.messages { position: absolute; margin: 0; padding: 0; top: 80px; left: 20px; max-width: min(300px,26vw); display: flex; align-items: flex-start; flex-direction: column; gap: 9px; pointer-events: none; }
+.messages li { background: #ffffffad; border-radius: 6px 15px 15px; padding: 10px 13px; font-size: 13px; line-height: 1.55; overflow-wrap: anywhere; max-width: 100%; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; }
+.messages li:not(:last-child) { opacity: .72; }
+.messages b { margin-right: 7px; color: #0060c7; }
+.field .picked { color: #1460a1; }
+@media (prefers-reduced-motion:no-preference) {
+  .messages li { animation: arrive .23s ease-out; }
+  @keyframes arrive { from { opacity: 0; transform: translateX(-10px); } }
+}
+@media (max-width:760px), (max-height:640px) {
+  .messages { max-width: min(260px,64vw); max-height: 24vh; gap: 4px; top: 65px; left: 14px; overflow: hidden; justify-content: flex-end; }
+  .messages li { -webkit-line-clamp: 1; padding: 5px 10px; font-size: 12px; flex-shrink: 0; }
+  .files { top: 14px; left: 14px; }
+}

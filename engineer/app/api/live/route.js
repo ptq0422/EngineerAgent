@@ -1,4 +1,5 @@
 import { callLocalAgent, localRequest, localUser } from "../../lib/local-agent";
+import { liveLocation, locationSettings } from "./location";
 
 export const runtime = "nodejs";
 
@@ -7,7 +8,21 @@ export async function POST(request) {
   const user = localUser(request);
   const body = await request.json().catch(() => null);
   if (!body) return user.reply({ error: "请求格式错误" }, 422);
-  const result = await callLocalAgent("/live", { ...body, user_id: user.id }, request.signal);
+  let location;
+  try {
+    if (["settings", "choose", "reset"].includes(body.action)) {
+      const preference = await locationSettings(user, body.action, request.signal);
+      return preference instanceof Response ? preference : user.reply(preference);
+    }
+    if (["start", "files"].includes(body.action)) {
+      location = await liveLocation(user, body, request.signal);
+      if (body.action === "files") return user.reply(location);
+    }
+  } catch (error) {
+    return user.reply({ error: error.code ? "无法访问工程文件夹或零件" : error.message }, 422);
+  }
+  const { action, session, text, pick } = body;
+  const result = await callLocalAgent("/live", { action, session, text, pick, ...location, user_id: user.id }, request.signal);
   return user.reply(result.data, result.status);
 }
 
@@ -28,7 +43,7 @@ export async function GET(request) {
     });
     if (!upstream.ok) return new Response(null, { status: upstream.status });
     return new Response(upstream.body, { headers: {
-      "Content-Type": mesh ? "model/stl" : "text/event-stream; charset=utf-8",
+      "Content-Type": mesh ? upstream.headers.get("Content-Type") || "model/stl" : "text/event-stream; charset=utf-8",
       "Cache-Control": "no-store, no-transform", "X-Accel-Buffering": "no",
     } });
   } catch {

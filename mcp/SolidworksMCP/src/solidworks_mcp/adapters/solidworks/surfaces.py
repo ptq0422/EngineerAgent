@@ -42,6 +42,9 @@ class SolidWorksSurfacesMixin:
             supported = {1, 2} if action in {"export_zebra_stripes", "transform_points"} else {1}
             if model is None or _doc_type(self) not in supported:
                 raise ValueError("Activate a supported SolidWorks part before using this tool.")
+            if action == "live_geometry":
+                from .live_geometry import read_live
+                return read_live(self, model, **arguments)
             return operations[action](model, **arguments)
 
         return self._handle_com_operation(action, run)

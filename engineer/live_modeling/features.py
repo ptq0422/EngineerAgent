@@ -33,7 +33,7 @@ class Hole(Params):
 
 
 class Step(Params):
-    kind: Literal["plate", "corners", "hole", "round", "create_extruded_profile",
+    kind: Literal["picked", "plate", "corners", "hole", "round", "create_extruded_profile",
                   "create_cut_profile", "create_hole_group", "add_fillet", "set_dimension"]
     params: dict
 
@@ -46,13 +46,15 @@ class Edit(Params):
 
 STEPS = TypeAdapter(list[Step])
 NATIVE = {"create_extruded_profile", "create_cut_profile", "create_hole_group", "add_fillet", "set_dimension"}
-LABELS = {"plate": "拉伸底板", "corners": "创建四角孔", "hole": "创建孔", "round": "创建圆角",
+LABELS = {"picked": "编辑选中几何", "plate": "拉伸底板", "corners": "创建四角孔", "hole": "创建孔", "round": "创建圆角",
           "create_extruded_profile": "拉伸轮廓", "create_cut_profile": "切除轮廓",
           "create_hole_group": "创建孔组", "add_fillet": "创建圆角", "set_dimension": "修改尺寸"}
 
 
 def compile_step(step, plate, catalog):
     kind, p = step.kind, step.params
+    if kind == "picked":
+        return kind, p, plate
     sketch = {"plane": "Front Plane"}
     if kind == "plate":
         if plate:

@@ -18,6 +18,13 @@ from .tool_boundary import normalize_input, require_capability, require_success,
 Frame = Literal["sketch", "part", "assembly"]
 
 
+class LiveGeometryInput(CompatInput):
+    document: str
+    mode: Literal["mesh", "face", "edge", "sketch"]
+    reference: str | None = None
+    point: tuple[FiniteFloat, FiniteFloat, FiniteFloat] | None = None
+
+
 class TransformPointsInput(CompatInput):
     source: Frame
     target: Frame
@@ -144,6 +151,12 @@ async def register_surface_tools(mcp, adapter, config):
         result = await adapter.surface_operation(name, request.model_dump(exclude_none=True))
         require_success(result, name)
         return {"status": "success", **result.data}
+
+    if os.getenv("ENGINEER_SW_LIVE") == "1":
+        @mcp.tool()
+        async def live_geometry(input_data: LiveGeometryInput) -> dict:
+            """Read a native mesh, resolve a face or edge pick, or project a pick into an active sketch."""
+            return await native("live_geometry", normalize_input(input_data, LiveGeometryInput))
 
     @mcp.tool()
     async def transform_points(input_data: TransformPointsInput) -> dict:

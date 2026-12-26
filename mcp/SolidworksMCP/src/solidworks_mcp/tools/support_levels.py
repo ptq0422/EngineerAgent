@@ -193,6 +193,7 @@ SUPPORT_LEVELS: dict[str, Support] = {
     "create_extruded_profile": Support(SupportLevel.BETA, "Ordered native operations on the active document."),
     "add_sketch_entities": Support(SupportLevel.BETA, "Ordered native operations on the active document."),
     "inspect_model_state": Support(SupportLevel.BETA, "Ordered native operations on the active document."),
+    "live_geometry": Support(SupportLevel.BETA, "Live part geometry in model coordinates."),
     "inspect_geometry": Support(SupportLevel.BETA, "Ordered native operations on the active document."),
     "list_ray_hits_batch": Support(SupportLevel.BETA, "Ordered native operations on the active document."),
     "transform_points": Support(SupportLevel.BETA, "Uses the active part or a resolved assembly instance."),

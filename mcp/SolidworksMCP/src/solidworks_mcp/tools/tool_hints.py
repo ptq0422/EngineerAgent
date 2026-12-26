@@ -161,6 +161,7 @@ TOOL_HINTS: dict[str, ToolHints] = {
     "create_extruded_profile": _adds("Create Extruded Profile"),
     "add_sketch_entities": _adds("Add Sketch Entities"),
     "inspect_model_state": _reads("Inspect Model State"),
+    "live_geometry": _reads("Read live part geometry"),
     "inspect_geometry": _reads("Inspect Geometry"),
     "list_ray_hits_batch": _reads("List Ray Hits Batch"),
     "transform_points": _reads("Transform Coordinate Points"),

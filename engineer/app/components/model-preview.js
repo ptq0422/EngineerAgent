@@ -5,6 +5,7 @@ import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { STLLoader } from "three/addons/loaders/STLLoader.js";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
+import { bindPicking, nativeGeometry } from "../live/picking";
 
 const clean = value => String(value ?? "").toLowerCase()
   .replace(/\.(sldprt|sldasm)$/i, "").replace(/@.*$/, "").trim();
@@ -44,7 +45,7 @@ export default function ModelPreview({ url, format = "sample", components, selec
   select.current = onSelect;
   current.current = selected;
 
-  useEffect(() => { highlight.current?.(selected); }, [selected]);
+  useEffect(() => { if (!live || !selected) highlight.current?.(selected); }, [selected, live]);
   useEffect(() => { onStatusChange?.(status === LOADING_MODEL ? null : status); }, [onStatusChange, status]);
 
   useEffect(() => {
@@ -90,7 +91,11 @@ export default function ModelPreview({ url, format = "sample", components, selec
       const { clientWidth: width, clientHeight: height } = container;
       if (!width || !height) return;
       camera.aspect = width / height;
-      if (live) camera.zoom = Math.min(1, camera.aspect * 0.81);
+      if (live) {
+        camera.zoom = Math.min(1, camera.aspect * 0.81);
+        // Leave room below the model for the floating command field.
+        camera.setViewOffset(width, height, 0, Math.min(42, height * 0.06), width, height);
+      }
       camera.updateProjectionMatrix();
       renderer.setSize(width, height);
       draw();
@@ -109,19 +114,19 @@ export default function ModelPreview({ url, format = "sample", components, selec
           setStatus("");
         };
         if (!source) return swap(null);
-        fetch(source, { signal }).then(response => {
+        fetch(source, { signal }).then(async response => {
           if (!response.ok) throw new Error();
-          return response.arrayBuffer();
-        }).then(bytes => {
+          return [await response.arrayBuffer(), response.headers.get("Content-Type")?.includes("octet-stream")];
+        }).then(([bytes, native]) => {
           if (signal.aborted) return;
-          const geometry = new STLLoader().parse(bytes);
+          const geometry = native ? nativeGeometry(bytes) : new STLLoader().parse(bytes);
           geometry.center();
           geometry.computeBoundingBox();
           const size = geometry.boundingBox.getSize(new THREE.Vector3());
-          const scale = 5 / Math.max(size.x, size.y, size.z);
+          const scale = Math.min(4.6 / Math.max(size.x, size.y), 3.5 / size.z, 5.9 / size.length());
           if (!Number.isFinite(scale)) { geometry.dispose(); throw new Error(); }
           const frame = new THREE.Mesh(geometry, new THREE.MeshStandardMaterial({
-            color: 0x7994be, metalness: 0.16, roughness: 0.49, fog: false,
+            color: 0x7994be, metalness: 0.16, roughness: 0.49, fog: false, side: THREE.DoubleSide,
           }));
           frame.rotation.x = -Math.PI / 2;
           frame.scale.setScalar(scale);
@@ -130,6 +135,8 @@ export default function ModelPreview({ url, format = "sample", components, selec
             new THREE.LineBasicMaterial({ color: 0x354c6a, transparent: true, opacity: 0.6, fog: false })));
           if (!liveFrame) { controls.target.y = frame.position.y; controls.update(); }
           swap(frame);
+          highlight.current = native ? bindPicking(renderer.domElement, camera, frame, source,
+            draw, value => select.current?.(value), signal) : null;
         }).catch(() => { if (!signal.aborted) setStatus("无法加载三维预览"); });
       };
     }
@@ -275,7 +282,7 @@ export default function ModelPreview({ url, format = "sample", components, selec
     <div ref={host} className="model-surface" />
     {!live && status && <p role="status">{status}</p>}
     {!status && pickable && <p className="model-pick-hint">单击零件读取参数</p>}
-    {!status && !pickable && onSelect && format === "stl" &&
+    {!live && !status && !pickable && onSelect && format === "stl" &&
       <p className="model-pick-hint">STL 网格不含零部件名，无法点选映射</p>}
   </div>;
 }

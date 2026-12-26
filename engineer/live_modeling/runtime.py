@@ -3,6 +3,7 @@ import asyncio
 import json
 import logging
 from time import monotonic
+from pathlib import Path
 from typing import Literal
 from uuid import UUID, uuid4
 
@@ -15,6 +16,7 @@ from solidworks_background import solidworks_task
 from solidworks_tools import fetch_catalog
 from .agent import Turn
 from .document import Part
+from .geometry import Pick
 
 log = logging.getLogger(__name__)
 
@@ -24,6 +26,13 @@ class Request(BaseModel):
     action: Literal["start", "send", "stop", "close"]
     session: UUID | None = None
     text: str = Field(default="", max_length=4000)
+    directory: str | None = None
+    source: str | None = None
+    thread: str | None = None
+    task: str | None = None
+    part: str | None = None
+    filename: str | None = None
+    pick: Pick | None = None
 
 
 class Session:
@@ -32,6 +41,7 @@ class Session:
         self.owner = owner
         self.id = uuid4()
         self.part = Part(host.folder / self.id.hex, host.tool, self.publish)
+        self.part.mesh_index = host.folder / "mesh-index" / str(owner)
         self.queue = asyncio.Queue(maxsize=16)
         self.changed = asyncio.Event()
         self.status = "正在准备建模环境…"
@@ -42,6 +52,7 @@ class Session:
         self.seen = monotonic()
         self.worker = None
         self.generation = 0
+        self.saving = False
 
     def publish(self, status=None):
         if status is not None:
@@ -50,8 +61,10 @@ class Session:
         self.changed = asyncio.Event()
 
     def state(self):
-        return dict(session=str(self.id), status=self.status, busy=self.busy,
-                    mesh=self.part.mesh, failed=self.failed)
+        return dict(session=str(self.id), status=self.status, busy=self.busy, saving=self.saving,
+                    directory=str(self.part.output.parent) if self.part.output else None,
+                    filename=self.part.output.name if self.part.output else None,
+                    mesh=self.part.mesh, native=bool(self.part.geometry.key), failed=self.failed)
 
     def stop(self):
         self.generation += 1
@@ -76,7 +89,20 @@ class Session:
             except TimeoutError:
                 pass
 
-    async def execute(self, text):
+    async def idle_save(self):
+        if self.turn or self.busy or not self.queue.empty() or self.part.dirty:
+            return
+        self.saving = True
+        try:
+            await self.part.publish_idle()
+        except OSError:
+            log.warning("Could not save live copy", exc_info=True)
+            self.publish("自动保存失败，工作副本已保留，将在空闲时重试")
+        finally:
+            self.saving = False
+            self.publish()
+
+    async def execute(self, text, pick=None):
         self.busy = True
         self.publish("正在更新模型…")
         try:
@@ -85,7 +111,7 @@ class Session:
             elif text in ("保存", "save"):
                 await self.part.save()
             else:
-                self.turn = Turn(self.part)
+                self.turn = Turn(self.part, pick)
                 await self.turn.run(text)
             self.status = "已保存" if text in ("保存", "save") else ""
         except Exception as exc:
@@ -105,10 +131,14 @@ class Session:
         finally:
             self.turn = None
             self.busy = not self.queue.empty()
+            await self.idle_save()
             self.publish()
 
     async def run(self):
         try:
+            if self.part.source:
+                await asyncio.to_thread(self.part.prepare_source)
+                self.publish()
             command = ""
             while not self.closed:
                 try:
@@ -123,35 +153,39 @@ class Session:
                             if self.closed:
                                 break
                             self.worker = worker
-                            async with self.host.service("solidworks", solidworks_worker=worker) as client:
+                            async with self.host.service("solidworks", solidworks_worker=worker, live=True) as client:
                                 self.part.client = client
-                                self.part.catalog = await fetch_catalog(client)
+                                if not self.part.catalog:
+                                    self.part.catalog = await fetch_catalog(client)
                                 try:
                                     if self.closed:
                                         break
-                                    self.publish("正在打开零件…" if self.part.history else "正在创建零件…")
+                                    self.publish("正在打开零件…" if self.part.history or self.part.source else "正在创建零件…")
                                     await self.part.connect()
                                     if not command:
                                         self.busy = not self.queue.empty()
                                         self.publish("")
+                                        await self.idle_save()
                                     while not self.closed:
                                         if command and command[0] == self.generation:
-                                            await self.execute(command[1])
+                                            await self.execute(command[1], command[2])
                                         elif command:
                                             self.busy = not self.queue.empty()
                                             self.publish("已停止")
                                         command = None
                                         try:
-                                            command = await asyncio.wait_for(self.queue.get(), 45)
+                                            command = await asyncio.wait_for(self.queue.get(), 90 if self.host.workers.limit > 1 else 45)
                                         except TimeoutError:
                                             break
                                 finally:
+                                    await self.idle_save()
                                     await self.part.close()
                 except TimeoutError:
                     if self.busy:
                         raise
                     if monotonic() - self.seen > 90:
                         break
+                    await self.idle_save()
         except Exception as exc:
             log.exception("Live session failed")
             self.failed = True
@@ -181,6 +215,31 @@ class LiveModeling:
             if len(self.sessions) >= 16:
                 raise HTTPException(429, "实时建模会话已满")
             s = Session(self, body.user_id)
+            if body.task:
+                from engineering_runtime import STORE
+                from agent_backend import saved_solidworks_paths
+                task = STORE.get(body.user_id, body.task)
+                if task["thread"] != body.thread:
+                    raise HTTPException(404, "找不到当前对话中的文件")
+                paths = [Path(p) for p in saved_solidworks_paths(task)]
+                if body.part:
+                    target = task.get("parallelProgress", {}).get(body.part, {}).get("savedPath")
+                    if not target and body.part == "_model":
+                        target = (task.get("result") or {}).get("primaryFile") or (task.get("result") or {}).get("savedPath")
+                    if target:
+                        paths = [p for p in paths if p == Path(target)]
+                    else:
+                        paths = [p for p in paths if p.name == body.filename]
+                elif body.filename:
+                    paths = [p for p in paths if p == Path(body.filename) or p.name == body.filename]
+                if len(paths) != 1 or paths[0].suffix.lower() != ".sldprt":
+                    raise HTTPException(422, "当前预览没有可编辑的已保存零件，请从工程文件选择零件")
+                body.source = str(paths[0])
+            if body.directory:
+                try:
+                    s.part.configure(body.directory, body.source)
+                except ValueError as exc:
+                    raise HTTPException(422, str(exc)) from exc
             self.sessions[s.id] = s
             s.job = asyncio.create_task(s.run())
         else:
@@ -197,7 +256,7 @@ class LiveModeling:
             elif s.queue.full():
                 raise HTTPException(429, "等待执行的指令过多")
             else:
-                s.queue.put_nowait((s.generation, text))
+                s.queue.put_nowait((s.generation, text, body.pick))
                 s.busy = True
                 s.publish()
         return s.state()
@@ -207,6 +266,9 @@ class LiveModeling:
         s = self.lookup(request.path_params["session"], request.query_params.get("user"))
         mesh = request.path_params.get("mesh")
         if mesh:
+            path = s.part.folder / (mesh.hex + ".bin")
+            if path.is_file():
+                return FileResponse(path, media_type="application/octet-stream")
             path = s.part.folder / (mesh.hex + ".stl")
             if not path.is_file():
                 raise HTTPException(404, "找不到模型预览")

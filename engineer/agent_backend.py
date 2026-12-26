@@ -645,7 +645,7 @@ def authorize(authorization: str | None) -> None:
 
 @asynccontextmanager
 async def service(name: str, *, component_library=None, component_root=None,
-                  solidworks_worker: int | None = None):
+                  solidworks_worker: int | None = None, live=False):
     if name == "solidworks":
         folder = "SolidWorks MCP（SOLIDWORKS_MCP_EXE）"
         python, args = server_config(ENGINEER)
@@ -679,6 +679,8 @@ async def service(name: str, *, component_library=None, component_root=None,
             env["AUTOCAD_EXE"] = str(located)
     if name == "solidworks":
         env.update(SOLIDWORKS_MCP_TOOLSETS="all", SOLIDWORKS_MCP_TOOL_MODE="list")
+        if live:
+            env["ENGINEER_SW_LIVE"] = "1"
         for key in ("SOLIDWORKS_BLENDER_EXE", "ProgramFiles", "LOCALAPPDATA"):
             if value := os.environ.get(key):
                 env[key] = value

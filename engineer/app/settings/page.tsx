@@ -19,6 +19,35 @@ function Status({ feedback }: { feedback: Feedback | null }) {
     role={feedback.error ? "alert" : "status"}>{feedback.message}</p>;
 }
 
+function LiveFolder() {
+  const [path, setPath] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [feedback, setFeedback] = useState<Feedback | null>(null);
+  async function configure(action: string) {
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const result = await fetch("/api/live", { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action }) });
+      const data = await result.json();
+      if (!result.ok) throw new Error(data.error);
+      if (!data.cancelled) setPath(data.folder);
+    } catch (err) { setFeedback({ error: true, message: (err as Error).message }); }
+    finally { setBusy(false); }
+  }
+  useEffect(() => { void configure("settings"); }, []);
+  return <section className="resource-surface preference-card" id="live-folder">
+    <h2><Icon name="folder" />实时建模</h2>
+    <p className="resource-muted">优先使用当前对话的工程文件夹。没有文件夹时，零件会自动保存到以下目录。</p>
+    <dl className="resource-facts"><div><dt>默认文件夹</dt><dd>{path || "正在读取…"}</dd></div></dl>
+    <div className="resource-actions">
+      <Button variant="primary" icon="folder" disabled={busy} onClick={() => void configure("choose")}>选择文件夹</Button>
+      <Button disabled={busy} onClick={() => void configure("reset")}>恢复默认</Button>
+    </div>
+    <Status feedback={feedback} />
+  </section>;
+}
+
 function PreferenceSettings() {
   const [preferences, setPreferences] = useState<Preferences | null>(null);
   const [loadError, setLoadError] = useState("");
@@ -85,6 +114,7 @@ function PreferenceSettings() {
         </div>
         <Status feedback={folderFeedback} />
       </section>
+      <LiveFolder />
       <section className="resource-surface preference-card" id="drawing-preferences">
         <h2><Icon name="ruler" />长期记忆</h2>
         <p className="resource-muted">新建图纸时优先采用任务指定的单位，默认单位用于未指定的任务。</p>
@@ -113,6 +143,7 @@ export default function Settings() {
   }>
     <nav className="resource-jump-nav" aria-label="设置分组">
       <ResourceLink href="#output-location">保存位置</ResourceLink><ResourceLink href="#drawing-preferences">长期记忆</ResourceLink>
+      <ResourceLink href="#live-folder">实时建模</ResourceLink>
       <ResourceLink href="#solidworks-instances">SolidWorks 实例</ResourceLink>
       <ResourceLink href="#cad-resources">CAD 资源</ResourceLink>
     </nav>
