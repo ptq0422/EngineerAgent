@@ -117,8 +117,7 @@ def test_batch_resume_and_assembly_ids(tmp_path):
         data = json.loads(query)
         if "batch" not in data:
             return json.dumps(dict(parts=names, assemblies=["Fixture"], conditions=[
-                dict(source_id="ref1", kind="unit", parameter="长度单位", quantity="length",
-                     specification="mm", quote="长度单位 mm")]))
+                dict(parameter="长度单位", specification="mm")]))
         batch = data["batch"]
         key = batch["kind"], batch["parts"][0]
         calls.append(key)
@@ -131,22 +130,11 @@ def test_batch_resume_and_assembly_ids(tmp_path):
         kind = batch["kind"]
         rows = []
         for name in batch["parts"] if kind != "assembly" else ["Fixture"]:
-            observation = dict(subject=name, reading="读取尺寸", kind="geometry")
-            if kind == "origins":
-                observation.update(kind="component_origin", occurrence=name + "-1")
-                fields = dict(parameter="原点", coordinates={
-                    axis: dict(specification="10", quote="10") for axis in "XZ"})
-            else:
-                if kind == "assembly":
-                    observation.update(kind="motion")
-                fields = dict(parameter="行程" if kind == "assembly" else "长度", specification="10",
-                              quantity="length", quote="10")
-            if kind == "origins":
-                fields["coordinates"] = dict(X="10", X_quote="10", Z="10", Z_quote="10")
-                rows.append(dict(target=name, source_id="ref1", **observation, **fields))
-            else:
-                rows.append(dict(target=name, source_id="ref1", observation=observation, **fields))
-        return json.dumps(dict(parameters=rows, conditions=[], orders=[]))
+            frame, label, spec = {"parts": ("part", "长度", "10"), "origins": ("assembly", "原点", "X=10，Z=10"),
+                                  "assembly": ("motion", "行程", "10")}[kind]
+            rows.append(dict(target=name, frame=frame, source_ids=["ref1"],
+                             items=[dict(parameter=label, specification=spec)]))
+        return json.dumps(dict(groups=rows, conditions=[], issues=[]))
 
     async def analyze(workflow):
         return await plan_solidworks_requirements(
@@ -162,11 +150,11 @@ def test_batch_resume_and_assembly_ids(tmp_path):
         assert len([k for k in calls if k[0] == "parts"]) == 9
         rows = static["parameters"]
         assert [r["target"] for r in rows[:32]] == names
-        assert [r["id"] for r in rows] == [f"P{i:03d}" for i in range(1, 97)]
-        assert [r["axis"] for r in rows[32:34]] == ["X", "Z"]
-        assert all(r["rule"]["op"] == "component_origin" for r in rows[32:])
-        assert all(r["comparison"]["unit"] == "mm" for r in rows)
-        assert motion["parameters"][0]["id"] == "P097"
+        assert [r["id"] for r in rows] == [f"P{i:03d}" for i in range(1, 65)]
+        assert all(r["frame"] == "assembly" and r["specification"] == "X=10，Z=10" for r in rows[32:])
+        assert all("rule" not in r and "observation" not in r for r in rows)
+        assert static["conditions"] == [dict(parameter="长度单位", specification="mm")]
+        assert motion["parameters"][0]["id"] == "P065"
         before = len(calls)
         assert len(asyncio.run(analyze("parallel"))["parameters"]) == 32
         assert {k for k, _ in calls[before:]} == {"parts"}

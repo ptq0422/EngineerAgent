@@ -21,7 +21,8 @@ from solidworks_acceptance_probes import (
     MeasurementProbe, bore_counts, central_bore_rays, plane_readings, ray_readings, supplemental_requests, topology_readings,
 )
 from solidworks_tools import inspect_saved_models, check_inventory_version
-from solidworks_delivery_evidence import (bind_features, inventory_request, motion_interface_parts, native_cache,
+from solidworks_checklist_review import review as review_checklist
+from solidworks_delivery_evidence import (bind_features, full_sections, inventory_request, motion_interface_parts, native_cache,
                                           part_targets, required_sections)
 from solidworks_assembly_acceptance import (OccurrenceIndex, bind_assembly, check_component_group, check_component_origin,
                                            check_component_types, check_interface, end_face_binding)
@@ -93,6 +94,11 @@ def _readings(raw, radial_result=None, *, rays=(), model_geometry=None):
     material = (raw.get("material") or {}).get("material")
     add("实际应用的材料", material, kind="模型材料", role="material")
     topology = raw.get("topology") or {}
+    if topology.get("body_report"):
+        # Derived bore metrics require only cylindrical walls and circular rims.
+        topology = {**topology, **{key: {**topology[key], key: [item for item in topology[key].get(key, ())
+                    if item.get(field) == value]} for key, field, value in
+                    (("faces", "type", "cylinder"), ("edges", "curve", "circle")) if topology.get(key)}}
     topology_readings(topology, add)
     plane_readings(raw.get("planes") or {}, add)
     single_body = model_geometry and model_geometry.get("solid_body_count") == 1
@@ -339,14 +345,21 @@ async def accept_required_parameters(parameters, files, service, tool, *, invent
     studies = ((manifest or {}).get("assembly") or {}).get("motions", ()) if not deterministic_only else ()
     motion_ids = {c["requirement"] for study in studies for c in study.get("checks", ())}
     motion_runs = [] if motion_runs is None else motion_runs
-    parameters, conditions = split_conditions(parameters, conditions)
+    checklist = any(row.get("checklist") for row in parameters)
+    if not checklist:
+        parameters, conditions = split_conditions(parameters, conditions)
     if not parameters and not studies:
         return []
-    parameters = complete_comparisons(parameters, conditions)
+    if not checklist:
+        parameters = complete_comparisons(parameters, conditions)
     with activity_unit("SolidWorks 参数验收"), activity("step", "批量读取模型并比对必要参数"):
         report = unavailable_acceptance(parameters, _UNMATCHED)
         remaining, positions = {}, {}
         for index, row in enumerate(parameters):
+            if checklist:
+                remaining[row["id"]] = row
+                positions[row["id"]] = index
+                continue
             if ((reason := (manifest or {}).get("staticDeferred", {}).get(row.get("id")))
                     and (row.get("rule") or {}).get("op") not in COMPONENT_RULES):
                 report[index].update(status="missing", passed=None, reasonCode="static_deferred", detail=reason)
@@ -382,7 +395,7 @@ async def accept_required_parameters(parameters, files, service, tool, *, invent
 
 
         async def finish(models, batches=0, turns=0, diagnosis=()):
-            if not models and not deterministic_only and not quick:
+            if not checklist and not models and not deterministic_only and not quick:
                 await review_exceptions(report, models, conditions, profile, on_progress)
             trace = describe_checks(report)
             logger.info("SolidWorks inspection checks=%s diagnosis_turns=%s unresolved=%s", len(trace), turns,
@@ -425,20 +438,24 @@ async def accept_required_parameters(parameters, files, service, tool, *, invent
             inventory[model] = {"model": model, "document": path.name, "path": key, "part": part,
                                 "targets": names, "snapshot": checksum, "locators": {}, "readings": [], "errors": []}
 
-        dependencies = [{"path": m["path"], "digest": m["snapshot"]} for m in inventory.values() if m["part"]]
+        dependencies = [{"path": m["path"], "digest": m["snapshot"]} for m in inventory.values()
+                        if m["part"] or (checklist and m["document"].lower().endswith(".sldprt"))]
         for key, model in models.items():
             entry = inventory[model]
             assembly = key.lower().endswith(".sldasm")
-            rules = [r["rule"] for r in remaining.values() if model in model_scope(r["rule"], inventory)]
-            sections = required_sections(rules, assembly)
+            if checklist:
+                sections = full_sections(assembly)
+            else:
+                rules = [r["rule"] for r in remaining.values() if model in model_scope(r["rule"], inventory)]
+                sections = required_sections(rules, assembly)
             reference = {"path": key, "digest": entry["snapshot"]}
             if assembly and dependencies:
                 reference["dependencies"] = dependencies
             old = part_snapshots.get(key)
             geometry_needed = quick and not assembly and any(rule["sections"] for rule in rules)
-            request = inventory_request(reference, sections, full_part=bool(entry["part"]) or geometry_needed,
-                                        components=bool(assembly and jobs))
-            if assembly and any(i["operation"] == "axial_fixed" for i in interfaces.values()):
+            request = inventory_request(reference, sections, full_part=(checklist and not assembly) or bool(entry["part"]) or geometry_needed,
+                                        components=bool(assembly and (jobs or checklist)), complete=checklist)
+            if assembly and (checklist or any(i["operation"] == "axial_fixed" for i in interfaces.values())):
                 request["extra_queries"]["mates", None] = ("list_mates", {}, (), None)
             targets[model] = request
             if (old and old["digest"] == entry["snapshot"] and not old["raw"].get("error")
@@ -464,6 +481,13 @@ async def accept_required_parameters(parameters, files, service, tool, *, invent
         if radial_path and not any(Path(row["model_path"]) == radial_path for row in readings):
             readings.append({"model_path": str(radial_path)})
 
+        if checklist:
+            for raw in readings:
+                topology = raw.get("topology") or {}
+                faces = topology.get("faces") or {}
+                if faces and "planes" not in raw:
+                    raw["planes"] = {"faces": [f for f in faces.get("faces", ()) if f.get("type") == "plane"],
+                                     "truncated": faces.get("truncated", False)}
         geometry_by_path = {row["model_path"]: row.get("geometry") for row in readings}
         for raw in readings:
             path = raw["model_path"]
@@ -474,6 +498,8 @@ async def accept_required_parameters(parameters, files, service, tool, *, invent
             reference = targets[model]["reference"]
             locators, changes = bind_features(reference, raw, stage_evidence, part_snapshots.get(path))
             entry.update(locators=locators, rebindings=changes)
+            if checklist:
+                entry["raw"] = raw
             if studies:
                 entry["box"] = (raw.get("geometry") or {}).get("bounding_box_mm")
             if raw.get("topology") or raw.get("planes"):
@@ -482,6 +508,8 @@ async def accept_required_parameters(parameters, files, service, tool, *, invent
             if jobs and path.lower().endswith(".sldasm"):
                 instances, error = bind_assembly(raw, reference, inventory, manifest)
                 entry["instances"] = instances
+                if checklist and error:
+                    entry["incomplete"] = True
                 entry["mates"] = (raw.get("mates") or {}).get("mates") or []
                 if error:
                     entry["errors"].append(error)
@@ -493,6 +521,8 @@ async def accept_required_parameters(parameters, files, service, tool, *, invent
                                 part["configuration"] = configs.pop()
 
         for key, row in remaining.items():
+            if checklist:
+                continue
             rule = row["rule"]
             if (key not in interfaces and jobs and row.get("frame") == "assembly" and rule["op"] == "position"
                     and rule.get("axis") and re.search("台肩|轴肩", row["parameter"])):
@@ -538,7 +568,25 @@ async def accept_required_parameters(parameters, files, service, tool, *, invent
             if topology.get("faces") and topology.get("edges"):
                 entry["completeTopology"] = not entry.get("incomplete")
             if row.get("counts", {}).get("dimensions", 0) > len(row.get("dimensions") or []):
+                entry["incomplete"] = True
                 entry["errors"].append({"section": "dimensions", "error": "尺寸清单未完整返回"})
+            if checklist:
+                for field, label in (("assembly", "装配实例"), ("mates", "配合")):
+                    section = row.get(field) or {}
+                    for i, data in enumerate(section.get("instances" if field == "assembly" else "mates") or []):
+                        new_readings.append({"label": f"{label} {i+1}", "actual": data, "unit": "",
+                                             "kind": label, "role": field})
+                if row.get("features"):
+                    new_readings.append({"label": "特征清单", "actual": entry["features"], "unit": "",
+                                         "kind": "模型特征", "role": "features"})
+                for field, label, records in (
+                    ("body", "实体", (topology.get("body_report") or {}).get("bodies")),
+                    ("face", "面", (topology.get("faces") or {}).get("faces")),
+                    ("edge", "边", (topology.get("edges") or {}).get("edges")),
+                ):
+                    for i, data in enumerate(records or []):
+                        new_readings.append({"label": f"{label} {data.get('id', i+1)}", "actual": data,
+                                             "unit": "", "kind": "模型几何", "role": field})
             for reading in new_readings:
                 signature = (model, reading["label"], reading["unit"], reading["role"], str(reading["actual"]))
                 if signature in seen:
@@ -563,7 +611,7 @@ async def accept_required_parameters(parameters, files, service, tool, *, invent
                 report[positions[key]].update(reasonCode="file", detail="未取得可校验的成品文件。")
             return await finish({})
 
-        occurrences = OccurrenceIndex(inventory, jobs, assembly_basis, parameters)
+        occurrences = None if checklist else OccurrenceIndex(inventory, jobs, assembly_basis, parameters)
 
         def record(key, result):
             old = report[positions[key]]
@@ -649,6 +697,8 @@ async def accept_required_parameters(parameters, files, service, tool, *, invent
                 if current != entry.get("configuration"):
                     entry["errors"].append("成品配置变化或无法核实，本批已忽略。")
                     continue
+                if checklist:
+                    entry.setdefault("supplements", []).append(row)
                 cached = previous.setdefault(path, {"topology": {}, "batch": [], "rays": []})
                 cached["topology"].update(row.get("topology") or {})
                 for section in ("features", "planes"):
@@ -664,7 +714,8 @@ async def accept_required_parameters(parameters, files, service, tool, *, invent
                                                          "nodes": list(requested)})
                 register({**row, "topology": cached["topology"]},
                          _readings(cached, rays=cached["batch"], model_geometry=geometry_by_path.get(path)))
-            resolve()
+            if not checklist:
+                resolve()
             progress("正在核对成品读数")
             logger.info("SolidWorks inspection batch=%s new=%s unresolved=%s", batches, len(actuals)-size, len(remaining))
             return len(actuals) > size or any(entry.get("features") != prior_features.get(key)
@@ -702,6 +753,27 @@ async def accept_required_parameters(parameters, files, service, tool, *, invent
                         rays.append({"origin": origin, "direction": [int(j == i) for j in range(3)]})
                 for start in range(0, len(rays), 24):
                     yield MeasurementProbe(model=model, requirements=ids, rays=rays[start:start+24])
+
+        if checklist:
+            if not deterministic_only and not quick:
+                def reviewed(updates):
+                    for key, decision in updates.items():
+                        report[positions[key]] = decision
+                    if on_progress:
+                        on_progress(f"模型验收 · {len(updates)}/{len(parameters)}", list(report))
+
+                progress("正在按需求清单批量验收成品", remaining)
+                await review_checklist(remaining, conditions, inventory, actuals, profile, collect, reviewed, diagnosis_log)
+                for model, request in targets.items():
+                    try:
+                        await asyncio.to_thread(check_inventory_version, request["reference"])
+                    except (HTTPException, OSError):
+                        inventory[model]["errors"].append("验收期间文件或引用版本变化。")
+                        for i, item in enumerate(report):
+                            if any(f["model"] == model for f in item.get("evidence", ())):
+                                report[i] = {**parameters[i], "status": "missing", "passed": None,
+                                             "reasonCode": "version", "detail": "验收期间模型版本发生变化。"}
+            return await finish(inventory, batches, len(diagnosis_log), diagnosis_log)
 
         try:
             resolve()

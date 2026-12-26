@@ -143,11 +143,12 @@ function SolidWorksRequirements({ requirements, title = "必要建模参数" }) 
     {notice && <p>{notice}</p>}
     {summary.length > 0 && <p>{summary.join("　·　")}</p>}
     <SolidWorksConditions conditions={requirements.conditions} commonTarget={target} />
+    {requirements.issues?.map((issue, i) => <p role="alert" key={i}>待澄清 · {issue}</p>)}
     {requirements.rejected?.map((item, i) => <p key={i}>来源待核对 · {item.parameter} · {item.reason}</p>)}
     {parameters.length ? <div className="confirmation-scroll" role="region" tabIndex={0} aria-label="必要建模参数表">
       <table>
         <thead><tr>{!target && <th scope="col">对象</th>}<th scope="col">参数</th><th scope="col">规格</th>
-          <th scope="col">来源与规格原文</th></tr></thead>
+          <th scope="col">{requirements.format === "checklist-v1" ? "来源" : "来源与规格原文"}</th></tr></thead>
         <tbody>{rows.map(({ id, target: owner, parameter, specification, criteria, comparison, rule }, index) =>
           <tr key={id || index}>
             {!target && <td>{owner || "—"}</td>}

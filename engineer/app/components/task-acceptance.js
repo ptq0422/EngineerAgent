@@ -448,7 +448,7 @@ function SolidWorksTaskAcceptance({ task }) {
       </section>}
       <div className="confirmation-scroll model-acceptance-table" tabIndex={0} role="region" aria-label="必要参数对比">
         <table>
-          <thead><tr>{["对象", "必要参数", "要求规格", "模型实测", "判定", "来源与规格原文", "实测依据"].map(text =>
+          <thead><tr>{["对象", "必要参数", "要求规格", "模型实测", "判定", task.plan?.modelRequirements?.format === "checklist-v1" ? "来源" : "来源与规格原文", "实测依据"].map(text =>
             <th scope="col" key={text}>{text}</th>)}</tr></thead>
           <tbody>{visible.map((row, index) => {
             const requirement = requirementsById.get(row.id) || row;

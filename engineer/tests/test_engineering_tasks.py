@@ -184,18 +184,23 @@ def workbook_requirements(names, first_value, parameter):
     async def analyze(query, *args, **kwargs):
         context = json.loads(query)
         if "batch" not in context:
-            return json.dumps({"parts": names})
+            return json.dumps({"parts": names, "assemblies": [], "conditions": []})
         rows = []
         if context["batch"]["kind"] == "parts":
             for name in context["batch"]["parts"]:
                 i = names.index(name)
                 quote = f"B{i + 2}={first_value + i}"
                 source = next(k for k, v in context["sources"].items() if quote in v["text"])
-                rows.append(dict(target=name, parameter=parameter, specification=str(first_value + i),
-                                 source_id=source, quote=quote, quantity="length",
-                                 observation=dict(subject=name, reading=parameter, kind="geometry")))
-        return json.dumps(dict(parameters=rows, conditions=[], orders=[]))
+                rows.append(dict(target=name, frame="part", source_ids=[source],
+                                 items=[dict(parameter=parameter, specification=str(first_value + i))]))
+        return json.dumps(dict(groups=rows, conditions=[], issues=[]))
     return analyze
+
+
+async def empty_checklist(query, *args, **kwargs):
+    if kwargs["output_schema"]["title"] == "Index":
+        return json.dumps(dict(parts=[], assemblies=[], conditions=[]))
+    return json.dumps(dict(groups=[], conditions=[], issues=["未提供规格"]))
 
 
 class RuntimeTests(unittest.IsolatedAsyncioTestCase):
@@ -211,7 +216,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.patches = [patch.object(self.app, 'STORE', self.store), patch.object(self.runtime, 'STORE', self.store),
                         patch.object(self.app, 'DATA', self.root), patch.object(self.app, 'output_folder', AsyncMock(return_value=None)), patch.object(self.app, 'drawing_unit', AsyncMock(return_value=None)),
                         patch.object(self.app, 'spawn'),
-                        patch('solidworks_requirement_plan.run_react', AsyncMock(return_value='{"parameters":[],"conditions":[],"orders":[]}')),
+                        patch('solidworks_requirement_plan.run_react', empty_checklist),
                         patch.object(self.app, "search_knowledge", AsyncMock(return_value={"hits": []})),
                         patch.object(self.app, 'publish_output', AsyncMock(return_value={'savedPath': 'test-output'}))]
         for item in self.patches:
@@ -2291,12 +2296,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("材质 6061-T6", str(sources))
             self.assertIn("定位孔距", str(sources))
             key = next(k for k, row in sources.items() if "中心孔 6 mm" in row["text"])
-            row = {"source_id": key, "quote": "中心孔 6 mm", "parameter": "中心孔直径",
-                   "specification": "6 mm", "unit": "mm", "quantity": "length",
-                   "observation": {"subject": "中心孔", "reading": "孔径", "kind": "geometry"}}
-            if "items" in json.loads(query):
-                return json.dumps({"repairs": [dict(section="parameters", index=1, rows=[row])]})
-            return json.dumps({"parameters": [row, {**row, "specification": "16 mm"}], "conditions": [], "orders": []})
+            return json.dumps(dict(groups=[dict(target="法兰", frame="part", source_ids=[key],
+                items=[dict(parameter="中心孔直径", specification="6 mm")])], conditions=[], issues=[]))
 
         with (patch("solidworks_requirement_plan.run_react", analyze),
               patch.object(self.app, "run_react", AsyncMock(side_effect=modeling)),
@@ -2956,11 +2957,11 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         async def requirements(query, *args, **kwargs):
             context = json.loads(query)
             if "batch" not in context:
-                return json.dumps({"parts": ["Bed", "Column"]})
+                return json.dumps({"parts": ["Bed", "Column"], "assemblies": [], "conditions": []})
             source = next(k for k, v in context["sources"].items() if "100 mm" in v["text"])
-            return json.dumps(dict(conditions=[], orders=[], defaults=dict(source_id=source), parameters=[
-                dict(target=name, parameter="长度", specification="100 mm", quote="长度均为 100 mm",
-                     observation=dict(subject=name, reading="长度", kind="geometry"))
+            return json.dumps(dict(conditions=[], issues=[], groups=[
+                dict(target=name, frame="part", source_ids=[source],
+                     items=[dict(parameter="长度", specification="100 mm")])
                 for name in context["batch"]["parts"]]))
 
         with (patch("solidworks_requirement_plan.run_react", requirements),
@@ -3149,7 +3150,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         scope = {"stages": [{"title": "加工安装孔", "parts": ["finish"], "reference_parts": ["base"]}]}
         with (
             patch("solidworks_requirement_plan.run_react", AsyncMock(side_effect=[json.dumps(scope),
-                json.dumps({"parameters": [], "conditions": [], "orders": []})])),
+                json.dumps({"groups": [], "conditions": [], "issues": ["无新增规格"]})])),
             patch.object(self.app, "catalog_for", AsyncMock(return_value=catalog)),
             patch.object(self.app, "inspect_saved_model", inspection),
             patch.object(self.app, "ability", lambda fn, *_: fn),

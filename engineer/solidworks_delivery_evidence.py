@@ -23,6 +23,11 @@ def motion_interface_parts(assembly):
             for side in ("left", "right") if binding.get(side)}
 
 
+def full_sections(assembly=False):
+    return ["geometry", "dimensions", "features", "mass", "properties",
+            "interference" if assembly else "material"]
+
+
 def required_sections(rules, assembly=False):
     ops = {rule["op"] for rule in rules}
     sections = ["geometry", "dimensions"]
@@ -35,9 +40,15 @@ def required_sections(rules, assembly=False):
     return sections
 
 
-def inventory_request(reference, sections, *, full_part=False, components=False):
+def inventory_request(reference, sections, *, full_part=False, components=False, complete=False):
     extra = {("identity", None): ("get_model_info", {}, (), None)}
-    if full_part:
+    if complete:
+        # Stage previews normally stop at 70 features. Collect the full saved tree for acceptance.
+        extra["features", None] = ("list_features", {"input_data": {"max_assembly_depth": 0}}, ("features",), None)
+    if complete and full_part:
+        extra["topology", None] = ("inspect_geometry", {"input_data": {
+            "bodies": True, "faces": {"limit": 2000}, "edges": {"limit": 2000}}}, (), None)
+    elif full_part:
         extra["topology", None] = ("inspect_geometry", {"input_data": {
             "bodies": False, "faces": {"type": "cylinder", "limit": 2000},
             "edges": {"curve": "circle", "limit": 2000}}}, (), None)
@@ -134,8 +145,9 @@ def select_part_rows(job, parameters, hints, interfaces):
 
 async def collect_part_snapshot(job, output, parameters, service, tool, folder):
     reference = {"path": output["path"], "digest": output["digest"]}
-    sections = required_sections([row["rule"] for row in parameters if row.get("rule")])
-    request = inventory_request(reference, sections, full_part=True)
+    sections = (full_sections() if any(row.get("checklist") for row in parameters)
+                else required_sections([row["rule"] for row in parameters if row.get("rule")]))
+    request = inventory_request(reference, sections, full_part=True, complete="properties" in sections)
     raw, = await inspect_saved_models([request], service, tool, inventory_folder=folder)
     return {**reference, "id": job["id"], "raw": raw, "targets": part_targets(job), "sections": sections}
 

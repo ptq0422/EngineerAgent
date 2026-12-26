@@ -103,7 +103,7 @@ def static_repair_plan(source, params, checksum):
                     for job in manifest["parts"])):
             failed = False
             detail = "同一零件有多个实例组，先按已保存的原点和组别复核数量。"
-        if spec and hole_pattern_operation(spec["parameter"]):
+        if spec and not spec.get("checklist") and hole_pattern_operation(spec["parameter"]):
             rule = compile_rule(spec, parameters)
             if rule["op"] in HOLE_PATTERNS and rule["op"] != (row.get("rule") or spec.get("rule", {})).get("op"):
                 # Legacy reports compared individual bore diameters or point lists to pattern dimensions.

@@ -501,6 +501,7 @@ def acceptance_summary(plan, result):
     )
     pending = (
         not checks
+        or bool((plan.get("modelRequirements") or {}).get("issues"))
         or bool((plan.get("motionTask") or {}).get("issues"))
         or bool((plan.get("motionTask") or {}).get("deferred"))
         or not any(c.get("tool") == "verify_model" for c in result.get("modelChecks", []))
