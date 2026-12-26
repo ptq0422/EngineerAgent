@@ -95,7 +95,7 @@ from wps_document_workflow import (DocumentPlan, ReportPlan, plan_new_document, 
 from solidworks_workflow import RadialPart, part_template, server_config
 from solidworks_background import analysis_limit, instance_limit, watch_session
 from solidworks_instances import SolidWorksInstanceRequest, SolidWorksInstances
-from solidworks_parallel import WORKERS, StaticBuildPlan, static_plan_manifest
+from solidworks_parallel import WORKERS, checklist_manifest
 from live_modeling.runtime import LiveModeling
 from solidworks_tools import (CIRCLE_INPUT_GUIDANCE, DEFAULT_PLANNING_TOOLS, ELLIPSE_SECTION_GUIDANCE, EXPLICIT_DOCUMENT_START, GUARDED_BODY_TOOLS, MAX_TOOL_QUERY, PLANE_REFERENCE_GUIDANCE, SolidWorksOperation, SolidWorksSequence, SolidWorksToolQuery, active_document, capability_index, catalog_for,
                               SolidWorksPlanError, inspect_saved_model, inspect_saved_models,
@@ -2354,36 +2354,23 @@ async def _plan_chat(body, origin, audit, *, continuation=None, workflow_action=
         end = offset + 40
         return {"rules": rules[offset:end], "next_offset": end if end < len(rules) else None}
 
-    async def plan_solidworks_parallel(output_title, parts, shared_requirements, assembly=None, acceptance_bindings=None):
+    async def dispatch_solidworks_checklist():
+        """Return False only for work that needs the ordinary operation planner."""
         nonlocal solidworks_plan_error
-        if guard := plan_guard("solidworks"):
-            return guard
+        if continuation or sw_action_name not in {"solidworks_parallel", "solidworks_assembly"}:
+            return False
+        if modeling_scope and (len(modeling_scope["stages"]) > 1 or current_modeling_stage(modeling_scope)["reference_parts"]):
+            return False
+        table = context["solidworks_requirements"]
+        assemble = sw_action_name == "solidworks_assembly"
+        if assemble and len((table.get("dispatch") or {}).get("parts", [])) < 2:
+            return False
         try:
-            await prepare_solidworks_requirements()
-            if modeling_scope and (len(modeling_scope["stages"]) > 1 or current_modeling_stage(modeling_scope)["reference_parts"]):
-                return {"error": "请用 plan_solidworks_operations 提交当前阶段，并按清单复用已保存的零件。",
-                        "solidworks_modeling_stage": context["solidworks_modeling_stage"]}
-            manifest = static_plan_manifest({
-                "output_title": output_title, "parts": parts, "shared_requirements": shared_requirements,
-                "assembly": assembly, "acceptance_bindings": acceptance_bindings or [],
-            }, context["solidworks_requirements"]["parameters"])
-            if parallel_only:
-                if assembly:
-                    raise HTTPException(422, "本轮只交付独立零件，请去掉总装。")
-                supplied = {str(value).casefold() for part in manifest["parts"] for value in
-                            (part.get("id"), Path(part.get("filename", "")).stem)}
-                missing_parts = [name for name in context["requested_part_ids"] if name.casefold() not in supplied]
-                if missing_parts:
-                    raise HTTPException(422, "请按原代号补齐零件后整批提交。缺少 " + "、".join(missing_parts))
-        except (HTTPException, ValidationError) as exc:
-            if isinstance(exc, HTTPException):
-                solidworks_plan_error = exc.detail
-            else:
-                first = exc.errors(include_input=False)[0]
-                solidworks_plan_error = f"并行任务单 {'/'.join(map(str, first['loc']))}：{first['msg']}"
-            logger.info("SolidWorks parallel plan rejected: %s", solidworks_plan_error)
-            return {"error": solidworks_plan_error}
-        solidworks_plan_error = None
+            manifest = checklist_manifest(table, assemble=assemble, requested_parts=sw_step.part_ids if sw_step else [])
+        except ValidationError as exc:
+            first = exc.errors(include_input=False)[0]
+            solidworks_plan_error = f"需求清单 {'/'.join(map(str, first['loc']))}：{first['msg']}"
+            raise HTTPException(422, solidworks_plan_error) from exc
         assembly_documents = {}
         if manifest.get("assembly"):
             manifest["assembly"]["drawing"] = native_drawing
@@ -2402,7 +2389,7 @@ async def _plan_chat(body, origin, audit, *, continuation=None, workflow_action=
                     assembly_documents[key] = {**row, "path": path}
         folder = body.workspace_path or conversation_directory(await output_folder(body.user_id), body.user_id, body.thread_id)
         profile, effort = REQUEST_MODEL.get(), REQUEST_REASONING_EFFORT.get()
-        return save_task("solidworks", "solidworks_mcp", {
+        result = save_task("solidworks", "solidworks_mcp", {
             "outputTitle": manifest["output_title"], "parallelBuild": manifest,
             "nativeDrawingRequested": native_drawing,
             "planningConversation": history,
@@ -2413,6 +2400,11 @@ async def _plan_chat(body, origin, audit, *, continuation=None, workflow_action=
             **({"repairProfile": profile} if isinstance(profile, str) else {}),
             **({"reasoningEffort": effort} if effort else {}),
         })
+
+        if "error" in result:
+            solidworks_plan_error = result["error"]
+            raise HTTPException(422, solidworks_plan_error)
+        return True
 
     async def plan_solidworks_operations(output_title, operations, expected_document=None, final_verification=None,
                                          delivery_progress=None, acceptance_bindings=None, **_legacy_stage_options):
@@ -3362,14 +3354,9 @@ async def _plan_chat(body, origin, audit, *, continuation=None, workflow_action=
     )
     solidworks_submission_specs = (solidworks_operations_spec,) if continuation else (
         (create_solidworks_part, "规划 SolidWorks 圆盘、轮毂或法兰零件，单位毫米。", RadialPart),
-        (plan_solidworks_parallel, "提交零件及静态总装。保留运动所需几何、间隙、初态与接口，运动任务单独基于指定的 .SLDASM 文件规划。", StaticBuildPlan),
         solidworks_operations_spec,
         (revise_solidworks_operations, "修订本轮任务单并重新校验。可替换节点、在节点前插入操作，或用 operations=[] 删除节点并同步调整依赖。", SolidWorksPlanRevision),
     )
-    parallel_only = sw_action_name == "solidworks_parallel"
-    if parallel_only:
-        context["requested_part_ids"] = sw_step.part_ids if sw_step else []
-        solidworks_submission_specs = tuple(spec for spec in solidworks_submission_specs if spec[0] is plan_solidworks_parallel)
     solidworks_read_specs = (
         (inspect_solidworks_stage, "按完整路径只读打开工作区已保存的 SolidWorks 成果，读取实体、特征、几何或尺寸。只传 task_id 时，若有多份成果会返回完整路径供选择。", StageInspection),
         batch_inspection_spec,
@@ -3599,7 +3586,7 @@ async def _plan_chat(body, origin, audit, *, continuation=None, workflow_action=
         "为影响必要参数的特征和草图指定能体现其实际用途的名称，便于保存后定位原生尺寸。"
         "用户要求依据规范库或设计知识库且表中缺少相关依据时，可用 search_standards 补查原文。"
         "新建圆盘、圆环和均布通孔轮毂优先走 create_solidworks_part 复验流程。"
-        "任务提交入口是当前对话工具，可直接调用。新建多个独立零件用 plan_solidworks_parallel，通用任务图用 plan_solidworks_operations。"
+        "任务提交入口是当前对话工具，可直接调用。通用任务图用 plan_solidworks_operations。"
         "圆形零件还要求 STEP 等额外输出或其他专用操作时，使用能覆盖完整交付的原生工具序列。"
         "SolidWorks 原生规划先看已有的 solidworks_capabilities（工具名和用途）和 solidworks_tool_schemas。"
         "result_fields 是常用返回字段路径，数组路径中的 * 表示实际下标，写 $result 时须使用确定的下标。"
@@ -3655,13 +3642,8 @@ async def _plan_chat(body, origin, audit, *, continuation=None, workflow_action=
         "FeatureFillet3 返回成功但没有新增特征，按几何构建失败处理；先核对边组和局部曲率，保留已确认的半径。"
         f"\n{inspection_guidance('assembly')}\n"
         "一次提交本阶段完整 SolidWorks 任务图。按实际依赖用 depends_on 和 $result 串联节点，按需要保存零件、装配体和工程图。"
-        "若本轮需从零创建两个或更多独立零件，优先调用 plan_solidworks_parallel。先从用户、附件和资料核实规格，把跨件接口、共同坐标系和公差写入共享要求。"
-        "共用一个曲面母型的零件，在共享要求固定来源可追溯的截面分组、平面、闭合轮廓的点序和收口规则，供各执行器直接复用。"
-        "逐件记录规格、用量及建模原点。若要求总装，在 assembly 中明确装配坐标系和放置依据：哪些零件使用共同原点，局部坐标件每个实例原点的 XYZ 毫米坐标及朝向。"
-        "用 parts 列表里的零件 ID 关联放置说明。区分实例原点与模型包围盒极值。后台分别执行各零件，在最后一项任务内保存总装并生成装配工程图和 PDF。"
-        "多件机构先交付静态总装。也可用 plan_solidworks_operations 直接提交完整多零件任务图，无须先提交并行清单。"
+        "多件机构先交付静态总装。独立零件由后台按需求清单分发，无需再次提交零件清单或重写规格。"
         "收到 planned 后停止提交。静态阶段仅按初态放置，不为运动添加配合或驱动。用户可引用已保存的 .SLDASM 文件单独规划运动。"
-        "使用 plan_solidworks_parallel 时，每个零件只登记一次，并由后台一次提交该零件的完整建模和保存操作。"
         "修改已有模型或依赖前件尚未保存的几何时，优先用 plan_solidworks_operations 提交完整任务图。"
         "工具 verification 说明实机已验证的范围。未登记表示缺少验证记录。已暂停的工具应改用满足同一要求的可用方法或明确报告阻塞。"
         "新建零件一次提交完整任务单，包含从新建到最终保存的全部操作。其他交付流程只有用户明确要求分阶段时才填写 delivery_progress。"
@@ -3741,7 +3723,7 @@ async def _plan_chat(body, origin, audit, *, continuation=None, workflow_action=
             context["workflow_steps"] = [step.model_dump(exclude_defaults=True) for step in joint_steps]
 
     solidworks_only = sw_action and not requested_families
-    if not parallel_only and (solidworks_only or "solidworks" in requested_families):
+    if sw_action_name not in {"solidworks_parallel", "solidworks_assembly"} and (solidworks_only or "solidworks" in requested_families):
         try:
             catalog = await solidworks_catalog_for_turn()
         except HTTPException:
@@ -3758,7 +3740,7 @@ async def _plan_chat(body, origin, audit, *, continuation=None, workflow_action=
     required_plans = requested_families or (("solidworks",) if solidworks_only else
                                             ("cad",) if fresh_drawing or linked_plan_edit else ())
     sw_guidance = ""
-    if not parallel_only and (solidworks_only or "solidworks" in required_plans):
+    if solidworks_only or "solidworks" in required_plans:
         sw_guidance = planning_guidance(
             drawing=native_drawing, assembly=sw_action_name == "solidworks_assembly",
             recovery=bool(continuation),
@@ -3769,18 +3751,11 @@ async def _plan_chat(body, origin, audit, *, continuation=None, workflow_action=
             "inspect_solidworks_stages 核实已有特征、尺寸或装配关系。来源不明确时用 clarify_workflows 询问。"
             "在工作副本上规划修改和保存，保留未涉及的零件、特征及装配关系。即使上次验收失败，也不要直接重跑原建模任务。"
         )
-    if parallel_only:
-        sw_guidance = (
-            "从 workspace_files、solidworks_workspace_documents 和已确认参数中核实每件的尺寸、材料、原点、接口和数量。"
-            "只记录静态几何要求和必要间隙，不推断驱动、出图或总装。文件不明确时先查找工作区。"
-            "本轮只规划多个独立零件，按 requested_part_ids 保留用户的原代号。先核对参数资料、共享基准和接口，"
-            "用 plan_solidworks_parallel 一次提交完整清单，省略 assembly。找不到资料或关键尺寸时用 clarify_workflows 一次询问。"
-        )
     solidworks_prompt = (
         "你是当前对话的 SolidWorks 工程助手。逐一处理用户要求，沿用工作区资料与已确认的工程参数。"
         "用户仅要求检查已保存文件时，直接报告实测结果，无需创建建模任务单。"
         "建模所需信息足够时提交任务单，等用户在任务卡确认后执行。"
-        + (workspace_read_instructions if parallel_only else solidworks_instructions) + sw_guidance + web_prompt
+        + solidworks_instructions + sw_guidance + web_prompt
     )
     linked_prompt = ("本轮修改已经发布的二维图纸。已登记的特征、尺寸和说明使用原计划 ID，"
                      "一次读取涉及视图后局部修改，新增验收引用实际图元或由几何链接自动生成。"
@@ -3933,13 +3908,16 @@ async def _plan_chat(body, origin, audit, *, continuation=None, workflow_action=
             )
         elif solidworks_only:
             await prepare_solidworks_requirements()
-            reply = await run_react(
-                json.dumps(context, ensure_ascii=False), solidworks_prompt,
-                *solidworks_tools, workspace_tool, workspace_file_tool, workspace_visual_tool,
-                clarification_tool, standards_tool, *web_tools,
-                max_iterations=None,
-                completed=lambda: "solidworks" in planned_tasks,
-            )
+            if await dispatch_solidworks_checklist():
+                reply = ""
+            else:
+                reply = await run_react(
+                    json.dumps(context, ensure_ascii=False), solidworks_prompt,
+                    *solidworks_tools, workspace_tool, workspace_file_tool, workspace_visual_tool,
+                    clarification_tool, standards_tool, *web_tools,
+                    max_iterations=None,
+                    completed=lambda: "solidworks" in planned_tasks,
+                )
         else:
             raise HTTPException(422, "无法识别这项工程操作，请补充交付要求。")
     except HTTPException as exc:
@@ -3977,6 +3955,8 @@ async def _plan_chat(body, origin, audit, *, continuation=None, workflow_action=
             return ""
         if family == "solidworks":
             await prepare_solidworks_requirements()
+            if await dispatch_solidworks_checklist():
+                return ""
         planned_inputs = []
         predecessors = set()
         predecessor = dependencies.get(family)

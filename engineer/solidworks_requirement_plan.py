@@ -1322,12 +1322,14 @@ async def extract_requirements(query, messages, sources, references, search_stan
     stream = TEXT_STREAM.set(None)
     try:
         if workflow in {"parallel", "assembly"}:
-            draft = await _batched_analysis(model_input, prompt, workflow, concurrency, checkpoint_dir, requested_parts)
+            draft, dispatch = await _batched_analysis(model_input, prompt, workflow, concurrency, checkpoint_dir, requested_parts)
         else:
+            dispatch = None
             draft = await checklist.ask(model_input, prompt, run_react, progress=event)
     finally:
         TEXT_STREAM.reset(stream)
-    return {**checklist.table(draft, sources), **({"notice": notice} if notice else {})}
+    return {**checklist.table(draft, sources), **({"dispatch": dispatch} if dispatch else {}),
+            **({"notice": notice} if notice else {})}
 
 
 # Legacy compact wire format. Retained for replay and validation of historical model responses.
@@ -1696,7 +1698,7 @@ async def _batched_analysis(payload, prompt, workflow, concurrency, checkpoint_d
         with activity("step", "整理未分组的需求") as progress:
             draft = await checklist.ask({**payload, "index": index.model_dump()}, prompt, run_react,
                                         checkpoint=checkpoint("unscoped"), progress=progress)
-            return draft.model_copy(update={"conditions": [*index.conditions, *draft.conditions]})
+            return draft.model_copy(update={"conditions": [*index.conditions, *draft.conditions]}), None
 
     shared = {**payload, "index": index.model_copy(update={"parts": parts, "assemblies": assemblies}).model_dump()}
 
@@ -1729,21 +1731,33 @@ async def _batched_analysis(payload, prompt, workflow, concurrency, checkpoint_d
                 "index.conditions 已共享，不重复列出。不得提取装配实例、总装关系或运动。")
         for i, names in enumerate(groups)])
 
+    quantities = {}
+    drawing_spec = None
     if assemble:
         members = [*parts, *(stage or {}).get("reference_parts", [])]
         chunks = batches(members)
         calls = [
             extract("origins", i, names, f"装配实例需求 {i+1}/{len(chunks)}",
                     "按 batch.parts 中的零件代号分组，frame=assembly。保留每件实例数、全部实例名称及各自原点、方向、姿态和顺序。"
-                    "明确列有数量时优先采用。缺失或矛盾写入 issues。")
+                    "每组 quantity 填该型号的总实例数，跨来源分组时保持相同。按原文明确数量或完整实例清单确定，缺失或矛盾填 null 并写入 issues。")
             for i, names in enumerate(chunks)]
         calls.append(extract("assembly", 0, members, "静态总装与接口需求",
                              "只提取总装级尺寸、总数量、静态跨件接口及配合关系。只用 frame=assembly。"
-                             "零件自身参数、各件实例数及各实例原点已单独提取。"))
-        drafts.extend(await collect(calls))
+                             "零件自身参数、各件实例数及各实例原点已单独提取。明确要求总装出图时按原文在 drawing_spec 保留来源、配合代号大小写、出图说明、剖视及安装视向，未要求时省略。"))
+        assembly_drafts = await collect(calls)
+        drawing_spec = assembly_drafts[-1].drawing_spec
+        for draft in assembly_drafts[:-1]:
+            for group in draft.groups:
+                key = checklist.name(group.target)
+                if quantities.setdefault(key, group.quantity) != group.quantity:
+                    quantities[key] = None
+        drafts.extend(assembly_drafts)
 
     with activity("step", "汇总零件与装配需求"):
         return checklist.Checklist(
             groups=[group for draft in drafts for group in draft.groups],
             conditions=[*index.conditions, *(c for draft in drafts for c in draft.conditions)],
-            issues=[issue for draft in drafts for issue in draft.issues])
+            issues=[issue for draft in drafts for issue in draft.issues]), {
+                "parts": parts, "assemblies": assemblies if assemble else [], "quantities": quantities,
+                **({"drawing_spec": drawing_spec.model_dump()} if drawing_spec else {}),
+            }

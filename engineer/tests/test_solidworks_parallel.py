@@ -557,3 +557,36 @@ async def check_parallel_delivery(tmp_path, failure):
             assert [event["kind"] for event in events if event.get("unit") == part] == (
                 ["model", "model", "mcp"] if part == "pin" and failure == "part_node" else ["model", "mcp"]
             )
+
+
+def test_dispatch_preserves_targets_and_uses_original_rows_in_each_worker():
+    def row(target, value, frame="part"):
+        return dict(target=target, parameter="尺寸", specification=value, frame=frame, sourceIds=["ref1"])
+
+    table = {"dispatch": {"parts": ["底座", "Pin.SLDPRT"], "assemblies": ["滑台"],
+                          "quantities": {"底座": 1, "pin": 2}, "drawing_spec": {"source": "图纸", "fits": ["H7"]}},
+             "conditions": [{"parameter": "单位", "specification": "毫米"}],
+             "parameters": [row("底座", "20"), row("Pin", "OTHER-SIZE"), row("底座", "30"),
+                            row("滑台", "配合", "assembly")]}
+    data = parallel.checklist_manifest(table, assemble=True)
+    base, pin = data["parts"]
+    assert base["filename"] == "底座.sldprt" and pin["id"] == "Pin" and pin["quantity"] == 2
+    assert data["assembly"]["drawing_spec"]["fits"] == ["H7"]
+    assert "OTHER-SIZE" not in json.dumps(data)
+    data["solidworks_requirements"] = table
+
+    async def planner(query, instructions, *tools, **kwargs):
+        scoped = json.loads(query)["solidworks_requirements"]
+        assert scoped["conditions"] == table["conditions"]
+        assert scoped["parameters"] == [table["parameters"][i] for i in (0, 2, 3)]
+        assert "OTHER-SIZE" not in query
+        read = next(t.func for t in tools if t.name == "read_global_solidworks_plan")
+        assert (await read(ids=["Pin"]))["parts"][0]["parameters"] == [table["parameters"][1]]
+        return "检查完毕"
+
+    with patch.object(parallel, "run_react", planner), pytest.raises(HTTPException, match="检查完毕"):
+        asyncio.run(parallel.plan_unit(base, data, planning_catalog()))
+    assert parallel.unit_requirements(table, data["assembly"])["parameters"] == table["parameters"]
+    del table["dispatch"]["quantities"]["pin"]
+    with pytest.raises(HTTPException, match="实例数量"):
+        parallel.checklist_manifest(table, assemble=True)

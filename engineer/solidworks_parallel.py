@@ -3,16 +3,19 @@
 import asyncio
 import json
 import logging
+import re
 import shutil
 from collections import Counter
 from copy import deepcopy
 from functools import partial
+from hashlib import sha256
 from pathlib import Path, PureWindowsPath
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.exceptions import HTTPException
 
+import solidworks_checklist as checklist
 from agent_activity import activity_unit
 from agent_models import REQUEST_MODEL, REQUEST_REASONING_EFFORT
 from agent_outputs import OUTPUT_FOLDERS, artifact_filename
@@ -65,20 +68,12 @@ NON_PART_TOOLS = {"assembly", "component", "components", "drawing", "macro", "do
 class ParallelPart(BaseModel):
     id: str = Field(pattern=r"^[a-zA-Z][a-zA-Z0-9_-]{0,31}$")
     filename: str = Field(description="唯一的 .sldprt 文件名，含扩展名。")
-    requirements: str = Field(min_length=1, max_length=8000, description="零件材料、尺寸、公差、基准和必需特征。")
+    requirements: str = Field(default="", max_length=8000, description="零件材料、尺寸、公差、基准和必需特征。")
     targets: list[str] = Field(default_factory=list, max_length=100,
         description="本零件在必要参数表中的 target 原名，含所属局部特征的目标名。不得填写共享接口或其他零件。")
     instance_groups: list[str] = Field(default_factory=list, max_length=32,
         description="按来源列明所属的装配计数组名，例如前盖、后盖均属于端盖。组名不替代零件目标。")
     quantity: int = Field(default=1, ge=1, le=40, description="总装中该零件的用量，同一零件文件只建模一次。")
-
-
-class ParallelDrawingSpec(BaseModel):
-    source: str = Field(min_length=1, max_length=100)
-    fits: list[str] = Field(default_factory=list, max_length=40)
-    instructions: list[str] = Field(default_factory=list, max_length=40)
-    section_required: bool = False
-    mounting_view: Literal["front", "back", "left", "right", "top", "bottom"] | None = None
 
 
 class InterfaceEntity(BaseModel):
@@ -104,10 +99,10 @@ class StaticAssembly(BaseModel):
     interfaces: list[InterfaceRule] = Field(default_factory=list, max_length=200,
         description="跨零件静态测项。间隙按左孔右轴，端面按局部轴极值。不得用静态结果证明运动或约束自由度。")
     filename: str = Field(description="总装 .sldasm 文件名，含扩展名。")
-    requirements: str = Field(min_length=1, max_length=10000, description="基准、方向、位置、配合和出图要求。")
+    requirements: str = Field(default="", max_length=10000, description="基准、方向、位置、配合和出图要求。")
     drawing: bool = Field(default=False, description="用户要求装配图时，总装保存后生成原生装配工程图和 PDF。")
     include_bom: bool = False
-    drawing_spec: ParallelDrawingSpec | None = Field(default=None, description="摘录图纸要求及来源，配合等级按原文保留。")
+    drawing_spec: checklist.ParallelDrawingSpec | None = Field(default=None, description="摘录图纸要求及来源，配合等级按原文保留。")
 
 
 class ParallelAssembly(StaticAssembly):
@@ -117,7 +112,7 @@ class ParallelAssembly(StaticAssembly):
 class SolidWorksParallelPlan(BaseModel):
     output_title: str = Field(min_length=1, max_length=120)
     parts: list[ParallelPart] = Field(min_length=2, max_length=32)
-    shared_requirements: str = Field(min_length=1, max_length=12000, description="跨零件共用的尺寸、坐标系、接口和资料依据。")
+    shared_requirements: str = Field(default="", max_length=12000, description="跨零件共用的尺寸、坐标系、接口和资料依据。")
     assembly: ParallelAssembly | None = None
     acceptance_bindings: list[SolidWorksAcceptanceBinding] = Field(default_factory=list, max_length=80)
 
@@ -201,6 +196,59 @@ def _validate_interface(rule, part_ids, bound):
         raise HTTPException(422, "配合间隙需要左侧内孔、右侧外圆。")
     if any(side.selector.startswith("plane_") and not side.axis for side in sides):
         raise HTTPException(422, "选取极值端面时需给出局部轴。")
+
+
+def checklist_manifest(table, *, assemble, requested_parts=()):
+    """Build scheduling metadata only. The original checklist owns all specifications."""
+    dispatch = table.get("dispatch") or {}
+    names = dispatch.get("parts", [])
+    assemblies = dispatch.get("assemblies", [])
+    if len(assemblies) > 1:
+        raise HTTPException(422, "请明确当前要交付的一个总装或分阶段建模。")
+    keys = {checklist.name(name) for name in names}
+    missing = [p for p in requested_parts if checklist.name(p) not in keys]
+    if missing:
+        raise HTTPException(422, "需求清单缺少指定零件：" + "、".join(missing))
+    if len(keys) != len(names) or not 2 <= len(names) <= 32:
+        raise HTTPException(422, "并行建模需要 2 至 32 种不同的零件，请核对需求清单。")
+    rows = table["parameters"]
+    targets = {}
+    for row in rows:
+        if row["frame"] == "part":
+            key = checklist.name(row["target"])
+            if key not in keys:
+                raise HTTPException(422, f"零件需求未归入当前清单：{row['target']}")
+            targets.setdefault(key, set()).add(row["target"])
+    parts = []
+    for name in names:
+        key = checklist.name(name)
+        if not targets.get(key):
+            raise HTTPException(422, f"缺少零件 {name} 的设计参数，请补充后再建模。")
+        quantity = dispatch.get("quantities", {}).get(key) if assemble else 1
+        if quantity is None:
+            raise HTTPException(422, f"请确认零件 {name} 的总装实例数量，当前数量缺失或冲突。")
+        stem = re.sub(r"(?i)\.sldprt$", "", name.strip())
+        identifier = (stem if re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,31}", stem)
+                      else "part_" + sha256(key.encode()).hexdigest()[:12])
+        parts.append({"id": identifier, "filename": stem + ".sldprt",
+                      "targets": sorted(targets[key]), "quantity": quantity})
+    assembly = None
+    title = "、".join(names)[:120]
+    if assemble:
+        title = re.sub(r"(?i)\.sldasm$", "", assemblies[0].strip()) if assemblies else "总装"
+        assembly = {"filename": title + ".sldasm", "drawing_spec": dispatch.get("drawing_spec")}
+    return static_plan_manifest({"output_title": title[:120], "parts": parts, "assembly": assembly}, rows)
+
+
+def unit_requirements(table, job):
+    if not table.get("dispatch"):
+        return table
+    scoped = {k: v for k, v in table.items() if k != "dispatch"}
+    if job.get("id"):
+        targets = set(job["targets"])
+        scoped["parameters"] = [row for row in table["parameters"]
+                                if row["frame"] == "assembly" or row["target"] in targets]
+    return scoped
 
 
 def static_plan_manifest(data, parameters):
@@ -485,11 +533,21 @@ async def plan_unit(job, manifest, catalog, *, components=(), recovery=None):
             delivered.difference_update({name for name in delivered if name.casefold() in requested})
         return search_catalog(scope, query, names, queries, delivered=delivered, keyword_limit=4)
 
+    requirements = manifest.get("solidworks_requirements", {})
+
+    def requested_part(key):
+        part = parts[key]
+        if not requirements.get("dispatch"):
+            return part
+        return {**part, "parameters": [row for row in requirements["parameters"]
+                                       if row["frame"] == "part" and row["target"] in part["targets"]]}
+
     async def read_global_solidworks_plan(ids=None, include_assembly=False, dwg_reference=None):
         requested = list(dict.fromkeys(ids or ()))
         return {"output_title": manifest["output_title"], "task_list": task_list,
-                "shared_requirements": manifest["shared_requirements"],
-                "parts": [parts[key] for key in requested if key in parts],
+                **({"conditions": requirements.get("conditions", [])} if requirements.get("dispatch")
+                   else {"shared_requirements": manifest["shared_requirements"]}),
+                "parts": [requested_part(key) for key in requested if key in parts],
                 "unknown_ids": [key for key in requested if key not in parts],
                 **({"dwg": dwg_references[dwg_reference - 1] if dwg_reference <= len(dwg_references) else None}
                    if dwg_reference else {}),
@@ -593,7 +651,7 @@ async def plan_unit(job, manifest, catalog, *, components=(), recovery=None):
         return {"status": "planned"}
 
     context = {"job": job, "shared_requirements": manifest["shared_requirements"],
-               "solidworks_requirements": manifest.get("solidworks_requirements", {}),
+               "solidworks_requirements": unit_requirements(requirements, job),
                "engineering_parameters": manifest.get("engineering_parameters", []),
                "task_list": task_list,
                **({"reference_documents": [
@@ -613,6 +671,9 @@ async def plan_unit(job, manifest, catalog, *, components=(), recovery=None):
                                     for item in components],
                "available_tools": capability_index(scope),
                "schemas": [tool_definition(scope[name]) for name in sorted(delivered)]}
+    if requirements.get("dispatch"):
+        context.pop("shared_requirements", None)
+        context["job"] = {key: value for key, value in job.items() if key != "requirements"}
     if not components and job.get("id") and job.get("filename"):
         local = select_part_rows(job, context["solidworks_requirements"].get("parameters", []), [], {})
         context["feature_measurements"] = [
@@ -623,7 +684,7 @@ async def plan_unit(job, manifest, catalog, *, components=(), recovery=None):
             {"feature_span", "feature_height", "hole_depth", "distance", "diameter", "position"})]
     instructions = (
         "只完成当前 SolidWorks 工作单。保留已确认的尺寸、材料、基准、接口和单位，长度用毫米。"
-        "按 solidworks_requirements.parameters 的参数和规格建模，保留公共条件与共享接口，核对待澄清事项。"
+        "按 solidworks_requirements.parameters 原始规格建模，继承 conditions，核对待澄清事项。"
         "成品特征可用 measurement_ids 关联适用的需求 ID，不绑定到草图、重命名、保存或其他零件。"
         "旧任务如有 feature_measurements，按列出的类型、对象和轴定位实际成形特征。验收在模型保存后进行。"
         "先确定完整模型需要完成的特征，用一次 find_solidworks_tools(names=[...]) 补齐必需工具 schema。"
@@ -634,13 +695,13 @@ async def plan_unit(job, manifest, catalog, *, components=(), recovery=None):
         "需要核对零件接口或总装坐标时，按 task_list 中的 ID 调用 read_global_solidworks_plan。"
         "需要 DWG 实测时，用 read_global_solidworks_plan 的 dwg_reference 读取已固定的二维证据。"
         "需要核对用户原始要求时，调用 read_solidworks_conversation 按需翻页。"
-        + ("静态总装开始前，必须先调用 read_reference_documents 读取所有引用的 DOCX/XLSX 正文，"
-           "重点核对装配接口、数量、坐标、间隙、公差和验收要求；next_offset 非空时继续读取。"
+        + ("需求清单的接口、基准或数量存在疑问时，按需调用 read_reference_documents 核对原始资料。"
+           "需要后续内容时使用 next_offset 翻页。"
            if components and assembly and planning_documents else "")
         + ELLIPSE_SECTION_GUIDANCE
-        + ("只规划、提交并保存 job 指定的当前零件。其他零件各有自己的任务单，禁止为它们生成建模步骤或规划总装和出图。"
+        + ("只规划、提交并保存 job 指定的当前零件。每个型号建一次，assembly 行仅供核对接口和基准，实例数只用于装配。其他零件各有自己的任务单，禁止为它们生成建模步骤或规划总装和出图。"
            if not components else "")
-        + ("总装只规划装配和保存。用 saved_components.part_id 查零件任务单里的局部原点、每个实例的放置坐标和朝向。"
+        + ("总装只规划装配和保存。用 saved_components.part_id 对照 task_list 的文件名、数量和需求清单中的局部原点、实例坐标及朝向。"
            "共享坐标的零件按已确认的共同原点插入。局部坐标件逐实例放置，insert_components 的 XYZ 就是实例原点。"
            "配合引用实测实例名。依据缺失时指出具体零件与实例。final_verification 只填总装验收值，"
            "总装包围盒使用 bounding_box_mm:[X,Y,Z]，长度公差使用 length_tolerance_mm。"

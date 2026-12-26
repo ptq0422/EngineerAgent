@@ -412,7 +412,7 @@ export default function SolidWorksParallelProgress({ task, showPlan = false, bef
     {!build.assembly && task.error && !replanningUnit(task) && <p className="task-warning">{task.error}</p>}
     {task.solidworksRetryTargets?.length > 0 && !task.dependencyPending && !replanningUnit(task) &&
       <small>重试会重新规划并执行所选项，复用其他已完成的零件。{build.assembly && "零件齐备后继续总装。"}</small>}
-    {showPlan && <details><summary>共享设计要求</summary><p>{build.shared_requirements}</p></details>}
+    {showPlan && build.shared_requirements && <details><summary>共享设计要求</summary><p>{build.shared_requirements}</p></details>}
     {showPlan && build.staticDeferred && <details className="sw-motion-plan">
       <summary>静态验收待复核</summary>
       {Object.entries(build.staticDeferred).map(([id, reason]) => <p key={id}>{id} · {reason}</p>)}

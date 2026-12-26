@@ -148,7 +148,7 @@ def ability(function, description, parameters, *, strict_input=False):
             result = await function(*args, **kwargs)
             if isinstance(result, dict) and result.get("error"):
                 event["status"] = "failed"
-                if function.__name__ in {"plan_solidworks_parallel", "plan_solidworks_operations", "revise_solidworks_operations",
+                if function.__name__ in {"plan_solidworks_operations", "revise_solidworks_operations",
                                          "submit_solidworks_unit"}:
                     event["detail"] = str(result["error"])[:600]
                 if function.__name__ in {"create_drawing", "revise_drawing_plan", "patch_drawing_draft",

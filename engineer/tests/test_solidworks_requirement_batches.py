@@ -132,7 +132,9 @@ def test_batch_resume_and_assembly_ids(tmp_path):
         for name in batch["parts"] if kind != "assembly" else ["Fixture"]:
             frame, label, spec = {"parts": ("part", "长度", "10"), "origins": ("assembly", "原点", "X=10，Z=10"),
                                   "assembly": ("assembly", "装配高度", "10")}[kind]
+            assert ("quantity" in data["schema"]["$defs"]["Group"]["properties"]) == (kind == "origins")
             rows.append(dict(target=name, frame=frame, source_ids=["ref1"],
+                             **({"quantity": 2} if kind == "origins" else {}),
                              items=[dict(parameter=label, specification=spec)]))
         return json.dumps(dict(groups=rows, conditions=[], issues=[]))
 
@@ -146,6 +148,10 @@ def test_batch_resume_and_assembly_ids(tmp_path):
         with pytest.raises(HTTPException):
             asyncio.run(analyze("assembly"))
         static, motion = partition_requirements(asyncio.run(analyze("assembly")))
+        import solidworks_parallel as parallel
+        manifest = parallel.checklist_manifest(static, assemble=True)
+        assert manifest["assembly"]["filename"] == "Fixture.sldasm"
+        assert [part["quantity"] for part in manifest["parts"]] == [2] * len(names)
         assert peak == 3
         assert len([k for k in calls if k[0] == "parts"]) == 9
         rows = static["parameters"]
@@ -158,3 +164,28 @@ def test_batch_resume_and_assembly_ids(tmp_path):
         before = len(calls)
         assert len(asyncio.run(analyze("parallel"))["parameters"]) == 32
         assert {k for k, _ in calls[before:]} == {"parts"}
+
+
+def test_conflicting_instance_counts_block_dispatch_without_extra_planning():
+    import solidworks_parallel as parallel
+
+    async def model(query, prompt, **options):
+        data = json.loads(query)
+        batch = data.get("batch")
+        if not batch:
+            return json.dumps(dict(parts=["A", "B"], assemblies=["Fixture"], conditions=[]))
+        kind = batch["kind"]
+        groups = []
+        for part in batch["parts"]:
+            for count in ([1, 2] if kind == "origins" and part == "A" else [1]):
+                groups.append(dict(target=part, frame="part" if kind == "parts" else "assembly",
+                                   source_ids=["ref1"], items=[dict(parameter="长度", specification="10 mm")],
+                                   **({"quantity": count} if kind == "origins" else {})))
+        return json.dumps(dict(groups=groups, conditions=[], issues=[]))
+
+    with patch("solidworks_requirement_plan.run_react", model):
+        table = asyncio.run(plan_solidworks_requirements(
+            "按资料总装", ["按资料总装"], references=[("图纸.md", "A、B 10 mm")],
+            search_standards=AsyncMock(return_value={"hits": []}), workflow="assembly"))
+    with pytest.raises(HTTPException, match="A 的总装实例数量"):
+        parallel.checklist_manifest(table, assemble=True)
