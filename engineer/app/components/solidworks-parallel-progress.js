@@ -60,7 +60,7 @@ export function MotionRequirements({ rows = [], motion }) {
         return <div key={row.id} className="sw-motion-binding">
           <span><b>{row.id}</b>　{row.target && row.target + " · "}{row.parameter}</span>
           <strong>{row.specification}{unit && !String(row.specification).includes(unit) && !/°/.test(row.specification) ? " " + unit : ""}</strong>
-          {row.source && <small>{rowSources(row)}</small>}
+          {row.source && <small>{[rowSources(row), row.original].filter(Boolean).join(" · ")}</small>}
           {deferred[row.id] && <small>待复核 · {deferred[row.id]}</small>}
         </div>;
       })}
@@ -106,11 +106,12 @@ function ProjectProgress({ task, build, progress, finished }) {
   const checked = assembly.verifiedReferences || receipt.assemblyReference;
   const delivered = receipt.modelDelivery?.status === "delivered" || !!receipt.assemblyReference;
   const staticOnly = receipt.modelDelivery?.staticOnly || assembly.assemblyPlacement?.staticOnly;
-  const motionState = receipt.motionAcceptance?.status || (runs.some(r => r.status === "failed") ? "failed"
+  const manual = receipt.acceptancePending && (task.backgroundReview === "running" ? "active" : "waiting");
+  const motionState = manual || receipt.motionAcceptance?.status || (runs.some(r => r.status === "failed") ? "failed"
     : runs.length && runs.length === motions.length && runs.every(r => r.status === "passed") ? "passed"
     : task.status === "completed" || staticOnly ? "incomplete" : runs.length ? "active" : "waiting");
   const active = replanningUnit(task) || ["queued", "executing", "verifying"].includes(task.status);
-  const terminal = receipt.projectAcceptance?.status || (!isStatic && task.status === "completed" ? "incomplete" : null);
+  const terminal = manual || receipt.projectAcceptance?.status || (!isStatic && task.status === "completed" ? "incomplete" : null);
   const staticComplete = isStatic && !terminal && !blocked && (delivered || task.status === "completed");
   const state = (done, ready) => done ? "passed" : !ready ? "waiting" : blocked ? "failed" : active ? "active" : "waiting";
   const motionTask = task.plan.motionTask;
@@ -130,6 +131,7 @@ function ProjectProgress({ task, build, progress, finished }) {
       <strong>{mode[project.mode] || "机械工程"} · 第 {project.generation || 1} 次</strong>
       <span data-state={terminal || (blocked ? "failed" : staticComplete ? "passed" : "active")}>
         {replanningUnit(task) ? task.status === "executing" ? "已安排重试" : "重新规划中" :
+          manual ? (manual === "active" ? "验收中" : "已交付 · 未验收") :
           staticComplete ? (delivered ? "已交付" : "已完成") :
           terminal ? "验收" + status[terminal] : blocked ? "等待恢复" :
           (!isStatic && receipt.stage) || (task.status === "queued" ? "排队中" : active ? "执行中" : "待确认")}

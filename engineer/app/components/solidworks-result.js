@@ -1,5 +1,6 @@
 "use client";
 
+import { useState } from "react";
 import { useOpenPartPreview } from "../lib/chat-context";
 import Button from "./ui/button";
 import ArtifactCard from "./artifact-card";
@@ -65,12 +66,43 @@ export function SolidWorksFilePreview({ file, variant, label }) {
 }
 
 export function isBuildInspection(task) {
-  return task.kind?.startsWith("solidworks") &&
+  return !task.result?.acceptanceCompleted && !task.result?.acceptancePending && task.kind?.startsWith("solidworks") &&
     (!task.plan?.modelRequirements?.parameters?.length && !task.result?.requirementAcceptance?.length && !task.result?.motionAcceptance);
 }
 
 export function inspectionLabel(task) {
+  if (task.backgroundReview === "running") return "验收中";
+  if (task.result?.acceptancePending) return "模型验收";
   return isBuildInspection(task) ? "查看建模检查" : "查看验收";
+}
+
+export function AcceptanceButton({ task, threadId, onView, ...props }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  async function handleClick() {
+    if (!task.result?.acceptancePending || task.backgroundReview === "running") return onView();
+    setBusy(true);
+    setError("");
+    try {
+      const thread = threadId || task.thread;
+      const response = await fetch("/api/tasks", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "model_acceptance", thread_id: thread, task_id: task.id, revision: task.revision }),
+      });
+      const updated = await response.json();
+      if (!response.ok) throw new Error(updated.error || updated.detail || "无法启动模型验收。");
+      window.dispatchEvent(new CustomEvent("engineering-task-updated", { detail: { threadId: thread, task: updated } }));
+      onView();
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+  return <>
+    <Button size="sm" {...props} disabled={busy} onClick={handleClick}>{busy ? "启动中…" : inspectionLabel(task)}</Button>
+    {(error || task.acceptanceError) && <small role="alert">{error || task.acceptanceError}</small>}
+  </>;
 }
 
 export default function SolidWorksResult({ task, threadId, onAcceptance }) {
@@ -85,7 +117,7 @@ export default function SolidWorksResult({ task, threadId, onAcceptance }) {
     result?.verdict === "pass" ? "passed" : ["fail", "failed"].includes(result?.verdict) ? "failed" : "missing"));
   const object = task.plan?.parallelBuild ? "模型" : "必要参数";
   const delivered = task.plan.motionTask ? "运动总装已交付" : isStatic ? "静态总装已交付" : "3D 总装已交付";
-  const status = task.result?.modelDelivery || (isStatic && task.result?.assemblyReference) ? delivered
+  const status = task.result?.acceptancePending ? (isStatic ? delivered : "模型已交付") : task.result?.modelDelivery || (isStatic && task.result?.assemblyReference) ? delivered
     : states.includes("failed") ? `${object}验收未通过`
     : states.includes("missing") ? `${object}验收待复核`
     : states.includes("passed") ? `${object}验收通过` : undefined;
@@ -102,5 +134,7 @@ export default function SolidWorksResult({ task, threadId, onAcceptance }) {
       event.currentTarget.closest("dialog")?.close();
       open(task.id, "_motion");
     }}>预览运动</Button> : primary && <SolidWorksFilePreview file={primary} variant="primary" />}
-    onAcceptance={onAcceptance} acceptanceLabel={inspectionLabel(task)} />;
+  >
+    {onAcceptance && <AcceptanceButton task={task} threadId={threadId} onView={onAcceptance} aria-haspopup="dialog" />}
+  </ArtifactCard>;
 }

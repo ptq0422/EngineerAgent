@@ -37,7 +37,7 @@ export default function ThemeToggle() {
   }, []);
 
   function toggle() {
-    const next = theme === "dark" ? "light" : "dark";
+    const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
     setTheme(next);
     applyTheme(next);
     try { localStorage.setItem(themeKey, next); } catch {}

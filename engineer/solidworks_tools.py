@@ -23,6 +23,7 @@ from agent_outputs import INTERMEDIATE_FOLDER, OUTPUT_FOLDERS, output_subfolder
 from engineering_tasks import digest, is_part_batch
 from solidworks_evidence import SolidWorksAcceptanceBinding, acceptance_verdict, expectation_result, read_bound_expectations
 from solidworks_graph import result_dependencies
+from solidworks_axes import PRINCIPAL_PLANE_ALIASES
 from solidworks_geometry_guard import (
     check_cut, check_cut_direction, plan_contract, slot_for, validate_entities, verify_size, verify_step,
 )
@@ -140,11 +141,6 @@ LOFT_TERMINAL_GUIDANCE = (
     "设计要求平端或精确尖角时，保留端面高度和原设计形状，可分段放样并单独完成收口。"
     "按当前设计提交完整任务单，在建模阶段验证实体和端面。"
 )
-PRINCIPAL_PLANE_ALIASES = {
-    "front plane": "front", "xy": "front",
-    "top plane": "top", "xz": "top",
-    "right plane": "right", "yz": "right",
-}
 NUMBERED_PLANE = re.compile(r"(?:Plane|基准面|參考基準面|参考基准面)\s*\d+", re.IGNORECASE)
 PART_SAVE_TOOLS = {"save_file", "save_part", "save_as"}
 SAVE_TOOLS = PART_SAVE_TOOLS | {"save_assembly"}
@@ -2336,7 +2332,11 @@ async def review_saved_parts(result, artifact, service, tool):
         try:
             if not target:
                 raise HTTPException(422, "无法将验收规则匹配到本批保存的唯一零件。")
-            evidence = {"path": target, "digest": result["modelVersions"][target], "method": "saved_copy"}
+            evidence = {"path": target, "digest": item.get("digest") or result["modelVersions"][target],
+                        "method": "saved_copy"}
+            if item.get("dependencies"):
+                evidence["dependencies"] = item["dependencies"]
+            await asyncio.to_thread(check_inventory_version, evidence)
             async with service("solidworks") as client:
                 async with open_inspection_copy(evidence, artifact.parent, client, tool,
                                                 cleanup_options={"wait_seconds": 8}) as copy:
@@ -2360,8 +2360,8 @@ async def review_saved_parts(result, artifact, service, tool):
                             snapshots[target] = evidence["digest"]
                     if item["verify"] or rules:
                         reading, measured = await read_saved_checks(read_copy, item["verify"], item["inputs"], rules)
-                await asyncio.to_thread(verified_checkpoint_path, evidence)
-                if measured:
+                await asyncio.to_thread(check_inventory_version, evidence)
+                if measured and Path(target).suffix.casefold() == ".sldprt":
                     await asyncio.to_thread(save_inventory, evidence, artifact.parent,
                                             ("geometry", None), (measured, len(measured)))
         except Exception as error:
@@ -3200,6 +3200,17 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
                                  "inputs": (plan.get("finalVerification") or {}) if verify else {},
                                  "snapshot": target in snapshot_targets})
             targets, snapshot_targets = {}, []
+        if plan.get("manualModelAcceptance") and targets:
+            # Keep delivery snapshots and on-disk reference checks independent of acceptance.
+            for target, rules in targets.items():
+                verify = verify_final and target == primary
+                inputs = dict(plan.get("finalVerification") or {}) if verify else {}
+                if verify and target in assemblies:
+                    inputs.setdefault("no_interference", True)
+                deferred.append({"path": target, "digest": models.get(target), "rules": rules,
+                                 "verify": verify, "inputs": inputs, "snapshot": False,
+                                 "dependencies": dependencies if target in assemblies else []})
+            targets = {}
         if targets:
             await phase("verifying")
         disk_targets = [primary] if inventory.get("requiresDiskCheck") else []
@@ -3252,8 +3263,10 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
 
                                 if await capture_model_snapshot(snapshot_artifact, models[target], export_snapshot):
                                     model_snapshots[target] = models[target]
-                            reading, measured = await read_saved_checks(
-                                read_copy, verify_final and target == primary, native_inputs, rules)
+                            measured = {}
+                            if checking:
+                                reading, measured = await read_saved_checks(
+                                    read_copy, verify_final and target == primary, native_inputs, rules)
                             await asyncio.to_thread(verified_checkpoint_path, {**evidence, "path": str(copy)})
                         await asyncio.to_thread(check_inventory_version, evidence)
                         if measured and Path(target).suffix.casefold() == ".sldprt":

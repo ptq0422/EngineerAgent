@@ -20,9 +20,10 @@ class InsertComponentTests(unittest.IsolatedAsyncioTestCase):
                     inserted = []
                     chosen = old if scenario == "wrong_insert" else part
                     lookup = part if scenario in {"exact", "wrong_insert"} else old
-                    docs = (old, assembly) if scenario in {"load", "load_error"} else (old, part, assembly)
+                    docs = [old, assembly] if scenario in {"load", "load_error"} else [part, assembly]
                     app = SimpleNamespace(
                         ActiveDoc=assembly, GetDocuments=Mock(return_value=docs),
+                        CloseDoc=Mock(side_effect=lambda title: docs.remove(old)),
                         GetOpenDocumentByName=Mock(return_value=lookup), OpenDoc6=Mock(return_value=part),
                     )
                     if scenario == "load_error":
@@ -59,5 +60,6 @@ class InsertComponentTests(unittest.IsolatedAsyncioTestCase):
                         else:
                             result = await adapter.insert_component(str(target))
                             self.assertEqual(str(target), result.data["file_path"])
+                    self.assertEqual(int(scenario in {"load", "load_error"}), app.CloseDoc.call_count)
                     app.GetOpenDocumentByName.assert_called_once_with(str(target))
                     self.assertEqual(int(scenario in {"load", "load_error"}), app.OpenDoc6.call_count)

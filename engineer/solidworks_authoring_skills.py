@@ -3,6 +3,8 @@
 from functools import lru_cache
 from pathlib import Path
 
+from solidworks_axes import AXIS_GUIDANCE
+
 
 _ROOT = Path(__file__).with_name("skills") / "solidworks-authoring"
 _REFERENCES = {"part", "assembly", "motion", "drawing", "recovery"}
@@ -25,7 +27,8 @@ def guidance(stage):
         return skill.split("---\n", 2)[-1].partition("## 按阶段读取")[0].strip()
     if stage not in _REFERENCES:
         raise ValueError("Unknown SolidWorks authoring stage")
-    return (_ROOT / "references" / f"{stage}.md").read_text(encoding="utf-8").strip()
+    text = (_ROOT / "references" / f"{stage}.md").read_text(encoding="utf-8").strip()
+    return AXIS_GUIDANCE + "\n" + text if stage in {"part", "assembly"} else text
 
 
 def planning_guidance(*, drawing, assembly=False, recovery=False):

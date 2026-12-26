@@ -2,7 +2,7 @@
 
 import re
 
-from workflow_routing import MAX_WORKFLOW_STEPS, WorkflowStep
+from workflow_routing import MAX_WORKFLOW_STEPS, WorkflowStep, modeling_action, named_parts
 
 
 _MOTION_COMMAND = re.compile(
@@ -81,23 +81,6 @@ def requests_document(text):
         rf"|(?:转换|转成|做成|生成|导出|保存|另存)(?:为|成)?\s*(?:WPS|Word|DOCX)"
         rf"|(?:{deliverable})[^。！？!?]{{0,18}}(?:格式|文件)交付", text, re.I,
     ))
-
-
-_PART_LIST = re.compile(
-    r"(?<![A-Za-z0-9_.-])[A-Za-z][A-Za-z0-9_-]{0,31}"
-    r"(?:(?:[ \t]+|\s*[,，、和及]\s*)[A-Za-z][A-Za-z0-9_-]{0,31})+(?![A-Za-z0-9_.-])")
-_NON_PART = {"solidworks", "solid", "works", "sw", "wps", "word", "excel", "autocad", "dwg", "docx",
-             "xlsx", "sldprt", "sldasm", "mm", "cm", "and", "bom"}
-
-
-def named_parts(text):
-    """Keep user-specified identifiers intact, including their order and case."""
-    for match in _PART_LIST.finditer(text):
-        words = re.findall(r"[A-Za-z][A-Za-z0-9_-]*", match[0])
-        names = list(dict.fromkeys(word for word in words if word.casefold() not in _NON_PART))
-        if len(names) >= 2 and not re.search(r"\b(?:create|build|model|design|using|please|with|for|the|in)\b", match[0], re.I):
-            return names
-    return []
 
 
 def parallel_requested(text):
@@ -183,10 +166,10 @@ def action_hint(text, *, assembly=False, active_dwg=False, project=False):
     if model_edit and (assembly or project or re.search(r"SolidWorks|\.sld(?:asm|prt)|零件|模型|导轨|滑块|总装|装配体", t, re.I)):
         return "solidworks_edit"
     if re.search(r"分零件(?:静态)?总装建模|(?:新建|创建|生成|完成|做|建|进行|执行|开始|组装|装配|保存|继续|组装成).{0,25}(?:总装|装配体)", t):
-        return "solidworks_assembly"
+        return modeling_action("solidworks_assembly", text)
     if (re.search(r"建模|构建|拉伸|挤出|创建|新建|建立|生成|建一个|建个|建一|做一|绘制|制作|设计|画|建成|做个|build|create", t, re.I)
             and re.search(r"Solid\s*Works|(?<![a-z])SW(?![a-z])|三维|SLDPRT|零件|建模", without_input_documents(t), re.I)):
-        return "solidworks_parallel" if parallel_requested(t) else "solidworks_part"
+        return modeling_action("solidworks_parallel" if parallel_requested(t) else "solidworks_part", text)
     if re.search(r"(?:创建|生成|新建|绘制|画|制作|设计).{0,25}(?:AutoCAD|二维|DWG|图纸|一幅图|总图)|AutoCAD.{0,16}(?:创建|画|绘制)", t, re.I):
         return "cad_create"
     if re.search(r"^(?:create|draw)\b.{0,32}(?:2d|circle|drawing|dwg)|^验收[：:].*(?:视图|圆孔|矩形槽)", t, re.I):

@@ -112,7 +112,7 @@ from solidworks_requirement_plan import (conversation_references, current_modeli
                                          partition_requirements, plan_solidworks_requirements, prepare_static,
                                          request_text, scope_output_error, split_constraints)
 from context_budget import compact_capability_index
-from workflow_routing import JOINT_FAMILY, SOLIDWORKS_EDIT_GUIDANCE, SubmissionAction, WorkflowBatchSubmission, WORKFLOW_NAMES
+from workflow_routing import MODELING_GUIDANCE, JOINT_FAMILY, SOLIDWORKS_EDIT_GUIDANCE, SubmissionAction, WorkflowBatchSubmission, WORKFLOW_NAMES
 from agent_outputs import conversation_directory, delivery_directory, drawing_title_for_delivery, open_location, output_directory, pick_folder, publish_output
 from cad_wps_report import plan_cad_record
 from cad_parameter_guard import check_shared_snapshot, guard_handle_edits, parameter_constraints
@@ -1358,7 +1358,7 @@ BATCH_GUIDANCE = (
     "矩形盲切预检报告材料不相交时，按实测结果调整基准面、草图坐标和切深。"
     "仅在草图法向确需穿透材料时使用 ThroughAll 或 ThroughAllBoth。槽长贯通且槽底保留时，从开口面用 Blind 限深，"
     "或在垂直于槽长的端面绘出含槽深的截面后沿槽长贯穿。先核实壁厚、法向和目标实体。"
-    "Top、Right 等非 Front 草图平面的局部轴与模型 XYZ 不一致（局部 y 可能对应模型 Z），开口定位先用 transform_points 换算或射线核位，禁止把模型坐标直接当草图局部坐标。"
+    "开口定位按统一基准面映射换算，再用 transform_points 或射线核位，禁止把模型坐标直接当草图局部坐标。"
     "delete_feature 可删特征或草图，删除前先用 list_features 确认目标存在；母件中不存在的名称直接省略该节点。"
 )
 
@@ -2357,12 +2357,13 @@ async def _plan_chat(body, origin, audit, *, continuation=None, workflow_action=
     async def dispatch_solidworks_checklist():
         """Return False only for work that needs the ordinary operation planner."""
         nonlocal solidworks_plan_error
-        if continuation or sw_action_name not in {"solidworks_parallel", "solidworks_assembly"}:
+        table = context["solidworks_requirements"]
+        auto_assembly = (table.get("dispatch") or {}).get("autoAssembly", False)
+        if continuation or (not auto_assembly and sw_action_name not in {"solidworks_parallel", "solidworks_assembly"}):
             return False
         if modeling_scope and (len(modeling_scope["stages"]) > 1 or current_modeling_stage(modeling_scope)["reference_parts"]):
             return False
-        table = context["solidworks_requirements"]
-        assemble = sw_action_name == "solidworks_assembly"
+        assemble = auto_assembly or sw_action_name == "solidworks_assembly"
         if assemble and len((table.get("dispatch") or {}).get("parts", [])) < 2:
             return False
         try:
@@ -3642,7 +3643,7 @@ async def _plan_chat(body, origin, audit, *, continuation=None, workflow_action=
         "FeatureFillet3 返回成功但没有新增特征，按几何构建失败处理；先核对边组和局部曲率，保留已确认的半径。"
         f"\n{inspection_guidance('assembly')}\n"
         "一次提交本阶段完整 SolidWorks 任务图。按实际依赖用 depends_on 和 $result 串联节点，按需要保存零件、装配体和工程图。"
-        "多件机构先交付静态总装。独立零件由后台按需求清单分发，无需再次提交零件清单或重写规格。"
+        "单任务可在一张操作图内完成多个零件，每个文件分别保存，完整覆盖本轮清单。仅在需要总装时交付静态总装。"
         "收到 planned 后停止提交。静态阶段仅按初态放置，不为运动添加配合或驱动。用户可引用已保存的 .SLDASM 文件单独规划运动。"
         "修改已有模型或依赖前件尚未保存的几何时，优先用 plan_solidworks_operations 提交完整任务图。"
         "工具 verification 说明实机已验证的范围。未登记表示缺少验证记录。已暂停的工具应改用满足同一要求的可用方法或明确报告阻塞。"
@@ -3821,7 +3822,7 @@ async def _plan_chat(body, origin, audit, *, continuation=None, workflow_action=
                 )
             dispatch_prompt = (
                 "用户明确要求工程交付时，简单单项调用 submit_workflow，多项或需要指定选项时一次调用 submit_workflows，包含所有交付物及依赖。"
-                "同类独立交付物也应逐项列出。新建多个独立零件可合成 solidworks_parallel。提交成功即停止，不重复提交。"
+                f"同类独立交付物也应逐项列出。{MODELING_GUIDANCE}提交成功即停止，不重复提交。"
                 f"{SOLIDWORKS_EDIT_GUIDANCE}"
                 if entry_tools else "仅处理分配的当前步骤，不得另行提交工作流。"
             )

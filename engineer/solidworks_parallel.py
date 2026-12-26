@@ -1262,6 +1262,7 @@ async def execute_parallel_build(task, artifact, service, tool, phase, update, *
                     draft = revised or await prepare(unit, recovery=recovery)
                     revised = None
                 plan = {**draft, **delivery, "verifyFinalModel": bool(components and not motion_task),
+                        "manualModelAcceptance": True,
                         "acceptanceRules": assembly_rules if components else []}
                 if is_part_batch(task["plan"]):
                     plan["deferPartReview"] = True
@@ -1637,10 +1638,9 @@ async def execute_parallel_build(task, artifact, service, tool, phase, update, *
         pending = artifact.with_suffix(".pending")
         pending.write_text(json.dumps(report, ensure_ascii=False), encoding="utf-8")
         pending.replace(artifact)
-        if is_part_batch(task["plan"]):
-            deferred = [item for result in results for item in result.get("deferredPartReview", ())]
-            if deferred:
-                report["deferredPartReview"] = deferred
+        deferred = [item for result in results for item in result.get("deferredPartReview", ())]
+        if deferred:
+            report["deferredPartReview"] = deferred
         return report
     finally:
         for variable, token in reversed(tokens):

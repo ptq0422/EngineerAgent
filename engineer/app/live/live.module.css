@@ -45,16 +45,16 @@
 .launch svg:first-child { filter: drop-shadow(0 0 4px #59deff99); }
 .launch b { font-weight: 600; letter-spacing: .045em; }
 .launch:hover { transform: translateY(-1px); color: white; box-shadow: inset 0 1px #77eeff66, 0 4px 14px #2579e648; }
-.files { position: absolute; top: 20px; left: 20px; z-index: 4; }
+.files { display: flex; align-items: stretch; gap: 8px; position: absolute; top: 20px; left: 20px; z-index: 4; }
 .dismiss { position: fixed; inset: 0; }
 .toggle,.panel,.messages li {
   border: 1px solid #c0cdde99; background: #ffffffc4; backdrop-filter: blur(16px);
   box-shadow: 0 5px 20px #263f6412; color: #243956;
 }
-.toggle { position: relative; border-radius: 13px; padding: 10px 14px; font-size: 14px; font-weight: 550; display: flex; align-items: center; gap: 8px; cursor: pointer; }
+.toggle { text-decoration: none; position: relative; border-radius: 13px; padding: 10px 14px; font-size: 14px; font-weight: 550; display: flex; align-items: center; gap: 8px; cursor: pointer; }
 .toggle:hover,.toggle[aria-expanded=true] { background: #fff; }
 .files svg { width: 17px; height: 17px; flex: none; }
-.panel { position: absolute; top: calc(100% + 10px); width: min(360px,calc(100vw - 40px)); padding: 18px; border-radius: 18px; background: #ffffffed; font-size: 14px; }
+.panel { position: absolute; left: 0; top: calc(100% + 10px); width: min(360px,calc(100vw - 40px)); padding: 18px; border-radius: 18px; background: #ffffffed; font-size: 14px; }
 .panel strong,.panel small { display: block; overflow-wrap: anywhere; }
 .panel small { margin: 6px 0 14px; color: #65758b; }
 .panel nav { display: flex; gap: 10px; border-bottom: 1px solid #dce4ec; padding-bottom: 12px; margin-bottom: 10px; }

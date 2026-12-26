@@ -76,7 +76,7 @@ function checkStatus(kind, result) {
 export function hasTaskAcceptance(task) {
   if (task.plan?.motionTask && !task.result?.motionStudies?.length && !task.result?.requirementAcceptance?.length) return false;
   if (task.kind === "solidworks" || task.kind === "solidworks_mcp") {
-    if (task.projectBlock?.rows?.length) return true;
+    if (task.result?.acceptancePending || task.result?.acceptanceCompleted || task.projectBlock?.rows?.length) return true;
     if (task.result?.diagnosticOnly) return false;
     return task.status === "verifying" || task.status === "completed" &&
       (task.result?.requirementAcceptance?.length > 0 || solidWorksAssemblyChecks(task).length > 0);
@@ -351,10 +351,10 @@ export function SolidWorksConditions({ conditions = [], commonTarget }) {
   return <section aria-label="公共设计约定">
     <h4>公共设计约定</h4>
     <p>以下约定用于建模和解释相关规格，不单独计入验收。</p>
-    <ul>{conditions.map(({ target, parameter, specification, source, quote }, index) =>
+    <ul>{conditions.map(({ target, parameter, specification, source, quote, original }, index) =>
       <li key={index}>{target && target !== commonTarget && target + " · "}{parameter} <strong>{specification}</strong>
         {source && <small> · {sourceReference(source)}</small>}
-        {quote && quote !== specification && <small>原文　{quote}</small>}
+        {(original || (quote && quote !== specification)) && <small>原文　{original || quote}</small>}
       </li>)}</ul>
   </section>;
 }
@@ -366,7 +366,7 @@ function liveRows(task) {
 
 export function AcceptanceProgress({ task }) {
   if (task.plan?.motionTask) return null;
-  if (task.status !== "verifying" || !["solidworks", "solidworks_mcp"].includes(task.kind)) return null;
+  if ((task.status !== "verifying" && task.backgroundReview !== "running") || !["solidworks", "solidworks_mcp"].includes(task.kind)) return null;
   const rows = liveRows(task).filter(row => row.status !== "criteria");
   const done = rows.filter(row => !["pending", "checking"].includes(row.status)).length;
   return <div className="sw-acceptance-progress" role="status">
@@ -379,7 +379,7 @@ export function AcceptanceProgress({ task }) {
 function SolidWorksTaskAcceptance({ task }) {
   const [filter, setFilter] = useState(null);
   const requirementsById = new Map((task.plan?.modelRequirements?.parameters || []).filter(row => row.id).map(row => [row.id, row]));
-  const live = task.status === "verifying";
+  const live = task.status === "verifying" || task.backgroundReview === "running";
   const checkLabels = {
     component_count: "总装实例数量", no_interference: "总装无干涉", bounding_box_mm: "包围盒", volume_mm3: "体积", mass_kg: "质量",
     solid_body_count: "实体数量", mate_count: "配合数量",
@@ -449,7 +449,7 @@ function SolidWorksTaskAcceptance({ task }) {
       </section>}
       <div className="confirmation-scroll model-acceptance-table" tabIndex={0} role="region" aria-label="必要参数对比">
         <table>
-          <thead><tr>{["对象", "必要参数", "要求规格", "模型实测", "判定", task.plan?.modelRequirements?.format === "checklist-v1" ? "来源" : "来源与规格原文", "实测依据"].map(text =>
+          <thead><tr>{["对象", "必要参数", "要求规格", "模型实测", "判定", task.plan?.modelRequirements?.format === "checklist-v1" ? "来源与原文依据" : "来源与规格原文", "实测依据"].map(text =>
             <th scope="col" key={text}>{text}</th>)}</tr></thead>
           <tbody>{visible.map((row, index) => {
             const requirement = requirementsById.get(row.id) || row;

@@ -1,3 +1,4 @@
+import Link from "next/link";
 import styles from "../live/live.module.css";
 
 export default function LiveLaunch({ thread, binding, local, snapshot }) {
@@ -12,7 +13,7 @@ export default function LiveLaunch({ thread, binding, local, snapshot }) {
     }
     params.set("source", selected.path || selected.name);
   }
-  return <a href={"/live?" + params} className={styles.launch}
+  return <Link href={"/live?" + params} className={styles.launch}
     title={params.has("source") ? "在实时建模中编辑当前零件的副本" : "新建实时建模零件"}
     aria-label="实时建模">
     <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinejoin="round">
@@ -23,5 +24,5 @@ export default function LiveLaunch({ thread, binding, local, snapshot }) {
     <svg width="13" height="13" viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="1.6">
       <path d="M3 11 11 3M4 3h7v7" />
     </svg>
-  </a>;
+  </Link>;
 }

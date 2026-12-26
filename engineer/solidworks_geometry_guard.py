@@ -5,6 +5,8 @@ import re
 
 from starlette.exceptions import HTTPException
 
+from solidworks_axes import basis
+
 NUMBER = r"(\d+(?:\.\d+)?)"
 AXES = "XYZ"
 CUTS = {"create_cut_profile", "create_cut_extrude"}
@@ -128,8 +130,8 @@ def check_cut_direction(slot, feature, sketch, before):
     _, box, _ = next(iter(before.values()))
     axis = slot["normal"]
     point = sketch.get("face_point")
-    plane = str(sketch.get("plane", "")).casefold().removesuffix(" plane")
-    normal = {"front": 2, "xy": 2, "top": 1, "xz": 1, "right": 0, "yz": 0}.get(plane)
+    axes = basis(sketch.get("plane"))
+    normal = AXES.index(axes[2][1]) if axes else None
     if isinstance(point, list) and len(point) == 3 and all(isinstance(v, (int, float)) for v in point):
         hits = [i for i, x in enumerate(point) if min(abs(x-box[i]), abs(x-box[i+3])) < 0.001]
         normal = hits[0] if len(hits) == 1 else None

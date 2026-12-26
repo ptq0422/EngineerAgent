@@ -21,7 +21,7 @@ def group(source="ref1"):
         target="Bed",
         frame="part",
         source_ids=[source],
-        items=[dict(parameter="安装孔", specification="4 个 Ø12 贯通孔，四角分布")],
+        items=[dict(parameter="安装孔", specification="4 个 Ø12 贯通孔，四角分布", original="底板四角有4个直径12的贯通孔")],
     )
 
 
@@ -29,7 +29,7 @@ def test_design_prompt_and_schema_do_not_load_inspection_instructions():
     async def model(query, prompt, **kwargs):
         data = json.loads(query)
         assert "底板" in data["sources"]["ref1"]["text"]
-        assert set(kwargs["output_schema"]["$defs"]["Item"]["properties"]) == {"parameter", "specification"}
+        assert set(kwargs["output_schema"]["$defs"]["Item"]["properties"]) == {"parameter", "specification", "original"}
         assert all(k not in prompt for k in ("observation", "measurement_type", "quote", "calculations"))
         return json.dumps(dict(groups=[group()], issues=["孔距待确认"], conditions=[]))
 
@@ -49,6 +49,7 @@ def test_design_prompt_and_schema_do_not_load_inspection_instructions():
     assert current["issues"] == ["孔距待确认"]
     (row,) = measurement_table(current)["parameters"]
     assert row["specification"] == "4 个 Ø12 贯通孔，四角分布"
+    assert row["original"] == "底板四角有4个直径12的贯通孔"
     assert "rule" not in row and "quote" not in row and "底板.md" in row["source"]
 
 

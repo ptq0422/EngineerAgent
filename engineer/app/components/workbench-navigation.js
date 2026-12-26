@@ -13,7 +13,7 @@ export function ResourceLink(props) {
 }
 
 export function WorkbenchBrand({ fromResource = false }) {
-  const BrandLink = fromResource ? ResourceLink : "a";
+  const BrandLink = fromResource ? ResourceLink : Link;
   return <BrandLink className="workbench-brand" href="/" aria-label="EngineerAgent 工程成果工作台" title="返回工程成果工作台">
     <svg className="workbench-brand-icon" aria-hidden="true" viewBox="0 0 32 32" fill="currentColor">
       <path d="M16 1 30 8.5 16 16 2 8.5Z" />
@@ -26,8 +26,8 @@ export function WorkbenchBrand({ fromResource = false }) {
 
 export function WorkspaceLinks() {
   return <nav className="workspace-links" aria-label="工程资料导航">
-    {resourcePages.map(({ id, label, icon, title }) => <a key={id} className="icon-label" href={`/${id}`} title={title}>
+    {resourcePages.map(({ id, label, icon, title }) => <Link key={id} className="icon-label" href={`/${id}`} title={title}>
       <Icon name={icon} />{label}
-    </a>)}
+    </Link>)}
   </nav>;
 }

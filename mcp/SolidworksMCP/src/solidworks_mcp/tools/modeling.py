@@ -1913,6 +1913,7 @@ async def register_modeling_tools(
     async def open_models(input_data: OpenModelsInput) -> dict[str, Any]:
         """Open several existing files in one call, reusing exact paths already loaded.
 
+        Closes conflicting same-name documents without saving, discarding unsaved edits.
         Returns ordered `models` with `file_path`, `status`, `reused` and
         `title` or `error`. Activate a specific document before editing it.
         """
@@ -2658,6 +2659,7 @@ async def register_modeling_tools(
     async def insert_component(input_data: InsertComponentInput) -> dict[str, Any]:
         """Insert a part or sub-assembly file into the active assembly at a position in mm.
 
+        Closes a conflicting same-name document without saving, discarding unsaved edits.
         Use it after `create_assembly`, then position components with `add_mate`. The
         file must contain solid geometry; an empty or missing file is an error. Needs:
         an open, active assembly and the file on disk. Changes: adds a component.
@@ -2688,6 +2690,7 @@ async def register_modeling_tools(
     async def insert_components(input_data: InsertComponentsInput) -> dict[str, Any]:
         """Insert several parts or sub-assemblies in the active assembly with AddComponents3.
 
+        Closes conflicting same-name documents without saving, discarding unsaved edits.
         Each item gives an exact file path and an origin translation in mm.
         Supports multiple instances of one file. Returns an ordered array of
         components with the confirmed path, instance name and position or an

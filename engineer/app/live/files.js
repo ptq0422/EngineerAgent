@@ -1,3 +1,4 @@
+import Link from "next/link";
 import { useEffect, useState } from "react";
 import Icon from "../components/ui-icon";
 import styles from "./live.module.css";
@@ -29,6 +30,9 @@ export default function Files({ state }) {
   }
   return <div className={styles.files} onKeyDown={e => { if (e.key === "Escape") toggle(false); }}>
     {open && <div className={styles.dismiss} onClick={() => toggle(false)} />}
+    <Link href="/" replace className={styles.toggle} aria-label="返回工作台" title="返回工作台">
+      <Icon name="back" />返回
+    </Link>
     <button className={styles.toggle} aria-expanded={open} onClick={() => toggle(!open)}>
       <Icon name="folder" />工程文件
     </button>

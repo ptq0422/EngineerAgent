@@ -1,5 +1,6 @@
 """Structured plans shared by the model router and the main chat tools."""
 
+import re
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -38,6 +39,72 @@ class WorkflowStep(BaseModel):
     confirm_first: bool = Field(default=False, description="用户要求先确认再执行")
 
 
+_PART_LIST = re.compile(
+    r"(?<![A-Za-z0-9_.-])[A-Za-z][A-Za-z0-9_-]{0,31}"
+    r"(?:(?:[ \t]+|\s*[,，、和及]\s*)[A-Za-z][A-Za-z0-9_-]{0,31})+(?![A-Za-z0-9_.-])")
+_NON_PART = {"solidworks", "solid", "works", "sw", "wps", "word", "excel", "autocad", "dwg", "docx",
+             "xlsx", "sldprt", "sldasm", "mm", "cm", "and", "bom"}
+
+
+def named_parts(text):
+    """Keep user-specified identifiers intact, including their order and case."""
+    for match in _PART_LIST.finditer(text):
+        words = re.findall(r"[A-Za-z][A-Za-z0-9_-]*", match[0])
+        names = list(dict.fromkeys(word for word in words if word.casefold() not in _NON_PART))
+        if len(names) >= 2 and not re.search(r"\b(?:create|build|model|design|using|please|with|for|the|in)\b", match[0], re.I):
+            return names
+    return []
+
+
+MODELING_GUIDANCE = (
+    "solidworks_part 表示单任务建模，一张有序操作图可以创建一个或多个零件，明确单任务或分阶段交付时可用。"
+    "明确并行、批量创建独立零件或附件含多种待建零件时用 solidworks_parallel。按原文列出本轮指定的 part_ids。"
+    "明确要求总装或本轮超过10种待建零件时用 solidworks_assembly，按静态总装处理，不添加运动。"
+    "按不同零件型号计数，不累计重复实例、孔数和特征数。明确只交付零件或不要总装时尊重该要求。"
+)
+
+_NO_ASSEMBLY = re.compile(
+    r"(?:不需要|不要|无需|不用|不要求|不含|不涉及|禁止|不|免)\s*(?:创建|生成|进行|做|出|建)?\s*(?:总装|装配)"
+    r"|(?:仅|只)(?:交付|建模|创建|做)零件")
+_PART_COUNT = re.compile(
+    r"(?<![\d.])(\d{1,4}|[一二两三四五六七八九十百]+)\s*(?:个|种|款|件)?\s*(?:不同的?|独立的?)?零件")
+
+
+def large_build(request, parts):
+    if _NO_ASSEMBLY.search(request):
+        return False
+    return len({p.strip().casefold().removesuffix(".sldprt") for p in parts}) > 10
+
+
+def _over_ten(request):
+    for match in _PART_COUNT.finditer(request):
+        prefix = request[:match.start()].rstrip()
+        if prefix.endswith(("不超过", "最多", "至多", "少于", "不足", "不多于")):
+            continue
+        count = match[1]
+        if count in {"10", "十", "一十"} and prefix.endswith(("超过", "多于", "大于")):
+            return True
+        if count.isdecimal():
+            if int(count) > 10:
+                return True
+        elif "百" in count or ("十" in count and count not in {"十", "一十"}):
+            return True
+    return False
+
+
+def modeling_action(action, request, part_ids=()):
+    if action not in {"solidworks_part", "solidworks_parallel", "solidworks_assembly"}:
+        return action
+    if not _NO_ASSEMBLY.search(request):
+        if action == "solidworks_assembly" or _over_ten(request) or large_build(request, part_ids or named_parts(request)):
+            return "solidworks_assembly"
+    if re.search(r"单任务|单零件建模|(?:一次|一个|同一|单个)任务|一张任务单", request):
+        return "solidworks_part"
+    if action == "solidworks_assembly":
+        return "solidworks_parallel"
+    return action
+
+
 def validate_steps(steps, request):
     seen = set()
     for index, step in enumerate(steps):
@@ -47,6 +114,7 @@ def validate_steps(steps, request):
             raise ValueError("after 只能引用排在本步骤之前的步骤，序号从 0 开始。")
         if any(not name.strip() or name not in request for name in step.part_ids):
             raise ValueError("零件代号必须来自本轮原文。")
+        step.action = modeling_action(step.action, step.request, step.part_ids)
         key = (step.action, step.request.strip(), step.after)
         if key in seen:
             raise ValueError("请合并重复步骤，或分别引用对应的不同原文。")
@@ -89,7 +157,7 @@ ROUTING_PROMPT = (
     "默认返回一个 chat 步骤。解释、建议、比较、查阅文件内容或模型尺寸只读回答。单纯检索用 research，只读文件管理用 workspace，只有用户明确要求写入、移动、复制或删除工作区文件才用 workspace_write。"
     "若用户正在回答 pendingRequest 的问题，置 continue_previous 为真，并按 pendingRequest 原文列出待规划的步骤。否则仅 request 是本轮指令。最近对话、文件、任务状态仅帮助理解指代，不得从中恢复未要求的操作。"
     "根据目标产物判断，参考资料、已打开的文件、否定和举例都不是交付要求。先查资料再建模等查询是规划的输入，合成一步并保留完整原文。"
-    "批量只读盘点多个已存模型用 solidworks_batch_read。建模任务包含参数验收。新建一个零件用 solidworks_part，新建多个独立零件合并为一个 solidworks_parallel 并提取 part_ids，分阶段构建用 solidworks_part。明确要求新建装配体才用 solidworks_assembly。"
+    f"批量只读盘点多个已存模型用 solidworks_batch_read。建模任务包含参数验收。{MODELING_GUIDANCE}"
     "只有交付文档才用 WPS，参数文档作为建模依据时不得生成 WPS 任务。"
     "CAD 新建用 cad_create，修改已有 DWG 用 cad_edit，按新版 Excel 修订用 cad_revision，只读分析用 cad_inspect，图面复核用 cad_review。"
     f"{SOLIDWORKS_EDIT_GUIDANCE}"

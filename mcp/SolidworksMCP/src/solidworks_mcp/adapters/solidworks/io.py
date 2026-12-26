@@ -1238,12 +1238,98 @@ def _describe_open_document(
     }
 
 
-def _open_documents(adapter: Any) -> list[dict[str, Any]]:
+def _open_documents(adapter: Any, *, strict: bool = False) -> list[dict[str, Any]]:
     """Every open document's title, path and type (``_describe_open_document``)."""
-    docs = _coerce_dispatch_sequence(
-        adapter._attempt(lambda: adapter.swApp.GetDocuments(), default=None)
-    )
-    return [_describe_open_document(adapter, d, None, None) for d in docs]
+    app = adapter.swApp
+    raw = app.GetDocuments() if strict else adapter._attempt(lambda: app.GetDocuments(), default=None)
+    docs = _coerce_dispatch_sequence(raw)
+    if strict and not docs and adapter._get_attr_or_call(app, "GetDocumentCount") != 0:
+        raise RuntimeError("Cannot verify the open document inventory.")
+    rows = []
+    for doc in docs:
+        row = _describe_open_document(adapter, doc, None, None)
+        # A failed path lookup must never be mistaken for an unsaved document.
+        if strict and not row["path"] and adapter._get_attr_or_call(doc, "GetPathName") != "":
+            raise RuntimeError(f"Cannot verify the path of {row['title']!r}.")
+        rows.append(row)
+    return rows
+
+
+def _unique_targets(paths: list[str]) -> dict[str, str]:
+    targets = {}
+    for path in paths:
+        previous = targets.setdefault(ntpath.basename(path).casefold(), path)
+        if not _same_document_path(previous, path):
+            raise ValueError(f"Conflicting same-named batch files: {previous!r} and {path!r}.")
+    return targets
+
+
+def _discard_conflicts(adapter: Any, targets: dict[str, str], assembly: Any = None) -> list[str]:
+    """Close only unambiguous same-name windows, discarding unsaved edits."""
+    docs = _open_documents(adapter, strict=True)
+    conflicts = []
+    for doc in docs:
+        existing, title = doc["path"], doc["title"]
+        name = ntpath.basename(existing or title or "").casefold()
+        if not existing and not ntpath.splitext(name)[1]:
+            name += {"Part": ".sldprt", "Assembly": ".sldasm", "Drawing": ".slddrw"}.get(doc["type"], "")
+        target = targets.get(name)
+        if not target or _same_document_path(existing, target):
+            continue
+        if not title or sum((d["title"] or "").casefold() == title.casefold() for d in docs) != 1:
+            raise RuntimeError(f"Cannot uniquely identify conflicting document for {target!r}.")
+        if assembly is not None and title.casefold() == adapter._get_attr_or_call(assembly, "GetTitle").casefold():
+            raise RuntimeError(f"Cannot close the target assembly {title!r} to insert {target!r}.")
+        conflicts.append((title, existing, target))
+
+    for title, existing, target in conflicts:
+        adapter.swApp.CloseDoc(title)
+        remaining = _open_documents(adapter, strict=True)
+        if not remaining and assembly is not None:
+            raise RuntimeError(f"Cannot verify document inventory after closing {title!r}.")
+        if any(_same_document_path(d["path"], existing) or (d["title"] or "").casefold() == title.casefold()
+               for d in remaining):
+            raise RuntimeError(f"Conflict still open: {existing or title!r}, requested {target!r}.")
+    return [target for _, _, target in conflicts]
+
+
+def _prepare_insert_documents(adapter: Any, model: Any, paths: list[str], *, load_all: bool = False) -> None:
+    targets = _unique_targets(paths)
+    try:
+        conflicts = _discard_conflicts(adapter, targets, model)
+        to_load = targets.values() if load_all else conflicts
+        for path in to_load:
+            _load_document_by_path(adapter, path, 2 if path.lower().endswith(".sldasm") else 1)
+    finally:
+        _restore_insert_assembly(adapter, model)
+
+
+def _restore_insert_assembly(adapter: Any, model: Any) -> None:
+    app = adapter.swApp
+    assembly_path = adapter._get_attr_or_call(model, "GetPathName")
+    title = adapter._get_attr_or_call(model, "GetTitle")
+
+    def assembly_is_active() -> bool:
+        active = getattr(app, "ActiveDoc", None)
+        if active is None or adapter._get_attr_or_call(active, "GetType") != 2:
+            return False
+        active_path = adapter._get_attr_or_call(active, "GetPathName")
+        if assembly_path:
+            return _same_document_path(active_path, assembly_path)
+        return not active_path and title == adapter._get_attr_or_call(active, "GetTitle")
+
+    if not assembly_is_active():
+        if not title:
+            raise RuntimeError("Could not identify the target assembly before inserting the component.")
+        if assembly_path:
+            adapter._attempt(lambda: app.ActivateDoc3(assembly_path, False, 0, _byref_int()))
+        if not assembly_is_active():
+            matches = [doc for doc in _open_documents(adapter)
+                       if (doc["title"] or "").casefold() == title.casefold()]
+            if len(matches) == 1:
+                adapter._attempt(lambda: app.ActivateDoc3(title, False, 0, _byref_int()))
+        if not assembly_is_active():
+            raise RuntimeError("Could not restore the target assembly before inserting the component.")
 
 
 def _load_document_by_path(adapter: Any, path: str, doc_type: int) -> tuple[Any, bool]:
@@ -1822,13 +1908,15 @@ class SolidWorksIOMixin:
 
         def _open_many():
             rows = []
-            for requested in file_paths:
-                path = os.path.abspath(requested)
+            paths = [os.path.abspath(requested) for requested in file_paths]
+            _unique_targets(paths)
+            for path in paths:
                 row = {"file_path": path}
                 try:
                     doc_type = types.get(Path(path).suffix.lower())
                     if not doc_type or not os.path.isfile(path):
                         raise ValueError(f"Expected an existing SolidWorks file: {path}")
+                    _discard_conflicts(adapter, {ntpath.basename(path).casefold(): path})
                     model, reused = _load_document_by_path(adapter, path, doc_type)
                     row.update(status="success", reused=reused, title=self._read_model_title(model))
                 except Exception as exc:
@@ -3182,33 +3270,7 @@ class SolidWorksIOMixin:
             assembly = _sw_type_info.flagged(model, "IAssemblyDoc")
             before = _component_names(adapter, assembly)
 
-            app = adapter.swApp
-            _load_document_by_path(adapter, path, 2 if path.lower().endswith(".sldasm") else 1)
-
-            assembly_path = adapter._get_attr_or_call(model, "GetPathName")
-            title = adapter._get_attr_or_call(model, "GetTitle")
-
-            def assembly_is_active() -> bool:
-                active = getattr(app, "ActiveDoc", None)
-                if active is None:
-                    return False
-                active_path = adapter._get_attr_or_call(active, "GetPathName")
-                if assembly_path:
-                    return _same_document_path(active_path, assembly_path)
-                return not active_path and title == adapter._get_attr_or_call(active, "GetTitle")
-
-            if not assembly_is_active():
-                if not title:
-                    raise RuntimeError("Could not identify the target assembly before inserting the component.")
-                if assembly_path:
-                    adapter._attempt(lambda: app.ActivateDoc3(assembly_path, False, 0, _byref_int()))
-                if not assembly_is_active():
-                    matches = [doc for doc in _open_documents(adapter)
-                               if (doc["title"] or "").casefold() == title.casefold()]
-                    if len(matches) == 1:
-                        adapter._attempt(lambda: app.ActivateDoc3(title, False, 0, _byref_int()))
-                if not assembly_is_active():
-                    raise RuntimeError("Could not restore the target assembly before inserting the component.")
+            _prepare_insert_documents(adapter, model, [path], load_all=True)
 
             component = adapter._attempt(
                 lambda: assembly.AddComponent4(
@@ -3275,29 +3337,11 @@ class SolidWorksIOMixin:
             for path in paths:
                 if Path(path).suffix.casefold() not in {".sldprt", ".sldasm"} or not os.path.isfile(path):
                     raise ValueError(f"Expected an existing part or assembly: {path}")
-            # SolidWorks can resolve an AddComponents3 path to an already-open
-            # document with the same filename from a different folder. Open the
-            # exact target first when that ambiguity exists, matching the single-
-            # insert path and preserving the user's other open documents.
-            open_paths = [
-                adapter._attempt(lambda doc=doc: adapter._get_attr_or_call(doc, "GetPathName"), default=None)
-                for doc in _open_documents(adapter)
-            ]
-            preload_paths = []
-            for path in paths:
-                basename = ntpath.basename(path).casefold()
-                has_conflict = any(
-                    existing and ntpath.basename(existing).casefold() == basename
-                    and not _same_document_path(existing, path)
-                    for existing in open_paths
-                )
-                if has_conflict and not any(_same_document_path(path, loaded) for loaded in preload_paths):
-                    _load_document_by_path(adapter, path, 2 if path.lower().endswith(".sldasm") else 1)
-                    preload_paths.append(path)
             positions = [tuple(float(row[axis]) for axis in ("x", "y", "z")) for row in components]
             transforms = []
             for x, y, z in positions:
                 transforms.extend([1., 0., 0., 0., 1., 0., 0., 0., 1., x / 1000, y / 1000, z / 1000, 1., 0., 0., 0.])
+            _prepare_insert_documents(adapter, model, paths)
             before = set(_component_names(adapter, assembly))
             _, com_error = adapter._attempt_with_error(lambda: assembly.AddComponents3(
                 string_array(paths), double_array(transforms), string_array([""] * len(paths))

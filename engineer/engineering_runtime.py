@@ -203,24 +203,67 @@ async def finish_part_review(task):
     import agent_backend as app
     from solidworks_tools import review_saved_parts
 
+    plan = task["plan"]
     updates = {}
+    failure = None
+
+    def progress(stage, rows=None):
+        def record(row):
+            if row.get("backgroundReview") == "running" and row["revision"] == task["revision"]:
+                row["acceptanceProgress"] = {"stage": stage, "saved": True, "rows": rows,
+                                             "modelChecks": row["result"].get("modelChecks", [])}
+        STORE.change(task["owner"], task["id"], record)
 
     def publish(row):
         if row.get("backgroundReview") == "running" and row["revision"] == task["revision"]:
-            row["result"].update(updates)
             row.pop("backgroundReview", None)
+            if failure:
+                row["acceptanceError"] = failure
+            else:
+                row["result"].update(updates)
+                row["result"].pop("acceptancePending", None)
+                if row["kind"] == "solidworks_mcp":
+                    for note in row.get("progressNotes", {}).values():
+                        if note["id"] == f"{row['id']}:{row['revision']}:complete":
+                            note["text"] = solidworks_completion_text(row)
 
     try:
-        with solidworks_task("零件复验和预览"):
+        with solidworks_task("手动模型验收"):
             result = await asyncio.to_thread(STORE.recovered_result, task)
+            if not result:
+                raise HTTPException(409, "找不到已保存的建模记录。")
             artifact = task_artifact(task, app.DATA)
+            await asyncio.to_thread(verify_receipts, plan, result, digest)
             if result.get("deferredPartReview"):
-                updates = await review_saved_parts(result, artifact, partial(inspection_service, task), app.tool)
-            if parameters := deferred_requirements(task):
+                readings = await review_saved_parts(result, artifact, partial(inspection_service, task), app.tool)
+                if "modelChecks" in readings:
+                    readings["modelChecks"] = [*result.get("modelChecks", ()), *readings["modelChecks"]]
+                if "modelSnapshots" in readings:
+                    readings["modelSnapshots"] = {**result.get("modelSnapshots", {}), **readings["modelSnapshots"]}
+                updates.update(readings)
+                result.update(updates)
+            parameters = plan.get("modelRequirements", {}).get("parameters", ()) if plan.get("solidworksRequirementReview", True) else []
+            motions = ((plan.get("parallelBuild") or {}).get("assembly") or {}).get("motions")
+            if parameters or motions:
                 updates["requirementAcceptance"] = await verify_solidworks_requirements(
-                    task, parameters, {**result, **updates}, artifact, app)
-    except Exception:
-        logger.warning("Cannot inspect delivered batch %s", task["id"], exc_info=True)
+                    task, parameters, result, artifact, app, on_progress=progress)
+                result.update(updates)
+                if motions:
+                    updates["motionStudies"] = result.get("motionStudies", [])
+                    updates["motionAcceptance"] = motion_summary(plan, result)
+                if plan.get("mechanicalProject"):
+                    updates["projectAcceptance"] = acceptance_summary(plan, result)
+            updates["acceptanceCompleted"] = True
+            result.update(updates)
+            result.pop("acceptancePending", None)
+            result.pop("deferredPartReview", None)
+            STORE.checkpoint(task, result, artifact)
+    except asyncio.CancelledError:
+        failure = "验收已停止，可重新执行。"
+        raise
+    except Exception as exc:
+        failure = str(getattr(exc, "detail", exc))[:300] or "模型验收中断，请重试。"
+        logger.warning("Cannot inspect delivered model %s", task["id"], exc_info=True)
     finally:
         STORE.change(task["owner"], task["id"], publish)
 
@@ -259,8 +302,6 @@ async def run(task):
             spawn_solidworks_continuation(task)
             if task['status'] != 'completed':
                 return
-        if task["status"] == "completed" and task.get("backgroundReview") == "running":
-            start_part_review(task)
         if note := remember_failure_note(task, events):
             spawn_failure_note(task, note)
     for dependent in STORE.queued_dependents(task):
@@ -846,7 +887,7 @@ async def execute_task(task):
 
                 trace_token = CURRENT_TRACE.set(trace)
                 try:
-                    result = await execute_sequence(plan, artifact_path, app.service, app.tool, phase, on_node=on_node,
+                    result = await execute_sequence({**plan, "manualModelAcceptance": True}, artifact_path, app.service, app.tool, phase, on_node=on_node,
                                                     on_part_preview=preview.snapshot, on_verification=native_progress)
                 finally:
                     CURRENT_TRACE.reset(trace_token)
@@ -870,6 +911,8 @@ async def execute_task(task):
             result['parameterVersion'] = task['parameterVersion']
             if task["kind"] == "solidworks_mcp":
                 require_delivery(plan, result)
+                if result.get("deferredPartReview") or deferred_requirements(task):
+                    result["acceptancePending"] = True
             if (category == "solidworks" and not (task["kind"] == "solidworks_mcp" and is_part_batch(plan))
                     and (is_final_delivery_stage(plan) or plan.get("modelingScope"))):
                 parameters = plan.get("modelRequirements", {}).get("parameters", ())
@@ -877,10 +920,8 @@ async def execute_task(task):
                 if parameters or motions or result.get("assemblyReference"):
                     native_motion = bool(motions and plan.get("motionTask"))
                     requirement_review = bool(parameters) and not native_motion and plan.get("solidworksRequirementReview", True)
-                    if motions and not native_motion:
-                        result["requirementAcceptance"] = []
-                    if requirement_review:
-                        result["requirementAcceptance"] = unavailable_acceptance(parameters, "模型已保存，参数验收尚未完成。")
+                    if not native_motion and (requirement_review or motions):
+                        result["acceptancePending"] = True
                     if result.get("assemblyReference"):
                         # Commit the versioned 3D delivery before opening any inspection copy.
                         await checkpoint_assembly(task, result, artifact_path)
@@ -909,19 +950,9 @@ async def execute_task(task):
                         except Exception as exc:
                             logger.warning("Native motion preview unavailable", exc_info=True)
                             result["nativePreview"] = {"runs": [], "error": str(getattr(exc, "detail", exc))[:240]}
-                    elif not native_motion and (requirement_review or motions):
-                        report_progress("3D 总装已交付，正在核对成品参数" if result.get("modelDelivery") else "正在读取成品参数")
-                        result["requirementAcceptance"] = await verify_solidworks_requirements(
-                            task, parameters if requirement_review else [], result, artifact_path, app,
-                            on_progress=report_progress,
-                        )
-                    if motions and not native_motion:
-                        result["motionAcceptance"] = motion_summary(plan, result)
-                    if not native_motion and (requirement_review or motions):
-                        report_progress("正在汇总验收报告", result["requirementAcceptance"])
             if plan.get("mechanicalProject"):
                 await asyncio.to_thread(verify_receipts, plan, result, digest)
-                if not plan.get("motionTask") and "modelRequirements" in plan:
+                if not result.get("acceptancePending") and not plan.get("motionTask") and "modelRequirements" in plan:
                     result["projectAcceptance"] = acceptance_summary(plan, result)
             STORE.checkpoint(task, result, artifact_path)
             # Delivery is separate from successful execution: recovery never repeats desktop writes.
@@ -963,7 +994,7 @@ async def checkpoint_assembly(task, result, artifact_path):
     result.update(primaryFile=str(primary), filename=primary.name,
                   modelDelivery={"status":"delivered", "digest":ref["digest"],
                                  "staticOnly":bool((result.get("assemblyPlacement") or {}).get("staticOnly"))})
-    if not plan.get("motionTask"):
+    if not plan.get("motionTask") and not result.get("acceptancePending"):
         if "modelRequirements" in plan:
             result["projectAcceptance"] = acceptance_summary(plan, result)
         if motion := motion_summary(plan, result):
@@ -1216,7 +1247,7 @@ async def deliver(task, result):
         else:
             result = {**result, "filename": "SolidWorks 执行报告.json"}
         if result.pop("deferredPartReview", None) or deferred_requirements(task):
-            check["backgroundReview"] = "running"
+            result["acceptancePending"] = True
         STORE.state(task, "completed", result=result, error=None, **check)
         return
     elif task['kind'] == 'solidworks':
@@ -1452,6 +1483,19 @@ async def request(body: TaskRequest):
     task = STORE.get(body.user_id, body.task_id)
     if task['thread'] != body.thread_id:
         raise HTTPException(404, '该任务不属于当前对话。')
+    if body.action == "model_acceptance":
+        def begin(row):
+            if (row["kind"] not in {"solidworks", "solidworks_mcp"} or row["status"] != "completed"
+                    or row["revision"] != body.revision or not (row.get("result") or {}).get("acceptancePending")
+                    or row.get("backgroundReview") == "running" or row["id"] in PART_REVIEW_JOBS):
+                raise HTTPException(409, "该版本当前无法启动验收，请刷新任务单。")
+            row.pop("acceptanceError", None)
+            row["backgroundReview"] = "running"
+            row["acceptanceProgress"] = {"stage": "正在读取成品参数", "saved": True}
+
+        updated = STORE.change(body.user_id, body.task_id, begin)
+        start_part_review(updated)
+        return updated
     if body.action in ('acknowledge_cad', 'reopen_cad'):
         def record_review(row):
             result = row.get('result') or {}

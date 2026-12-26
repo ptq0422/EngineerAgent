@@ -11,7 +11,7 @@ import WorkflowStepList from "./workflow-step-list";
 import { WorkbenchPreviewButton } from "./file-preview";
 import DwgPreview from "./dwg-preview";
 import Icon from "./ui-icon";
-import SolidWorksResult, { inspectionLabel, isBuildInspection, SolidWorksLiveButton, SolidWorksFilePreview, solidWorksResultFiles } from "./solidworks-result";
+import SolidWorksResult, { AcceptanceButton, isBuildInspection, SolidWorksLiveButton, SolidWorksFilePreview, solidWorksResultFiles } from "./solidworks-result";
 import EmptyState from "./ui/empty-state";
 import Button from "./ui/button";
 import IconButton from "./ui/icon-button";
@@ -148,7 +148,7 @@ function SolidWorksRequirements({ requirements, title = "必要建模参数" }) 
     {parameters.length ? <div className="confirmation-scroll" role="region" tabIndex={0} aria-label="必要建模参数表">
       <table>
         <thead><tr>{!target && <th scope="col">对象</th>}<th scope="col">参数</th><th scope="col">规格</th>
-          <th scope="col">{requirements.format === "checklist-v1" ? "来源" : "来源与规格原文"}</th></tr></thead>
+          <th scope="col">{requirements.format === "checklist-v1" ? "来源与原文依据" : "来源与规格原文"}</th></tr></thead>
         <tbody>{rows.map(({ id, target: owner, parameter, specification, criteria, comparison, rule }, index) =>
           <tr key={id || index}>
             {!target && <td>{owner || "—"}</td>}
@@ -269,10 +269,9 @@ export function TaskReviewDialog({ task, tasks = [], threadId, currentVersion, v
           closeReview={() => dialog.current?.close()} />}
       </div>
       {(canViewAcceptance || acceptance || modelFile || stopButton || (solidworks && task.parallelProgress?._model?.preview)) && <footer className="task-review-footer">
-        {(canViewAcceptance || acceptance) && <Button size="sm" data-tutorial-target={!acceptance ? "acceptance-view" : undefined}
-          onClick={() => setView(acceptance ? "plan" : "acceptance")}>
-          {acceptance ? "查看任务单" : inspectionLabel(task)}
-        </Button>}
+        {acceptance ? <Button size="sm" onClick={() => setView("plan")}>查看任务单</Button> :
+          canViewAcceptance && <AcceptanceButton task={task} threadId={threadId} data-tutorial-target="acceptance-view"
+            onView={() => setView("acceptance")} />}
         {completed && ["create", "modify"].includes(task.kind) && <Button size="sm" variant="primary" icon="eye"
           aria-controls="workbench-preview" data-tutorial-target="acceptance-drawing" onClick={() => {
           dialog.current.close();
@@ -908,12 +907,12 @@ export default function EngineeringPanel({ threadId, onDelivered, tasks: threadT
           <TaskStatus task={task} />
           <Icon name="chevron" />
         </button>
-        {task.kind.startsWith("solidworks") && (task.status === "verifying" ||
+        {task.kind.startsWith("solidworks") && (task.status === "verifying" || task.backgroundReview === "running" ||
           (task.status === "executing" && task.parallelProgress?._model?.preview)) &&
           <div className="sw-task-list-actions">
             <SolidWorksLiveButton task={task} />
-            {hasTaskAcceptance(task) && <Button size="sm" aria-haspopup="dialog"
-              onClick={() => setReview({ taskId: task.id, view: "acceptance" })}>{inspectionLabel(task)}</Button>}
+            {hasTaskAcceptance(task) && <AcceptanceButton task={task} threadId={threadId} aria-haspopup="dialog"
+              onView={() => setReview({ taskId: task.id, view: "acceptance" })} />}
           </div>}
       </Fragment>)}
       <SolidWorksToolDirectory />

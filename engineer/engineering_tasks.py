@@ -223,7 +223,7 @@ class TaskStore:
                 timestamp = (datetime.fromisoformat(task['updatedAt']) + timedelta(microseconds=1)).isoformat()
             task['updatedAt'] = timestamp
             status = task['status']
-            if status != 'verifying':
+            if status != 'verifying' and task.get('backgroundReview') != 'running':
                 task.pop('acceptanceProgress', None)
             if status != previous:
                 task['events'].append({'at': timestamp, 'status': status})

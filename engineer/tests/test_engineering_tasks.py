@@ -192,7 +192,7 @@ def workbook_requirements(names, first_value, parameter):
                 quote = f"B{i + 2}={first_value + i}"
                 source = next(k for k, v in context["sources"].items() if quote in v["text"])
                 rows.append(dict(target=name, frame="part", source_ids=[source],
-                                 items=[dict(parameter=parameter, specification=str(first_value + i))]))
+                                 items=[dict(parameter=parameter, specification=str(first_value + i), original=quote)]))
         return json.dumps(dict(groups=rows, conditions=[], issues=[]))
     return analyze
 
@@ -703,6 +703,9 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
 
         with patch.object(self.app, "service", service), patch.object(self.app, "tool", tool):
             await self.runtime.run(task)
+            self.assertEqual(["create_assembly", "insert_component", "save_file", "export_step"], recorded)
+            job = await self.start_model_acceptance(task)
+            await job
         finished = self.store.get(self.owner, task["id"])
         self.assertEqual("completed", finished["status"])
         self.assertEqual(["create_assembly", "insert_component", "save_file", "export_step", "open_model",
@@ -2473,6 +2476,20 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(digest(source), plan["dwgReferences"][0]["sourceDigest"])
         self.assertEqual(b"AC1032 sample", source.read_bytes())
 
+    async def start_model_acceptance(self, task):
+        saved = self.store.get(self.owner, task["id"])
+        self.assertEqual("completed", saved["status"])
+        self.assertTrue(saved["result"]["acceptancePending"])
+        self.assertNotIn("backgroundReview", saved)
+        self.assertNotIn(task["id"], self.runtime.PART_REVIEW_JOBS)
+        body = self.runtime.TaskRequest(user_id=str(self.owner), thread_id=task["thread"], task_id=task["id"],
+                                        revision=task["revision"], action="model_acceptance")
+        await self.runtime.request(body)
+        with self.assertRaises(HTTPException) as duplicate:
+            await self.runtime.request(body)
+        self.assertEqual(409, duplicate.exception.status_code)
+        return self.runtime.PART_REVIEW_JOBS[task["id"]]
+
     async def test_solidworks_final_delivery_batches_acceptance_and_preserves_model_files(self):
         base = self.root / "底座.sldprt"
         shell = self.root / "外壳.sldprt"
@@ -2526,7 +2543,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                 return json.dumps({"reviews": [{"requirement": item["id"], "reason": "请复核原始读数。"}
                                                 for item in context["reviewItems"]]})
             current = self.store.get(self.owner, task["id"])
-            self.assertEqual("verifying", current["status"])
+            self.assertEqual("completed", current["status"])
+            self.assertEqual("running", current["backgroundReview"])
             progress = current["acceptanceProgress"]
             self.assertTrue(progress["saved"])
             self.assertEqual(20.4, progress["rows"][0]["actual"])
@@ -2547,6 +2565,10 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
               patch("solidworks_requirement_acceptance.inspect_saved_models", AsyncMock(side_effect=inspect_batch)) as batch,
               patch("solidworks_requirement_acceptance.run_react", AsyncMock(side_effect=acceptance_model)) as diagnose):
             await self.runtime.execute_task(task)
+            diagnose.assert_not_awaited()
+            batch.assert_not_awaited()
+            job = await self.start_model_acceptance(task)
+            await job
         self.assertEqual(3, diagnose.await_count)
         self.assertEqual(3, batch.await_count)
         final = self.store.get(self.owner, task["id"])
@@ -2637,11 +2659,16 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         with (patch.object(self.runtime, "execute_parallel_build", build),
               patch.object(self.runtime, "accept_required_parameters", AsyncMock(return_value=[row])) as accept):
             await self.runtime.execute_task(task)
+            accept.assert_not_awaited()
+            job = await self.start_model_acceptance(task)
+            await job
         accept.assert_awaited_once()
         self.assertEqual(([requirement, part_requirement], [str(base), str(assembly)]), accept.await_args.args[:2])
         saved = self.store.get(self.owner, task["id"])
         self.assertEqual("completed", saved["status"])
         self.assertEqual([row], saved["result"]["requirementAcceptance"])
+        self.assertNotIn("acceptancePending", saved["result"])
+        self.assertNotIn("acceptanceProgress", saved)
 
     async def test_solidworks_focused_retry_reuses_tool_schemas_and_repairs_plan(self):
         self.mock_route('solidworks_part')
@@ -2881,7 +2908,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
 
         names = "Bed YBeam Column Arm ZBeam YRail YBlock Saddle XBlock XRail XBeam".split()
         self.mock_route("solidworks_parallel", part_ids=names)
-        request = "基于给出的参数文档帮我使用solidworks实现" + " ".join(names) + " 等的建模任务"
+        request = "基于给出的参数文档帮我使用solidworks实现" + " ".join(names) + " 等的建模任务，不要总装"
         book = Workbook()
         book.active.append(["代号", "长度 mm"])
         for index, name in enumerate(names):
@@ -3485,8 +3512,9 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
               patch.object(self.runtime, "spawn_solidworks_continuation", lambda row: order.append("next")),
               patch.object(self.runtime, "execute_task", deliver)):
             await asyncio.wait_for(self.runtime.run(task), timeout=3)
+            self.assertEqual(["delivered", "next"], order)
+            job = await self.start_model_acceptance(task)
             await asyncio.wait_for(started.wait(), timeout=3)
-            job = self.runtime.PART_REVIEW_JOBS[task["id"]]
             self.assertEqual(["delivered", "next", "check"], order)
             self.runtime.stop_thread(self.owner, "batch")
             await asyncio.gather(job, return_exceptions=True)
@@ -3518,7 +3546,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         with (patch.object(self.runtime, "execute_sequence", build),
               patch("solidworks_tools.review_saved_parts", review)):
             await self.runtime.run(task)
-            await self.runtime.PART_REVIEW_JOBS[task["id"]]
+            job = await self.start_model_acceptance(task)
+            await job
         saved = self.store.get(self.owner, task["id"])
         self.assertEqual(versions, saved["result"]["modelSnapshots"])
         self.assertNotIn("verifying", [event["status"] for event in saved["events"]])

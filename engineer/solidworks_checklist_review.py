@@ -195,7 +195,8 @@ async def review(rows, conditions, inventory, actuals, profile, collect, progres
         initial = [page(k, size=4 if frame == "motion" else max(4, 120 // max(1, len(main)))) for k in main]
         query = {
             "requirements": [
-                {f: rows[k][f] for f in ("id", "target", "frame", "parameter", "specification")} for k in keys
+                {f: rows[k][f] for f in ("id", "target", "frame", "parameter", "specification", "original")
+                 if f in rows[k]} for k in keys
             ],
             "conditions": conditions,
             "models": directory,
@@ -211,7 +212,7 @@ async def review(rows, conditions, inventory, actuals, profile, collect, progres
         stream = TEXT_STREAM.set(None)
         try:
             if models:
-                prompt = PROMPT
+                prompt = PROMPT + "\noriginal 为该参数的原文依据。"
                 tools = [
                     ability(
                         read_measurements, "按 model、offset 和可选 role 分页查阅实测。", Page, strict_input=True

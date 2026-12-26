@@ -2,7 +2,7 @@
 
 import Icon from "./ui-icon";
 import { TaskExecutionTime } from "./engineering-time";
-import { inspectionLabel, SolidWorksLiveButton } from "./solidworks-result";
+import { AcceptanceButton, SolidWorksLiveButton } from "./solidworks-result";
 import { AcceptanceProgress, hasTaskAcceptance } from "./task-acceptance";
 import { solidWorksReviewSteps } from "../lib/solidworks-review";
 import SolidWorksParallelProgress from "./solidworks-parallel-progress";
@@ -179,8 +179,8 @@ export default function TaskTimeline({ task, threadId, afterArtifact, children }
     <footer className="task-timeline-actions">
       {!task.plan?.parallelBuild && <SolidWorksRetry task={task} />}
       {!replanning && <SolidWorksLiveButton task={task} />}
-      {!replanning && showAcceptance && <Button size="sm" data-tutorial-target="acceptance-open"
-        aria-haspopup="dialog" onClick={() => openTaskReview(task, threadId, "acceptance")}>{inspectionLabel(task)}</Button>}
+      {!replanning && showAcceptance && <AcceptanceButton task={task} threadId={threadId} data-tutorial-target="acceptance-open"
+        aria-haspopup="dialog" onView={() => openTaskReview(task, threadId, "acceptance")} />}
       <Button size="sm" variant={needsReview ? "primary" : "ghost"} data-tutorial-task={task.id} aria-haspopup="dialog"
         onClick={() => openTaskReview(task, threadId)}>
         {needsReview ? "核对任务单" : "查看任务单"}<Icon name={needsReview ? "arrowCorner" : "chevron"} />

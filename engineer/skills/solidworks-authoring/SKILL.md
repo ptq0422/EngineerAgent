@@ -11,7 +11,7 @@ description: 在 EngineerAgent 内规划 SolidWorks 原生特征、装配配合�
 
 ## 按阶段读取
 
-- 单件或并行零件读取 [零件特征](references/part.md)。
+- 单任务建模可包括多个零件，按依赖顺序完成各件并分别保存。单任务和并行零件读取 [零件特征](references/part.md)。
 - 总装工作单读取 [装配上下文](references/assembly.md)。
 - 独立运动任务读取 [运动副](references/motion.md)。
 - 明确要求原生工程图时读取 [工程图](references/drawing.md)。

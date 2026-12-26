@@ -117,7 +117,7 @@ def test_batch_resume_and_assembly_ids(tmp_path):
         data = json.loads(query)
         if "batch" not in data:
             return json.dumps(dict(parts=names, assemblies=["Fixture"], conditions=[
-                dict(parameter="长度单位", specification="mm")]))
+                dict(parameter="长度单位", specification="mm", original="长度单位 mm 10")]))
         batch = data["batch"]
         key = batch["kind"], batch["parts"][0]
         calls.append(key)
@@ -159,11 +159,13 @@ def test_batch_resume_and_assembly_ids(tmp_path):
         assert [r["id"] for r in rows] == [f"P{i:03d}" for i in range(1, 66)]
         assert all(r["frame"] == "assembly" and r["specification"] == "X=10，Z=10" for r in rows[32:64])
         assert all("rule" not in r and "observation" not in r for r in rows)
-        assert static["conditions"] == [dict(parameter="长度单位", specification="mm")]
+        assert static["conditions"][0]["original"] == "长度单位 mm 10"
         assert not motion["parameters"] and rows[-1]["parameter"] == "装配高度"
         before = len(calls)
-        assert len(asyncio.run(analyze("parallel"))["parameters"]) == 32
-        assert {k for k, _ in calls[before:]} == {"parts"}
+        upgraded = asyncio.run(analyze("parallel"))
+        assert upgraded["dispatch"]["autoAssembly"]
+        assert len(upgraded["parameters"]) == 65
+        assert {k for k, _ in calls[before:]} == {"parts", "origins", "assembly"}
 
 
 def test_conflicting_instance_counts_block_dispatch_without_extra_planning():
@@ -189,3 +191,35 @@ def test_conflicting_instance_counts_block_dispatch_without_extra_planning():
             search_standards=AsyncMock(return_value={"hits": []}), workflow="assembly"))
     with pytest.raises(HTTPException, match="A 的总装实例数量"):
         parallel.checklist_manifest(table, assemble=True)
+
+
+@pytest.mark.parametrize("count", [10, 11])
+def test_single_task_detects_large_document_without_repeating_part_analysis(count):
+    names = [f"Piece{i}" for i in range(count)]
+    calls = []
+
+    async def model(query, prompt, **options):
+        data = json.loads(query)
+        batch = data.get("batch", {})
+        kind = batch.get("kind", "single")
+        calls.append(kind)
+        if kind != "single":
+            assert "当前工作流是总装建模" in prompt
+        else:
+            assert "单任务建模" in prompt
+        groups = [dict(target=name, frame="part" if kind == "single" else "assembly",
+                       source_ids=["ref1"], items=[dict(parameter="尺寸", specification="20 mm")],
+                       **({"quantity": 1} if kind == "origins" else {}))
+                  for name in batch.get("parts", names)]
+        return json.dumps(dict(groups=groups, conditions=[], issues=[]))
+
+    with patch("solidworks_requirement_plan.run_react", model):
+        table = asyncio.run(plan_solidworks_requirements(
+            "按附件单任务建模", ["按附件单任务建模"], references=[("清单.md", "、".join(names))],
+            search_standards=AsyncMock(return_value={"hits": []}), workflow="part"))
+    assert [r["target"] for r in table["parameters"] if r["frame"] == "part"] == names
+    if count == 10:
+        assert calls == ["single"] and "dispatch" not in table
+    else:
+        assert table["dispatch"]["autoAssembly"] and table["dispatch"]["parts"] == names
+        assert calls.count("single") == 1 and "parts" not in calls and "assembly" in calls

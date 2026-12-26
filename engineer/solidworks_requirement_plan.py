@@ -16,6 +16,7 @@ from agent_react import TEXT_STREAM, run_react
 from cad_request_contract import capture_request
 from engineering_parameters import FACTORS, source_unit
 import solidworks_checklist as checklist
+from workflow_routing import large_build
 from solidworks_inspection_skills import requires_pose
 from solidworks_measurement_engine import (COMPONENT_RULES, COUNT_LABEL, boundary_specification, compile_rule,
                                           count_number, excluded_requirement, numeric_glyphs, numeric_text)
@@ -49,8 +50,8 @@ SCOPE_PROMPT = (
 WORKFLOW_GUIDANCE = {
     "parallel": "本轮只建多个独立零件，保留共享设计约定和零件自身接口尺寸，不整理装配实例和运动。",
     "part": (
-        "当前工作流是独立零件建模。整理该零件的全部设计要求与适用约定；"
-        "不把总装位置、实例数量或其他零件要求放入本零件任务单。"
+        "当前为单任务建模，一次任务可以包含多个零件。完整整理本轮所有待建零件及适用约定。"
+        "每种零件使用唯一且一致的 target 代号，同一零件的局部特征放在 parameter 中。不要把孔、槽、重复实例或参考件当作独立待建零件。"
     ),
     "assembly": (
         "当前工作流是总装建模。区分零件自身规格、装配实例/位置以及总装接口条件，"
@@ -1326,6 +1327,11 @@ async def extract_requirements(query, messages, sources, references, search_stan
         else:
             dispatch = None
             draft = await checklist.ask(model_input, prompt, run_react, progress=event)
+            if workflow == "part" and not stage:
+                names = list(dict.fromkeys(g.target for g in draft.groups if g.frame == "part"))
+                if large_build(query, names):
+                    draft, dispatch = await _batched_analysis(
+                        model_input, prompt, workflow, concurrency, checkpoint_dir, names, existing=draft)
     finally:
         TEXT_STREAM.reset(stream)
     return {**checklist.table(draft, sources), **({"dispatch": dispatch} if dispatch else {}),
@@ -1675,7 +1681,7 @@ async def _ask_analysis(payload, prompt, *, index=False, checkpoint=None, progre
     return draft
 
 
-async def _batched_analysis(payload, prompt, workflow, concurrency, checkpoint_dir, requested_parts):
+async def _batched_analysis(payload, prompt, workflow, concurrency, checkpoint_dir, requested_parts, *, existing=None):
     stage = payload.get("stage")
     if not 1 <= concurrency <= 4:
         raise ValueError("需求分析并发数应在 1 到 4 之间。")
@@ -1685,13 +1691,18 @@ async def _batched_analysis(payload, prompt, workflow, concurrency, checkpoint_d
         return checkpoint_dir / f"{name}.json" if checkpoint_dir else None
 
     with activity("step", "梳理零件清单与公共约定") as event:
-        index = await checklist.ask(
-            {**payload, "workflow": workflow,
-             "requested_parts": list(requested_parts)},
-            checklist.INDEX_PROMPT, run_react, index=True, checkpoint=checkpoint("index"), progress=event)
+        if existing is not None:
+            index = checklist.Index(parts=list(requested_parts), assemblies=[], conditions=existing.conditions)
+        else:
+            index = await checklist.ask(
+                {**payload, "workflow": workflow, "requested_parts": list(requested_parts)},
+                checklist.INDEX_PROMPT, run_react, index=True, checkpoint=checkpoint("index"), progress=event)
         parts = stage["parts"] if stage else (list(requested_parts) or index.parts)
         assemblies = stage["assemblies"] if stage else index.assemblies
-        assemble = bool(assemblies) if stage else workflow == "assembly"
+        auto_assembly = not stage and workflow != "assembly" and large_build(payload["request"], parts)
+        assemble = bool(assemblies) if stage else workflow == "assembly" or auto_assembly
+        if auto_assembly:
+            prompt = checklist.PROMPT + "\n" + WORKFLOW_GUIDANCE["assembly"]
         event["detail"] = f"{len(parts)} 种零件，最多同时分析 {concurrency} 批"
     if not parts and not (stage and stage.get("reference_parts") and assemble):
         # Existing-component assemblies and underspecified requests still use the full source.
@@ -1725,10 +1736,10 @@ async def _batched_analysis(payload, prompt, workflow, concurrency, checkpoint_d
                 raise result
         return results
 
-    drafts = await collect([
+    drafts = [existing.model_copy(update={"conditions": []})] if existing is not None else await collect([
         extract("parts", i, names, f"零件需求 {i+1}/{len(groups)}",
-                "只提取 batch.parts 中各件自身的尺寸、局部接口和属性。target 必须为对应代号，frame=part。"
-                "index.conditions 已共享，不重复列出。不得提取装配实例、总装关系或运动。")
+                "target 必须为对应代号，frame=part。"
+                "index.conditions 已共享，original 直接取自 sources，不重复列出公共约定。不得提取装配实例、总装关系或运动。")
         for i, names in enumerate(groups)])
 
     quantities = {}
@@ -1742,7 +1753,7 @@ async def _batched_analysis(payload, prompt, workflow, concurrency, checkpoint_d
                     "每组 quantity 填该型号的总实例数，跨来源分组时保持相同。按原文明确数量或完整实例清单确定，缺失或矛盾填 null 并写入 issues。")
             for i, names in enumerate(chunks)]
         calls.append(extract("assembly", 0, members, "静态总装与接口需求",
-                             "只提取总装级尺寸、总数量、静态跨件接口及配合关系。只用 frame=assembly。"
+                             "只用 frame=assembly。"
                              "零件自身参数、各件实例数及各实例原点已单独提取。明确要求总装出图时按原文在 drawing_spec 保留来源、配合代号大小写、出图说明、剖视及安装视向，未要求时省略。"))
         assembly_drafts = await collect(calls)
         drawing_spec = assembly_drafts[-1].drawing_spec
@@ -1759,5 +1770,6 @@ async def _batched_analysis(payload, prompt, workflow, concurrency, checkpoint_d
             conditions=[*index.conditions, *(c for draft in drafts for c in draft.conditions)],
             issues=[issue for draft in drafts for issue in draft.issues]), {
                 "parts": parts, "assemblies": assemblies if assemble else [], "quantities": quantities,
+                **({"autoAssembly": True} if auto_assembly else {}),
                 **({"drawing_spec": drawing_spec.model_dump()} if drawing_spec else {}),
             }

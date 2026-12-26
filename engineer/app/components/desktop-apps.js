@@ -1,5 +1,7 @@
 "use client";
 
+import Link from "next/link";
+
 import { useEffect, useRef, useState } from "react";
 import Icon from "./ui-icon";
 
@@ -86,7 +88,7 @@ export default function DesktopApps() {
             onClick={() => void start(id)}>{state === "starting" || busy === id ? "启动中" : "启动"}</button>
         </li>;
       })}</ul>
-      <a className="icon-label" href="/settings#solidworks-instances">管理 SolidWorks 实例</a>
+      <Link className="icon-label" href="/settings#solidworks-instances">管理 SolidWorks 实例</Link>
       {error && <small role="alert">{error}</small>}
     </div>
   </details>;

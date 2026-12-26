@@ -9,9 +9,26 @@ from workflow_intent import (action_hint, named_parts, requests_document,
 
 
 class ConversationRoutingTests(unittest.TestCase):
+    def test_modeling_scope_and_threshold(self):
+        from workflow_routing import WorkflowStep, validate_steps
+        names = "Bed YBeam Column Arm ZBeam YRail YBlock Saddle XBlock XRail XBeam"
+        for text, initial, expected in [
+            ("单任务建模底座和立柱", "solidworks_parallel", "solidworks_part"),
+            ("用 SolidWorks 单任务建模10个零件", "solidworks_part", "solidworks_part"),
+            ("用 SolidWorks 建模11个零件", "solidworks_part", "solidworks_assembly"),
+            ("用 SolidWorks 建模十一种零件", "solidworks_parallel", "solidworks_assembly"),
+            ("用 SolidWorks 建模 " + names, "solidworks_parallel", "solidworks_assembly"),
+            ("用 SolidWorks 建模11个零件，不要总装", "solidworks_parallel", "solidworks_parallel"),
+            ("用 SolidWorks 建模一个零件，钻11个孔", "solidworks_part", "solidworks_part"),
+        ]:
+            with self.subTest(text=text):
+                step, = validate_steps([WorkflowStep(action=initial, request=text)], text)
+                self.assertEqual(expected, step.action)
+                self.assertEqual(expected, action_hint(text))
+
     def test_reference_is_not_a_deliverable(self):
         for request in (
-            "基于给出的参数文档帮我使用solidworks实现Bed YBeam Column Arm ZBeam YRail YBlock Saddle XBlock XRail XBeam 等的建模任务",
+            "基于给出的参数文档帮我使用solidworks实现Bed YBeam Column Arm ZBeam YRail YBlock Saddle XBlock XRail 等的建模任务",
             "按我提供的 Word 参数文档用 Solid Works 建模底座和立柱",
             "用 SolidWorks 创建底座和立柱，参考要求.docx 和尺寸.xlsx",
             "用SolidWorks建立底座、滑块和支架，不要总装，不用生成Word文档",

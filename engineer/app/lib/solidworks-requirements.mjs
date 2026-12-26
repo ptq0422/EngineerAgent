@@ -20,7 +20,7 @@ export function sourceReference(source) {
 }
 
 export function specificationQuote(row) {
-  return row.instanceQuotes?.join("\n") || row.quote || "—";
+  return row.original || row.instanceQuotes?.join("\n") || row.quote || "—";
 }
 
 function coordinate(row) {

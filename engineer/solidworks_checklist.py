@@ -26,6 +26,7 @@ class Strict(BaseModel):
 class Item(Strict):
     parameter: str = Field(min_length=1)
     specification: str = Field(min_length=1)
+    original: str = ""
 
 
 class Group(Strict):
@@ -115,6 +116,11 @@ def validate(raw, payload, index):
 
 async def ask(payload, prompt, run, *, index=False, checkpoint=None, progress=None):
     schema = (Index if index else Checklist).model_json_schema()
+    if payload["sources"]:
+        prompt += "\n每项只填 parameter、specification、original。original 直接摘录最短的原文依据，如 X=100。保留数值、单位和正负号，不填地址，不改写。无原文时留空。"
+        item = schema["$defs"]["Item"]
+        item["required"].append("original")
+        item["properties"]["original"].pop("default", None)
     if not index:
         if payload.get("batch", {}).get("kind") != "assembly":
             del schema["properties"]["drawing_spec"]
@@ -165,7 +171,7 @@ async def ask(payload, prompt, run, *, index=False, checkpoint=None, progress=No
 
 def table(draft, sources):
     rows, seen = [], set()
-    common = {(c.parameter, c.specification): c.model_dump() for c in draft.conditions}
+    common = {(c.parameter, c.specification): c.model_dump(exclude_defaults=True) for c in draft.conditions}
     for group in draft.groups:
         ids = list(dict.fromkeys(group.source_ids))
         for item in group.items:
@@ -179,15 +185,15 @@ def table(draft, sources):
                 and "原点" in item.specification
                 and any(word in item.specification for word in ("向右", "向上", "正方向", "长度单位"))
             ):
-                common[pair] = item.model_dump()
+                common[pair] = item.model_dump(exclude_defaults=True)
                 continue
-            identity = group.target, group.frame, item.parameter, item.specification, tuple(ids)
+            identity = group.target, group.frame, item.parameter, item.specification, item.original, tuple(ids)
             if identity in seen:
                 continue
             seen.add(identity)
             rows.append(
                 {
-                    **item.model_dump(),
+                    **item.model_dump(exclude_defaults=True),
                     "id": f"P{len(rows) + 1:03d}",
                     "target": group.target,
                     "frame": group.frame,

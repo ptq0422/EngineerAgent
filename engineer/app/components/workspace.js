@@ -380,18 +380,18 @@ function TutorialEntry({ onStart }) {
   return null;
 }
 
-export default function Workspace({ initialSettings, loadPresets, startTutorial }) {
+export default function Workspace({ initialSettings, loadPresets, visible = true }) {
   const { settings, selection, selectConnection, connectionSaved, reasoningEffort, selectReasoning } = useWorkbenchConnection(initialSettings, loadPresets);
   const layout = useLayout();
   useEffect(() => {
-    if (!layout.maximized) return;
+    if (!visible || !layout.maximized) return;
     const restore = e => {
       if (e.key === "Escape" && !e.defaultPrevented && !document.querySelector("dialog[open],:popover-open"))
         layout.toggleMaximized();
     };
     window.addEventListener("keydown",restore);
     return () => window.removeEventListener("keydown",restore);
-  }, [layout.maximized,layout.toggleMaximized]);
+  }, [visible,layout.maximized,layout.toggleMaximized]);
   const [threads, setThreads] = useState(defaultThreads);
   const [restored, setRestored] = useState(false);
   const [editor, setEditor] = useState(null);
@@ -475,6 +475,7 @@ export default function Workspace({ initialSettings, loadPresets, startTutorial 
         });
       } catch {}
     }
+    if (visible) syncTemplateBindings();
     function onStorage(event) { if (event.key === conversationsKey) syncTemplateBindings(); }
     function onPageShow(event) { if (event.persisted) syncTemplateBindings(); }
     window.addEventListener("storage", onStorage);
@@ -483,7 +484,10 @@ export default function Workspace({ initialSettings, loadPresets, startTutorial 
       window.removeEventListener("storage", onStorage);
       window.removeEventListener("pageshow", onPageShow);
     };
-  }, []);
+  }, [visible]);
+  useEffect(() => {
+    if (!visible) closeDrawer();
+  }, [visible, closeDrawer]);
   useEffect(() => {
     if (drawer === "nav" && !layout.navDrawer) closeDrawer();
   }, [drawer, layout.navDrawer, closeDrawer]);
@@ -492,7 +496,7 @@ export default function Workspace({ initialSettings, loadPresets, startTutorial 
   const instances = restored ? [...new Set([...mounted, threads.current])] : [];
 
   return <div className="workbench-shell" ref={workspaceRoot}>
-    {startTutorial && restored && tutorialReady && <TutorialEntry onStart={beginTutorial} />}
+    {visible && restored && tutorialReady && <TutorialEntry onStart={beginTutorial} />}
     <header className="workbench-top">
       <div className="workbench-heading">
         <h1><WorkbenchBrand /></h1>
@@ -524,7 +528,7 @@ export default function Workspace({ initialSettings, loadPresets, startTutorial 
     {instances.map(id => {
       const scope = conversationScope(threads, id);
       if (!scope.thread) return null;
-      const active = id === threads.current;
+      const active = visible && id === threads.current;
       return <div key={id} className="conversation-instance" hidden={!active}>
         <Conversation threadId={id} currentThread={scope.thread} state={threads} active={active}
           onDraftSend={threads.draft?.id === id ? onDraftSend : undefined}
