@@ -198,3 +198,33 @@ def test_assembly_and_part_scope_paging_and_truncation(tmp_path):
         )
     assert part_result["reasonCode"] == "incomplete" and part_result["passed"] is None
     assert assembly_result["passed"] and assembly_result["actual"] == {"name": "Bed-1"}
+
+
+def test_global_context_does_not_take_ids_or_hide_local_coordinates():
+    items = [
+        ("图号及名称", "XS-842 双工位导向座"),
+        ("特征范围", "只包含本表规定的特征，不添加倒角"),
+        ("坐标", "左下角为原点，X 向右，Y 向上，底面 Z 为零"),
+        ("外形尺寸", "长 X=264 mm，宽 Y=144 mm，板厚=24 mm"),
+        ("坐标", "左孔中心 X=73 mm，Y=70 mm"),
+    ]
+    data = [dict(parameter=p, specification=s) for p, s in items]
+    draft = checklist.Checklist(groups=[{**group(), "items": data}], conditions=[data[1]], issues=[])
+    table = checklist.table(draft, {"ref1": {"label": "XS-842.xlsx"}})
+    assert table["conditions"] == data[1:3]
+    assert [(r["id"], r["parameter"]) for r in table["parameters"]] == [("P001", "外形尺寸"), ("P002", "坐标")]
+
+
+def test_empty_decisions_retried_once(tmp_path):
+    model = AsyncMock(side_effect=['{"decisions":[]}', answer("1.1")])
+    row, ledger = inspect(tmp_path, model)
+    assert row["passed"] and model.await_count == 2
+    assert ledger["diagnosis"][-1]["retry"]
+    assert "correction" in json.loads(model.await_args.args[0])
+
+
+def test_persistent_omission_is_not_a_measurement_error(tmp_path):
+    model = AsyncMock(return_value='{"decisions":[]}')
+    row, _ = inspect(tmp_path, model)
+    assert row["reasonCode"] == "decision_coverage" and row["passed"] is None
+    assert model.await_count == 2

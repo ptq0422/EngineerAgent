@@ -74,7 +74,7 @@ function checkStatus(kind, result) {
 }
 
 export function hasTaskAcceptance(task) {
-  if (task.plan?.motionTask && !task.result?.motionStudies?.length) return false;
+  if (task.plan?.motionTask && !task.result?.motionStudies?.length && !task.result?.requirementAcceptance?.length) return false;
   if (task.kind === "solidworks" || task.kind === "solidworks_mcp") {
     if (task.projectBlock?.rows?.length) return true;
     if (task.result?.diagnosticOnly) return false;
@@ -348,9 +348,9 @@ export function RequirementSourceCell({ row }) {
 
 export function SolidWorksConditions({ conditions = [], commonTarget }) {
   if (!conditions.length) return null;
-  return <section aria-label="单位与公差说明">
-    <h4>单位与公差说明</h4>
-    <p>以下约定用于比较适用的测项，不单独计入验收。</p>
+  return <section aria-label="公共设计约定">
+    <h4>公共设计约定</h4>
+    <p>以下约定用于建模和解释相关规格，不单独计入验收。</p>
     <ul>{conditions.map(({ target, parameter, specification, source, quote }, index) =>
       <li key={index}>{target && target !== commonTarget && target + " · "}{parameter} <strong>{specification}</strong>
         {source && <small> · {sourceReference(source)}</small>}
@@ -420,6 +420,7 @@ function SolidWorksTaskAcceptance({ task }) {
   const formatReading = reading => taskValue(typeof reading === "number" ? Number(reading.toFixed(6)) : reading);
   return <div className="task-acceptance" aria-label="必要参数验收">
     <AcceptanceProgress task={task} />
+    {task.plan?.motionTask && task.result?.nativePreview && <p>运动采样验收仅覆盖已回读的姿态。全程干涉、间隙和原生限位需另行取证。</p>}
     <SolidWorksConditions conditions={task.plan?.modelRequirements?.conditions} />
     {task.projectBlock && <p className="task-warning">仅展示版本核对通过的零件初检记录。
       本次工程尚未完成，{task.projectBlock.interfaces} 项装配接口与 {task.projectBlock.studies} 项运动工况等待核验。</p>}

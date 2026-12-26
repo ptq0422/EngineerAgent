@@ -30,8 +30,10 @@ def compile_graph(operations, *, completed=0):
         implicit = [previous] if previous and (declared is None or index < completed) else []
         boundary = saved[-1:] if index >= completed else []
         edges = list(dict.fromkeys([*implicit, *(declared or ()), *result_dependencies(op["arguments"]), *boundary]))
-        if any(parent not in nodes for parent in edges):
-            raise HTTPException(422, f"SolidWorks 节点 {step} 引用了不存在的依赖。")
+        missing = [parent for parent in edges if parent not in nodes]
+        if missing:
+            raise HTTPException(422, f"SolidWorks 节点 {step} 引用了不存在的依赖 {missing}。"
+                                f"请核对 depends_on 和 $result，可用节点为 {list(nodes)[:40]}。")
         dependencies[step] = edges
         previous = step
     try:

@@ -91,11 +91,15 @@ def test_motion_only_uses_saved_files_on_a_clean_worker(tmp_path, monkeypatch):
     async def respond(query, instructions, **options):
         assert not workers.active
         assert inspection_guidance("motion") not in instructions
+        if "output_schema" in options:
+            assert options["output_schema"]["$defs"]["Group"]["properties"]["frame"]["enum"] == ["motion"]
+            return '{"groups":[{"target":"part2","frame":"motion","source_ids":["request"],"items":[{"parameter":"X行程","specification":"0至10 mm"}]}],"conditions":[],"issues":[]}'
+        assert "motionRequirements" in query
         return '{"motions":[{"name":"X","kind":"linear","driver":"part2","reference":"part1","axis":"X","initial":0,"start":0,"end":10}]}'
 
     monkeypatch.setattr(planning, "run_react", respond)
     plan = asyncio.run(planning.plan_selected_motion(assembly, tmp_path, {"rows": [], "version": 1},
-                                                   "X 轴", "", service, tool))
+                                                   "X 轴 0至10 mm", "", service, tool))
     assert plan["motionWorker"] == 2 and plan["motionTask"]["selectedAssembly"]
     assert plan["solidworksRequirementReview"] is False and not plan["acceptanceRules"]
     assert plan["motionTask"]["sourceId"] is None
@@ -406,3 +410,35 @@ def test_motion_group_only_submission(monkeypatch):
         {"path": row["name"] + ".sldprt", "quantity": 1} for row in rows]))
     assert [op["tool"] for op in plan["operations"]] == [
         "list_components", "add_mate", "add_mate", "add_mate", "save_as", "list_components"]
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_sampled_motion_review_uses_relative_solver_values(tmp_path, monkeypatch, partial):
+    import json
+    from solidworks_native_preview import review_tracks
+
+    path = tmp_path / "motion.sldasm"
+    path.write_bytes(b"fixture")
+    reference = {"path": str(path), "digest": digest(path)}
+    plan = {"modelRequirements": {"parameters": [
+        dict(id="P001", frame="motion", target="table", parameter="行程", specification="10 mm"),
+        dict(id="P002", frame="motion", target="table", parameter="无干涉", specification="全程"),
+        dict(id="P003", frame="motion", target="table", parameter="随动", specification="同步")],
+        "conditions": []}}
+    track = dict(id="motion-1", name="Z", driverPart="table", referencePart="base", axis="Z",
+                 initialIndex=1, direction=1, kind="linear", total=3 if partial else 2,
+                 snapshot=reference["digest"], warnings=[], instances=[instance("table")],
+                 frames=[dict(index=i+1, actual=30+10*i, target=99, reached=True,
+                              transforms={"table": instance("table", i*.01)["transform"]}) for i in range(2)])
+    delivery = {"nativePreview": {"runs": [track]}, "assemblyReference": reference, "parts": []}
+
+    async def respond(query, prompt, *tools, **kwargs):
+        assert [t.name for t in tools] == ["read_measurements"]
+        assert json.loads(query)["inventory"][0]["readings"][0]["actual"] == [0, 10]
+        return json.dumps({"decisions": [dict(requirement=k, status="passed", readings=["motion-1.1"],
+                                             reason="采样覆盖") for k in ("P001", "P002", "P003")]})
+
+    monkeypatch.setattr("solidworks_checklist_review.run_react", respond)
+    travel, interference, follower = asyncio.run(review_tracks(plan, delivery, lambda _: None))
+    assert travel["status"] == ("missing" if partial else "passed")
+    assert interference["status"] == follower["status"] == "missing"

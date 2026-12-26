@@ -54,7 +54,7 @@ WORKFLOW_GUIDANCE = {
     ),
     "assembly": (
         "当前工作流是总装建模。区分零件自身规格、装配实例/位置以及总装接口条件，"
-        "不要把实例数量误写成零件数量。运动范围和姿态只作为后续运动意图保留。"
+        "不要把实例数量误写成零件数量。仅保留静态安装姿态，跳过运动工况。"
     ),
     "edit": (
         "当前工作流是已有模型修改。仅整理本轮修改对象及受影响的设计要求，"
@@ -579,6 +579,11 @@ def prepare_static(plan):
         key = row["id"]
         if key in deferred or key not in bindings:
             continue
+        if not isinstance(row.get("rule"), dict) or not row["rule"].get("op"):
+            if row.get("checklist"):
+                deferred[key] = "清单测项没有静态测量规则，须按原始规格核对接口。"
+                continue
+            row["rule"] = compile_rule(row, current)
         if problem := interface_problem(row, bindings[key]):
             deferred[key] = problem
             continue
@@ -1732,8 +1737,8 @@ async def _batched_analysis(payload, prompt, workflow, concurrency, checkpoint_d
                     "按 batch.parts 中的零件代号分组，frame=assembly。保留每件实例数、全部实例名称及各自原点、方向、姿态和顺序。"
                     "明确列有数量时优先采用。缺失或矛盾写入 issues。")
             for i, names in enumerate(chunks)]
-        calls.append(extract("assembly", 0, members, "总装接口与运动需求",
-                             "只提取总装级尺寸、总数量、跨件接口关系和运动意图。明确 frame=assembly 或 motion。"
+        calls.append(extract("assembly", 0, members, "静态总装与接口需求",
+                             "只提取总装级尺寸、总数量、静态跨件接口及配合关系。只用 frame=assembly。"
                              "零件自身参数、各件实例数及各实例原点已单独提取。"))
         drafts.extend(await collect(calls))
 

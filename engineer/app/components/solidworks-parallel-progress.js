@@ -58,7 +58,7 @@ export function MotionRequirements({ rows = [], motion }) {
       {rows.map(row => {
         const unit = row.comparison?.unit;
         return <div key={row.id} className="sw-motion-binding">
-          <span><b>{row.id}</b>　{row.parameter}</span>
+          <span><b>{row.id}</b>　{row.target && row.target + " · "}{row.parameter}</span>
           <strong>{row.specification}{unit && !String(row.specification).includes(unit) && !/°/.test(row.specification) ? " " + unit : ""}</strong>
           {row.source && <small>{rowSources(row)}</small>}
           {deferred[row.id] && <small>待复核 · {deferred[row.id]}</small>}
@@ -355,13 +355,12 @@ function NativeMotionPlan({ task, progress, showPlan, events, open }) {
       <Button variant="primary" size="sm" icon="eye" onClick={() => open("_motion")}>预览运动</Button>}
     {native && !hasNativeMotion(task) && <p className="task-warning">
       {native.error || "总装已保存，暂无可拖动的原生轨迹。展开运动副查看原因。"}</p>}
-    {motion.issues?.map((message, i) => <p className="task-warning" key={i}>{message}</p>)}
+    <MotionRequirements rows={task.plan.modelRequirements?.parameters} motion={motion} />
     {!!(state.error || task.error) && !retrying && <p className="task-warning">{state.error || task.error}</p>}
     {problems.map(p => <p key={p.id} className="task-warning">{p.filename} · {progress[p.id].error}</p>)}
     {showPlan && <details>
       <summary>装配与操作详情</summary>
       {motion.note && <p>{motion.note}</p>}
-      <MotionRequirements rows={task.plan.modelRequirements?.parameters} motion={motion} />
       <ul className="sw-parallel-units">
         <ParallelUnit job={{ ...build.assembly, id: "_assembly", label: "运动总装", dependent: true, icon: "block" }}
           state={state} events={events.get("_assembly")} task={task} showPlan onPreview={open && (() => open("_assembly"))} />
@@ -418,7 +417,7 @@ export default function SolidWorksParallelProgress({ task, showPlan = false, bef
       <summary>静态验收待复核</summary>
       {Object.entries(build.staticDeferred).map(([id, reason]) => <p key={id}>{id} · {reason}</p>)}
     </details>}
-    {showPlan && isStaticAssembly(task) && <details className="sw-motion-plan">
+    {showPlan && isStaticAssembly(task) && task.plan.motionIntent?.parameters?.length > 0 && <details className="sw-motion-plan">
       <summary>静态总装交付后可选运动任务</summary>
       {task.plan.motionIntent?.parameters?.map(row => <p key={row.id}>{row.id} · {row.parameter}　{row.specification}</p>)}
       <p>运动要求仅作为静态建模的设计依据。</p>

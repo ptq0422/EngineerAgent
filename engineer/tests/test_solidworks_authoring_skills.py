@@ -73,22 +73,13 @@ def test_diagnosis_only_receives_motion_and_recovery_rules_without_tools():
     assert parallel.guidance("motion-diagnosis") in prompt
 
 
-@pytest.mark.parametrize("stage,tool,static_mate", [
-    ("static", "add_mates", True),
-    ("static", "add_mate", True),
-    ("static", "create_part", False),
-    ("motion", "add_mates", False),
-])
-def test_node_repair_uses_recovery_rules_and_preserves_tool_boundary(stage, tool, static_mate):
+def test_execution_does_not_expose_node_repair():
+    import inspect
     import agent_backend
+    import solidworks_tools
 
-    with patch.object(agent_backend, "run_react", AsyncMock()) as model:
-        context = {"_task": {"stageKind": stage}, "tool": tool}
-        asyncio.run(agent_backend.propose_solidworks_repair(context, None))
-    _, prompt, *tools = model.await_args.args
-    check_prompt(prompt, {"recovery"})
-    assert ("不需要添加任何运动效果" in prompt) == static_mate
-    assert {tool.name for tool in tools} == {"submit_node_repair", "cannot_repair", "read_repair_context"}
+    assert not hasattr(agent_backend, "propose_solidworks_repair")
+    assert "repair_callback" not in inspect.signature(solidworks_tools.execute_sequence).parameters
 
 
 def test_skill_loader_rejects_paths():

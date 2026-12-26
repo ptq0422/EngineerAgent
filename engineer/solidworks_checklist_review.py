@@ -40,6 +40,8 @@ class Page(BaseModel):
 
 
 def scope(row, inventory):
+    if row["frame"] == "motion":
+        return tuple(k for k, v in inventory.items() if v.get("track"))
     if row["frame"] == "assembly":
         return tuple(inventory)
     parts = {k: v for k, v in inventory.items() if not v["document"].lower().endswith(".sldasm")}
@@ -72,6 +74,23 @@ def result(row, decision, shown, actuals, inventory, conditions=()):
             "detail": "未取得唯一判定或可追溯的对应成品读数。",
         }
     passed = decision.status == "passed"
+    if row["frame"] == "motion":
+        if re.search(
+            "干涉|碰撞|间隙|限位|受力|载荷|连续无|clearance|interference|collision|limit",
+            row["parameter"] + row["specification"],
+            re.I,
+        ):
+            return {**row, "status": "missing", "passed": None, "detail": "轨迹不能证明此项，需专项测量。"}
+        if passed and re.search(
+            "随动|从动|传动比|联动|同步|导程|齿比|follower|ratio", row["parameter"] + row["specification"], re.I
+        ):
+            if not any(
+                sum(e["role"] == "poses" and e["model"] == model for e in evidence) >= 2
+                for model in {e["model"] for e in evidence}
+            ):
+                return {**row, "status": "missing", "passed": None, "detail": "缺少同一工况下多实例的位姿证据。"}
+        if passed and any(inventory[e["model"]]["incomplete"] for e in evidence):
+            return {**row, "status": "missing", "passed": None, "detail": "工况采样未完成，不能确认完整行程。"}
     first = evidence[0]
     warnings = list(
         dict.fromkeys(str(error)[:250] for fact in evidence for error in inventory[fact["model"]]["errors"])
@@ -135,7 +154,7 @@ async def review(rows, conditions, inventory, actuals, profile, collect, progres
     limit = asyncio.Semaphore(3)
     measuring = asyncio.Lock()
 
-    async def batch(models, frame, keys):
+    async def batch(models, frame, keys, retry=False):
         shown = set()
         calls = []
         directory = {
@@ -173,7 +192,7 @@ async def review(rows, conditions, inventory, actuals, profile, collect, progres
         for k in models:
             directory[k]["roles"] = sorted({r["role"] for r in inventory[k]["readings"] if r.get("role")})
         main = [k for k in models if frame != "assembly" or inventory[k]["document"].lower().endswith(".sldasm")]
-        initial = [page(k, size=max(4, 120 // max(1, len(main)))) for k in main]
+        initial = [page(k, size=4 if frame == "motion" else max(4, 120 // max(1, len(main)))) for k in main]
         query = {
             "requirements": [
                 {f: rows[k][f] for f in ("id", "target", "frame", "parameter", "specification")} for k in keys
@@ -183,51 +202,78 @@ async def review(rows, conditions, inventory, actuals, profile, collect, progres
             "inventory": initial,
             "schema": Decisions.model_json_schema(),
         }
+        query["schema"]["$defs"]["Verdict"]["properties"]["requirement"]["enum"] = keys
+        if retry:
+            query["correction"] = "上次漏答或重复，请覆盖本批每个 ID。缺证也必须返回 missing。"
         by_id = defaultdict(list)
+        answered = False
         token = REQUEST_MODEL.set(profile or REQUEST_MODEL.get())
         stream = TEXT_STREAM.set(None)
         try:
-            if models and frame != "motion":
-                async with limit:
-                    raw = await run_react(
-                        json.dumps(query, ensure_ascii=False, separators=(",", ":")),
-                        PROMPT,
-                        ability(
-                            read_measurements,
-                            "分页读取成品实测证据，每次最多 80 条。可选 role 过滤，offset 从零开始。",
-                            Page,
-                            strict_input=True,
-                        ),
+            if models:
+                prompt = PROMPT
+                tools = [
+                    ability(
+                        read_measurements, "按 model、offset 和可选 role 分页查阅实测。", Page, strict_input=True
+                    )
+                ]
+                if frame == "motion":
+                    prompt = (
+                        Path(__file__).parent / "skills/solidworks-acceptance/references/motion-verdict.md"
+                    ).read_text(encoding="utf8")
+                else:
+                    tools.append(
                         ability(
                             measure_saved_model,
                             "只读补测成品几何并返回新证据。",
                             MeasurementProbe,
                             strict_input=True,
-                        ),
+                        )
+                    )
+                async with limit:
+                    raw = await run_react(
+                        json.dumps(query, ensure_ascii=False, separators=(",", ":")),
+                        prompt,
+                        *tools,
                         max_iterations=6,
                         output_schema=query["schema"],
                     )
                     for decision in Decisions.model_validate_json(raw).decisions:
                         by_id[decision.requirement].append(decision)
+                    answered = True
         except Exception as exc:
             logger.warning("Checklist inspection interrupted: %s", type(exc).__name__, exc_info=True)
             calls.append({"error": type(exc).__name__})
         finally:
             REQUEST_MODEL.reset(token)
             TEXT_STREAM.reset(stream)
+        pending = []
         for key in keys:
+            if answered and len(by_id[key]) != 1 and not retry:
+                pending.append(key)
+                continue
             decision = by_id[key][0] if len(by_id[key]) == 1 else None
             reports[key] = result(rows[key], decision, shown, actuals, inventory, conditions)
+            if answered and decision is None:
+                reason = "重复返回判定" if by_id[key] else "未返回判定"
+                reports[key].update(
+                    reasonCode="decision_coverage", detail=f"验收模型重试后仍{reason}，请复核已采集的读数。"
+                )
             if calls and "error" in calls[-1]:
                 reports[key]["detail"] = f"验收模型未完成本批判定（{calls[-1]['error']}），实测记录已保留。"
         log.append(
             {
                 "requirements": keys,
+                "retry": retry,
                 "probes": calls,
                 "decisions": [d.model_dump() for decisions in by_id.values() for d in decisions],
             }
         )
         progress(reports)
+        if pending:
+            await asyncio.gather(
+                *(batch(models, frame, pending[i : i + 8], True) for i in range(0, len(pending), 8))
+            )
 
     await asyncio.gather(
         *(

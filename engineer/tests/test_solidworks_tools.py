@@ -12,9 +12,9 @@ from starlette.exceptions import HTTPException
 from engineering_tasks import digest
 from solidworks_graph import compile_graph, group_native_calls
 from solidworks_trace import SolidWorksTrace
-from solidworks_tools import (active_document, apply_repair_proposal, concentric_profile_repair, execute_sequence, fetch_catalog,
+from solidworks_tools import (active_document, execute_sequence, fetch_catalog,
                               inspect_checkpoint, inspect_saved_model, inspect_sharp_edges, intersecting_sketch_contours, modeling_operations, planning_tool_names,
-                              rectangle_profile_repair, resume_info, reuse_principal_plane,
+                              resume_info, reuse_principal_plane,
                               review_operations, rounding_edge_reference, search_catalog, stage_body_evidence, validate_sequence, verify_body_change)
 from workflow_intent import workflow_intent
 from solidworks_tools import SolidWorksSequence, SolidWorksToolQuery, normalize_plane_arguments, tool_definition, validate_arguments
@@ -538,7 +538,7 @@ class SolidWorksToolTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([str(target)], activated)
             self.assertEqual(3, result["stepCount"])
 
-    async def test_revolve_failure_after_save_repairs_current_and_pending_nodes_together(self):
+    async def test_revolve_failure_preserves_save_without_retry(self):
         with TemporaryDirectory() as folder:
             output = Path(folder) / "part.sldprt"
             artifact = Path(folder) / "report.json"
@@ -573,28 +573,13 @@ class SolidWorksToolTests(unittest.IsolatedAsyncioTestCase):
                     raise HTTPException(502, "Centerline_1 is neither a sketch line's id nor a reference axis")
                 return {"status": "success"}
 
-            async def repair(context):
-                self.assertEqual("live", context["recoveryMode"])
-                self.assertEqual("revolve", context["step"])
-                self.assertEqual(operations, context["_task"]["operations"])
-                self.assertEqual({"part", "save"}, set(context["_results"]))
-                return {"reason": "根据已核实的模型轴修订旋转，随后查询特征。",
-                        "edits": [
-                            {"node": "revolve", "operation": {"arguments": {"axis_entity": "Axis1"}}},
-                            {"node": "next", "operation": {"tool": "list_features", "arguments": {}}},
-                        ]}
-
-            suggest = AsyncMock(side_effect=repair)
             plan = {"operations": operations, "outputFolder": folder, "outputNames": [output.name]}
-            await execute_sequence(plan, artifact, service, tool, AsyncMock(), suggest)
-
-            suggest.assert_awaited_once()
-            self.assertEqual(["create_part", "save_file", "create_revolve", "create_revolve", "list_features"], native_calls)
+            with self.assertRaisesRegex(HTTPException, "Centerline_1"):
+                await execute_sequence(plan, artifact, service, tool, AsyncMock())
+            self.assertEqual(1, native_calls.count("create_revolve"))
             self.assertEqual(b"existing geometry", output.read_bytes())
-            report = json.loads(artifact.read_text(encoding="utf-8"))
-            self.assertEqual("list_features", report["steps"][-1]["tool"])
 
-    async def test_extrusion_preflight_rejection_can_insert_repair_nodes(self):
+    async def test_extrusion_rejection_stops_without_inserting_nodes(self):
         with TemporaryDirectory() as folder:
             active = None
             executed = []
@@ -629,27 +614,9 @@ class SolidWorksToolTests(unittest.IsolatedAsyncioTestCase):
                     return {"status": "success", "name": "Repaired"}
                 return {"status": "success"}
 
-            async def repair(context):
-                self.assertEqual("live", context["recoveryMode"])
-                return {"reason": "将复杂轮廓分开", "edits": [
-                    {"node": "b1x", "insert_before": [call("ring", "create_sketch", plane="Front Plane"),
-                                                      call("profile", "add_sketch_entities", input_data={"entities": [
-                                                          {"tool": "add_circle", "params": {
-                                                              "center_x": 0, "center_y": 0, "radius": 5}},
-                                                      ]}),
-                                                      call("closed", "exit_sketch")],
-                     "operation": {"arguments": {"sketch_name": {"$result": "closed#/name"}}}},
-                ]}
-
-            events = []
-            await execute_sequence(plan, Path(folder) / "report.json", service, tool, AsyncMock(), repair,
-                                   on_node=lambda *event: events.append(event))
-            self.assertEqual(["create_part", "create_extrusion", "create_sketch", "add_sketch_entities", "exit_sketch",
-                              "create_extrusion", "get_model_info"], executed)
-            detail = next(detail for _, status, detail in events if status == "replanned")
-            self.assertEqual(["part", "ring", "profile", "closed", "b1x", "check"],
-                             [row["id"] for row in detail["operations"]])
-            self.assertEqual(["part", "closed"], detail["taskGraph"]["b1x"])
+            with self.assertRaisesRegex(HTTPException, "CheckFeatureUse"):
+                await execute_sequence(plan, Path(folder) / "report.json", service, tool, AsyncMock())
+            self.assertEqual(1, executed.count("create_extrusion"))
 
     def test_task_trace_pages_mcp_replies_and_native_logs(self):
         with TemporaryDirectory() as directory:
@@ -849,11 +816,8 @@ class SolidWorksToolTests(unittest.IsolatedAsyncioTestCase):
         with TemporaryDirectory() as directory:
             artifact = Path(directory) / "result.json"
             plan = {"operations": operations, "outputFolder": directory, "outputNames": []}
-            repair = AsyncMock(return_value={"unable": "当前无法确认放样是否写入模型。"})
-            with self.assertRaisesRegex(HTTPException, "当前无法确认放样是否写入模型"):
-                await execute_sequence(plan, artifact, service, tool, AsyncMock(), repair)
-            repair.assert_awaited_once()
-            self.assertEqual("diagnosis", repair.await_args.args[0]["recoveryMode"])
+            with self.assertRaisesRegex(HTTPException, "create_loft"):
+                await execute_sequence(plan, artifact, service, tool, AsyncMock())
             self.assertEqual(3, resume_info(plan, artifact)["completed"])
             self.assertEqual(["create_part", "create_sketch", "exit_sketch", "save_as", "create_loft"], calls)
 
@@ -898,15 +862,13 @@ class SolidWorksToolTests(unittest.IsolatedAsyncioTestCase):
         # The fake MCP accepts native schemas without enumerating input fields.
         for item in await client.list_tools():
             item.input_params = {"type": "object"}
-        repair = AsyncMock(return_value={"unable": "现有引导线无法贯穿截面，需要修改已完成的草图。"})
         with TemporaryDirectory() as directory:
             plan = {"operations": operations, "outputFolder": directory, "outputNames": [], "autonomous": True}
-            with self.assertRaisesRegex(HTTPException, "需要修改已完成的草图"):
-                await execute_sequence(plan, Path(directory) / "result.json", service, tool, AsyncMock(), repair)
+            with self.assertRaisesRegex(HTTPException, "create_loft"):
+                await execute_sequence(plan, Path(directory) / "result.json", service, tool, AsyncMock())
         self.assertEqual([5], guide_ends)
         self.assertEqual(["Part"], created)
         self.assertEqual("Part", document)
-        self.assertIn("line", repair.await_args.args[0]["_results"])
 
 
     def test_fillet_plan_rejects_nested_and_unscoped_edge_results(self):
@@ -1421,7 +1383,7 @@ class SolidWorksToolTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual("create_extruded_profile", calls[-1][0])
             self.assertEqual("基准面4", calls[-1][1]["input_data"]["sketch"]["plane"])
 
-    async def test_legacy_left_wheel_sketch_repairs_once_using_live_feature_tree(self):
+    async def test_sketch_failure_does_not_try_another_plane(self):
         with TemporaryDirectory() as folder:
             names = [card("create_part"), card("create_reference_plane", "reference"), card("create_sketch", "plane")]
             client = SimpleNamespace(list_tools=AsyncMock(return_value=names))
@@ -1448,9 +1410,9 @@ class SolidWorksToolTests(unittest.IsolatedAsyncioTestCase):
                           call("right_wheel_plane", "create_reference_plane", reference="Top"),
                           call("left_wheel_sketch", "create_sketch", plane="Plane1")]
             plan = {"operations": operations, "outputNames": [], "outputFolder": folder}
-            result = await execute_sequence(plan, Path(folder) / "result.json", service, tool, AsyncMock())
-            self.assertEqual(["Plane1", "基准面4"], attempts)
-            self.assertEqual("left_wheel_sketch", result["repairs"][0]["step"])
+            with self.assertRaisesRegex(HTTPException, "create_sketch"):
+                await execute_sequence(plan, Path(folder) / "result.json", service, tool, AsyncMock())
+            self.assertEqual(["Plane1"], attempts)
 
     async def test_reconnect_retries_read_but_never_replays_unknown_write(self):
         for name in ("get_model_info", "edit"):
@@ -1608,7 +1570,7 @@ class SolidWorksToolTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(HTTPException):
             verify_body_change("move_copy_body", {"rotate": [0, 90, 0]}, ["source"], before, after)
 
-    async def test_uncertain_feature_write_is_diagnosed_without_reopening_model(self):
+    async def test_uncertain_feature_write_stops_without_reopening_model(self):
         for failure in ("output_exists", "in_place_save"):
             with self.subTest(failure=failure), TemporaryDirectory() as folder:
                 root = Path(folder)
@@ -1664,17 +1626,12 @@ class SolidWorksToolTests(unittest.IsolatedAsyncioTestCase):
                               call("save", "save_file", input_data={} if failure == "in_place_save"
                                    else {"file_path": {"$output": output.name}})]
                 plan = {"operations": operations, "outputNames": [output.name], "outputFolder": folder}
-                draft = {"reason": "修正拉伸参数", "blocked_on": "先确认 boss 是否已写入。",
-                         "edits": [{"node": "boss", "operation": {"arguments": {"depth": "new"}}}]}
-                suggest = AsyncMock(return_value=draft)
                 events = []
                 with patch("solidworks_tools.asyncio.sleep", new_callable=AsyncMock):
-                    with self.assertRaisesRegex(HTTPException, "已生成修复任务草案"):
-                        await execute_sequence(plan, artifact, service, tool, AsyncMock(), suggest,
+                    with self.assertRaisesRegex(HTTPException, "boss"):
+                        await execute_sequence(plan, artifact, service, tool, AsyncMock(),
                                                on_node=lambda *event: events.append(event))
-                suggest.assert_awaited_once()
-                self.assertEqual("diagnosis", suggest.await_args.args[0]["recoveryMode"])
-                self.assertIn(("boss", "repair_draft", draft), events)
+                self.assertEqual(["running", "failed"], [event[1] for event in events if event[0] == "boss"])
                 self.assertFalse(artifact.exists())
                 self.assertEqual([], copies)
                 self.assertEqual([("Unsaved part", "base"), ("Unsaved part", "boss")], writes)
@@ -1799,7 +1756,7 @@ class SolidWorksToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([changed], review_operations([*operations, changed]))
         self.assertEqual(["envelope"], [op["id"] for op in modeling_operations(operations, include_bounding_box=True)])
 
-    async def test_extrusion_corrects_sketch_in_place_and_verifies_final_save(self):
+    async def test_extrusion_stops_before_final_save(self):
         with TemporaryDirectory() as folder:
             root = Path(folder)
             artifact = root / "report.json"
@@ -1857,22 +1814,11 @@ class SolidWorksToolTests(unittest.IsolatedAsyncioTestCase):
                           call("save", "save_file", path={"$output": output.name})]
             plan = {"operations": operations, "outputFolder": folder, "outputNames": [output.name],
                     "checkpointFile": output.name, "modelingStage": {"index": 0}}
-            suggest = AsyncMock(return_value={
-                "edits": [{"node": "spokes", "operation": {"arguments": {
-                    "depth": "spokes", "sketch_name": "ExistingSpokes",
-                }}}],
-                "reason": "引用已结束的辐条草图。",
-            })
-            result = await execute_sequence(plan, artifact, service, tool, AsyncMock(), suggest)
-            self.assertEqual(["base", "spokes", "spokes"], touched)
-            suggest.assert_awaited_once()
-            self.assertEqual("live", suggest.await_args.args[0]["recoveryMode"])
-            self.assertEqual(b"basespokes", output.read_bytes())
-            self.assertEqual(6, result["stepCount"])
-            cached = await inspect_checkpoint(result["checkpoint"], root, None, None,
-                                              sections=["bodies", "features"], cache_only=True)
-            self.assertEqual([{"name": "Wheel"}], cached["bodies"])
-            self.assertEqual([{"name": "ExistingSpokes"}], cached["features"])
+            with self.assertRaisesRegex(HTTPException, "spokes"):
+                await execute_sequence(plan, artifact, service, tool, AsyncMock())
+            self.assertEqual(["base", "spokes"], touched)
+            self.assertFalse(output.exists())
+
 
     def test_extrusion_diagnostic_identifies_crossing_but_not_tangency(self):
         ops = [call("sketch", "create_sketch"), call("circle", "add_circle", center_x=0, center_y=0, radius=10)]
@@ -1890,17 +1836,7 @@ class SolidWorksToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(reuse_principal_plane(plane, arguments, [], axis))
         self.assertEqual("Front", reuse_principal_plane(plane, {"reference": "Front", "offset": 0}, [sketch], {}))
 
-    def test_model_repair_can_correct_a_selection_without_changing_a_dimension(self):
-        context = {"tool": "create_extrusion", "arguments": {"sketch_name": "Missing"}, "verifiedSketch": "Existing",
-                   "definition": {"name": "create_extrusion", "schema": card("create_extrusion", "sketch_name").input_params}}
-        reason = "引用特征树中原有的草图。"
-        self.assertEqual({"sketch_name": "Existing"},
-                         apply_repair_proposal(context, {"changes": {"sketch_name": "Existing"}, "reason": reason})["arguments"])
-        self.assertIsNone(apply_repair_proposal(context, {"changes": {"depth": 1}, "reason": reason}))
-        self.assertIsNone(apply_repair_proposal(context, {"changes": {"sketch_name": "Missing"}, "reason": reason}))
-        self.assertIsNone(apply_repair_proposal(context, {"changes": {"sketch_name": "Different"}, "reason": reason}))
-
-    async def test_rounding_unit_repair_runs_in_place(self):
+    async def test_rounding_does_not_retry_with_changed_units(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
             output = root / "result.sldprt"
@@ -1945,20 +1881,15 @@ class SolidWorksToolTests(unittest.IsolatedAsyncioTestCase):
                         active = str(destination)
                 return {"status": "success"}
 
-            suggest = AsyncMock(return_value={"edits": [{"node": "bodyRound", "operation": {"arguments": {
-                "input_data": {"radius": 12, "edge_names": ["face_mm:0,14,0"]},
-            }}}], "reason": "使用显式毫米坐标选择原目标。"})
             operations = [
                 call("newPart", "create_part"), call("bodyExtrude", "create_extrusion"),
                 call("bodyRound", "add_fillet", input_data={"radius": 12, "edge_names": ["face:0,14,0"]}),
                 call("save", "save_as", input_data={"file_path": {"$output": output.name}}),
             ]
-            result = await execute_sequence({"operations": operations, "outputFolder": directory, "outputNames": [output.name]},
-                                            artifact, service, tool, AsyncMock(), suggest)
+            with self.assertRaisesRegex(HTTPException, "bodyRound"):
+                await execute_sequence({"operations": operations, "outputFolder": directory, "outputNames": [output.name]}, artifact, service, tool, AsyncMock())
             self.assertEqual(1, extrusion)
-            self.assertEqual(["face:0,14,0", "face_mm:0,14,0"], picks)
-            self.assertEqual("live", suggest.await_args.args[0]["recoveryMode"])
-            self.assertEqual("bodyRound", result["repairs"][0]["step"])
+            self.assertEqual(["face:0,14,0"], picks)
 
     async def test_rounding_repair_requires_complete_sharp_topology_and_uses_mm_across_copies(self):
         with TemporaryDirectory() as directory:
@@ -1995,7 +1926,7 @@ class SolidWorksToolTests(unittest.IsolatedAsyncioTestCase):
             edges[0].pop("convexity")
             self.assertEqual([], await inspect_sharp_edges(checkpoint, root, service, tool))
 
-    async def test_loft_result_reference_repairs_mirror_from_live_results(self):
+    async def test_missing_loft_reference_stops_before_mirror(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
             output = root / "result.sldprt"
@@ -2043,38 +1974,10 @@ class SolidWorksToolTests(unittest.IsolatedAsyncioTestCase):
                         active = inputs["file_path"]
                 return {"status": "success"}
 
-            suggest = AsyncMock(return_value={"edits": [{"node": "mirrorBridge", "operation": {"arguments": {
-                "input_data": {"mirror_plane": "Right Plane", "features": [{"$result": "loftBridgeHalf#/loft/name"}]},
-            }}}], "reason": "使用放样工具实际返回的名称字段。"})
-            result = await execute_sequence({"operations": operations, "outputFolder": directory, "outputNames": [output.name]},
-                                            report, service, tool, AsyncMock(), suggest)
+            with self.assertRaisesRegex(HTTPException, "mirrorBridge"):
+                await execute_sequence({"operations": operations, "outputFolder": directory, "outputNames": [output.name]}, report, service, tool, AsyncMock())
             self.assertEqual(1, lofts)
-            self.assertEqual([{"features": ["Loft1"], "mirror_plane": "Right Plane"}], mirrored)
-            self.assertEqual("Loft1", suggest.await_args.args[0]["verifiedResultReference"]["featureName"])
-            self.assertEqual("mirrorBridge", result["repairs"][0]["step"])
-
-    def test_simple_wheel_profiles_can_be_repaired_without_changing_dimensions(self):
-        sketch = call("sketch", "create_sketch", input_data={"sketch_name": "Wheel", "plane": "Front"})
-        close = call("exit", "exit_sketch")
-        extrude = call("solid", "create_extrusion", input_data={"sketch_name": "Wheel", "depth": 30, "merge_result": False})
-        circles = [call(step, "add_circle", input_data={"center_x": 700, "center_y": 850, "radius": radius})
-                   for step, radius in (("outer", 175), ("inner", 145), ("hub", 40))]
-        repair = concentric_profile_repair([sketch, *circles, close, extrude], 5, 0)
-        self.assertEqual({"replacedBy": "solid"}, repair["hub"])
-        self.assertEqual(40, repair["solid"]["island"]["input_data"]["radius"])
-        refs = call("measure", "check", feature={"$result": "solid#/extrusion/name"})
-        self.assertIsNone(concentric_profile_repair([sketch, *circles, close, extrude, refs], 5, 0))
-
-        rectangles = [call(step, "add_rectangle", input_data=dict(zip(("x1", "y1", "x2", "y2"), coords)))
-                      for step, coords in (("left", (555, 838, 700, 862)), ("right", (700, 838, 845, 862)),
-                                           ("lower", (688, 705, 712, 850)))]
-        ops = [sketch, *rectangles, close, extrude]
-        repair = rectangle_profile_repair(ops, 5, 0)
-        lines = [line["input_data"] for line in repair["left"]["lines"]]
-        self.assertEqual(8, len(lines))
-        area = sum(line["x1"] * line["y2"] - line["x2"] * line["y1"] for line in lines) / 2
-        self.assertEqual(290 * 24 + 133 * 24, area)
-        self.assertIsNone(rectangle_profile_repair(ops, 5, 3))
+            self.assertEqual([], mirrored)
 
     def test_numbered_reference_is_allowed_for_an_existing_document(self):
         catalog = {name: {"name": name, "schema": card(name, field).input_params}

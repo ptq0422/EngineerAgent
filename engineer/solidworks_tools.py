@@ -23,6 +23,9 @@ from agent_outputs import INTERMEDIATE_FOLDER, OUTPUT_FOLDERS, output_subfolder
 from engineering_tasks import digest, is_part_batch
 from solidworks_evidence import SolidWorksAcceptanceBinding, acceptance_verdict, expectation_result, read_bound_expectations
 from solidworks_graph import result_dependencies
+from solidworks_geometry_guard import (
+    check_cut, check_cut_direction, plan_contract, slot_for, validate_entities, verify_size, verify_step,
+)
 from solidworks_mechanism import VerifyModelInput
 from solidworks_snapshot import capture_model_snapshot
 from solidworks_motion_source import check_motion_instances, require_motion_layout
@@ -507,6 +510,7 @@ def validate_arguments(tool, arguments, *, allow_unresolved=False):
     inputs = arguments.get("input_data", arguments)
     if not isinstance(inputs, dict):
         return
+    validate_entities(tool["name"], inputs)
     if tool["name"] == "create_shell":
         extras = set(inputs) - {"thickness", "faces", "outward"}
         if extras:
@@ -909,6 +913,9 @@ def validate_transform_frames(inputs, active_step):
     if source == target:
         raise HTTPException(422, "transform_points 的源坐标系与目标坐标系必须不同。")
     sketch = inputs.get("sketch")
+    if isinstance(sketch, str) and sketch.strip().casefold() in {*PRINCIPAL_PLANE_ALIASES, "front", "top", "right",
+                                                                "前视基准面", "上视基准面", "右视基准面"}:
+        raise HTTPException(422, "transform_points 的 sketch 必须引用真实草图，不能填基准面名称。")
     if "sketch" in frames and (not sketch or isinstance(sketch, str) and not sketch.strip()):
         hint = (f'使用 {{"$result":"{active_step}#/sketch/name"}} 引用当前草图。'
                 if active_step else "请引用已创建草图的实际名称。")
@@ -925,8 +932,10 @@ def validate_modeling_conditions(name, inputs, active_step):
         return
     if name in PROFILE_SKETCH_TOOLS:
         feature = inputs.get("feature")
-        if not isinstance(feature, dict) or feature.get("sketch_name"):
-            raise HTTPException(422, "复合特征须提供 feature，草图名仅写入 sketch.sketch_name。")
+        if not isinstance(feature, dict):
+            raise HTTPException(422, "复合特征须提供 feature 对象，深度和终止条件写入 feature.depth 和 feature.end_condition。")
+        if feature.get("sketch_name"):
+            raise HTTPException(422, "复合特征的草图名仅写入 sketch.sketch_name，请移除 feature.sketch_name。")
         validate_modeling_conditions("create_extrusion" if name == "create_extruded_profile" else "create_cut_extrude",
                                      feature, active_step)
     if name == "transform_points":
@@ -1036,6 +1045,36 @@ def validate_sketch_references(name, inputs, producers):
             raise HTTPException(422, "端点引用仅适用于直线或圆弧的草图约束。")
 
 
+def closed_sketch_arguments(name, arguments, previous, results):
+    """Use the actual exit name for references to a sketch created in this document."""
+    field = "sketch" if name == "transform_points" else "sketch_name"
+    inputs = arguments.get("input_data", arguments)
+    ref = inputs.get(field)
+    if not isinstance(ref, dict) or not isinstance(ref.get("$result"), str):
+        return arguments
+    producer, _, pointer = ref["$result"].partition("#")
+    if pointer != "/sketch/name":
+        return arguments
+    closed = None
+    for row in reversed(previous):
+        if row["tool"] in EXPLICIT_DOCUMENT_START or row["tool"] in {"close_model", "activate_document"}:
+            break
+        if row["tool"] == "exit_sketch":
+            closed = row["id"]
+        elif row["tool"] == "create_sketch":
+            if row["id"] == producer and closed:
+                reply = results[closed]
+                actual = (reply.get("sketch") or {}).get("name")
+                if not actual:
+                    if reply.get("warning"):
+                        raise HTTPException(409, f"{closed} 未确认草图名称。{reply['warning']}")
+                    return arguments
+                updated = {**inputs, field: actual}
+                return {**arguments, "input_data": updated} if "input_data" in arguments else updated
+            closed = None
+    return arguments
+
+
 def validate_sequence(operations, catalog, *, allow_legacy_planes=False, legacy_result_prefix=0,
                       prepare_loft_splines=False):
     # Execution also validates legacy plans separately before opening SolidWorks.
@@ -1061,6 +1100,16 @@ def validate_sequence(operations, catalog, *, allow_legacy_planes=False, legacy_
             raise SolidWorksPlanError(step, name, catalog[name]["verification"])
         try:
             args = document_arguments(name, args, producers=seen)
+            if name in PROFILE_SKETCH_TOOLS and index >= legacy_result_prefix:
+                compound = args.get("input_data", args)
+                feature = compound.get("feature") if isinstance(compound, dict) else None
+                sketch = compound.get("sketch") if isinstance(compound, dict) else None
+                if (isinstance(feature, dict) and isinstance(sketch, dict)
+                        and isinstance(feature.get("sketch_name"), str) and feature["sketch_name"].strip()
+                        and not sketch.get("$result") and sketch.get("sketch_name") in (None, feature["sketch_name"])):
+                    compound = {**compound, "sketch": {**sketch, "sketch_name": feature["sketch_name"]},
+                                "feature": {k: v for k, v in feature.items() if k != "sketch_name"}}
+                    args = {**args, "input_data": compound} if "input_data" in args else compound
             operation["arguments"] = args
             args = normalize_plane_arguments(name, args)
             inputs = args.get("input_data", args)
@@ -1076,6 +1125,7 @@ def validate_sequence(operations, catalog, *, allow_legacy_planes=False, legacy_
                 sketch_producers[step] = name
             if index >= legacy_result_prefix:
                 validate_modeling_conditions(name, inputs, active_step)
+                check_cut(operation, inputs, None)
                 validate_native_plan_inputs(name, inputs, catalog[name], closed_sections, separate_revolves)
                 if name == "apply_fillets":
                     groups = inputs.get("groups")
@@ -1374,37 +1424,6 @@ def check_result(result):
     return result
 
 
-def sketch_plane_repair(step, arguments, error, features, created_planes):
-    inputs = arguments.get("input_data", arguments)
-    plane = inputs.get("plane")
-    if (not isinstance(plane, str) or inputs.get("face_point") is not None
-            or not re.search(r"Failed to select plane:.*not found in the document", str(error), re.I)):
-        return None
-    available = {row["name"] for row in features if isinstance(row, dict) and isinstance(row.get("name"), str)
-                 and str(row.get("type")).casefold() in {"refplane", "plane", "reference plane"}
-                 and not row.get("suppressed") and not row.get("component")}
-    target = plane.strip().casefold()
-    matches = {name for name in available if name.strip().casefold() == target}
-    if not matches and NUMBERED_PLANE.fullmatch(plane.strip()):
-        # A previous step may describe the same part of the model, e.g. left_wheel_plane.
-        def stem(value):
-            return re.sub(r"[-_](?:reference[-_])?(?:plane|sketch|profile)(?:[-_]?\d+)?$", "", value.casefold())
-        def tokens(value):
-            return set(re.split(r"[-_]", value.casefold())) - {"reference", "plane", "sketch", "profile"}
-        key = stem(step)
-        related = {name for source, name in created_planes.items() if name in available
-                   and (tokens(source) == tokens(step) or stem(source) == key
-                        or key.startswith(stem(source) + "_") or key.startswith(stem(source) + "-"))}
-        number = re.search(r"\d+$", target).group()
-        localized = {name for name in available if NUMBERED_PLANE.fullmatch(name.strip())
-                     and re.search(r"\d+$", name.strip()).group() == number}
-        matches = related or localized
-    if len(matches) != 1 or plane in matches:
-        return None
-    replacement = {**inputs, "plane": next(iter(matches))}
-    return {**arguments, "input_data": replacement} if "input_data" in arguments else replacement
-
-
 def same_document(actual, expected):
     if actual is None or expected is None:
         return actual == expected
@@ -1462,87 +1481,6 @@ EMPTY_ROUNDING_TARGET = re.compile(r"No edges selected|reported success but no f
 PICK_DISTANCE_ERROR = re.compile(
     r"No (face|edge) passes through \(([^)]+)\) mm; the nearest is ([\d.eE+-]+) mm away", re.I,
 )
-def revise_pending_operations(operations, index, edits, catalog, output_names, *, graph=None, geometry_guard=False):
-    """Validate a replacement batch while preserving completed nodes and promised outputs."""
-    pending = {row["id"]: row for row in operations[index:]}
-    replacements = {}
-    inserted_ids = {row["id"] for row in operations}
-    for edit in edits:
-        previous = pending.get(edit["node"])
-        if not previous or edit["node"] in replacements:
-            raise HTTPException(422, "修订只能指定当前及后续的不同节点。")
-        changes = edit.get("operation") or {}
-        additions = edit.get("insert_before") or []
-        if not (changes or additions) or not changes.keys() <= {"tool", "arguments"}:
-            raise HTTPException(422, "修订只接受工具名和完整参数。")
-        inserted = []
-        for operation in additions:
-            new = SolidWorksOperation.model_validate(operation).model_dump(exclude_none=True)
-            if new["id"] in inserted_ids:
-                raise HTTPException(422, f"新增修复节点的 ID 已存在：{new['id']}。")
-            if new["tool"] not in REPLAYABLE_PART_TOOLS or new["tool"] in DOCUMENT_SWITCHES:
-                raise HTTPException(422, f"新增修复节点 {new['id']} 的工具 {new['tool']} 不在允许的模型内操作范围。")
-            if new["tool"] in GUARDED_BODY_TOOLS and not geometry_guard:
-                raise HTTPException(422, "当前任务未启用实体范围校验，不能新增此操作。")
-            inserted_ids.add(new["id"])
-            inserted.append(new)
-        if inserted and previous["tool"] in EXPLICIT_DOCUMENT_START:
-            raise HTTPException(422, "在任务目标文档打开前不能插入模型修复操作。")
-        proposed = SolidWorksOperation.model_validate({**previous, **changes}).model_dump(exclude_none=True)
-        if proposed["id"] != previous["id"] or proposed.get("depends_on") != previous.get("depends_on"):
-            raise HTTPException(422, "修订必须保留节点 ID 和已声明的依赖。")
-        if proposed["tool"] != previous["tool"] and proposed["tool"] not in REPLAYABLE_PART_TOOLS:
-            raise HTTPException(422, "修订只能替换为可校验的建模或只读工具。")
-        if proposed["tool"] in GUARDED_BODY_TOOLS and previous["tool"] not in GUARDED_BODY_TOOLS:
-            raise HTTPException(422, "修订不能把原节点改为未经规划的实体范围写入操作。")
-        if previous["tool"] in DOCUMENT_SWITCHES and (proposed["tool"] != previous["tool"]
-                or proposed["arguments"] != previous["arguments"]):
-            raise HTTPException(422, "修订不能更改文档切换或保存目标。")
-        if not inserted and proposed == previous:
-            raise HTTPException(422, f"{edit['node']} 的工具和参数没有变化。")
-        replacements[edit["node"]] = [*inserted, proposed]
-    if operations[index]["id"] not in replacements:
-        raise HTTPException(422, "请同时修订当前失败节点。")
-    updated = [entry for row in operations for entry in replacements.get(row["id"], [row])]
-    declared = validate_sequence(updated, catalog, allow_legacy_planes=True, legacy_result_prefix=index)
-    if set(declared) != set(output_names):
-        raise HTTPException(422, "修订不能更改任务声明的交付文件。")
-    validate_guarded_sequence(updated, completed=index)
-    repair_task_graph(graph or {}, operations, updated)
-    return updated
-
-
-def repair_task_graph(graph, original, updated):
-    original_ids = {row["id"] for row in original}
-    seen = set()
-    result = {}
-    previous = None
-    for row in updated:
-        step = row["id"]
-        parents = list(dict.fromkeys([
-            *graph.get(step, ()), *(row.get("depends_on") or ()), *result_dependencies(row["arguments"]),
-            *([previous] if previous and (step not in original_ids or previous not in original_ids) else []),
-        ]))
-        if not set(parents) <= seen:
-            raise HTTPException(422, f"修订节点 {step} 的依赖必须已执行或位于该节点之前。")
-        result[step] = parents
-        seen.add(step)
-        previous = step
-    return result
-
-
-def apply_pending_operations(plan, index, updated, on_node, reason):
-    old = {row["id"]: row for row in plan["operations"]}
-    changes = {row["id"]: row for row in updated if old.get(row["id"]) != row}
-    anchor = plan["operations"][index]["id"]
-    plan["taskGraph"] = repair_task_graph(plan.get("taskGraph") or {}, plan["operations"], updated)
-    plan["operations"][:] = updated
-    if on_node:
-        on_node(anchor, "replanned", {
-            "reason": reason, "changes": changes, "taskGraph": plan["taskGraph"], "operations": updated,
-        })
-
-
 class UnconfirmedModelWrite(HTTPException):
     pass
 
@@ -1639,256 +1577,6 @@ def reuse_principal_plane(operation, arguments, remaining, results):
     return ref.capitalize() if used else None
 
 
-def apply_repair_proposal(context, proposal):
-    changes = proposal.get("changes")
-    reason = proposal.get("reason", "").strip()
-    if reference := context.get("verifiedResultReference"):
-        accepted = {"from": reference["from"], "to": reference["to"]}
-        if not reason or changes != {"result_reference": accepted}:
-            return None
-        revised = replace_result_pointer(context["arguments"], accepted["from"], accepted["to"])
-        if revised == context["arguments"]:
-            return None
-        return {"sourceArguments": revised, "reason": reason, "resultReference": accepted}
-    if not isinstance(changes, dict) or not changes or not reason or set(changes) - REPAIR_FIELDS[context["tool"]]:
-        return None
-    previous = context["arguments"]
-    inputs = previous.get("input_data", previous)
-    if context["tool"] == "create_loft" and any(
-        not isinstance(value, list) or not all(isinstance(item, str) for item in value)
-        or sorted(value) != sorted(inputs.get(key) or ())
-        for key, value in changes.items()
-    ):
-        return None
-    if "sketch_name" in changes:
-        verified = context.get("verifiedSketch")
-        if not verified or changes["sketch_name"] not in (None, verified):
-            return None
-    if "edge_names" in changes and (
-            not context.get("verifiedEdgeNames") or changes["edge_names"] != context["verifiedEdgeNames"]):
-        return None
-    revised = {**inputs, **changes}
-    updated = {**previous, "input_data": revised} if "input_data" in previous else revised
-    if updated == previous or any(key in json.dumps(changes) for key in ('"$result"', '"$workspace"', '"$output"')):
-        return None
-    validate_arguments(context["definition"], updated)
-    return {"arguments": updated, "reason": reason}
-
-
-GUIDE_COORDINATES = {
-    "add_line": {"x1", "y1", "x2", "y2"},
-    "add_arc": {"center_x", "center_y", "start_x", "start_y", "end_x", "end_y", "through_x", "through_y"},
-    "add_spline": {"points"},
-}
-
-
-def loft_guide_operations(operations, loft_index):
-    """Locate sketches made in this plan and explicitly referenced as guides."""
-    loft = operations[loft_index]["arguments"]
-    guides = loft.get("input_data", loft).get("guide_curves") or []
-    if not isinstance(guides, list):
-        return {}
-    references = {guide["$result"].partition("#")[0] for guide in guides
-                  if isinstance(guide, dict) and isinstance(guide.get("$result"), str)}
-    names = {guide for guide in guides if isinstance(guide, str)}
-    sketches = {}
-    start = None
-    for index, row in enumerate(operations[:loft_index]):
-        if row["tool"] == "create_sketch":
-            start = index
-        elif row["tool"] == "exit_sketch" and start is not None:
-            sketch = operations[start]["arguments"]
-            name = sketch.get("input_data", sketch).get("sketch_name")
-            if row["id"] in references or isinstance(name, str) and name in names:
-                for segment in operations[start + 1:index]:
-                    if segment["tool"] in GUIDE_COORDINATES:
-                        sketches[segment["id"]] = (start, segment)
-            start = None
-    return sketches
-
-
-def apply_guide_repair(context, proposal):
-    changes = proposal.get("node_changes")
-    if proposal.get("changes") or not isinstance(changes, dict) or not changes:
-        return None
-    reason = proposal.get("reason", "").strip()
-    revisions = {}
-    if not reason:
-        return None
-    for step, edit in changes.items():
-        row = context.get("editableGuideNodes", {}).get(step)
-        if not row or not isinstance(edit, dict) or not edit or set(edit) - GUIDE_COORDINATES[row["tool"]]:
-            return None
-        previous = row["arguments"]
-        inputs = previous.get("input_data", previous)
-        if set(edit) - inputs.keys() or '"' + '$' in json.dumps(edit):
-            return None
-        updated = {**inputs, **edit}
-        arguments = {**previous, "input_data": updated} if "input_data" in previous else updated
-        validate_arguments(row["definition"], arguments)
-        if arguments != previous:
-            revisions[step] = {"sourceArguments": arguments, "reason": reason}
-    return revisions or None
-
-
-def rectangle_profile_repair(operations, extrusion_index, saved_count):
-    """Trim a simple intersecting rectangle sketch to its exact single outer boundary."""
-    if extrusion_index < 4:
-        return None
-    profile = operations[extrusion_index]["arguments"].get("input_data", {})
-    if not profile.get("sketch_name") or operations[extrusion_index - 1]["tool"] != "exit_sketch":
-        return None
-    start = extrusion_index - 2
-    while start >= 0 and operations[start]["tool"] == "add_rectangle":
-        start -= 1
-    if start < saved_count or not 2 <= extrusion_index - start - 2 <= 12:
-        return None
-    sketch = operations[start]
-    if sketch["tool"] != "create_sketch" or sketch["arguments"].get("input_data", {}).get("sketch_name") != profile["sketch_name"]:
-        return None
-    rows = operations[start + 1:extrusion_index - 1]
-    ids = [row["id"] for row in rows]
-    if any(f'"{step}#' in json.dumps(row["arguments"])
-           for step in ids for row in operations[extrusion_index:]):
-        return None
-    rectangles = []
-    for row in rows:
-        coords = row["arguments"].get("input_data", {})
-        if set(coords) != {"x1", "x2", "y1", "y2"} or any(
-            type(value) not in (int, float) or not math.isfinite(value) for value in coords.values()
-        ):
-            return None
-        x1, x2 = sorted((coords["x1"], coords["x2"]))
-        y1, y2 = sorted((coords["y1"], coords["y2"]))
-        if x1 == x2 or y1 == y2:
-            return None
-        rectangles.append((x1, y1, x2, y2))
-    xs = sorted({x for x1, _, x2, _ in rectangles for x in (x1, x2)})
-    ys = sorted({y for _, y1, _, y2 in rectangles for y in (y1, y2)})
-    cells = {(i, j) for i in range(len(xs) - 1) for j in range(len(ys) - 1)
-             if any(x1 <= xs[i] < xs[i + 1] <= x2 and y1 <= ys[j] < ys[j + 1] <= y2
-                    for x1, y1, x2, y2 in rectangles)}
-    edges = {}
-    for i, j in cells:
-        a, b, c, d = (xs[i], ys[j]), (xs[i + 1], ys[j]), (xs[i + 1], ys[j + 1]), (xs[i], ys[j + 1])
-        for neighbor, left, right in [((i, j - 1), a, b), ((i + 1, j), b, c),
-                                       ((i, j + 1), c, d), ((i - 1, j), d, a)]:
-            if neighbor not in cells:
-                if left in edges:
-                    return None
-                edges[left] = right
-    if not edges:
-        return None
-    first = min(edges)
-    point, path = first, []
-    while point in edges:
-        path.append(point)
-        point = edges.pop(point)
-    if point != first or edges:
-        return None
-    corners = [p for k, p in enumerate(path)
-               if not any(path[k - 1][axis] == p[axis] == path[(k + 1) % len(path)][axis] for axis in (0, 1))]
-    if len(corners) < 4:
-        return None
-    lines = [{"input_data": {"x1": a[0], "y1": a[1], "x2": b[0], "y2": b[1]}}
-             for a, b in zip(corners, corners[1:] + corners[:1])]
-    return {ids[0]: {"lines": lines, "reason": "已将互相重叠的矩形修剪为单一闭合外轮廓，保持原轮廓的并集。"},
-            **{step: {"replacedBy": ids[0]} for step in ids[1:]}}
-
-
-def concentric_profile_repair(operations, index, saved_count):
-    """Separate a concentric annulus and disk without changing their dimensions."""
-    if index < 5 or saved_count > index - 5:
-        return None
-    sketch, *circles, exit_sketch, extrusion = operations[index - 5:index + 1]
-    inputs = extrusion["arguments"].get("input_data", {})
-    sketch_input = sketch["arguments"].get("input_data", {})
-    if (sketch["tool"] != "create_sketch" or exit_sketch["tool"] != "exit_sketch"
-            or not inputs.get("sketch_name") or inputs["sketch_name"] != sketch_input.get("sketch_name")
-            or inputs.get("merge_result") is not False
-            or set(inputs) - {"sketch_name", "depth", "both_directions", "merge_result", "reverse_direction"}):
-        return None
-    args = [row["arguments"].get("input_data", {}) for row in circles]
-    if any(row["tool"] != "add_circle" or set(value) != {"center_x", "center_y", "radius"}
-           or any(type(x) not in (int, float) or not math.isfinite(x) for x in value.values())
-           for row, value in zip(circles, args)):
-        return None
-    if len({(value["center_x"], value["center_y"]) for value in args}) != 1:
-        return None
-    radii = sorted(value["radius"] for value in args)
-    if not 0 < radii[0] < radii[1] < radii[2]:
-        return None
-    smallest = next(row for row, value in zip(circles, args) if value["radius"] == radii[0])
-    affected = (sketch["id"], smallest["id"], exit_sketch["id"], extrusion["id"])
-    if any(f'"{step}#' in json.dumps(row["arguments"]) for step in affected for row in operations[index + 1:]):
-        return None
-    return {
-        smallest["id"]: {"replacedBy": extrusion["id"]},
-        extrusion["id"]: {
-            "island": smallest["arguments"], "islandSketch": sketch["arguments"],
-            "reason": "已将同心圆构成的外环和中心圆盘拆成独立拉伸，保留原半径和厚度。",
-        },
-    }
-
-
-def verified_closed_sketch(operations, results, arguments):
-    active_name = None
-    requested = arguments.get("input_data", arguments).get("sketch_name")
-    for row in reversed(operations):
-        if row["tool"] == "exit_sketch" and active_name is None:
-            active_name = (results.get(row["id"], {}).get("sketch") or {}).get("name")
-        if row["tool"] == "create_sketch" and active_name:
-            wanted = row["arguments"].get("input_data", row["arguments"]).get("sketch_name")
-            return active_name if requested in (None, wanted, active_name) else None
-        if row["tool"] in CHECKPOINT_FEATURES or row["tool"] in DOCUMENT_SWITCHES:
-            break
-    return None
-
-
-def split_independent_extrusion_profiles(operations, index, completed):
-    """Keep independent bosses' profile geometry and depth when sketch contours cross."""
-    if index < 5 or operations[index - 1]["tool"] != "exit_sketch":
-        return None
-    extrusion = operations[index]
-    inputs = extrusion["arguments"].get("input_data", {})
-    end = operations[index - 1]
-    start = index - 2
-    while start >= completed and operations[start]["tool"] in {"add_circle", "add_spline"}:
-        start -= 1
-    if start < completed:
-        return None
-    sketch = operations[start]
-    sketch_inputs = sketch["arguments"].get("input_data", {})
-    sketch_name = sketch_inputs.get("sketch_name")
-    sketch_ref = inputs.get("sketch_name")
-    if (sketch["tool"] != "create_sketch" or not sketch_name or set(sketch_inputs) != {"sketch_name", "plane"}
-            or sketch_ref not in (sketch_name, {"$result": f"{end['id']}#/sketch/name"})
-            or inputs.get("merge_result") is not False or inputs.get("end_condition", "Blind") != "Blind"
-            or set(inputs) - {"sketch_name", "depth", "merge_result", "reverse_direction", "end_condition"}):
-        return None
-    entities = operations[start + 1:index - 1]
-    circles = [row["arguments"].get("input_data", {}) for row in entities if row["tool"] == "add_circle"]
-    splines = [row for row in entities if row["tool"] == "add_spline"]
-    if not circles or not splines or len(entities) > 32:
-        return None
-    centers = []
-    for circle in circles:
-        if set(circle) != {"center_x", "center_y", "radius"} or not all(
-                type(value) in (int, float) and math.isfinite(value) for value in circle.values()):
-            return None
-        x, y, radius = circle["center_x"], circle["center_y"], circle["radius"]
-        if radius <= 0 or any(math.hypot(x - cx, y - cy) <= radius + r + 1e-6 for cx, cy, r in centers):
-            return None
-        centers.append((x, y, radius))
-    if any(row["arguments"].get("input_data", {}).get("closed") is not True for row in splines):
-        return None
-    affected = {row["id"] for row in operations[start:index + 1]}
-    if any(affected.intersection(result_dependencies(row["arguments"])) or sketch_name in json.dumps(
-            row["arguments"], ensure_ascii=False) for row in operations[index + 1:]):
-        return None
-    return sketch, splines
-
-
 def prefix_digest(operations):
     text = json.dumps(operations, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
@@ -1967,7 +1655,26 @@ async def save_partial_progress(artifact, operations, completed, results, planes
                         "summary": f"未生成临时快照，已核对活动文档并保留上一次有效快照。{exc.detail}"})
         return False
     if not same_document(await inspect_document(), expected):
-        raise HTTPException(409, "中途保存时活动文档发生变化。")
+        # A background preview may briefly own the active window after SaveAsCopy.
+        # Never open a path or select an ambiguous title to recover a checkpoint.
+        docs = await invoke("list_open_documents", {}, document_expected=expected)
+        matches = [doc for doc in docs.get("documents", [])
+                   if same_document(doc.get("path") or doc.get("title"), expected)]
+        if len(matches) != 1:
+            raise HTTPException(409, "中途保存时活动文档发生变化，无法唯一定位原文档。")
+        if not matches[0].get("is_active"):
+            await invoke("activate_document", {"input_data": {"title_or_path": expected}}, document_expected=expected)
+        if not same_document(await inspect_document(), expected):
+            raise HTTPException(409, "中途保存时活动文档发生变化，未能恢复原文档。")
+        anchor = operations[completed - 1]["id"]
+        report = results.get(anchor, {}).get("body_report")
+        if report and report.get("bodies"):
+            original = measured_bodies(report)
+            current = measured_bodies(await invoke("list_bodies", {}, document_expected=expected))
+            if (current.keys() != original.keys() or not same_document(await inspect_document(), expected)
+                    or any(not same_body_measurements(value, current[key]) for key, value in original.items())):
+                raise HTTPException(409, "快照后原文档的实体、体积或包围盒发生变化，保留上一份已验证快照。")
+        repairs.append({"step": anchor, "summary": "快照后已重新核实原文档。"})
     if not model.is_file() or not model.stat().st_size:
         raise HTTPException(502, "SolidWorks 未写出可恢复的中途模型。")
     state = {"completed": completed, "lastStep": operations[completed - 1]["id"],
@@ -2670,8 +2377,8 @@ async def review_saved_parts(result, artifact, service, tool):
     return {**({"modelSnapshots": snapshots} if snapshots else {}), **({"modelChecks": checks} if checks else {})}
 
 
-async def execute_sequence(plan, artifact, service, tool, phase, propose_repair=None, *, on_node=None,
-                           agent_attempts=0, on_part_preview=None, snapshot_artifact=None, on_verification=None):
+async def execute_sequence(plan, artifact, service, tool, phase, *, on_node=None,
+                           on_part_preview=None, snapshot_artifact=None, on_verification=None):
     if plan.get("resumeCheckpoint"):
         raise HTTPException(409, "已取消保存点回放，可用已保存的模型文件创建新任务。")
     validate_execution_graph(plan["operations"], plan.get("taskGraph"))
@@ -2683,14 +2390,9 @@ async def execute_sequence(plan, artifact, service, tool, phase, propose_repair=
         raise
     plan = {**plan, "operations": [dict(operation) for operation in plan["operations"]],
             "taskGraph": dict(plan.get("taskGraph") or {})}
-    async def ask_repair(context):
-        nonlocal agent_attempts
-        agent_attempts += 1
-        return await propose_repair({**context, "repairAttempt": agent_attempts})
-
     return await execute_sequence_attempt(
         plan, artifact, service, tool, phase, on_node=on_node,
-        ask_repair=ask_repair if propose_repair else None, on_part_preview=on_part_preview,
+        on_part_preview=on_part_preview,
         snapshot_artifact=snapshot_artifact or artifact, on_verification=on_verification,
     )
 
@@ -2721,7 +2423,7 @@ async def close_stage_parts(client, tool, initial_paths, stage_paths):
     return cleanup
 
 
-async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_node=None, ask_repair=None,
+async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_node=None,
                                    on_part_preview=None, snapshot_artifact=None, on_verification=None):
     operations = plan["operations"]
     bindings = plan.get("driveBindings", [])
@@ -2798,6 +2500,9 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
                     await connect(reconnect=True)
 
         validate_sequence(operations, catalog, allow_legacy_planes=True, legacy_result_prefix=len(operations))
+        contract = plan_contract(plan)
+        sketch_supports = {}
+        active_support = None
         geometry_guard = bool(plan.get("geometryGuard") and
                               any(row["tool"] in GUARDED_BODY_TOOLS for row in operations))
         if geometry_guard:
@@ -3019,14 +2724,12 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
         if on_node:
             on_node(None, "restored", set(results))
         index = 0
-        previous_failures = []
         while index < len(operations):
             operation = operations[index]
             step, name = operation["id"], operation["tool"]
             reading_source = index == 0 and "motionInputs" in plan
             if reading_source and (not assembly_copy or name != "list_components"):
                 raise HTTPException(409, "添加运动前必须先读取源总装副本的实例清单。")
-            failure = None
             normalized_edges = False
             guarded = geometry_guard and name in GUARDED_BODY_TOOLS
             referenced_bodies = {}
@@ -3035,8 +2738,6 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
             save_digest = None
             saved_model = None
             arguments = operation["arguments"]
-            document_verified = False
-            write_started = False
             source_arguments = operation["arguments"]
             try:
                 if not set(plan.get("taskGraph", {}).get(step, ())) <= results.keys():
@@ -3056,7 +2757,6 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
                             actual = await inspect_document()
                         if not same_document(actual, expected):
                             raise HTTPException(409, "SolidWorks 活动文档已切换，无法恢复并核实任务目标。")
-                document_verified = True
                 if name in ROUNDING_REPAIR_TOOLS:
                     queries = {op["id"]: op["arguments"] for op in operations[:index] if op["tool"] == "list_edges"}
                     producer = rounding_edge_reference(source_arguments, queries, legacy=True)
@@ -3081,6 +2781,7 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
                     source_arguments = ({"input_data": {**source_arguments["input_data"], "feature": scoped_arguments}}
                                         if compound_cut else scoped_arguments)
                 source_arguments = document_arguments(name, source_arguments, results=results)
+                source_arguments = closed_sketch_arguments(name, source_arguments, operations[:index], results)
                 arguments = convert(
                     source_arguments, set(results), set(), results, output_paths, Path(plan.get("inputFolder") or output_root))
                 package_paths = {}
@@ -3104,6 +2805,9 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
                 face_point = edge_query_face_point(arguments.get("input_data", arguments)) if name == "list_edges" else None
                 if face_point is None:
                     validate_arguments(catalog[name], arguments)
+                    if name == "transform_points":
+                        validate_transform_frames(arguments.get("input_data", arguments), None)
+                    check_cut(operation, arguments.get("input_data", arguments), slot_for(contract, operation, operations))
                 with activity("step", step):
                     plane_alias = (reuse_principal_plane(operation, arguments, operations[index + 1:], results)
                                    if (can_save_progress or geometry_guard) and name == "create_reference_plane" else None)
@@ -3119,6 +2823,8 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
                             raise failure
                         with activity("step", "_verify_body_targets"):
                             inputs = arguments.get("input_data", arguments)
+                            support = (inputs.get("sketch") if compound_cut else
+                                       sketch_supports.get((document_key, inputs.get("sketch_name"))))
                             if compound_cut:
                                 inputs = inputs["feature"]
                             before = await read_bodies()
@@ -3126,119 +2832,102 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
                                 if key not in before or not same_body_measurements(measured, before[key]):
                                     raise HTTPException(409, f"实体「{measured[0]}」的包络或体积已变化，无法确认它仍是原查询目标。")
                             targets = guarded_targets(before, name, inputs)
+                            check_cut_direction(slot_for(contract, operation, operations), inputs, support or {}, before)
                         if index > saved_count:
                             with activity("step", "_save_progress"):
                                 if await save_partial_progress(artifact, operations, index, results, created_planes, repairs,
                                                             invoke, inspect_document, expected):
                                     saved_count = index
-                    try:
-                        if face_point is not None:
-                            with activity("step", "_resolve_face_point"):
-                                result, face = await query_edges_at_point(arguments, face_point)
-                            repairs.append({"step": step, "summary": f"核对毫米坐标 {face_point}，按当前文档中的面 {face} 查询边。"})
-                        elif plane_alias:
-                            result = {"status": "success", "plane": {"name": plane_alias, "reused": True}}
-                            repairs.append({"step": step, "plane": plane_alias,
-                                            "summary": f"基准面与 {plane_alias} 共面，已直接引用现有基准面。"})
-                        elif geometry_guard and name == "open_model" and Path(
-                            arguments.get("input_data", arguments)["file_path"]
-                        ).suffix.casefold() == ".sldprt" and (
-                            arguments.get("input_data", arguments)["file_path"].casefold() not in written_outputs
-                        ):
-                            inputs = arguments.get("input_data", arguments)
-                            source = Path(inputs["file_path"]).resolve(strict=True)
-                            if source.suffix.lower() != ".sldprt" or not source.is_file():
-                                raise HTTPException(422, "实体范围校验只支持从 SolidWorks 零件文件创建工作副本。")
-                            result = {}
-                            write_started = True
-                            await open_working_copy({"path": str(source), "digest": digest(source)}, opened=result)
-                            document_key = step
-                            part_documents.add(step)
-                        else:
-                            inputs = arguments.get("input_data", arguments)
-                            if geometry_guard and name == "close_model" and inputs.get("save"):
-                                raise HTTPException(422, "请先用独立保存节点保存当前文档，再用 save=false 关闭。")
-                            if name in SAVE_TOOLS and (geometry_guard or saves_to_declared_output(operation, output_paths)):
-                                if not inputs.get("file_path"):
-                                    receipt = written_outputs.get(expected.casefold()) if expected else None
-                                    if not receipt or receipt[0] != document_key:
-                                        raise HTTPException(422, "首次保存该文档须用 $output 指定新文件。")
-                                    inputs = {**inputs, "file_path": expected}
-                                save_path = inputs["file_path"]
-                                target = Path(save_path)
-                                if target.exists() or target.is_symlink():
-                                    receipt = written_outputs.get(save_path.casefold())
-                                    if (target.is_symlink() or not receipt or receipt[0] != document_key
-                                            or digest(target) != receipt[1]):
-                                        raise HTTPException(409, f"输出文件已存在或已变化：{target.name}。请选择新的输出名。")
-                                    inputs = {**inputs, "overwrite": True}
-                                elif inputs.get("overwrite"):
-                                    inputs = {**inputs, "overwrite": False}
-                                arguments = {**arguments, "input_data": inputs} if "input_data" in arguments else inputs
-                                validate_arguments(catalog[name], arguments)
-                            if name == "save_file" and expected and "expected_document" in tool_input_properties(catalog, name):
-                                arguments = {**arguments, "input_data": {**inputs, "expected_document": expected}}
-                                validate_arguments(catalog[name], arguments)
-                            if name in SAVE_TOOLS and plan.get("initialLayout") and not written_outputs:
-                                from solidworks_mechanism_probe import initial_layout_failure
-                                with activity("step", "_verify_initial_layout"):
-                                    issue = await initial_layout_failure(plan["initialLayout"], expected, invoke)
-                                    if issue:
-                                        raise HTTPException(409, "MATE_FAILURE " + json.dumps(issue, ensure_ascii=False))
-                            if name in SAVE_TOOLS and plan.get("assemblyDependencies") and not dependencies:
-                                # Legacy plans only contain paths. Capture their versions before writing.
-                                dependencies = [{"path": p, "digest": await asyncio.to_thread(digest, Path(p))}
-                                                for p in plan["assemblyDependencies"]]
-                            if dependencies and name in SAVE_TOOLS:
-                                pinned = [plan["inputCheckpoint"], *dependencies] if stages else dependencies
-                                await asyncio.to_thread(verify_saved_files, pinned, phase="总装保存前")
-                            if bindings and name in SAVE_TOOLS:
-                                from solidworks_motion_drives import resolve_drives
-                                drive_mates = resolve_drives(bindings, created_drives, await read_drive_inventory())
-                            if step in drive_nodes:
-                                previous_mates = await read_drive_inventory()
-                            write_started = write_started or name not in READ_ONLY
-                            receipt = None
-                            if stages and name == "add_mate":
-                                pristine_working_parts.pop(expected.casefold(), None)
-                                receipt = await stages.batch(index, expected, client, tool, catalog, validate_arguments)
-                            result = (check_result(receipt) if receipt is not None else
-                                      await invoke(name, arguments, document_expected=expected))
-                            if step in drive_nodes:
-                                current_mates = await read_drive_inventory()
-                                new_names = current_mates.keys() - previous_mates.keys()
-                                if len(new_names) != 1 or not previous_mates.keys() <= current_mates.keys():
-                                    raise HTTPException(409, f"无法唯一确认 {step} 新增的原生驱动配合。")
-                                created_drives[step] = new_names.pop()
-                                result["driveMate"] = created_drives[step]
-                            if dependencies and name in SAVE_TOOLS:
-                                await asyncio.to_thread(verify_saved_files, dependencies, phase="总装保存后")
-                            if save_path:
-                                saved_file = Path(save_path)
-                                if saved_file.is_symlink() or not saved_file.is_file() or not saved_file.stat().st_size:
-                                    raise HTTPException(502, f"SolidWorks 未确认写出可用的文件：{saved_file.name}。")
-                                save_digest = digest(saved_file)
-                    except HTTPException as exc:
-                        failure = exc
-                        if (ask_repair or name != "create_sketch" or not re.search(
-                                r"Failed to select plane:.*not found in the document", str(exc.detail), re.I)):
-                            raise
-                        with activity("step", "repair_plane"):
-                            if not same_document(await inspect_document(), expected):
-                                raise HTTPException(409, "活动文档已切换，无法修复基准面。") from exc
-                            features = await invoke("list_features", {"input_data": {"max_assembly_depth": 0}},
-                                                    document_expected=expected)
-                            updated = sketch_plane_repair(step, arguments, exc.detail,
-                                                          features.get("features") or [], created_planes)
-                            if updated is None:
-                                failure = HTTPException(422, f"{exc.detail} 已核对特征树，无法唯一确定目标基准面。")
-                                raise failure from exc
-                            if not same_document(await inspect_document(), expected):
-                                raise HTTPException(409, "重试前活动文档已切换。") from exc
-                            validate_arguments(catalog[name], updated)
-                            result = await invoke(name, updated, document_expected=expected)
-                            repairs.append({"step": step, "reason": str(exc.detail),
-                                            "plane": updated.get("input_data", updated)["plane"]})
+                    if face_point is not None:
+                        with activity("step", "_resolve_face_point"):
+                            result, face = await query_edges_at_point(arguments, face_point)
+                        repairs.append({"step": step, "summary": f"核对毫米坐标 {face_point}，按当前文档中的面 {face} 查询边。"})
+                    elif plane_alias:
+                        result = {"status": "success", "plane": {"name": plane_alias, "reused": True}}
+                        repairs.append({"step": step, "plane": plane_alias,
+                                        "summary": f"基准面与 {plane_alias} 共面，已直接引用现有基准面。"})
+                    elif geometry_guard and name == "open_model" and Path(
+                        arguments.get("input_data", arguments)["file_path"]
+                    ).suffix.casefold() == ".sldprt" and (
+                        arguments.get("input_data", arguments)["file_path"].casefold() not in written_outputs
+                    ):
+                        inputs = arguments.get("input_data", arguments)
+                        source = Path(inputs["file_path"]).resolve(strict=True)
+                        if source.suffix.lower() != ".sldprt" or not source.is_file():
+                            raise HTTPException(422, "实体范围校验只支持从 SolidWorks 零件文件创建工作副本。")
+                        result = {}
+                        await open_working_copy({"path": str(source), "digest": digest(source)}, opened=result)
+                        document_key = step
+                        part_documents.add(step)
+                    else:
+                        inputs = arguments.get("input_data", arguments)
+                        if geometry_guard and name == "close_model" and inputs.get("save"):
+                            raise HTTPException(422, "请先用独立保存节点保存当前文档，再用 save=false 关闭。")
+                        if (name in PART_SAVE_TOOLS and document_key in part_documents and contract.get("size")
+                                and ("inspect_model_state" in catalog or "list_bodies" in catalog)):
+                            measured = await read_bodies()
+                            if len(measured) == 1:
+                                _, bounds, _ = next(iter(measured.values()))
+                                verify_size(contract, [bounds[i+3] - bounds[i] for i in range(3)])
+                        if name in SAVE_TOOLS and (geometry_guard or saves_to_declared_output(operation, output_paths)):
+                            if not inputs.get("file_path"):
+                                receipt = written_outputs.get(expected.casefold()) if expected else None
+                                if not receipt or receipt[0] != document_key:
+                                    raise HTTPException(422, "首次保存该文档须用 $output 指定新文件。")
+                                inputs = {**inputs, "file_path": expected}
+                            save_path = inputs["file_path"]
+                            target = Path(save_path)
+                            if target.exists() or target.is_symlink():
+                                receipt = written_outputs.get(save_path.casefold())
+                                if (target.is_symlink() or not receipt or receipt[0] != document_key
+                                        or digest(target) != receipt[1]):
+                                    raise HTTPException(409, f"输出文件已存在或已变化：{target.name}。请选择新的输出名。")
+                                inputs = {**inputs, "overwrite": True}
+                            elif inputs.get("overwrite"):
+                                inputs = {**inputs, "overwrite": False}
+                            arguments = {**arguments, "input_data": inputs} if "input_data" in arguments else inputs
+                            validate_arguments(catalog[name], arguments)
+                        if name == "save_file" and expected and "expected_document" in tool_input_properties(catalog, name):
+                            arguments = {**arguments, "input_data": {**inputs, "expected_document": expected}}
+                            validate_arguments(catalog[name], arguments)
+                        if name in SAVE_TOOLS and plan.get("initialLayout") and not written_outputs:
+                            from solidworks_mechanism_probe import initial_layout_failure
+                            with activity("step", "_verify_initial_layout"):
+                                issue = await initial_layout_failure(plan["initialLayout"], expected, invoke)
+                                if issue:
+                                    raise HTTPException(409, "MATE_FAILURE " + json.dumps(issue, ensure_ascii=False))
+                        if name in SAVE_TOOLS and plan.get("assemblyDependencies") and not dependencies:
+                            # Legacy plans only contain paths. Capture their versions before writing.
+                            dependencies = [{"path": p, "digest": await asyncio.to_thread(digest, Path(p))}
+                                            for p in plan["assemblyDependencies"]]
+                        if dependencies and name in SAVE_TOOLS:
+                            pinned = [plan["inputCheckpoint"], *dependencies] if stages else dependencies
+                            await asyncio.to_thread(verify_saved_files, pinned, phase="总装保存前")
+                        if bindings and name in SAVE_TOOLS:
+                            from solidworks_motion_drives import resolve_drives
+                            drive_mates = resolve_drives(bindings, created_drives, await read_drive_inventory())
+                        if step in drive_nodes:
+                            previous_mates = await read_drive_inventory()
+                        receipt = None
+                        if stages and name == "add_mate":
+                            pristine_working_parts.pop(expected.casefold(), None)
+                            receipt = await stages.batch(index, expected, client, tool, catalog, validate_arguments)
+                        result = (check_result(receipt) if receipt is not None else
+                                  await invoke(name, arguments, document_expected=expected))
+                        if step in drive_nodes:
+                            current_mates = await read_drive_inventory()
+                            new_names = current_mates.keys() - previous_mates.keys()
+                            if len(new_names) != 1 or not previous_mates.keys() <= current_mates.keys():
+                                raise HTTPException(409, f"无法唯一确认 {step} 新增的原生驱动配合。")
+                            created_drives[step] = new_names.pop()
+                            result["driveMate"] = created_drives[step]
+                        if dependencies and name in SAVE_TOOLS:
+                            await asyncio.to_thread(verify_saved_files, dependencies, phase="总装保存后")
+                        if save_path:
+                            saved_file = Path(save_path)
+                            if saved_file.is_symlink() or not saved_file.is_file() or not saved_file.stat().st_size:
+                                raise HTTPException(502, f"SolidWorks 未确认写出可用的文件：{saved_file.name}。")
+                            save_digest = digest(saved_file)
                     if guarded:
                         with activity("step", "_verify_body_changes"):
                             info = result.get("model_info") or {}
@@ -3265,6 +2954,16 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
                     if mismatch:
                         raise HTTPException(409, "MATE_FAILURE " + json.dumps(mismatch, ensure_ascii=False)
                                             + " 距离限位将组件移到了设计初态的另一侧。")
+                if name == "create_sketch":
+                    active_support = arguments.get("input_data", arguments)
+                elif name == "exit_sketch" and active_support:
+                    final_name = (result.get("sketch") or {}).get("name")
+                    if final_name:
+                        sketch_supports[document_key, final_name] = active_support
+                    active_support = None
+                elif name in EXPLICIT_DOCUMENT_START or name in {"close_model", "activate_document"}:
+                    active_support = None
+                verify_step(contract, operation, result, operations)
                 verify_feature_change(operation, result, operations[index+1:])
                 if normalized_edges:
                     repairs.append({"step": step, "summary": "从已限定实体或面的完整边查询中提取了选择器字符串。"})
@@ -3401,94 +3100,6 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
                         and intersecting_sketch_contours(operations[:index])):
                     detail = f"{detail} 草图中发现圆与其他轮廓相交。可修剪为一个闭合轮廓，或把中心毂和辐条拆成独立草图与特征。"
                 message = f"步骤 {step}（{name}）失败，已完成 {len(results)} 项。{detail}"
-                if on_node:
-                    on_node(step, "failed", message)
-                native_rejection = failure is exc and any(token in str(detail) for token in {
-                    "create_revolve": ("neither a sketch line's id", "Failed to select sketch"),
-                    "create_cut_revolve": ("neither a sketch line's id", "Failed to select sketch"),
-                    "create_cut_extrude": ("Cut preflight: rectangular sketch",),
-                    "create_sketch": ("Failed to select plane:",),
-                    "create_extrusion": ("Failed to select sketch", "failed BossExtrude CheckFeatureUse (",
-                                         "SolidWorks feature count unchanged after failed insertion."),
-                    "create_loft": ("Failed to select loft profile sketch", "Failed to select loft guide curve",
-                                    "failed the SolidWorks sketch check", "cannot intersect profile",
-                                    "SolidWorks feature count unchanged after failed insertion."),
-                    "create_reference_plane": ("Failed to select reference plane/face:", "Failed to select axis"),
-                    "add_fillet": ("Failed to select edge", "No face passes through"),
-                    "add_chamfer": ("Failed to select edge", "No face passes through"),
-                }.get(name, ()))
-                known_no_write = (document_verified and step not in results and (
-                    not write_started or native_rejection
-                ))
-                repair_context = {
-                    "step": step, "index": index, "tool": name, "arguments": arguments, "definition": catalog.get(name),
-                    "plannedArguments": operation["arguments"], "knownPlanes": created_planes,
-                    "previousFailures": list(previous_failures),
-                    "savedThrough": operations[saved_count - 1]["id"] if saved_count else None,
-                    "error": message, "design": operation.get("description", ""),
-                    "dependencies": plan.get("taskGraph", {}).get(step, []),
-                    "completedSteps": list(results), "activeDocument": expected,
-                    "writtenOutputs": list(written_outputs), "_catalog": catalog, "_geometry_guard": geometry_guard,
-                    "_task": {**plan, "operations": operations}, "_results": results,
-                    **({"resultReferenceError": exc.spec,
-                        "verifiedResultReference": verified_feature_reference(exc.spec, operations, results)}
-                       if isinstance(exc, ResultReferenceError) else {}),
-                }
-                if ask_repair and not (plan.get("assemblyDependencies") and (name == "add_mate" or name in SAVE_TOOLS)):
-                    can_retry_live = known_no_write and not is_transport_error(exc)
-                    with activity("step", "_agent_repair_attempt") as event:
-                        try:
-                            async def inspect_live(sections):
-                                readings = {}
-                                for section in sections:
-                                    query = STAGE_INVENTORY.get(section)
-                                    if section == "geometry":
-                                        query = ("verify_model", {"input_data": {}}, ("measured",), None)
-                                    if query and query[0] in catalog:
-                                        try:
-                                            value, count = await read_checkpoint_section(client, tool, expected, section, query,
-                                                                                        wait_seconds=12)
-                                            readings[section] = {"items": value, "count": count}
-                                        except (HTTPException, TimeoutError, ConnectionError, EOFError) as error:
-                                            readings[section] = {"error": getattr(error, "detail", str(error))}
-                                return readings
-
-                            if on_node:
-                                on_node(step, "repairing", message)
-                            proposal = await ask_repair({
-                                **repair_context, "recoveryMode": "live" if can_retry_live else "diagnosis",
-                                **({"_inspect_live": inspect_live} if expected else {}),
-                            })
-                            if isinstance(proposal, dict) and proposal.get("edits") and can_retry_live and not proposal.get("blocked_on"):
-                                if not same_document(await inspect_document(), expected):
-                                    if on_node:
-                                        on_node(step, "repair_draft", {**proposal, "blocked_on": "执行前活动文档已切换。"})
-                                    raise HTTPException(409, "活动文档已切换。")
-                                updated = revise_pending_operations(
-                                    operations, index, proposal["edits"], catalog, output_paths,
-                                    graph=plan["taskGraph"], geometry_guard=geometry_guard,
-                                )
-                                if updated[index]["id"] == step and any(row["step"] == step and row["tool"] == updated[index]["tool"]
-                                       and row["arguments"] == updated[index]["arguments"] for row in previous_failures):
-                                    raise HTTPException(422, "已尝试过相同的修订。")
-                                previous_failures.append({"step": step, "tool": name,
-                                                          "arguments": operation["arguments"], "error": message})
-                                apply_pending_operations(plan, index, updated, on_node, proposal["reason"])
-                                repairs.append({"step": step, "summary": proposal["reason"]})
-                                event["detail"] = proposal["reason"]
-                                continue
-                            if isinstance(proposal, dict) and proposal.get("edits"):
-                                if on_node:
-                                    on_node(step, "repair_draft", proposal)
-                                message += f" 已生成修复任务草案。执行前需核对：{proposal.get('blocked_on') or '目标文档和写入状态'}。"
-                            elif isinstance(proposal, dict) and proposal.get("unable"):
-                                message += f" 修复智能体判断：{proposal['unable']}"
-                            else:
-                                message += " 修复智能体未返回可执行的修订。"
-                            event.update(status="failed", detail=message)
-                        except (HTTPException, ValueError, TypeError) as error:
-                            message += f" 修复建议未能执行：{getattr(error, 'detail', str(error))}"
-                            event.update(status="failed", detail=message)
                 discarded_assembly = False
                 if (geometry_guard and private_document and expected) or (
                         plan.get("assemblyDependencies") and expected and document_key in assembly_documents

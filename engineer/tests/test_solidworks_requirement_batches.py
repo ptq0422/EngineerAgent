@@ -131,7 +131,7 @@ def test_batch_resume_and_assembly_ids(tmp_path):
         rows = []
         for name in batch["parts"] if kind != "assembly" else ["Fixture"]:
             frame, label, spec = {"parts": ("part", "长度", "10"), "origins": ("assembly", "原点", "X=10，Z=10"),
-                                  "assembly": ("motion", "行程", "10")}[kind]
+                                  "assembly": ("assembly", "装配高度", "10")}[kind]
             rows.append(dict(target=name, frame=frame, source_ids=["ref1"],
                              items=[dict(parameter=label, specification=spec)]))
         return json.dumps(dict(groups=rows, conditions=[], issues=[]))
@@ -150,11 +150,11 @@ def test_batch_resume_and_assembly_ids(tmp_path):
         assert len([k for k in calls if k[0] == "parts"]) == 9
         rows = static["parameters"]
         assert [r["target"] for r in rows[:32]] == names
-        assert [r["id"] for r in rows] == [f"P{i:03d}" for i in range(1, 65)]
-        assert all(r["frame"] == "assembly" and r["specification"] == "X=10，Z=10" for r in rows[32:])
+        assert [r["id"] for r in rows] == [f"P{i:03d}" for i in range(1, 66)]
+        assert all(r["frame"] == "assembly" and r["specification"] == "X=10，Z=10" for r in rows[32:64])
         assert all("rule" not in r and "observation" not in r for r in rows)
         assert static["conditions"] == [dict(parameter="长度单位", specification="mm")]
-        assert motion["parameters"][0]["id"] == "P065"
+        assert not motion["parameters"] and rows[-1]["parameter"] == "装配高度"
         before = len(calls)
         assert len(asyncio.run(analyze("parallel"))["parameters"]) == 32
         assert {k for k, _ in calls[before:]} == {"parts"}

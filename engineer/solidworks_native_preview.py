@@ -103,7 +103,8 @@ async def capture_native_preview(studies, result, folder, service, tool, publish
             spec = MotionStudy.model_validate(raw)
             positions = spec.positions()
             mid = positions.index(round(spec.initial, 9))
-            run.update(kind=spec.kind, driverPart=spec.driver, axis=spec.axis, direction=spec.direction, total=len(positions),
+            run.update(kind=spec.kind, driverPart=spec.driver, referencePart=spec.reference, initialIndex=mid + 1,
+                       axis=spec.axis, direction=spec.direction, total=len(positions),
                        start=spec.start, end=spec.end)
             if placement.get("driveMates") is not None:
                 run["driveMates"] = placement["driveMates"].get(run["id"], {})
@@ -130,3 +131,51 @@ async def capture_native_preview(studies, result, folder, service, tool, publish
             run["warnings"].append(str(exc)[:220])
     await asyncio.to_thread(check_inventory_version, reference)
     return {"snapshot": reference["digest"], "runs": runs}
+
+async def review_tracks(plan, delivery, publish):
+    """Use only solver readbacks, never commanded positions or the nominal initial coordinate."""
+    from pathlib import Path
+    from solidworks_checklist_review import review
+
+    table = plan["modelRequirements"]
+    requirements = {row["id"]: row for row in table["parameters"]}
+    reference = {**delivery["assemblyReference"], "dependencies": [
+        {"path": p["path"], "digest": delivery["componentVersions"][p["id"]]} for p in delivery["parts"]
+    ]}
+    inventory, actuals = {}, {}
+    for run in delivery["nativePreview"]["runs"]:
+        frames = [f for f in run["frames"] if f.get("reached") and "actual" in f]
+        initial = next((f for f in frames if f["index"] == run.get("initialIndex")), None)
+        if not initial or len(frames) < 2 or run.get("snapshot") != reference["digest"]:
+            continue
+        key = run["id"]
+        readings = []
+        unit = "mm" if run["kind"] == "linear" else "deg"
+        driver = run.get("driver") or run["driverPart"]
+        anchor = run.get("reference") or run["referencePart"]
+        label = f"{run['name']} · {driver} 相对 {anchor} · {run['axis']}轴"
+        readings_label = f"{label} · 保存初态为第 {frames.index(initial)+1} 个采样点"
+        readings.append({"label": readings_label, "role": "drive", "unit": unit, "actual": [
+            run["direction"] * (f["actual"] - initial["actual"]) for f in frames]})
+        priority = (driver, anchor, run.get("follower"))
+        for instance in sorted(run["instances"], key=lambda i: i["name"] not in priority):
+            name = instance["name"]
+            poses = [f["transforms"][name] for f in frames]
+            readings.append({"label": f"{label} · {name} ({instance['part']})", "role": "poses", "unit": "",
+                             "actual": [{"origin_mm": [1000*x for x in t[9:12]], "rotation": t[:9]} for t in poses]})
+        model = inventory[key] = {"track": True, "document": Path(reference["path"]).name,
+                                  "readings": readings, "errors": run["warnings"],
+                                  "incomplete": bool(run["warnings"]) or len(frames) != run["total"]}
+        for i, item in enumerate(readings):
+            item.update(id=f"{key}.{i+1}", kind="原生运动采样")
+            actuals[item["id"]] = {**item, "model": key, "document": model["document"],
+                                   "snapshot": reference["digest"], "measurement": item["label"]}
+    if not inventory:
+        return [{**r, "passed": None, "status": "missing", "detail": "未取得可比较的运动采样。"}
+                for r in requirements.values()]
+    log = []
+    reports = await review(requirements, table["conditions"], inventory, actuals, plan.get("repairProfile"),
+                           None, lambda rows: publish(f"核对运动采样 · {len(rows)}/{len(requirements)}"), log)
+    await asyncio.to_thread(check_inventory_version, reference)
+    delivery["nativePreview"]["review"] = log
+    return [reports[k] for k in requirements]

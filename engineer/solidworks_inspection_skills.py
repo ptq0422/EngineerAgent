@@ -9,6 +9,7 @@ _METHODS = {"geometry": "尺寸与空间关系", "bores": "孔槽与贯通", "ge
             "assembly": "装配与接口", "scope": "姿态与运动",
             "motion": "运动工况与测项", "motion-diagnosis": "机构故障定位"}
 _REVIEW = {
+    "decision_coverage": ("判定缺失", "先依据已采集的读数重新判定本项。"),
     "axial_fixed": ("轴向约束", "读取两实例间未抑制的原生端面重合配合，核对法向与指定轴。"),
     "configuration": ("配置不匹配", "读取零件活动配置与实例引用配置，在同一配置下重新取证。"),
     "component_state": ("组件状态", "核对实例抑制状态、未保存修改和引用文件。"),

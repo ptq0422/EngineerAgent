@@ -694,10 +694,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                 Path(inputs["file_path"]).write_bytes(b"exported")
             return {"status": "success"}
 
-        with (patch.object(self.app, "service", service), patch.object(self.app, "tool", tool),
-              patch.object(self.app, "propose_solidworks_repair", AsyncMock()) as repair):
+        with patch.object(self.app, "service", service), patch.object(self.app, "tool", tool):
             await self.runtime.run(task)
-            repair.assert_not_called()
         finished = self.store.get(self.owner, task["id"])
         self.assertEqual("completed", finished["status"])
         self.assertEqual(["create_assembly", "insert_component", "save_file", "export_step", "open_model",
@@ -2815,7 +2813,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             task = (await self.app.chat(body))["engineeringTask"]
         self.assertEqual("awaiting_confirmation", task["status"])
         self.assertEqual("static", task["plan"]["stageKind"])
-        self.assertEqual([], task["plan"]["motionIntent"]["parameters"])
+        self.assertNotIn("motionIntent", task["plan"])
         self.assertEqual([], task["plan"]["modelRequirements"]["parameters"])
         self.assertNotIn("modelCheckRequest", task["plan"])
         self.assertEqual(6, len(task["plan"]["operations"]))

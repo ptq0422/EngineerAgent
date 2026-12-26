@@ -33,6 +33,7 @@ from solidworks_motion_drives import DriveBinding, RigidGroup, apply_mechanism, 
 from solidworks_mechanism import AssemblyVerification, JointRecipe, compile_joints, placement_spec, probe_spec
 from solidworks_requirement_acceptance import accept_required_parameters
 from solidworks_graph import compile_graph, group_native_calls
+from solidworks_geometry_guard import check_cut, part_contract, slot_for, verify_snapshot
 from solidworks_live_preview import LivePartPreview, live_mesh_path
 from solidworks_tools import (
     AssemblyDraftDiscarded,
@@ -577,6 +578,13 @@ async def plan_unit(job, manifest, catalog, *, components=(), recovery=None):
                         job["motions"], selected_source, candidate["operations"], draft.drives)
                 else:
                     validate_motion_build(job.get("motions", ()), candidate["operations"])
+            if not components:
+                contract = part_contract(job, manifest.get("solidworks_requirements", {}).get("parameters", ()))
+                if contract:
+                    candidate["partGeometry"] = contract
+                    for op in candidate["operations"]:
+                        args = op["arguments"]
+                        check_cut(op, args.get("input_data", args), slot_for(contract, op, candidate["operations"]))
             accepted = candidate
         except (HTTPException, ValueError) as exc:
             submission_error = str(getattr(exc, "detail", exc))[:700]
@@ -657,7 +665,8 @@ async def plan_unit(job, manifest, catalog, *, components=(), recovery=None):
            + "在设计初态保存。零件已独立保存和校验，rebuild_model 只重建总装顶层，top_level_only=true。"
            "仅核对初态的静态规格。"
            "总装保存后由后台生成选定的工程图和 PDF，无须查询或提交绘图工具。" if components else
-           '草图节点 id 和 sketch_name 分开指定，退出草图后通过 {"$result":"sk1#/sketch/name"} 引用 id 为 sk1 的实际草图名。' +
+           'create_sketch 填写 sketch_name。编辑时引用创建节点；退出后用 {"$result":"close1#/sketch/name"}，'
+           '其中 close1 是 exit_sketch 的节点 id。切槽前区分贯通轴与开口面法向，沿开口面法向限深时使用 Blind。' +
            CIRCLE_INPUT_GUIDANCE + PLANE_REFERENCE_GUIDANCE +
            "实体放样先统一所有截面的世界坐标、同源轮廓、起点、绕向和边段对应，再按高程单调排列。"
            "采用凸多边形外偏置时，分型面可在基准草图中用 add_sketch_entities 的 rounded_polygon，"
@@ -947,7 +956,7 @@ async def diagnose_mechanism(unit, probe, plan):
     return "按已有记录复核失败节点、初态与配合方向，保存前检查干涉，保存后在副本复测随动。"
 
 
-async def execute_parallel_build(task, artifact, service, tool, phase, update, *, repair_callback=None, on_verification=None):
+async def execute_parallel_build(task, artifact, service, tool, phase, update, *, on_verification=None):
     manifest = {**task["plan"]["parallelBuild"], "engineering_parameters": task.get("parameters", []),
                 "solidworks_requirements": task["plan"].get("modelRequirements", {}),
                 "planning_conversation": task["plan"].get("planningConversation", []),
@@ -1004,6 +1013,7 @@ async def execute_parallel_build(task, artifact, service, tool, phase, update, *
         hints = result.get("featureLocators", ())
         interfaces = {row["requirement"] for row in (assembly or {}).get("interfaces", ())}
         local = [] if motion_task else select_part_rows(job, parameters, hints, interfaces)
+        contract = {} if motion_task else part_contract(job, parameters)
         try:
             scoped = partial(service, solidworks_worker=worker)
             snapshot = await collect_part_snapshot(job, output, local, scoped, tool, report_folder)
@@ -1017,12 +1027,14 @@ async def execute_parallel_build(task, artifact, service, tool, phase, update, *
             update(key, inspectionDigest=output["inspectionDigest"], inspection={"total": len(rows), "passed": sum(r["passed"] is True for r in rows),
                                     "failed": sum(r["passed"] is False for r in rows)})
         except (HTTPException, OSError, ValueError, TimeoutError, EOFError) as exc:
-            if key in pins:
+            if key in pins or contract:
                 raise
             logger.warning("Part inspection will retry at delivery: %s", exc)
             update(key, inspection={"retry": True})
+        else:
+            verify_snapshot(contract, snapshot.get("raw", {}))
 
-    def restore_cache(key, ref, output):
+    def restore_cache(job, key, ref, output):
         parent = project.get("parent") or manual.get("sourceId")
         if not parent:
             return False
@@ -1043,6 +1055,8 @@ async def execute_parallel_build(task, artifact, service, tool, phase, update, *
                     or not same_document(data["path"], ref["path"])
                     or not same_document(data["raw"]["model_path"], ref["path"])):
                 return False
+            parameters = manifest["solidworks_requirements"].get("parameters", ())
+            verify_snapshot(part_contract(job, parameters), data["raw"])
             shutil.copyfile(receipt, report_folder / receipt.name)
         except (OSError, ValueError, KeyError, TypeError):
             return False
@@ -1061,7 +1075,7 @@ async def execute_parallel_build(task, artifact, service, tool, phase, update, *
                **({"inspection": None, "inspectionDigest": None, "evidenceReused": False,
                    "versionOnly": version_only} if motion_task else {}))
         try:
-            cached = not motion_task and await asyncio.to_thread(restore_cache, key, ref, output)
+            cached = not motion_task and await asyncio.to_thread(restore_cache, job, key, ref, output)
             need_preview = (not motion_task and not retry_unit and not live_mesh_path(artifact, key).exists()
                             and "export_stl" in catalog)
             if motion_task and components:
@@ -1150,14 +1164,6 @@ async def execute_parallel_build(task, artifact, service, tool, phase, update, *
     async def build_unit(job, key, *, components):
         trace = SolidWorksTrace(report_folder / f"{key}.trace")
         token = CURRENT_TRACE.set(trace)
-        repair_calls = 0
-        propose = repair_callback(task["plan"].get("repairProfile"), trace) if repair_callback else None
-
-        async def propose_repair(context):
-            nonlocal repair_calls
-            repair_calls += 1
-            return await propose(context)
-
         async def prepare(unit, **options):
             async with preparation:
                 return await plan_unit(unit, manifest, catalog, components=components, **options)
@@ -1258,18 +1264,14 @@ async def execute_parallel_build(task, artifact, service, tool, phase, update, *
                         done.add(node)
                     elif status == "failed":
                         failure.update(node=node, error=str(detail))
-                    elif status == "replanned":
-                        plan.update(operations=detail["operations"], taskGraph=detail["taskGraph"])
-                        track_plan()
-                    if node and status in {"running", "completed", "failed", "repairing"}:
+                    if node and status in {"running", "completed", "failed"}:
                         state = node_states.setdefault(node, {})
                         state["status"] = status
                         if status == "running":
                             state["attempts"] = state.get("attempts", 0) + 1
                         if status == "failed" and detail:
                             state["detail"] = str(detail)[:600]
-                    next_status = "repairing" if status in {"repairing", "replanned"} else "modeling"
-                    update(key, operation=node, operationStatus=status, done=len(done), status=next_status,
+                    update(key, operation=node, operationStatus=status, done=len(done), status="modeling",
                            nodeStates=node_states)
 
                 async def verification_phase(status):
@@ -1285,8 +1287,6 @@ async def execute_parallel_build(task, artifact, service, tool, phase, update, *
                         snapshot_artifact=artifact,
                         on_part_preview=snapshot,
                         **({"on_verification": on_verification} if components and on_verification else {}),
-                        **({"propose_repair": propose_repair, "agent_attempts": repair_calls}
-                           if propose and "driveBindings" not in plan else {}),
                     )
                 except DirtyMotionSource:
                     raise
