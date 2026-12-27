@@ -24,12 +24,13 @@ function forward(path: string, build: (body: Record<string, any>, userId: string
   };
 }
 
-const deleteLibraryFile: ActionHandler = async ({ body }) => {
+const deleteLibraryFile: ActionHandler = async ({ body, request }) => {
   const kind = libraryKind(body.kind ?? (body.action === "delete-standard" ? "cad" : null));
   if (!kind || typeof body.name !== "string" || !accepted(kind, body.name)) return invalid();
   const entry = await libraryFile(kind, body.name);
   if (!entry) return respond({ error: "找不到该资料文件。" }, 404);
   await unlink(entry.path);
+  await callLocalAgent("/document-ir", {kind}, request.signal, 3000);
   return respond({ deleted: body.name });
 };
 
@@ -166,6 +167,7 @@ export const ACTIONS: Record<string, ActionHandler> = {
   "choose-workspace": chooseWorkspace,
   "create-project-workspace": createProjectWorkspace,
   "open-output": openOutput,
+  "document-ir": forward("/document-ir", ({kind, name, offset, retry, view}) => ({kind, name, offset, retry, view})),
   "standards": searchStandards,
   "components": searchComponents,
   "validate-components": validateComponents,
@@ -220,5 +222,7 @@ export async function handleUpload(request: NextRequest): Promise<Response> {
       await writeFile(resolve(root, templateProfileName(file.name)), profileBytes, { flag: "wx" });
     } catch (error) { await unlink(resolve(root, file.name)).catch(() => undefined); throw error; }
   }
+  const library = libraryKind(kind);
+  if (library) await callLocalAgent("/document-ir", {kind: library, name: file.name}, request.signal, 3000);
   return respond({ name: file.name }, 201);
 }

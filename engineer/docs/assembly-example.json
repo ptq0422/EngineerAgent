@@ -1,0 +1,20 @@
+{
+  "schema_version": "engineering-assembly/1",
+  "definitions": [
+    {"id": "A", "name": "轴系", "kind": "assembly", "revision": "1"},
+    {"id": "B", "name": "支撑组件", "kind": "assembly", "revision": "1"},
+    {"id": "P", "name": "轴承", "kind": "part", "revision": "2", "features": {"bore": "内孔"}},
+    {"id": "S", "name": "传动轴", "kind": "part", "revision": "1", "features": {"l": "左轴颈", "r": "右轴颈"}}
+  ],
+  "occurrences": [
+    {"id": "root", "definition": "A", "name": "轴系总成"},
+    {"id": "support", "parent": "root", "definition": "B", "name": "支撑"},
+    {"id": "shaft", "parent": "root", "definition": "S", "name": "主轴"},
+    {"id": "left", "parent": "support", "definition": "P", "name": "左轴承"},
+    {"id": "right", "parent": "support", "definition": "P", "name": "右轴承"}
+  ],
+  "interfaces": [
+    {"id": "I1", "name": "左端同轴", "relation": "concentric", "a": {"occurrence": "left", "feature": "bore"}, "b": {"occurrence": "shaft", "feature": "l"}},
+    {"id": "I2", "name": "右端同轴", "relation": "concentric", "a": {"occurrence": "right", "feature": "bore"}, "b": {"occurrence": "shaft", "feature": "r"}}
+  ]
+}

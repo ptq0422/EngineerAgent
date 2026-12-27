@@ -1,0 +1,27 @@
+.ir-open { background: none; border: 0; text-align: left; padding: 0; width: fit-content; overflow-wrap: anywhere; }
+.ir-open:hover { text-decoration: underline; }
+.ir-reader { margin: auto; padding: 0; width: min(960px,94vw); max-height: 90dvh; border-radius: 16px; color: var(--text-primary); background: var(--surface-panel); border: 1px solid var(--border-default); box-shadow: 0 24px 72px #10203024; }
+.ir-reader[open] { display: flex; flex-direction: column; }
+.ir-reader::backdrop { background: #15223865; }
+.ir-reader header,.ir-reader footer,.ir-reader nav,.ir-meta { display:flex; align-items:center; gap:12px; flex-wrap:wrap; padding:14px 24px; }
+.ir-reader header>div { flex:1; min-width: 120px; }
+.ir-reader h2 { font-size:18px; margin:5px 0 0; overflow-wrap:anywhere; }
+.ir-reader h3 { margin:6px 0; font-size:16px; }
+.ir-reader small,.ir-meta { color:var(--text-tertiary); font-size:12px; }
+.ir-reader a,.ir-reader button { font-size:13px; cursor:pointer; }
+.ir-reader button:disabled { opacity:.45; cursor:default; }
+.ir-reader nav { gap:6px; border-bottom:1px solid var(--border-subtle); }
+.ir-reader nav button { border:0; background:transparent; }
+.ir-reader nav button[aria-pressed=true] { background:#d8efe8; color:#145e52; font-weight:600; }
+.ir-meta { background:var(--surface-subtle); padding-block:8px; gap:6px; }
+.ir-meta button { margin-left:auto; }
+.ir-list { overflow:auto; overscroll-behavior:contain; min-height:130px; height:55dvh; }
+.ir-list section { padding:14px 24px; border-bottom:1px solid var(--border-subtle); overflow-wrap:anywhere; }
+.ir-list section[data-selected=true] { background:var(--surface-hover); box-shadow:inset 4px 0 #379989; }
+.ir-list section button { margin-left:12px; padding:2px 5px; border:0; font-size:12px; color:var(--text-secondary); }
+.ir-list p { margin:6px 0 0; white-space:pre-wrap; line-height:1.65; }
+.ir-reader>p { padding:20px 24px; }
+.ir-cells { display:flex; overflow:auto; margin-top:6px; }
+.ir-cells span { min-width:7em; flex:1; padding:8px; border:1px solid var(--border-default); }
+.ir-reader footer { justify-content:center; font-size:13px; border-top:1px solid var(--border-subtle); }
+@media(max-width:560px){.ir-reader header,.ir-reader nav,.ir-meta,.ir-list section { padding:8px 12px; } .ir-reader nav { max-height:16dvh; overflow:auto; }}

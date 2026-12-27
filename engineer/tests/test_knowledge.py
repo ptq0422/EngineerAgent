@@ -32,6 +32,7 @@ class OfflineModel:
 
 @pytest.fixture
 def model(tmp_path, monkeypatch):
+    monkeypatch.setattr("engineering_kg.store.CACHE", tmp_path / "ir")
     model = OfflineModel()
     monkeypatch.setattr(library, "ROOT", tmp_path)
     monkeypatch.setattr(library, "STORE", tmp_path / "db")
@@ -52,10 +53,14 @@ def test_libraries_and_legacy_paths(model, tmp_path):
     (tmp_path / "wps" / "guide.md").write_text("bearing")
     (tmp_path / "design" / "bad.pdf").write_bytes(b"not PDF")
     assert search("cad")["hits"] == [
-        {"name": "code.txt", "section": "正文", "text": "limits", "kind": "standards"}]
-    assert search("wps") == {"hits": [
-        {"name": "guide.md", "section": "正文", "text": "bearing", "kind": "design"}],
-        "skipped": ["bad.pdf"]}
+        {"name": "code.txt", "section": "正文", "text": "limits", "kind": "standards"}
+    ]
+    assert search("wps") == {
+        "hits": [
+            {"name": "guide.md", "section": "正文", "text": "bearing", "kind": "design"}
+        ],
+        "skipped": ["bad.pdf"],
+    }
     assert [item["kind"] for item in search("all")["hits"]] == ["design", "standards"]
     assert model.writes == 2
 
@@ -94,14 +99,34 @@ def test_partial_index_rebuild_and_top_five(model, tmp_path):
     assert model.writes == count * 2
 
 
-def test_skip_over_limit_until_content_changes(model, tmp_path, monkeypatch):
+def test_long_document_batches_resume(model, tmp_path):
     path = tmp_path / "standards" / "long.md"
-    path.write_text("oversized")
-    with monkeypatch.context() as context:
-        context.setattr("knowledge_parser.sections", lambda path: (("page", "text") for _ in range(181)))
-        assert search("standards") == {"hits": [], "skipped": ["long.md"]}
+    path.write_text("row\n" * 190 + "bearing")
+    hit = search("standards")["hits"][0]
+    assert hit["text"].endswith("bearing") and hit["block"] == 129
+    assert model.writes == 3
     knowledge_base.cache_clear()
-    assert search("standards")["skipped"] == ["long.md"]
-    assert model.writes == 0
+    assert not search("standards")["skipped"]
+    assert model.writes == 3
     path.write_text("short")
     assert search("standards")["hits"][0]["text"] == "short"
+    assert model.writes == 4
+
+
+def test_interrupted_batch_reuses_completed_rows(model, tmp_path, monkeypatch):
+    path = tmp_path / "standards" / "parts.md"
+    path.write_text("part\n" * 128 + "bearing")
+    original = model.embed_documents
+
+    async def interrupted(texts, **kwargs):
+        if model.writes:
+            raise RuntimeError("offline")
+        return await original(texts, **kwargs)
+
+    with monkeypatch.context() as context:
+        context.setattr(model, "embed_documents", interrupted)
+        with pytest.raises(HTTPException):
+            search("standards")
+    assert model.writes == 1
+    assert search("standards")["hits"][0]["block"] == 129
+    assert model.writes == 3

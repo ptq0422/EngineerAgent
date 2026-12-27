@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState, type DragEvent, type FormEvent } from "react";
+import { DocumentReader, useDocuments } from "./reader";
 import ResourcePage from "../components/resource-page";
 import { ResourceLink } from "../components/workbench-navigation";
 import Button from "../components/ui/button";
@@ -8,7 +9,7 @@ import EmptyState from "../components/ui/empty-state";
 import Icon from "../components/ui-icon";
 import { engineering } from "../lib/engineering-client";
 
-type Hit = { name: string; section: string; text: string };
+type Hit = { block?: number; name: string; section: string; text: string };
 type SearchResult = { query: string; hits?: Hit[]; skipped?: string[]; error?: string };
 const libraries = { standards: "规范库", design: "设计知识库" } as const;
 type Library = keyof typeof libraries;
@@ -57,6 +58,8 @@ export default function KnowledgeLibrary() {
 
 function LibraryContents({ kind }: { kind: Library }) {
   const [files, setFiles] = useState<string[] | null>(null);
+  const [opened, setOpened] = useState<{name:string; block?:number} | null>(null);
+  const { states, refresh, notice } = useDocuments(kind, files);
   const [loadError, setLoadError] = useState("");
   const [reload, setReload] = useState(0);
   const [query, setQuery] = useState("");
@@ -161,6 +164,8 @@ function LibraryContents({ kind }: { kind: Library }) {
   }
 
   return <div className="knowledge-layout">
+    {opened && <DocumentReader name={opened.name} block={opened.block} kind={kind} url={fileUrl(kind, opened.name)}
+      onExit={() => {setOpened(null); refresh();}} />}
       <div className="resource-surface">
         <section className="resource-group" aria-labelledby="standards-title">
           <div className="resource-section-head"><h2 id="standards-title">{libraries[kind]}</h2>
@@ -182,7 +187,7 @@ function LibraryContents({ kind }: { kind: Library }) {
               action={<Button size="sm" onClick={() => { setQuery(""); setResult(null); }}>清除筛选</Button>} />}
             {!!currentResult.skipped?.length && <p className="resource-muted">未能索引正文的文件：{currentResult.skipped.join("、")}</p>}
             {hits?.map((hit, index) => <article className="knowledge-hit" key={index} data-tutorial-target="knowledge-hit">
-              <div><h4>{hit.name}</h4>{hit.section && <p className="resource-muted">{hit.section}</p>}</div>
+              <div><h4><button className="ir-open" onClick={() => setOpened(hit)}>{hit.name}</button></h4>{hit.section && <p className="resource-muted">{hit.section}</p>}</div>
               <a href={fileUrl(kind, hit.name)} aria-label={`下载原文 ${hit.name}`}><Icon name="download" />下载原文</a>
               <SearchExcerpt text={hit.text} pattern={pattern} />
             </article>)}
@@ -192,6 +197,7 @@ function LibraryContents({ kind }: { kind: Library }) {
           hidden={Boolean(currentResult?.hits?.length && files && !visible.length)}>
           <div className="resource-section-head" data-tutorial-target="knowledge-files"><h2 id="standards-files" ref={fileHeading} tabIndex={-1}>{term ? "匹配的文件名" : "资料文件"}</h2>
             {term && files && <span className="resource-muted">{visible.length} 份文件</span>}</div>
+          {notice && <p className="resource-muted" role="status">{notice}</p>}
           {deleteFeedback.message && <p className={`resource-feedback ${deleteFeedback.error ? "error" : "success"}`}
             role={deleteFeedback.error ? "alert" : "status"}>{deleteFeedback.message}</p>}
           {loadError && <div className="resource-feedback error" role="alert">{loadError} <Button size="sm"
@@ -203,7 +209,8 @@ function LibraryContents({ kind }: { kind: Library }) {
             action={term ? <Button size="sm" onClick={() => { setQuery(""); setResult(null); }}>清除筛选</Button> : null} />}
           {visible.length > 0 && <ul className="resource-file-list">{visible.map(name => <li key={name} className="resource-file-row knowledge-file-row" data-tutorial-target="knowledge-file-row">
             <span className="resource-file-icon"><Icon name="file" /></span>
-            <span className="resource-file-title"><strong>{name}</strong></span>
+            <span className="resource-file-title"><button className="ir-open" onClick={() => setOpened({name})}>
+              <strong>{name}</strong></button><small>{states[name]}</small></span>
             <a href={fileUrl(kind, name)} aria-label={`下载原文 ${name}`}><Icon name="download" />下载原文</a>
             <Button type="button" className="knowledge-file-delete" size="sm" variant="ghost" icon="trash"
               aria-label={`删除 ${name}`} title={removing === name ? "正在删除…" : "删除资料"}
