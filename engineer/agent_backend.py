@@ -39,6 +39,7 @@ from agent_react import PLANNING_DEADLINE, PlanningTimeout
 from agent_memory import (
     UNITS, Unit, cad_template, drawing_unit, output_folder, remember_output_folder, remember_template, remember_unit,
 )
+from engineering_kg.graph_api import GraphRequest, graph_request
 from engineering_kg.store import Request as DocumentRequest, document_request
 from agent_knowledge import LibraryKind, search as search_knowledge
 from deepseek_search import fetch_document, search_web
@@ -4614,6 +4615,7 @@ app = Starlette(
         Route("/preferences", endpoint(Preferences, preferences), methods=["POST"]),
         Route("/choose-output", endpoint(FolderPicker, choose_output_folder), methods=["POST"]),
         Route("/open-output", endpoint(OutputLocation, reveal_output), methods=["POST"]),
+        Route("/standard-graph", endpoint(GraphRequest, graph_request), methods=["POST"]),
         Route("/document-ir", endpoint(DocumentRequest, document_request), methods=["POST"]),
         Route("/standards", endpoint(LibrarySearchRequest, standards), methods=["POST"]),
         Route("/components", endpoint(BoundComponentQuery, bound_components), methods=["POST"]),

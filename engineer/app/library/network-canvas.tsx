@@ -1,0 +1,90 @@
+import {useEffect, useMemo, useRef, useState} from "react";
+import type {Item} from "./standard-network";
+
+const step=222, gap=83, w=142, h=60;
+const pageSize=(item:Item)=>item.links.length>6?5:6;
+const colors:Record<string,string>={规范:"#344b76",章节:"#435d89",条款:"#435d89",规则:"#137566",对象:"#7c5398",
+  参数:"#2a6f9f",条件:"#a26419",限值:"#a26419",强度:"#9a526d",引用:"#506a7b"};
+type Point={item:Item;x:number;y:number};
+function layout(nodes:Map<string,Item>,center:Item,hops:number,page:number){
+  const placed:Point[]=[{item:center,x:0,y:0}];
+  const seen=new Set([center.id]);
+  const paths:{left:Point;right:Point;label:string;forward:boolean}[]=[];
+  const n=pageSize(center);
+  const slice=center.links.slice(page*n,(page+1)*n);
+  slice.forEach(l=>seen.add(l.id));
+  for(const side of [-1,1]){
+    const first=slice.filter(l=>l.out===(side===1));
+    const branches=first.map(link=>{
+      const item=nodes.get(link.id)!;
+      const children=hops===1?[]:item.links.filter(l=>!seen.has(l.id)).slice(0,first.length>2?1:3);
+      children.forEach(l=>seen.add(l.id));
+      return {link,item,children,rows:Math.max(children.length,1)};
+    });
+    let row=(1-branches.reduce((n,b)=>n+b.rows,0))/2;
+    for(const {link,item,children,rows} of branches){
+      const p={item,x:side*step,y:(row+(rows-1)/2)*gap};
+      placed.push(p);
+      paths.push({left:placed[0],right:p,label:link.relation,forward:link.out});
+      children.forEach((c,i)=>{
+        const q={item:nodes.get(c.id)!,x:2*side*step,y:(row+i)*gap};
+        placed.push(q);
+        paths.push({left:p,right:q,label:c.relation,forward:c.out});
+      });
+      row+=rows;
+    }
+  }
+  const xs=placed.map(p=>p.x),ys=placed.map(p=>p.y);
+  return {placed,paths,cx:(Math.max(...xs)+Math.min(...xs))/2,cy:(Math.max(...ys)+Math.min(...ys))/2,
+    width:Math.max(...xs)-Math.min(...xs)+w+42,height:Math.max(...ys)-Math.min(...ys)+h+52};
+}
+
+export function Canvas({nodes,center,choose}:{nodes:Map<string,Item>;center:Item;choose:(id:string)=>void}){
+  const [hops,setHops]=useState(1),[page,setPage]=useState(0);
+  const [size,setSize]=useState({w:760,h:440});
+  const [pan,setPan]=useState({x:0,y:0}),[zoom,setZoom]=useState(1);
+  const box=useRef<HTMLDivElement>(null), drag=useRef<{x:number;y:number}|null>(null);
+  const graph=useMemo(()=>layout(nodes,center,hops,page),[nodes,center,hops,page]);
+  useEffect(()=>{
+    const observer=new ResizeObserver(([entry])=>setSize({w:entry.contentRect.width,h:entry.contentRect.height}));
+    observer.observe(box.current!);
+    return ()=>observer.disconnect();
+  },[]);
+  const fit=Math.min(1.16,size.w/graph.width,(size.h-36)/graph.height);
+  const scale=fit*zoom;
+  function reset(){setZoom(1);setPan({x:0,y:0});}
+  return <div className="kg-map" ref={box}
+    onPointerDown={e=>{if((e.target as Element).closest("button"))return;
+      e.currentTarget.setPointerCapture(e.pointerId);drag.current={x:e.clientX-pan.x,y:e.clientY-pan.y};}}
+    onPointerMove={e=>{if(drag.current)setPan({x:e.clientX-drag.current.x,y:e.clientY-drag.current.y});}}
+    onLostPointerCapture={()=>{drag.current=null;}} onPointerUp={()=>{drag.current=null;}}>
+    <div className="kg-plane" style={{transform:"translate("+pan.x+"px,"+(pan.y-16)+"px) scale("+scale+") translate("+(-graph.cx)+"px,"+(-graph.cy)+"px)"}}>
+      <svg width="1" height="1" style={{overflow:"visible",position:"absolute"}} aria-hidden="true">
+        <defs><marker id="kg-tip" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0,0 L7,3.5 L0,7Z" fill="#789596"/></marker></defs>
+        {graph.paths.map(({left:a,right:b,label,forward},i)=>{
+          const [p,q]=forward?[a,b]:[b,a];
+          const dir=Math.sign(q.x-p.x);
+          const x=p.x+dir*w/2, end=q.x-dir*w/2, mid=(x+end)/2;
+          const y=a.y*.12+b.y*.88;
+          const tx=mid+(b.x>a.x?9:-9);
+          return <g key={i}><path d={`M${x},${p.y} C${mid},${p.y} ${mid},${q.y} ${end-dir*2},${q.y}`} fill="none" stroke="#8ca8aa" strokeWidth="1.5" markerEnd="url(#kg-tip)"/>
+            <text x={tx} y={y-5} fontSize="12" textAnchor="middle" stroke="var(--surface-panel)" strokeWidth="4" paintOrder="stroke" fill="var(--text-secondary)">{label}</text></g>;
+        })}
+      </svg>
+      {graph.placed.map(({item,x,y})=><button className="kg-node" key={item.id} title={item.label} aria-pressed={item===center}
+        style={{left:x-w/2,top:y-h/2,width:w,height:h,borderColor:colors[item.type],background:item===center?colors[item.type]:undefined}}
+        onClick={()=>choose(item.id)}>
+        <span style={{color:item===center?"white":colors[item.type]}}>{item.type} · {item.links.length}</span>
+        <b>{item.label}</b></button>)}
+    </div>
+    <div className="kg-controls">
+      {[1,2].map(n=><button key={n} aria-pressed={hops===n} onClick={()=>{setHops(n);reset();}}>{n} 跳</button>)}
+      <button aria-label="缩小" onClick={()=>setZoom(Math.max(.4,zoom/1.25))}>−</button>
+      <button aria-label="放大" onClick={()=>setZoom(Math.min(5,zoom*1.25))}>＋</button>
+      <button onClick={reset}>适配</button>
+      {center.links.length>pageSize(center) && <><button disabled={!page} onClick={()=>{setPage(page-1);reset();}}>‹</button>
+        {page+1}/{Math.ceil(center.links.length/pageSize(center))}
+        <button disabled={(page+1)*pageSize(center)>=center.links.length} onClick={()=>{setPage(page+1);reset();}}>›</button></>}
+    </div>
+  </div>;
+}

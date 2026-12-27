@@ -49,21 +49,26 @@ def raw_blocks(path):
         validate_office_archive(path)
     if ext == ".pdf":
         with pdfplumber.open(path) as pdf:
-            for n, page in enumerate(pdf.pages, 1):
+            from .ocr import pages
+
+            for n, page, text, ocr in pages(pdf, path):
                 source = f"第 {n} 页"
                 try:
-                    text = page.extract_text() or ""
+                    if ocr:
+                        source += " · OCR"
                     if not text.strip():
                         yield (
                             source,
                             "warning",
-                            "未提取到文字，可能是扫描页或空白页",
+                            "文字层异常且本机 OCR 未读出文字，请核对原件"
+                            if ocr
+                            else "未提取到文字，可能是扫描页或空白页",
                             0,
                             None,
                         )
                     for i, value in enumerate(text.splitlines(), 1):
                         yield from line(f"{source} · 行 {i}", value)
-                    if page.lines or page.rects:
+                    if not ocr and (page.lines or page.rects):
                         for t, table in enumerate(page.extract_tables(), 1):
                             for i, cells in enumerate(table, 1):
                                 yield row(f"{source} · 表 {t} 行 {i}", cells)

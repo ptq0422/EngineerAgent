@@ -1,17 +1,18 @@
 import { useEffect, useRef, useState } from "react";
 import { engineering } from "../lib/engineering-client";
 import "./reader.css";
+import { StandardGraph } from "./standard-graph";
 
 type Block = {id:number; parent:number|null; depth:number; kind:string; source:string; text:string; cells:string[]|null};
 type Info = {
-  status:"queued"|"running"|"ready"|"failed"; count:number; counts:Record<string,number>;
+  rules?:number; status:"queued"|"running"|"ready"|"failed"; count:number; counts:Record<string,number>;
   digest:string; finished:string; error?:string; items:Block[]; pageSize:number; total:number;
 };
 const tabs = {all:"正文", heading:"章节", table:"表格行", formula:"公式", caption:"图表题注", bom:"装配结构", warning:"解析提示"};
 type View = keyof typeof tabs;
 const waiting = (d:Info) => d.status === "queued" || d.status === "running";
 function status(d:Info) {
-  if (d.status === "ready") return "已解析 · " + d.count + " 个内容块" + (d.counts.warning ? " · 有解析提示" : "");
+  if (d.status === "ready") return "已解析 · " + d.count + " 个内容块" + (d.rules!==undefined?" · "+d.rules+" 条候选规则":"") + (d.counts.warning ? " · 有解析提示" : "");
   if (d.status === "running") return "正在解析 · " + d.count + " 个内容块";
   return d.status === "queued" ? "等待解析" : "解析失败 · 点击查看";
 }
@@ -48,7 +49,8 @@ function AssemblyRow({text}:{text:string}) {
       <p>{obj.kind==="assembly"?"装配定义":"零件定义"} · {obj.revision} · {Object.values(obj.features).join(" / ")}</p>}</div>;
 }
 
-export function DocumentReader({name,kind,url,onExit,block}:{block?:number;name:string;kind:string;url:string;onExit:()=>void}) {
+export function DocumentReader({name,kind,url,onExit,block,onSource}:{onSource:(name:string,block:number)=>void;block?:number;name:string;kind:string;url:string;onExit:()=>void}) {
+  const [graph,setGraph] = useState(kind==="standards" && !block);
   const ref = useRef<HTMLDialogElement>(null);
   const [view,setView] = useState<View>("all");
   const [offset,setOffset] = useState(0);
@@ -89,11 +91,11 @@ export function DocumentReader({name,kind,url,onExit,block}:{block?:number;name:
       if (list) list.scrollTop=0;
       ref.current?.querySelector("[data-selected=true]")?.scrollIntoView({block:"center"});
     }
-  },[info,focus]);
+  },[info,focus,graph]);
   function jump(id:number) {
-    setFocus(id); setView("all"); setOffset(Math.floor((id-1)/info!.pageSize)*info!.pageSize);
+    setGraph(false); setFocus(id); setView("all"); setOffset(Math.floor((id-1)/info!.pageSize)*info!.pageSize);
   }
-  return <dialog ref={ref} className="ir-reader" aria-label={name} onCancel={onExit}>
+  return <dialog ref={ref} className={graph?"ir-reader kg-dialog":"ir-reader"} aria-label={name} onCancel={onExit}>
     <header><div><small>{kind==="design"?"设计知识库":"规范库"} / 文档详情</small><h2>{name}</h2></div>
       <a href={url}>下载原文</a><button onClick={onExit}>关闭</button></header>
     {error && <p role="alert">{error} <button onClick={()=>setTick(t=>t+1)}>重试连接</button></p>}
@@ -106,9 +108,11 @@ export function DocumentReader({name,kind,url,onExit,block}:{block?:number;name:
       </div>
       {info.error && <p role="alert">{info.error}</p>}
       {info.status==="ready" && <>
-        <nav aria-label="文档视图">{(Object.keys(tabs) as View[]).map(key=>
-          (key==="all" || info.counts[key]>0) && <button key={key} aria-pressed={view===key}
-            onClick={()=>{setFocus(0);setOffset(0);setView(key);}}>{tabs[key]} {key==="all"?info.count:info.counts[key]}</button>)}</nav>
+        <nav aria-label="文档视图">
+          {kind==="standards" && <button aria-pressed={graph} onClick={()=>setGraph(true)}>知识关系图谱</button>}{(Object.keys(tabs) as View[]).map(key=>
+          (key==="all" || info.counts[key]>0) && <button key={key} aria-pressed={!graph&&view===key}
+            onClick={()=>{setFocus(0);setOffset(0);setGraph(false);setView(key);}}>{tabs[key]} {key==="all"?info.count:info.counts[key]}</button>)}</nav>
+        {graph?<StandardGraph name={name} source={(file,id)=>file===name?jump(id):onSource(file,id)}/>:<>
         <div className="ir-list">
           {info.items.map(b=><section key={b.id} data-selected={b.id===focus} className={"ir-"+b.kind}>
             <div><small>#{b.id} · {b.source}</small>
@@ -121,7 +125,7 @@ export function DocumentReader({name,kind,url,onExit,block}:{block?:number;name:
         </div>
         <footer><button disabled={!offset} onClick={()=>{setFocus(0);setOffset(offset-info.pageSize);}}>上一页</button>
           {offset+1} – {offset+info.items.length} / {info.total}
-          <button disabled={offset+info.pageSize>=info.total} onClick={()=>{setFocus(0);setOffset(offset+info.pageSize);}}>下一页</button></footer>
+          <button disabled={offset+info.pageSize>=info.total} onClick={()=>{setFocus(0);setOffset(offset+info.pageSize);}}>下一页</button></footer></>}
       </>}
     </>}
   </dialog>;

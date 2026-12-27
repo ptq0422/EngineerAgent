@@ -46,7 +46,13 @@ def cache_file(path):
 
 def stamp(path):
     stat = path.stat()
-    return [SCHEMA, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
+    return [
+        SCHEMA,
+        stat.st_size,
+        stat.st_mtime_ns,
+        stat.st_ctime_ns,
+        2 if path.parent.name in ("standards", "cad") else 0,
+    ]
 
 
 def save(db, state):
@@ -81,6 +87,20 @@ def build(path, target, version):
                 raise ValueError("没有可提取的文字，请检查是否为扫描件或空文件")
             if stamp(path) != version:
                 raise ValueError("文件已更改，请重新解析")
+            if path.parent.name in ("standards", "cad"):
+                from .standards import extract
+
+                graph = extract(db, path.name)
+                state["rules"] = sum(len(c["rules"]) for c in graph["clauses"])
+                db.execute(
+                    "CREATE TABLE IF NOT EXISTS standard (id INTEGER PRIMARY KEY, data TEXT)"
+                )
+                db.execute(
+                    "INSERT OR REPLACE INTO standard VALUES (1, ?)",
+                    (json.dumps(graph, ensure_ascii=False),),
+                )
+                db.execute("""CREATE TABLE IF NOT EXISTS reviews (
+                    id INTEGER PRIMARY KEY, digest TEXT, rule TEXT, data TEXT, created TEXT)""")
             state["status"] = "ready"
         except Exception as exc:
             logging.warning("Document parser stopped (%s)", type(exc).__name__)

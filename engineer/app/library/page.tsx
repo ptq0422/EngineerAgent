@@ -164,7 +164,7 @@ function LibraryContents({ kind }: { kind: Library }) {
   }
 
   return <div className="knowledge-layout">
-    {opened && <DocumentReader name={opened.name} block={opened.block} kind={kind} url={fileUrl(kind, opened.name)}
+    {opened && <DocumentReader key={opened.name} onSource={(name,block)=>setOpened({name,block})} name={opened.name} block={opened.block} kind={kind} url={fileUrl(kind, opened.name)}
       onExit={() => {setOpened(null); refresh();}} />}
       <div className="resource-surface">
         <section className="resource-group" aria-labelledby="standards-title">

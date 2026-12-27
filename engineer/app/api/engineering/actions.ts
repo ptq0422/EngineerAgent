@@ -167,6 +167,7 @@ export const ACTIONS: Record<string, ActionHandler> = {
   "choose-workspace": chooseWorkspace,
   "create-project-workspace": createProjectWorkspace,
   "open-output": openOutput,
+  "standard-graph": forward("/standard-graph", ({name, library, review}) => ({name, library, review})),
   "document-ir": forward("/document-ir", ({kind, name, offset, retry, view}) => ({kind, name, offset, retry, view})),
   "standards": searchStandards,
   "components": searchComponents,
