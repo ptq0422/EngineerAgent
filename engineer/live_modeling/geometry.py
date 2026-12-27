@@ -9,11 +9,13 @@ from uuid import UUID, uuid4
 from pydantic import BaseModel, Field, FiniteFloat, PositiveFloat
 from typing import Literal
 
+from .placement import Placement, plan, sketch_entities
+
 
 class Pick(BaseModel):
     mesh: UUID
     face: int = Field(ge=0)
-    kind: Literal["face", "edge"]
+    kind: Literal["face", "edge", "vertex", "point"]
     point: tuple[FiniteFloat, FiniteFloat, FiniteFloat]
 
 
@@ -44,6 +46,7 @@ class Geometry:
         self.key = None
         self.faces = []
         self.latest = []
+        self.details = {}
 
     async def read(self, mode, **kw):
         return await self.part.call("live_geometry", mode=mode, document=str(self.part.path), **kw)
@@ -53,12 +56,14 @@ class Geometry:
         self.latest = reply.get("last_dimensions") or []
         # Keep early clicks valid only if the reopened B-rep has the same faces and triangles.
         cached = self.key if self.part.index < 0 and self.faces == reply["faces"] else None
+        self.details.clear()
         self.key, self.faces = await asyncio.to_thread(store_mesh, self.part.folder, reply, cached)
         self.part.mesh = self.key
         self.part.publish()
 
     def load(self, key):
         if self.key != key:
+            self.details.clear()
             path = self.part.folder / f"{key}.faces.json"
             self.faces = json.loads(path.read_text(encoding="utf8")) if key and path.exists() else []
             self.key = key if self.faces else None
@@ -68,35 +73,56 @@ class Geometry:
             raise ValueError("模型已更新，请重新点选面或边")
         return dict(mode=pick.kind, point=list(pick.point), reference=self.faces[pick.face]["ref"])
 
+    async def inspect(self, target):
+        key = (self.key, target["reference"], target["mode"], tuple(target["point"]))
+        if key not in self.details:
+            hit = await self.read(**{**target, "mode": "face" if target["mode"] == "point" else target["mode"]})
+            if len(self.details) >= 48:
+                self.details.pop(next(iter(self.details)))
+            body = next((face["body"] for face in self.faces if face["ref"] == target["reference"]), "")
+            self.details[key] = dict(hit, kind=target["mode"], body=body)
+        return self.details[key]
+
     async def edit(self, params):
-        edit = PickEdit.model_validate(params)
-        pick = params["pick"]
-        hit = await self.read(**pick)
-        if edit.action in ("fillet", "chamfer"):
-            op, key = ("add_fillet", "radius") if edit.action == "fillet" else ("add_chamfer", "distance")
+        targets = params.get("targets") or [params["pick"]]
+        hits = [await self.inspect(t) for t in targets]
+        if "shape" in params:
+            spec = Placement.model_validate({k: v for k,v in params.items() if k != "targets"})
+        else:
+            edit = PickEdit.model_validate(params)
+            if edit.action in ("fillet", "chamfer"):
+                if any(h["kind"] in ("vertex", "point") for h in hits):
+                    raise ValueError("请选中边或面进行倒角")
+                op, key = ("add_fillet", "radius") if edit.action == "fillet" else ("add_chamfer", "distance")
+                await self.part.guard()
+                return await self.part.call(op, edge_names=list(dict.fromkeys(h["id"] for h in hits)),
+                                            **{key: edit.size})
+            if edit.action in ("boss", "pocket") and not edit.depth:
+                raise ValueError("请指定深度")
+            spec = Placement(shape="cylinder" if edit.action == "boss" else "hole",
+                             width=edit.size, depth=edit.depth, anchor="points")
+        return await self.build(plan(spec, hits))
+
+    async def build(self, section):
+        async def call(tool, **kw):
             await self.part.guard()
-            return await self.part.call(op, edge_names=[hit["id"]], **{key: edit.size})
-        if pick["mode"] != "face" or hit["surface"] != "plane":
-            raise ValueError("打孔或拉伸需要选择平面")
-        if edit.action in ("boss", "pocket") and not edit.depth:
-            raise ValueError("请指定深度")
-        await self.part.guard()
-        opened = await self.part.call("create_sketch", face_id=hit["id"])
+            return await self.part.call(tool, **kw)
+        base = section["sketch"]
+        if abs(section["offset"]) > 1e-6:
+            plane = await call("create_reference_plane", **base, offset=section["offset"])
+            base = dict(plane=plane["plane"]["name"])
+        elif "reference" in base:
+            base = dict(plane=base["reference"])
+        opened = await call("create_sketch", **base)
         try:
-            x, y, z = (await self.read("sketch", point=hit["point"]))["point"]
-            if abs(z) > 0.01:
-                raise ValueError("选点偏离草图平面")
-            await self.part.guard()
-            await self.part.call("add_circle", center_x=x, center_y=y, radius=edit.size / 2)
+            transform = await self.read("sketch", point=section["origin"])
+            entities, reverse = sketch_entities(section, transform)
+            await call("add_sketch_entities", entities=entities)
         finally:
-            await self.part.guard()
-            sketch = await self.part.call("exit_sketch")
-        await self.part.guard()
+            sketch = await call("exit_sketch")
         name = (sketch.get("sketch") or opened["sketch"])["name"]
-        if edit.action == "boss":
-            return await self.part.call("create_extrusion", sketch_name=name, depth=edit.depth)
-        return await self.part.call("create_cut_extrude", sketch_name=name,
-                                    depth=edit.depth or 1, end_condition="Blind" if edit.depth else "ThroughAll")
+        tool = "create_cut_extrude" if section.get("cut") else "create_extrusion"
+        return await call(tool, sketch_name=name, reverse_direction=reverse, **section["feature"])
 
 
 def quick_pick(text):

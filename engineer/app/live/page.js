@@ -1,14 +1,18 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { useReferences } from "./references";
 import ModelPreview from "../components/model-preview";
 import styles from "./live.module.css";
 import Files, { liveContext } from "./files";
 
-async function control(action, session, text, pick) {
+const labels = { face: "面", edge: "边", vertex: "顶点", point: "点" };
+const empty = [];
+async function control(action, session, text, selection, images) {
+  const picks = selection?.map(({mesh, face, kind, point}) => ({mesh, face, kind, point}));
   const response = await fetch("/api/live", {
     method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ action, session, text, pick, context: action === "start" ? liveContext() : undefined }), keepalive: action === "close",
+    body: JSON.stringify({ action, session, text, picks, images, context: action === "start" ? liveContext() : undefined }), keepalive: action === "close",
   });
   const body = await response.json();
   if (!response.ok) throw new Error(body.error || body.detail || "连接失败");
@@ -19,14 +23,31 @@ export default function Live() {
   const [state, setState] = useState({});
   const [attempt, retry] = useState(0);
   const [text, setText] = useState("");
-  const [picked, select] = useState(null);
+  const [picked, select] = useState(empty);
   const [messages, setMessages] = useState([]);
   const sequence = useRef(0);
-  const pick = picked && picked.mesh === state.mesh ? picked : null;
+  const picks = picked[0]?.mesh === state.mesh ? picked : empty;
   const [error, setError] = useState("");
   const [previewError, setPreviewError] = useState("");
   const input = useRef(null);
   const sending = useRef(false);
+  const refs = useReferences(input, setError);
+  const hasInput = text.trim() || refs.images.length;
+  useEffect(() => {
+    if (!picks.length || !state.session || state.busy) return;
+    const timer = setTimeout(() => control("inspect", state.session, "", picks).catch(() => {}), 120);
+    return () => clearTimeout(timer);
+  }, [picks, state.session, state.busy]);
+
+  function choose(value, append) {
+    setError("");
+    if (!value) select(empty);
+    else if (!append) select([value]);
+    else if (picks.some(p => p.key === value.key)) select(picks.filter(p => p.key !== value.key));
+    else if (picks.length < 12) select([...picks, value]);
+    else setError("一次最多选择 12 个对象");
+    input.current?.focus();
+  }
 
   useEffect(() => {
     let disposed = false, stream, id;
@@ -69,47 +90,59 @@ export default function Live() {
 
   async function send(stop = false) {
     if (state.failed) return retry(n => n + 1);
-    if (!state.session || sending.current) return;
-    const query = text.trim();
+    if (!state.session || sending.current || refs.loading) return;
+    const query = text.trim() || (refs.images.length ? "根据参考图建模" : "");
     if (!stop && !query) return;
     sending.current = true;
     setError("");
     try {
-      await control(stop ? "stop" : "send", state.session, query, stop ? undefined : pick || undefined);
+      await control(stop ? "stop" : "send", state.session, stop ? "" : query, stop ? undefined : picks, stop ? undefined : refs.images);
       if (!stop) {
-        const message = { id: ++sequence.current, query, kind: pick?.kind };
+        const message = { id: ++sequence.current, query, images: refs.images, kind: picks.map(p => labels[p.kind]).join("·") };
         setMessages(items => [...items.slice(-4), message]);
         setText(value => value === text ? "" : value);
-        select(null);
+        refs.clear(refs.images);
+        select(empty);
       }
     } catch (e) { setError(e.message); }
     finally { sending.current = false; input.current?.focus(); }
   }
 
   const mesh = state.mesh && `/api/live?session=${state.session}&mesh=${state.mesh}`;
-  const stop = state.busy && !text.trim() && !state.failed;
-  const status = error || previewError || state.status || (state.mesh && !state.native ? "简化预览，暂不支持点选" : "");
-  return <main className={styles.page}>
+  const stop = state.busy && !hasInput && !state.failed;
+  const status = (refs.loading && "正在处理参考图…") || error || previewError || state.status || (state.mesh && !state.native ? "简化预览，暂不支持点选" : "");
+  return <main className={styles.page} onDragOver={e => e.preventDefault()} onDrop={refs.onDrop}>
     <ModelPreview url={mesh} format="stl" live rememberView onStatusChange={setPreviewError}
-      selected={pick} onSelect={value => { select(value); input.current?.focus(); }} />
+      selected={picks} onSelect={choose} />
     <Files state={state} />
     <ol className={styles.messages} aria-label="最近指令">
-      {messages.map(m => <li key={m.id} title={m.query}>{m.kind && <b>{m.kind === "edge" ? "边" : "面"}</b>}{m.query}</li>)}
+      {messages.map(m => <li key={m.id} title={m.query}>
+        {m.images?.length > 0 && <button type="button" title="再次引用这些图片" onClick={() => refs.reuse(m.images)}>
+          <img src={"data:image/jpeg;base64," + m.images[0].data} alt="" />{m.images.length} 张图
+        </button>}
+        {m.kind && <b>{m.kind}</b>}{m.query}
+      </li>)}
     </ol>
     <form className={styles.bar} onSubmit={e => { e.preventDefault(); send(stop); }}>
+      {refs.button}
+      {refs.strip}
       <div className={styles.field}>
-        {pick && <span className={styles.picked}>{pick.kind === "edge" ? "已选边" : "已选面"} · {pick.point.map(n => +n.toFixed(2)).join(", ")} mm · Esc 取消</span>}
+        {picks.length > 0 && <div className={styles.picks}>
+          {picks.map((p,i) => <button type="button" key={p.key} title={p.point.join(", ")+" mm · 点击移除"}
+            onClick={() => choose(p,true)}>{i+1} {labels[p.kind]} ×</button>)}
+          {picks.length === 1 && <small>Ctrl 多选 · Alt 取点 · Esc 清空</small>}
+        </div>}
         {status && <span role="status" title={status}>{status}</span>}
         <input ref={input} autoFocus aria-label="建模指令" autoComplete="off"
           value={text} maxLength={4000} onChange={e => setText(e.target.value)}
           onKeyDown={e => {
             if (e.nativeEvent.isComposing) return;
-            if (e.key === "Escape") { if (pick) select(null); else if (state.busy) send(true); }
-            if (e.key === "Enter" && !text.trim() && !state.failed) e.preventDefault();
+            if (e.key === "Escape") { if (picks.length) select(empty); else if (state.busy) send(true); }
+            if (e.key === "Enter" && !hasInput && !state.failed) e.preventDefault();
           }}
-          placeholder={state.failed ? "按回车重试" : pick ? (pick.kind === "face" ? "例如，在这里打直径 6 的通孔" : "例如，倒圆角 2 mm") : "描述你想创建或修改的模型…"} />
+          placeholder={state.failed ? "按回车重试" : refs.images.length ? "描述如何使用参考图…" : picks.length > 1 ? "例如，在面 1 和面 2 之间添加连接梁…" : picks.length ? "描述相对位置、尺寸或修改方式…" : "描述模型，或粘贴参考图…"} />
       </div>
-      <button type="submit" disabled={!state.failed && (!state.session || (!stop && !text.trim()))}
+      <button type="submit" disabled={!state.failed && (refs.loading || !state.session || (!stop && !hasInput))}
         aria-label={state.failed ? "重新连接" : stop ? "停止执行" : "发送指令"}>
         <svg width="21" height="21" viewBox="0 0 24 24" aria-hidden="true">
           {stop ? <rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor" />

@@ -23,6 +23,7 @@ class Revision:
     dimensions: list
     mesh: str | None
     query: str
+    observations: list | None = None
 
 
 class Part:
@@ -139,6 +140,7 @@ class Part:
 
     async def close(self):
         if self.bound:
+            self.geometry.details.clear()
             await self.call("close_model", file_path=str(self.path))
             self.bound = False
 
@@ -166,13 +168,13 @@ class Part:
         await self.restore(self.history[target])
         self.index = target
 
-    async def commit(self, steps, query, dimensions):
+    async def commit(self, steps, query, dimensions, observations=None):
         key = uuid4().hex
-        revision = Revision(key, steps, dimensions, self.mesh, query)
+        revision = Revision(key, steps, dimensions, self.mesh, query, observations)
         await asyncio.to_thread(shutil.copyfile, self.path, self.folder / (key + ".SLDPRT"))
         (self.folder / (key + ".json")).write_text(json.dumps({
             "steps": [step.model_dump() for step in steps], "dimensions": dimensions,
-            "mesh": self.mesh, "query": query}, ensure_ascii=False), encoding="utf8")
+            "mesh": self.mesh, "query": query, "observations": observations}, ensure_ascii=False), encoding="utf8")
         self.history[self.index + 1:] = [revision]
         self.index += 1
         self.dimensions = dimensions
@@ -234,7 +236,8 @@ class Part:
                 dimensions = [dict(row, value=value, value_mm=value, system_value=value / 1000)
                               if row.get("full_name") == full else row for row in dimensions]
             elif step.kind in ("hole", "corners") or (
-                    step.kind == "picked" and params["action"] == "hole" and not params.get("depth")):
+                    step.kind == "picked" and (params.get("action") == "hole" or
+                    params.get("shape") in ("hole", "slot_box", "cut_polygon")) and not params.get("depth")):
                 continue  # Through cuts have no depth dimension.
             elif not refresh_all:
                 feature = next((result[k].get("name") for k in ("extrusion", "fillet", "chamfer", "cut_extrude")

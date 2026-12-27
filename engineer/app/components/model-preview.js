@@ -45,7 +45,7 @@ export default function ModelPreview({ url, format = "sample", components, selec
   select.current = onSelect;
   current.current = selected;
 
-  useEffect(() => { if (!live || !selected) highlight.current?.(selected); }, [selected, live]);
+  useEffect(() => { highlight.current?.(selected); }, [selected]);
   useEffect(() => { onStatusChange?.(status === LOADING_MODEL ? null : status); }, [onStatusChange, status]);
 
   useEffect(() => {
@@ -136,7 +136,8 @@ export default function ModelPreview({ url, format = "sample", components, selec
           if (!liveFrame) { controls.target.y = frame.position.y; controls.update(); }
           swap(frame);
           highlight.current = native ? bindPicking(renderer.domElement, camera, frame, source,
-            draw, value => select.current?.(value), signal) : null;
+            draw, (value, append) => select.current?.(value, append), signal) : null;
+          highlight.current?.(current.current);
         }).catch(() => { if (!signal.aborted) setStatus("无法加载三维预览"); });
       };
     }

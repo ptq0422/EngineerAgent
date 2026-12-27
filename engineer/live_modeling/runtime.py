@@ -17,13 +17,14 @@ from solidworks_tools import fetch_catalog
 from .agent import Turn
 from .document import Part
 from .geometry import Pick
+from .references import ReferenceImage
 
 log = logging.getLogger(__name__)
 
 
 class Request(BaseModel):
     user_id: UUID
-    action: Literal["start", "send", "stop", "close"]
+    action: Literal["start", "send", "stop", "close", "inspect"]
     session: UUID | None = None
     text: str = Field(default="", max_length=4000)
     directory: str | None = None
@@ -33,6 +34,8 @@ class Request(BaseModel):
     part: str | None = None
     filename: str | None = None
     pick: Pick | None = None
+    picks: list[Pick] = Field(default_factory=list, max_length=12)
+    images: list[ReferenceImage] = Field(default_factory=list, max_length=4)
 
 
 class Session:
@@ -102,7 +105,7 @@ class Session:
             self.saving = False
             self.publish()
 
-    async def execute(self, text, pick=None):
+    async def execute(self, text, pick=None, images=None):
         self.busy = True
         self.publish("正在更新模型…")
         try:
@@ -111,7 +114,7 @@ class Session:
             elif text in ("保存", "save"):
                 await self.part.save()
             else:
-                self.turn = Turn(self.part, pick)
+                self.turn = Turn(self.part, pick, images)
                 await self.turn.run(text)
             self.status = "已保存" if text in ("保存", "save") else ""
         except Exception as exc:
@@ -162,13 +165,23 @@ class Session:
                                         break
                                     self.publish("正在打开零件…" if self.part.history or self.part.source else "正在创建零件…")
                                     await self.part.connect()
-                                    if not command:
+                                    if not command or command[1] is None:
                                         self.busy = not self.queue.empty()
                                         self.publish("")
                                         await self.idle_save()
                                     while not self.closed:
                                         if command and command[0] == self.generation:
-                                            await self.execute(command[1], command[2])
+                                            if command[1] is None:
+                                                # Prefetch on the same serial worker. Never race an edit.
+                                                for pick in command[2]:
+                                                    if self.busy or self.closed:
+                                                        break
+                                                    try:
+                                                        await self.part.geometry.inspect(self.part.geometry.resolve(pick))
+                                                    except Exception:
+                                                        log.debug("Selection prefetch missed", exc_info=True)
+                                            else:
+                                                await self.execute(*command[1:])
                                         elif command:
                                             self.busy = not self.queue.empty()
                                             self.publish("已停止")
@@ -245,6 +258,13 @@ class LiveModeling:
         else:
             s = self.lookup(body.session, body.user_id)
             text = body.text.strip()
+            picks = body.picks or ([body.pick] if body.pick else [])
+            if body.action == "inspect":
+                if picks and not s.busy and not s.failed and s.part.mesh and s.queue.empty():
+                    s.queue.put_nowait((s.generation, None, picks))
+                return s.state()
+            if body.images and not text:
+                text = "根据参考图建模"
             if body.action in ("close", "stop") or text in ("停止", "停一下", "取消", "stop"):
                 s.stop()
                 if body.action == "close":
@@ -256,7 +276,7 @@ class LiveModeling:
             elif s.queue.full():
                 raise HTTPException(429, "等待执行的指令过多")
             else:
-                s.queue.put_nowait((s.generation, text, body.pick))
+                s.queue.put_nowait((s.generation, text, picks, body.images))
                 s.busy = True
                 s.publish()
         return s.state()

@@ -20,7 +20,7 @@ Frame = Literal["sketch", "part", "assembly"]
 
 class LiveGeometryInput(CompatInput):
     document: str
-    mode: Literal["mesh", "face", "edge", "sketch"]
+    mode: Literal["mesh", "face", "edge", "vertex", "sketch"]
     reference: str | None = None
     point: tuple[FiniteFloat, FiniteFloat, FiniteFloat] | None = None
 

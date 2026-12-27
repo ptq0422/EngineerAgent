@@ -16,7 +16,7 @@
   display: flex;
   align-items: center;
   gap: 12px;
-  padding: 11px 12px 11px 24px;
+  padding: 11px 12px;
   background: rgb(255 255 255 / 94%);
   border: 1px solid #ccd4e0;
   border-radius: 32px;
@@ -69,7 +69,33 @@
 .messages li { background: #ffffffad; border-radius: 6px 15px 15px; padding: 10px 13px; font-size: 13px; line-height: 1.55; overflow-wrap: anywhere; max-width: 100%; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; }
 .messages li:not(:last-child) { opacity: .72; }
 .messages b { margin-right: 7px; color: #0060c7; }
-.field .picked { color: #1460a1; }
+.messages button { pointer-events: auto; cursor: pointer; background: white; border: 1px solid #ccd9eb; border-radius: 6px; padding: 2px 6px 2px 2px; margin-right: 6px; font-size: 12px; color: #1460a1; }
+.messages button img { width: 22px; height: 20px; vertical-align: middle; object-fit: contain; margin-right: 4px; }
+.page [data-live-marker] {
+  position: absolute; top: 0; left: 0; pointer-events: none; display: grid; place-items: center;
+  width: 22px; height: 22px; border: 2px solid white; border-radius: 50%; font-size: 12px;
+  font-weight: 650; color: white; background: #006ccc; box-shadow: 0 2px 8px #14335542;
+}
+.page [data-live-marker][hidden] { display: none; }
+.page [data-live-marker=edge] { background: #b95000; }
+.page [data-live-marker=vertex] { background: #7336cd; }
+.bar .attach { color: #526e91; background: transparent; flex-shrink: 0; }
+.bar .attach:hover { background: #e8f2ff; color: #1966bf; }
+.bar .attach:disabled { opacity: .45; }
+.picks,.images { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; padding: 3px 0 6px; }
+.picks small { font-size: 11px; color: #65758b; }
+.picks button { width: auto; height: 23px; color: #135da5; background: #e9f3ff; border-radius: 8px; font-size: 12px; padding: 0 8px; }
+.picks button:hover { background: #cfe5ff; }
+.images button { position: relative; border-radius: 9px; background: #e9effa; width: 46px; height: 46px; }
+.images img { width: 100%; height: 46px; object-fit: contain; border-radius: 9px; }
+.images b { position: absolute; top: -4px; right: -4px; width: 16px; line-height: 16px; background: #273e60; border-radius: 50%; }
+.images { padding: 0; max-width: 38%; }
+@media (max-width:600px) {
+  .bar { gap: 6px; }
+  .images { position: absolute; bottom: calc(100% + 8px); left: 12px; max-width: 100%; }
+  .images button { box-shadow: 0 2px 10px #19233422; }
+  .picks small { display: none; }
+}
 @media (prefers-reduced-motion:no-preference) {
   .messages li { animation: arrive .23s ease-out; }
   @keyframes arrive { from { opacity: 0; transform: translateX(-10px); } }

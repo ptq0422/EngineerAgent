@@ -21,8 +21,8 @@ export async function POST(request) {
   } catch (error) {
     return user.reply({ error: error.code ? "无法访问工程文件夹或零件" : error.message }, 422);
   }
-  const { action, session, text, pick } = body;
-  const result = await callLocalAgent("/live", { action, session, text, pick, ...location, user_id: user.id }, request.signal);
+  const { action, session, text, pick, picks, images } = body;
+  const result = await callLocalAgent("/live", { action, session, text, pick, picks, images, ...location, user_id: user.id }, request.signal);
   return user.reply(result.data, result.status);
 }
 
