@@ -4,7 +4,12 @@ Provides tools for exporting SolidWorks models to various formats including STEP
 STL, PDF, DWG, and image formats.
 """
 
+import hashlib
+from pathlib import Path
+import shutil
+from tempfile import TemporaryDirectory
 from typing import Any, TypeVar
+from uuid import uuid4
 
 from fastmcp import FastMCP
 from pydantic import BaseModel, Field
@@ -40,6 +45,61 @@ class ExportFileInput(CompatInput):
             "tool's own format"
         ),
     )
+
+
+class PartMesh(CompatInput):
+    path: str
+    digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+    configuration: str = Field(min_length=1)
+    output: str
+
+
+class PartMeshes(CompatInput):
+    parts: list[PartMesh] = Field(min_length=1, max_length=6)
+
+
+async def export_mesh_batch(adapter, parts):
+    """Export isolated copies in order, keeping the session and restoring the original document."""
+    previous = require_success(await adapter.list_open_documents(active_only=True)).data or []
+    rows = []
+    try:
+        with TemporaryDirectory(prefix="sw-mesh-", ignore_cleanup_errors=True) as folder:
+            for item in parts:
+                source, target = Path(item.path), Path(item.output)
+                copy = Path(folder) / (uuid4().hex + ".sldprt")
+                try:
+                    if (source.suffix.lower() != ".sldprt" or target.suffix.lower() != ".stl"
+                            or not source.is_absolute() or not target.is_absolute()
+                            or target.exists() or target.is_symlink()):
+                        raise ValueError("Expected an absolute part path and a new STL destination")
+                    shutil.copyfile(source, copy)
+                    with copy.open("rb") as stream:
+                        if hashlib.file_digest(stream, "sha256").hexdigest() != item.digest:
+                            raise ValueError("Part version changed")
+                    opened = require_success(await adapter.open_model(str(copy), read_only=True)).data
+                    try:
+                        if opened.configuration != item.configuration:
+                            raise ValueError("Part configuration changed")
+                        result = require_success(await adapter.export_file(str(target), "stl", mesh_frame=True))
+                        frame = (result.data or {}).get("mesh_frame") or {}
+                        if Path(frame.get("path", "")) != copy or frame.get("configuration") != item.configuration:
+                            raise ValueError("Could not identify the exported coordinate frame")
+                    finally:
+                        require_success(await adapter.close_model(save=False, file_path=str(copy)))
+                    rows.append({"digest": item.digest, "configuration": item.configuration,
+                                 "output": str(target), "box": frame["bounding_box_mm"]})
+                except Exception as exc:
+                    rows.append({"error": str(exc)[:250]})
+    finally:
+        if previous:
+            original = previous[0].get("path") or previous[0].get("title")
+            if original:
+                await adapter.activate_document(original)
+    return {"status": "success", "meshes": rows}
+
+
+class ExportStlInput(ExportFileInput):
+    mesh_frame: bool = Field(default=False, description="Include active part configuration and local bounds in mm")
 
 
 class ExportImageInput(CompatInput):
@@ -227,7 +287,12 @@ async def register_export_tools(
         }
 
     @mcp.tool()
-    async def export_stl(input_data: ExportFileInput) -> dict[str, Any]:
+    async def export_part_meshes(input_data: PartMeshes) -> dict[str, Any]:
+        """Export up to six versioned SolidWorks part copies to new STL files with local bounds."""
+        return await export_mesh_batch(adapter, input_data.parts)
+
+    @mcp.tool()
+    async def export_stl(input_data: ExportStlInput) -> dict[str, Any]:
         """Write a STL copy of the active document; it stays open on its own file.
 
         Use it for 3D printing. An assembly is exported whole, with lightweight
@@ -249,6 +314,8 @@ async def register_export_tools(
         input_data = _file_input(input_data, "stl")
         if hasattr(adapter, "export_stl"):
             result = await adapter.export_stl(input_data.model_dump())
+        elif getattr(input_data, "mesh_frame", False):
+            result = await adapter.export_file(input_data.file_path, "stl", mesh_frame=True)
         else:
             result = await adapter.export_file(input_data.file_path, "stl")
 
@@ -271,8 +338,8 @@ async def register_export_tools(
             },
             "execution_time": result.execution_time,
         }
-        # The adapter's data is a dict only when its fallback wrote the file
-        # without the STL options.
+        if isinstance(result.data, dict) and result.data.get("mesh_frame"):
+            reply["mesh_frame"] = result.data["mesh_frame"]
         if isinstance(result.data, dict) and result.data.get("warning"):
             reply["warning"] = result.data["warning"]
         return reply
@@ -456,5 +523,5 @@ async def register_export_tools(
             "export_file; no image was exported."
         )
 
-    tool_count = 7  # Number of tools registered
+    tool_count = 8  # Number of tools registered
     return tool_count

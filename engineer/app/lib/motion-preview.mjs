@@ -104,6 +104,10 @@ export function buildMotionPreview(studies, runs) {
   const tracks = [...candidates.values()].filter(track => !linked.has(track.id));
   if (!tracks.length) return null;
   const base = new Map(source.instances.map(({ name }) => [name, pose(initial[name])]));
+  return assemblePreview(source, base, tracks);
+}
+
+function assemblePreview(source, base, tracks) {
   const drivers = new Set(tracks.map(t => t.run.driver));
   const moving = new Set(tracks.flatMap(t => t.moving.map(m => m.name)));
   // A joint on a moving base acts in that base's frame. Apply its local
@@ -128,6 +132,14 @@ export function previewMatrices(preview, values) {
     if (value === track.initial) continue;
     const targets = track.targets;
     const end = Math.min(track.max, Math.max(track.min, value));
+    if (track.design) {
+      const applied = new Map();
+      for (const { name, at } of track.moving) {
+        if (!applied.has(at)) applied.set(at, at(end));
+        matrices.set(name, new Matrix4().multiplyMatrices(applied.get(at), matrices.get(name)));
+      }
+      continue;
+    }
     const i = Math.max(1, targets.findIndex(v => v >= end));
     const t = (end - targets[i - 1]) / (targets[i] - targets[i - 1]);
     for (const { name, deltas } of track.moving) {
@@ -136,4 +148,82 @@ export function previewMatrices(preview, values) {
     }
   }
   return matrices;
+}
+
+function displacement(axis, pivot, scale, initial, lead = 0) {
+  const unit = new Vector3().setComponent("XYZ".indexOf(axis), 1);
+  if (!pivot) return value => new Matrix4().makeTranslation(...unit.clone().multiplyScalar((value - initial) * scale).toArray());
+  const center = new Vector3(...pivot);
+  return value => {
+    const degrees = (value - initial) * scale;
+    const rotation = new Matrix4().makeRotationAxis(unit, degrees * Math.PI / 180);
+    return rotation.setPosition(center.clone().sub(center.clone().applyMatrix4(rotation))
+      .addScaledVector(unit, degrees * lead / 360));
+  };
+}
+
+// Stored assembly transforms are the zero pose. Only the browser moves the meshes.
+export function buildDesignPreview(task) {
+  const { assemblyPlacement: placement, componentVersions, assemblyReference } = task.result;
+  const mechanism = task.plan.motionTask.mechanism;
+  const studies = task.plan.parallelBuild.assembly.motions;
+  const base = new Map(), geometry = {}, children = new Map(), tracks = [], warnings = [];
+  const fixed = new Set(mechanism.fixed_group);
+  const instances = placement.instances.map(({ name, part, configuration, transform }) => {
+    base.set(name, pose(transform));
+    geometry[part] = { snapshot: componentVersions[part], configuration };
+    return { name, part, configuration };
+  });
+  function attach(parent, child) {
+    if (!children.has(parent)) children.set(parent, new Set());
+    children.get(parent).add(child);
+  }
+  for (const { anchor, members } of mechanism.rigid_groups || []) {
+    for (const name of members) { attach(anchor, name); attach(name, anchor); }
+  }
+  for (const mate of task.plan.motionTask.staticMates || []) {
+    if (mate.type !== "lock" || mate.suppressed || mate.components?.length !== 2) continue;
+    const [a, b] = mate.components;
+    attach(a, b); attach(b, a);
+  }
+  for (const joint of mechanism.joints) attach(joint.reference, joint.driver);
+  for (const joint of mechanism.passive_joints || []) attach(joint.reference, joint.component);
+
+  for (const { motion, driver, reference } of mechanism.joints) {
+    const spec = studies[motion - 1], id = "motion-" + motion;
+    if (!spec || !base.has(driver) || !base.has(reference)) continue;
+    const { axis, initial, direction = 1, coupling } = spec;
+    const follower = mechanism.transmissions?.find(t => t.motion === motion)?.follower;
+    const mate = placement.couplings?.[id];
+    const transforms = new Map();
+    function move(name, at) {
+      if (!base.has(name) || fixed.has(name) || name === reference || transforms.has(name)) return;
+      transforms.set(name, at);
+      for (const child of children.get(name) || []) move(child, at);
+    }
+    let lead = 0;
+    if (coupling) {
+      const gear = coupling === "gear";
+      const ratio = mate?.components?.[0] === driver ? mate?.numerator / mate?.denominator : mate?.denominator / mate?.numerator;
+      const gain = gear ? ratio : mate?.travel_per_rev_mm / 360;
+      const stationary = follower === reference || spec.stationary?.includes(spec.follower);
+      if (!(Number.isFinite(gain) && gain > 0 && base.has(follower) && mate.type === coupling &&
+          mate.components?.includes(driver) && mate.components.includes(follower))) {
+        warnings.push(spec.name + " 缺少有效的传动参数，仅演示主动件运动。");
+      } else if (coupling === "screw" && stationary) {
+        lead = mate.travel_per_rev_mm * (mate.reverse ? -1 : 1);
+      } else {
+        const sign = spec.follower_direction ?? (gear ? (mate.reverse ? 1 : -1) : (mate.reverse ? -1 : 1)) * direction;
+        const center = gear ? new Vector3().setFromMatrixPosition(base.get(follower)).toArray() : null;
+        move(follower, displacement(spec.follower_axis || axis, center, gain * sign, initial));
+      }
+    }
+    move(driver, displacement(axis, spec.kind === "rotary" ? spec.pivot_mm : null, direction, initial, lead));
+    if (!transforms.has(driver)) continue;
+    tracks.push({ id, design: true, run: { ...spec, driver, reference }, initial, min: spec.start, max: spec.end,
+      moving: Array.from(transforms, ([name, at]) => ({ name, at })) });
+  }
+  if (!tracks.length) return null;
+  const source = { ...tracks[0].run, design: true, snapshot: assemblyReference.digest, instances, geometry };
+  return { ...assemblePreview(source, base, tracks), warnings };
 }

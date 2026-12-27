@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildMotionPreview, previewMatrices } from "../app/lib/motion-preview.mjs";
+import { buildDesignPreview, buildMotionPreview, previewMatrices } from "../app/lib/motion-preview.mjs";
 import { motionReport } from "../app/lib/motion-report.mjs";
 import { hasNativeMotion, nativeMotionRuns } from "../app/lib/task-progress.mjs";
 
@@ -110,4 +110,37 @@ test("do not cross a failed or absent frame, mix versions or invent a missing in
   assert.equal(buildMotionPreview([spec], [{ ...run, invalidVersion: true }]), null);
   run.frames[1].reached = false;
   assert.equal(buildMotionPreview([spec], [run]), null);
+});
+
+test("design sliders compose nested rigid groups and gear turns without solver frames", () => {
+  const mechanism = {
+    joints: [{ motion: 1, driver: "table", reference: "bed" }, { motion: 2, driver: "shaft", reference: "mount" }],
+    rigid_groups: [{ anchor: "table", members: ["mount"] }, { anchor: "shaft", members: ["arm"] }],
+    passive_joints: [{ component: "output", reference: "table" }],
+    transmissions: [{ motion: 2, follower: "output" }],
+  };
+  const motions = [
+    { kind: "linear", axis: "Y", start: -20, initial: 2, end: 30, direction: -1 },
+    { kind: "rotary", axis: "Z", start: 0, initial: 0, end: 720, pivot_mm: [10, 0, 0], coupling: "gear", follower_direction: 1 },
+  ];
+  const instances = ["bed", "table", "mount", "shaft", "arm", "output"].map((name, i) =>
+    ({ name, part: name, configuration: "Default", transform: transform([0, 0, 0, 10, 20, 50][i]) }));
+  const task = { status: "completed", plan: { motionTask: { mechanism }, parallelBuild: { assembly: { motions } } },
+    result: { assemblyReference: { digest: "v1" }, modelDelivery: { digest: "v1" }, componentVersions: {},
+      assemblyPlacement: { instances, couplings: { "motion-2": {
+        type: "gear", components: ["output", "shaft"], numerator: 40, denominator: 20,
+      } } } } };
+  assert.ok(hasNativeMotion(task));
+  const preview = buildDesignPreview(task);
+  const moved = previewMatrices(preview, { "motion-1": 5.25, "motion-2": 450 });
+  near(moved.get("arm").elements[12], 10);
+  near(moved.get("arm").elements[13], 6.75);
+  near(moved.get("output").elements[0], Math.cos(225 * Math.PI / 180));
+  near(moved.get("output").elements[13], -3.25);
+  near(moved.get("bed").elements[13], 0);
+  const reset = previewMatrices(preview, {});
+  near(reset.get("arm").elements[12], 20);
+  near(reset.get("output").elements[0], 1);
+  task.result.assemblyPlacement.staticOnly = true;
+  assert.equal(hasNativeMotion(task), false);
 });

@@ -20,6 +20,7 @@ logger = logging.getLogger(__name__)
 # Solver tracking thresholds, independent of dimensional acceptance tolerances.
 MM_EPS = 0.001
 DEG_EPS = 0.001
+POSE_TIMEOUT = 360
 
 
 def _rigid(m):
@@ -688,10 +689,9 @@ def constraint_blocker(dof):
     }.get(dof.get("status"))
 
 
-async def _drive_pose(call, path, run, expected, target, *, draft=False):
-    """Request a solve. Geometry is measured separately from list_components."""
+def _pose_target(run, expected, target, *, draft=False):
     limit = (run.get("limit") or run.get("dimension")) if run.get("strategy") != "free" else None
-    inputs = {"component": run["driver"], "assembly_path": str(path), "transform": expected}
+    inputs = {"transform": expected}
     if limit:
         inputs["limit_drive"] = {
             "name": limit["name"],
@@ -714,7 +714,18 @@ async def _drive_pose(call, path, run, expected, target, *, draft=False):
         inputs["draft_probe"] = True
     elif run.get("passiveSupports") and not limit and not policy:
         inputs["passive_supports"] = True
-    receipt = await call("set_component_pose", **inputs)
+    return inputs
+
+
+async def _drive_pose(call, path, run, expected, target, *, draft=False):
+    inputs = _pose_target(run, expected, target, draft=draft)
+    receipt = await call("set_component_pose", component=run["driver"], assembly_path=str(path), **inputs)
+    return _pose_receipt(path, run, target, receipt)
+
+
+def _pose_receipt(path, run, target, receipt):
+    limit = (run.get("limit") or run.get("dimension")) if run.get("strategy") != "free" else None
+    policy = run.get("transmissionPlan")
     drive = {"method": receipt.get("method", "SetTransformAndSolve3")}
     if policy:
         proof = receipt.get("angular") or {}
@@ -766,6 +777,8 @@ async def _sample(study, run, manifest, reference, models, actuals, params, serv
     async with service("solidworks") as client:
 
         async def call(name, **inputs):
+            if name == "set_component_pose":
+                return check_result(await tool(client, name, input_data=inputs, wait_seconds=POSE_TIMEOUT))
             result = await tool(client, name, **({"input_data": inputs} if inputs else {}))
             return check_result(result)
 

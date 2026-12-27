@@ -16,7 +16,7 @@ import EmptyState from "./ui/empty-state";
 import Button from "./ui/button";
 import IconButton from "./ui/icon-button";
 import ToolCallList from "./tool-call-card";
-import { solidWorksFirstFailure, solidWorksReviewSteps } from "../lib/solidworks-review";
+import { solidWorksFirstFailure, solidWorksReviewSteps, solidWorksToolLabel } from "../lib/solidworks-review";
 import useThreadTasks, { activeTaskStatuses } from "../hooks/use-thread-tasks";
 import { WebReferences } from "./web-reference";
 import TaskAcceptance, { AcceptanceProgress, CadDeliveryStatus, hasTaskAcceptance, RequirementSourceCell, SolidWorksConditions, TaskVersion, taskValue } from "./task-acceptance";
@@ -58,7 +58,7 @@ function WorkflowSteps({ task }) {
       ...(hasStep("reconnect") ? [["reconnect", "重新连接 SolidWorks"]] : []),
       ...(hasStep("repair_plane") ? [["repair_plane", "核对并修复草图基准面"]] : []),
       ...(task.plan.geometryGuard || task.partBatch ? solidWorksReviewSteps(task.plan) :
-        (task.plan.operations?.map(step => [step.id, step.tool]) ?? [])),
+        (task.plan.operations?.map(step => [step.id, solidWorksToolLabel(step.tool) || step.tool]) ?? [])),
     ],
     wps: [["replace", "写入设计章节"]],
   }[task.kind];
@@ -134,7 +134,7 @@ function AnnotationTable({ geometry }) {
   </table></div>;
 }
 
-function SolidWorksRequirements({ requirements, title = "必要建模参数" }) {
+export function SolidWorksRequirements({ requirements, title = "必要建模参数" }) {
   const { parameters, notice } = requirements;
   const { rows, target, source, unit } = requirementView(parameters);
   const summary = [target && "对象 " + target, unit && "尺寸单位 " + unit, source && "来源 " + source].filter(Boolean);
@@ -534,8 +534,8 @@ function Plan({ task, threadId, refresh, currentVersion, closeReview, showSucces
       <div className="sw-project-actions">
         {task.status !== "completed" && <Button size="sm" disabled={busy} onClick={() => void run({ action: "resume_project" })}>
           复用零件继续工程</Button>}
-        {task.parallelProgress?._assembly?.verifiedReferences && <Button size="sm" disabled={busy}
-          onClick={() => void run({ action: "inspect_project" })}>{plan.motionTask ? "重新读取运动轨迹" : "重新检查总装"}</Button>}
+        {!plan.motionTask && task.parallelProgress?._assembly?.verifiedReferences && <Button size="sm" disabled={busy}
+          onClick={() => void run({ action: "inspect_project" })}>重新检查总装</Button>}
       </div>}
     {plan.parallelBuild ? <SolidWorksParallelProgress task={task} showPlan beforePreview={closeReview} /> :
       replanningUnit(task) ? <p role="status">正在重新规划执行任务单…</p> : !plan.reportRows && <WorkflowSteps task={task} />}
@@ -575,8 +575,7 @@ function Plan({ task, threadId, refresh, currentVersion, closeReview, showSucces
     {task.kind === "solidworks" && <section aria-label="SolidWorks 建模参数">
       <h4>SolidWorks 建模参数</h4><PartDimensions part={plan.radialPart} />
     </section>}
-    {plan.modelRequirements && !plan.motionTask && <SolidWorksRequirements requirements={plan.modelRequirements}
-      title={plan.pendingMotion ? "运动需求" : "必要建模参数"} />}
+    {plan.modelRequirements && !plan.motionTask && !plan.pendingMotion && <SolidWorksRequirements requirements={plan.modelRequirements} />}
     {task.kind === "create" && <>{plan.planV2
       ? <CadPlanTable plan={plan.planV2} requirements={plan.requirements} />
       : <><GeometryTable entities={plan.geometry.entities} unit={plan.unit} /><AnnotationTable geometry={plan.geometry} /></>}

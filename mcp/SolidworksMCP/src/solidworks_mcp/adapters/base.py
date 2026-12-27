@@ -3110,16 +3110,17 @@ class SolidWorksAdapter(ABC):
 
     @abstractmethod
     async def export_file(
-        self, file_path: str, format_type: str
-    ) -> AdapterResult[None]:
+        self, file_path: str, format_type: str, *, mesh_frame: bool = False
+    ) -> AdapterResult[Any]:
         """Export the current model to a file.
 
         Args:
             file_path (str): Path to the target file.
             format_type (str): The format type value.
+            mesh_frame (bool): Include the local part frame when exporting STL.
 
         Returns:
-            AdapterResult[None]: The result produced by the operation.
+            AdapterResult[Any]: The result produced by the operation.
         """
         pass
 

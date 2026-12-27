@@ -128,6 +128,9 @@ def test_batch_resume_and_assembly_ids(tmp_path):
         await asyncio.sleep(.002 if key[1] == "Part0" else 0)
         active -= 1
         kind = batch["kind"]
+        if kind == "origins":
+            assert "不需要运动分析" in prompt and "仅取静态安装初态" in prompt
+            assert "不得因缺少运动参数而追问或写入 issues" in prompt
         rows = []
         for name in batch["parts"] if kind != "assembly" else ["Fixture"]:
             frame, label, spec = {"parts": ("part", "长度", "10"), "origins": ("assembly", "原点", "X=10，Z=10"),

@@ -13,6 +13,24 @@ from solidworks_graph import result_dependencies
 from solidworks_motion import _matches
 from solidworks_motion_source import check_motion_instances, require_motion_layout
 
+POSE_BATCH_SIZE = 50
+OTHER_BATCH_SIZE = 8
+
+
+def batch_kind(op):
+    args = op["arguments"]
+    item = args.get("input_data", args)
+    kind = item.get("mate_type", "").strip().lower()
+    if kind == "lock":
+        return "lock"
+    if (kind in {"coincident", "distance"} and item.get("alignment") == "closest"
+            and (op.get("description") or "").startswith(
+            ("直线导向 ·", "被动移动副 ·", "被动转动副 ·", "被动圆柱副 ·"))
+            and all(item.get("entity_" + side) in {"Front Plane", "Top Plane", "Right Plane", "Origin"}
+                    and item.get("face_" + side) is None for side in "ab")):
+        return "guide"
+    return "other"
+
 
 def phase(op):
     name = op["tool"]
@@ -137,21 +155,26 @@ class MotionStages:
         if "add_mates" not in catalog or catalog["add_mates"].get("blocked"):
             return None
         mates = []
-        for i in range(index, min(index + 8, len(self.ops))):
+        group = batch_kind(self.ops[index])
+        limit = OTHER_BATCH_SIZE if group == "other" else POSE_BATCH_SIZE
+        for i in range(index, min(index + limit, len(self.ops))):
             op = self.ops[i]
             args = op["arguments"]
             if (self.phases[i] != self.phases[index] or op["tool"] != "add_mate"
                     or op["id"] in self.drives or any(result_dependencies(args))):
                 break
             item = args.get("input_data", args)
-            if item.get("mate_type", "").strip().lower() in {"limit_distance", "limit_angle"}:
+            kind = item.get("mate_type", "").strip().lower()
+            if batch_kind(op) != group or kind in {"limit_distance", "limit_angle"}:
                 break
             validate(catalog["add_mate"], args)
             mates.append(item)
         if len(mates) < 2:
             return None
-        reply = await tool(client, "add_mates", wait_seconds=180,
-                           input_data={"assembly_path": expected, "mates": mates})
+        payload = {"assembly_path": expected, "mates": mates}
+        if group == "guide":
+            payload["preserve_pose"] = True
+        reply = await tool(client, "add_mates", wait_seconds=360, input_data=payload)
         done = reply.get("results")
         if (not isinstance(done, list) or any(not isinstance(r, dict) or r.get("status") != "success" for r in done)
                 or not (reply.get("status") == "success" and len(done) == len(mates)

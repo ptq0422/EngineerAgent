@@ -38,7 +38,7 @@ from solidworks_mechanism import AssemblyVerification, JointRecipe, compile_join
 from solidworks_requirement_acceptance import accept_required_parameters
 from solidworks_graph import compile_graph, group_native_calls
 from solidworks_geometry_guard import check_cut, part_contract, slot_for, verify_snapshot
-from solidworks_live_preview import LivePartPreview, live_mesh_path
+from solidworks_live_preview import LivePartPreview, live_mesh_path, cache_inspected_mesh, cached_mesh
 from solidworks_tools import (
     AssemblyDraftDiscarded,
     CHECKPOINT_FEATURES, CIRCLE_INPUT_GUIDANCE, COMMON_PART_TOOLS, ELLIPSE_SECTION_GUIDANCE, GUARDED_BODY_TOOLS, LOFT_TERMINAL_GUIDANCE, PLANE_REFERENCE_GUIDANCE,
@@ -1087,6 +1087,8 @@ async def execute_parallel_build(task, artifact, service, tool, phase, update, *
                 local, [output["path"]], scoped, tool, inventory_folder=report_folder,
                 stage_evidence=hints, part_snapshots={output["path"]: snapshot}, deterministic_only=True)
             output["inspectionDigest"] = await asyncio.to_thread(save_part_snapshot, report_folder, snapshot, rows)
+            await asyncio.to_thread(cache_inspected_mesh, report_folder, snapshot,
+                                    task.get("parallelProgress", {}).get(key, {}).get("preview"))
             update(key, inspectionDigest=output["inspectionDigest"], inspection={"total": len(rows), "passed": sum(r["passed"] is True for r in rows),
                                     "failed": sum(r["passed"] is False for r in rows)})
         except (HTTPException, OSError, ValueError, TimeoutError, EOFError) as exc:
@@ -1105,7 +1107,7 @@ async def execute_parallel_build(task, artifact, service, tool, phase, update, *
         if folder.is_symlink() or folder.resolve().parent != artifact.parent.resolve():
             return False
         mesh = folder / f"{key}.preview.stl"
-        if not motion_task and ref.get("preview") and mesh.is_file() and not mesh.is_symlink():
+        if not motion_task and not ref.get("inspectionDigest") and ref.get("preview") and mesh.is_file() and not mesh.is_symlink():
             shutil.copyfile(mesh, live_mesh_path(artifact, key))
             update(key, preview=ref["preview"])
         receipt = folder / f"{key}.inspection.json"
@@ -1120,6 +1122,15 @@ async def execute_parallel_build(task, artifact, service, tool, phase, update, *
                 return False
             parameters = manifest["solidworks_requirements"].get("parameters", ())
             verify_snapshot(part_contract(job, parameters), data["raw"])
+            config = ((data["raw"].get("identity") or {}).get("model_info") or {}).get("configuration")
+            if ref.get("preview"):
+                if config and cache_inspected_mesh(folder, data, ref["preview"]):
+                    shared = cached_mesh(artifact.parent, ref["digest"], config)
+                    if shared:
+                        mesh = shared[0]
+                if mesh.is_file() and not mesh.is_symlink():
+                    shutil.copyfile(mesh, live_mesh_path(artifact, key))
+                    update(key, preview=ref["preview"])
             shutil.copyfile(receipt, report_folder / receipt.name)
         except (OSError, ValueError, KeyError, TypeError):
             return False
@@ -1427,6 +1438,7 @@ async def execute_parallel_build(task, artifact, service, tool, phase, update, *
                 if components:
                     if "driveBindings" in plan:
                         placement["driveMates"] = result["driveMates"]
+                        placement["couplings"] = result.get("couplings", {})
                         placement["passiveJoints"] = (plan.get("motionMechanism") or {}).get("passive_joints", [])
                     result["assemblyPlacement"] = {**placement, "staticOnly": bool(plan.get("staticOnly")),
                                                    "reason": plan.get("layoutReason")}
@@ -1654,7 +1666,7 @@ async def execute_parallel_build(task, artifact, service, tool, phase, update, *
             report["modelSnapshots"] = snapshots
         if assembly and finished["verifiedReferences"]:
             report["assemblyPlacement"] = finished["result"].get("assemblyPlacement", {})
-            report["unavailableMotionTools"] = unavailable_motion_tools(catalog, assembly.get("motions"))
+            report["unavailableMotionTools"] = [] if motion_task else unavailable_motion_tools(catalog, assembly.get("motions"))
             # Use the manifest spelling for preview, snapshots and delivery receipts.
             primary = next((path for path in files if PureWindowsPath(path) == PureWindowsPath(finished["path"])),
                            finished["path"])

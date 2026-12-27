@@ -1,6 +1,7 @@
 """In-memory solver and disposable fixture files. No running CAD application required."""
 
 import asyncio
+import json
 from contextlib import asynccontextmanager
 
 import pytest
@@ -88,20 +89,32 @@ def test_motion_only_uses_saved_files_on_a_clean_worker(tmp_path, monkeypatch):
             raise AssertionError(name)
         return {}
 
+    calls = []
+    docs = [{"path": "guide.xlsx", "content": "X 轴 0至10 mm"}]
+
     async def respond(query, instructions, **options):
         assert not workers.active
         assert inspection_guidance("motion") not in instructions
-        if "output_schema" in options:
-            assert options["output_schema"]["$defs"]["Group"]["properties"]["frame"]["enum"] == ["motion"]
-            return '{"groups":[{"target":"part2","frame":"motion","source_ids":["request"],"items":[{"parameter":"X行程","specification":"0至10 mm"}]}],"conditions":[],"issues":[]}'
-        assert "motionRequirements" in query
+        calls.append(json.loads(query))
+        assert planning.REQUEST_MODEL.get() == "main"
+        assert planning.REQUEST_REASONING_EFFORT.get() == "high"
         return '{"motions":[{"name":"X","kind":"linear","driver":"part2","reference":"part1","axis":"X","initial":0,"start":0,"end":10}]}'
 
     monkeypatch.setattr(planning, "run_react", respond)
-    plan = asyncio.run(planning.plan_selected_motion(assembly, tmp_path, {"rows": [], "version": 1},
-                                                   "X 轴 0至10 mm", "", service, tool))
+    async def run():
+        planning.REQUEST_MODEL.set("main")
+        planning.REQUEST_REASONING_EFFORT.set("high")
+        return await planning.plan_selected_motion(assembly, tmp_path, {"rows": [], "version": 1},
+                                                   "X 轴 0至10 mm", "", service, tool,
+                                                   planning_context={"planningDocuments": docs})
+
+    plan = asyncio.run(run())
+    assert plan["repairProfile"] == "main" and plan["reasoningEffort"] == "high"
     assert plan["motionWorker"] == 2 and plan["motionTask"]["selectedAssembly"]
-    assert plan["solidworksRequirementReview"] is False and not plan["acceptanceRules"]
+    assert plan["solidworksRequirementReview"] is False
+    assert len(calls) == 1 and calls[0]["referenceDocuments"] == docs
+    assert "motionRequirements" not in calls[0]
+    assert not {"modelRequirements", "acceptanceRules", "acceptanceSources", "operations"}.intersection(plan)
     assert plan["motionTask"]["sourceId"] is None
     assert events == [(1, "open_model"), (1, "list_components"), (1, "close_model"),
                       (2, "open_model"), (2, "list_components"), (2, "list_mates"), (2, "close_model")]
@@ -145,7 +158,13 @@ def test_native_recipes_preserve_guide_freedom():
 
 
 @pytest.mark.parametrize("dirty_first", [False, True])
-def test_preview_keeps_native_group_readbacks_and_other_side(tmp_path, dirty_first):
+@pytest.mark.parametrize("batched", [False, True])
+def test_preview_keeps_native_group_readbacks_and_other_side(tmp_path, dirty_first, batched):
+    from types import SimpleNamespace
+
+    class BatchClient(dict):
+        async def list_tools(self, timeout):
+            return [SimpleNamespace(name="set_component_poses")]
     assembly = tmp_path / "output.SLDASM"
     assembly.write_bytes(b"fixture")
     saved = [instance(n) for n in ("table", "base", "jaw")]
@@ -166,7 +185,7 @@ def test_preview_keeps_native_group_readbacks_and_other_side(tmp_path, dirty_fir
     @asynccontextmanager
     async def service(_, *, solidworks_worker=None):
         opened.append(solidworks_worker)
-        yield {"worker": solidworks_worker}
+        yield BatchClient(worker=solidworks_worker) if batched else {"worker": solidworks_worker}
 
     async def tool(client, name, input_data=None, **options):
         nonlocal active
@@ -188,7 +207,23 @@ def test_preview_keeps_native_group_readbacks_and_other_side(tmp_path, dirty_fir
         elif name == "list_mates":
             return {"assembly_path": active, "mates": [{"name": "guide", "type": "coincident",
                     "components": ["table", "base"], "suppressed": False}]}
+        elif name == "set_component_poses":
+            assert options["wait_seconds"] == 360 and input_data["assembly_path"] == active
+            assert client["worker"] != 1 and len(input_data["targets"]) == 2
+            initial = {i["name"]: i["transform"] for i in saved}
+            reply = {"assembly_path": active, "component": "table", "frames": [], "initial": initial,
+                     "configurations": {i["name"]: i["configuration"] for i in saved}}
+            for i, target in enumerate(input_data["targets"]):
+                x = target["transform"][9]
+                if x > 0 and i:
+                    return {**reply, "failure": "blocked", "failed_index": i}
+                poses = {k: v.copy() for k, v in initial.items()}
+                poses["table"][9], poses["jaw"][9] = x, x * .5
+                reply["frames"].append({"index": i, "transforms": poses, "receipt": {
+                    "component": "table", "assembly_path": active, "transform": poses["table"]}})
+            return reply
         elif name == "set_component_pose":
+            assert options["wait_seconds"] == 360
             assert client["worker"] != 1
             assert input_data["assembly_path"] == active
             client["x"] = input_data["transform"][9]
@@ -204,7 +239,10 @@ def test_preview_keeps_native_group_readbacks_and_other_side(tmp_path, dirty_fir
     assert opened == ([1, 2, 2] if dirty_first else [None, None])
     run = preview["runs"][0]
     assert run["warnings"] == ["blocked"]
-    assert [f["target"] for f in run["frames"]] == [-10, -5, 0]
+    assert [f["target"] for f in run["frames"]] == ([-10, -5, 0, 5] if batched else [-10, -5, 0])
+    if batched:
+        assert calls.count("set_component_poses") == 2 and "set_component_pose" not in calls
+        assert calls.count("list_components") == len(opened)
     assert run["frames"][0]["transforms"]["jaw"][9] == -.005
     assert "motionStudies" not in result and "verify_model" not in calls
     assert calls.count("close_model") == len(opened) and assembly.read_bytes() == b"fixture"
@@ -234,6 +272,67 @@ def test_mechanism_compiles_instance_groups_without_locking_slide():
     assert compile_drives([SLIDE], source, draft.model_dump()["operations"], []) == []
     with pytest.raises(ValueError, match="冲突"):
         mechanism_plan([SLIDE], rows, {**groups, "fixed_group": ["jaw-2"]})
+
+
+@pytest.mark.parametrize("count,expected", [(32, [32]), (50, [50]), (52, [50, 2])])
+def test_lock_batch_capacity(tmp_path, count, expected):
+    from solidworks_motion_stages import MotionStages
+
+    ops = [{"tool": "add_mate", "id": f"lock{i}", "arguments": {"input_data": {
+        "mate_type": "lock", "component_a": "base", "component_b": f"block-{i}"}}} for i in range(count)]
+    # A non-lock with the same phase label must never disable the native lock path.
+    ops.append({"tool": "add_mate", "id": "plane", "description": "刚性组 · plane",
+                "arguments": {"mate_type": "coincident"}})
+    stages = MotionStages({"operations": ops, "motionInputs": [], "inputCheckpoint": {}}, tmp_path)
+    calls = []
+
+    async def tool(_, name, *, input_data, wait_seconds):
+        assert name == "add_mates" and wait_seconds == 360
+        mates = input_data["mates"]
+        calls.append(len(mates))
+        return {"status": "success", "results": [{"status": "success", "part": m["component_b"]} for m in mates]}
+
+    async def run():
+        for i in range(count + 1):
+            result = await stages.batch(i, "C:/test.sldasm", None, tool,
+                                        {"add_mates": {}, "add_mate": {}}, lambda *_: None)
+            if i == count:
+                assert result is None
+            else:
+                assert result["part"] == f"block-{i}"
+
+    asyncio.run(run())
+    assert calls == expected and not stages.pending
+
+
+def test_saved_pose_guides_batch_by_phase_and_stop_before_drives(tmp_path):
+    from solidworks_motion_stages import MotionStages
+
+    ops = []
+    for label, count in [("直线导向", 6), ("被动转动副", 9), ("被动转动副", 1)]:
+        for i in range(count):
+            args = {"component_a": "table", "component_b": "base", "alignment": "closest",
+                    "entity_a": "Origin" if label == "被动转动副" else "Top Plane", "entity_b": "Top Plane",
+                    "mate_type": "distance" if i % 2 else "coincident"}
+            ops.append({"id": f"m{len(ops)}", "tool": "add_mate", "description": label + " · test",
+                        "arguments": {"input_data": args}})
+    stages = MotionStages({"operations": ops, "motionInputs": [], "inputCheckpoint": {},
+                           "driveBindings": [{"operation": "m15"}]}, tmp_path)
+    calls = []
+
+    async def tool(_, name, *, input_data, wait_seconds):
+        assert name == "add_mates" and input_data["preserve_pose"] and wait_seconds == 360
+        calls.append(len(input_data["mates"]))
+        return {"status": "success", "results": [{"status": "success"} for _ in input_data["mates"]]}
+
+    async def run():
+        for i in range(len(ops)):
+            receipt = await stages.batch(i, "C:/test.sldasm", None, tool,
+                                         {"add_mates": {}, "add_mate": {}}, lambda *_: None)
+            assert (receipt is None) == (i == 15)
+
+    asyncio.run(run())
+    assert calls == [6, 9]
 
 
 def test_rotary_joint_keeps_gear_transmission_and_passive_follower():
@@ -323,6 +422,7 @@ def test_motion_batch_failure_resumes_previous_stage_without_extra_mesh(tmp_path
         elif name == "list_mates":
             receipt.update(mates=[], assembly_path=active)
         elif name == "add_mates":
+            assert options["wait_seconds"] == 360
             attempts.append([m["mate_type"] for m in input_data["mates"]])
             receipt["results"] = [{"status": "success", "mate": {"geometry_moved": False}}] * 2
             if len(attempts) == 2:
@@ -442,3 +542,100 @@ def test_sampled_motion_review_uses_relative_solver_values(tmp_path, monkeypatch
     travel, interference, follower = asyncio.run(review_tracks(plan, delivery, lambda _: None))
     assert travel["status"] == ("missing" if partial else "passed")
     assert interference["status"] == follower["status"] == "missing"
+
+def test_motion_mesh_requests_share_service_and_release_worker(tmp_path):
+    from solidworks_live_preview import _mesh_request, _mesh_sessions
+    workers = SolidWorksWorkers(1)
+    sessions = []
+
+    @asynccontextmanager
+    async def service(name, *, solidworks_worker):
+        sessions.append(solidworks_worker)
+        yield object()
+
+    async def export(client):
+        return client
+
+    async def run():
+        first = await _mesh_request(tmp_path, workers, service, export)
+        assert await _mesh_request(tmp_path, workers, service, export) is first
+        assert sessions == [1]
+        await _mesh_sessions[asyncio.get_running_loop(), tmp_path][1]
+        assert not workers.active
+
+    asyncio.run(run())
+
+def test_shared_preview_batches_only_missing_parts(tmp_path):
+    import struct
+    from pathlib import Path
+    from types import SimpleNamespace
+    from solidworks_live_preview import cache_part_mesh, cached_mesh, finished_mesh
+
+    workers = SolidWorksWorkers(1)
+    calls = []
+    box = {"min": [-2, -1, 0], "size": [2, 3, 4]}
+    mesh = tmp_path / "part.preview.stl"
+    mesh.write_bytes(bytes(80) + struct.pack("<I12fH", 1, 0, 0, 1, 0, 0, 0, 2, 0, 4, 0, 3, 0, 0))
+    refs = []
+    for i in range(4):
+        path = tmp_path / f"{i}.sldprt"
+        path.write_bytes(bytes([i]))
+        refs.append({"path": str(path), "digest": digest(path)})
+    version = refs[0]["digest"]
+    assert not cache_part_mesh(tmp_path, mesh, version, "A", {**box, "size": [9, 3, 4]})
+    assert cache_part_mesh(tmp_path, mesh, version, "A", box)
+    assert not cached_mesh(tmp_path, version, "B")
+
+    class Client:
+        async def list_tools(self, timeout):
+            return [SimpleNamespace(name="export_part_meshes")]
+
+    @asynccontextmanager
+    async def service(name, **kwargs):
+        yield Client()
+
+    async def tool(client, name, input_data, **kwargs):
+        assert name == "export_part_meshes"
+        rows = input_data["parts"]
+        calls.append([r["digest"] for r in rows])
+        for r in rows:
+            Path(r["output"]).write_bytes(mesh.read_bytes())
+        return {"meshes": [{"error": "missing"} if r["digest"] == refs[2]["digest"]
+                           else {**r, "box": box} for r in rows]}
+
+    async def run():
+        results = await asyncio.gather(*(finished_mesh(tmp_path / "one.json", r, "A", workers, service, tool)
+                                         for r in refs), return_exceptions=True)
+        assert len(calls) == 1 and set(calls[0]) == {r["digest"] for r in refs[1:]}
+        assert isinstance(results[2], HTTPException)
+        for i in (0, 1, 3):
+            assert results[i][1] == box
+            assert (await finished_mesh(tmp_path / "two.json", refs[i], "A", None, None, None))[1] == box
+        results[0][0].write_bytes(b"corrupted")
+        assert not cached_mesh(tmp_path, version, "A")
+
+    asyncio.run(run())
+
+def test_model_preview_throttles_intermediate_features_but_always_exports_save(tmp_path, monkeypatch):
+    from pathlib import Path
+    import solidworks_live_preview as preview
+    clock = [0]
+    monkeypatch.setattr(preview, "monotonic", lambda: clock[0])
+    events = []
+
+    async def tool(client, name, **params):
+        if name == "list_open_documents":
+            return {"documents": [{"is_active": True, "title": "Part"}]}
+        assert name == "export_stl"
+        Path(params["input_data"]["file_path"]).write_bytes(bytes(80) + (1).to_bytes(4, "little") + bytes(50))
+        return {}
+
+    async def run():
+        viewer = preview.LivePartPreview(tmp_path / "part.stl", tool, events.append)
+        for t in (0, 1, 2, 3, 16, 32, 33):
+            clock[0] = t
+            await viewer.snapshot(None, {"export_stl": {}}, "create_cut_profile", str(t), "Part")
+        await viewer.snapshot(None, {"export_stl": {}}, "save_file", "save", "Part")
+
+    asyncio.run(run())
+    assert [event["step"] for event in events] == ["0", "16", "save"]

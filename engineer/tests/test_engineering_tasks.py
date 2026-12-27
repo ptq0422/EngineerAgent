@@ -2092,11 +2092,11 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual('completed', self.store.get(self.owner, task['id'])['status'])
         self.assertFalse(self.runtime.JOBS)
 
-    async def test_solidworks_interruption_preserves_partial_without_replaying(self):
+    async def test_solidworks_interruption_no_checkpoint_or_replay(self):
         class ProcessLost(BaseException):
             pass
 
-        for mode in ('shutdown', 'process_lost', 'during_save', 'tampered_checkpoint'):
+        for mode in ('shutdown', 'process_lost', 'during_save'):
             with self.subTest(mode=mode):
                 self.runtime.JOBS.clear()
                 self.runtime.QUEUES['solidworks'] = asyncio.Lock()
@@ -2154,19 +2154,12 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                         await self.runtime.execute_task(task)
                     if mode == 'changed_parameters':
                         self.store.save_parameters(self.owner, mode, 0, [])
-                    if mode == 'tampered_checkpoint':
-                        artifact = self.runtime.task_artifact(task, self.root)
-                        snapshot = next(artifact.with_suffix('.resume').glob('*.sldprt'))
-                        snapshot.write_bytes(b'tampered')
                     await self.runtime.recover()
                     job = self.runtime.JOBS.get(task['id'])
                     status = self.store.get(self.owner, task['id'])
-                if mode == 'tampered_checkpoint':
-                    self.assertEqual('interrupted', status['status'])
-                else:
-                    self.assertEqual(('failed', 1), (status['status'], status['attempt']))
-                    self.assertIn('partialResult', status)
-                    self.assertFalse(status['retryable'])
+                self.assertEqual('interrupted', status['status'])
+                self.assertNotIn('partialResult', status)
+                self.assertFalse(self.runtime.task_artifact(task, self.root).with_suffix('.resume').exists())
                 self.assertFalse(output.exists())
                 self.assertIsNone(job)
                 self.assertEqual(1 if mode == 'during_save' else 0, saved)
@@ -2678,12 +2671,20 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                 "type": "object", "properties": {"value": {"type": "string"}} if name == "add_rectangle" else {},
                 "required": ["value"] if name == "add_rectangle" else [],
             }}
-            for name in (*self.app.DEFAULT_PLANNING_TOOLS, "add_rectangle")
+            for name in (*self.app.DEFAULT_PLANNING_TOOLS, "add_fillet")
         }
         catalog_for = AsyncMock(return_value=catalog)
         workflow_passes = []
+        table = {"format": "checklist-v1", "parameters": [
+            {"id": "P001", "checklist": True, "frame": "part", "target": "安装板",
+             "parameter": "板宽", "specification": "12 mm"}], "conditions": []}
+        preview = AsyncMock()
+        token = self.app.TEXT_STREAM.set(preview)
+        self.addCleanup(self.app.TEXT_STREAM.reset, token)
+        self.enterContext(patch.object(self.app, "plan_solidworks_requirements", AsyncMock(return_value=table)))
 
         async def model(query, instructions, *tools, **_):
+            preview.assert_awaited_once_with({"requirementsPreview": table})
             context = json.loads(query)
             tools = {tool.__name__: tool for tool in tools}
             schemas = {item["name"] for item in context["solidworks_tool_schemas"]}
@@ -2696,9 +2697,13 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             if len(workflow_passes) == 1:
                 self.assertEqual(default_tools, schemas)
                 self.assertEqual(set(catalog), set(context["solidworks_capabilities"]))
-                found = await tools["find_solidworks_tools"](names=["verify_model", "add_rectangle"])
-                self.assertEqual(["add_rectangle"], [tool["name"] for tool in found["tools"]])
-                self.assertEqual(["verify_model"], found["already_provided"])
+                definitions = {item["name"]: item["schema"] for item in context["solidworks_tool_schemas"]}
+                for name in ("add_line", "add_circle", "add_arc", "add_rectangle", "add_spline", "add_slot"):
+                    self.assertEqual(catalog[name]["schema"], definitions[name])
+                self.assertIn("禁止重复查询已有完整 schema", instructions)
+                found = await tools["find_solidworks_tools"](names=["add_rectangle", "add_fillet"])
+                self.assertEqual(["add_fillet"], [tool["name"] for tool in found["tools"]])
+                self.assertEqual(["add_rectangle"], found["already_provided"])
                 return "planning"
             self.assertEqual(set(catalog), schemas)
             self.assertIsNone(_["max_iterations"])
@@ -2708,6 +2713,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                 {"id": "sketch", "tool": "add_rectangle", "arguments": {"value": 12}},
                 {"id": "check", "tool": "verify_model", "arguments": {}},
             ]
+            operations[0].update(description="旧描述", phase="旧阶段")
+            operations[1].update(measurement_ids=["P001"], description="旧描述", phase="旧阶段")
             rejected = await tools["plan_solidworks_operations"]("安装板", operations)
             self.assertIn("sketch", rejected["error"])
             self.assertEqual("sketch", rejected["node"])
@@ -2737,6 +2744,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(["part", "sketch", "check"], [item["id"] for item in saved])
         self.assertEqual({"value": "12"}, saved[1]["arguments"])
         self.assertEqual(["sketch"], saved[2]["depends_on"])
+        self.assertEqual(["P001"], saved[1]["measurement_ids"])
+        self.assertFalse(any({"description", "phase"} & row.keys() for row in saved))
 
     async def test_solidworks_schemas_can_be_reloaded_after_automatic_compaction(self):
         self.mock_route('solidworks_part')

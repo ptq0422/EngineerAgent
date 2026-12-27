@@ -1,4 +1,4 @@
-import { localRequest, localUser, callLocalAgent } from "../../lib/local-agent";
+import { localRequest, localUser, callLocalAgent, LOCAL_MODEL_RESPONSE_TIMEOUT_MS } from "../../lib/local-agent";
 
 export const runtime = "nodejs";
 
@@ -42,6 +42,8 @@ export async function POST(request) {
   if (!localRequest(request)) return Response.json({ error: "请从本机工作台访问。" }, { status: 403 });
   const user = localUser(request);
   const body = await request.json();
-  const result = await callLocalAgent("/tasks", { ...body, user_id: user.id }, request.signal);
+  const prepareMotion = body.action === "prepare_motion";
+  const result = await callLocalAgent("/tasks", { ...body, user_id: user.id },
+    request.signal, prepareMotion ? LOCAL_MODEL_RESPONSE_TIMEOUT_MS : undefined);
   return user.reply(result.data, result.status);
 }

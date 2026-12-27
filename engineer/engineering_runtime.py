@@ -30,7 +30,7 @@ from solidworks_delivery_evidence import load_part_snapshots
 from solidworks_requirement_acceptance import accept_required_parameters, acceptance_state, unavailable_acceptance
 from solidworks_shell_acceptance import inspect_shell_parameters
 from solidworks_background import solidworks_task
-from solidworks_live_preview import MAX_LIVE_MESH_BYTES, LivePartPreview, live_mesh_path
+from solidworks_live_preview import MAX_LIVE_MESH_BYTES, LivePartPreview, live_mesh_path, mesh_candidates
 from solidworks_snapshot import has_model_snapshot, model_snapshot_path
 from cad_request_evidence import assess_request, link_delivery_records
 from cad_resources import verify_resources
@@ -449,6 +449,9 @@ def solidworks_completion_text(task):
             summary += "\n\n如需添加运动，请在对话中引用已保存的 .SLDASM 文件并说明工况。"
         if delivery.get("motionAcceptance") and not delivery.get("motionStudies"):
             summary += "\n\n机构运动尚未完成验收，可在现有总装上复测。"
+    if (task["plan"].get("motionTask") and delivery.get("assemblyPlacement", {}).get("instances")
+            and not delivery["assemblyPlacement"].get("staticOnly")):
+        return summary + "\n\n可在运动预览中切换工况、拖动滑块。动画按任务单计算，未进行运动验收。"
     if preview := delivery.get("nativePreview"):
         runs = preview.get("runs", [])
         count = sum(len(r["frames"]) > 1 for r in runs)
@@ -474,8 +477,6 @@ def solidworks_completion_text(task):
             )
         summary += "\n\n**机构运动验收**\n\n" + "\n\n".join(lines)
     if motion := task["plan"].get("motionTask"):
-        if pending := motion.get("deferred"):
-            summary += f"\n\n有 {len(pending)} 项需求仍待复核，可展开运动需求查看原因。"
         if motion.get("issues"):
             summary += "\n\n" + "\n".join(motion["issues"])
     if "modelRequirements" in task["plan"] or delivery.get("motionStudies"):
@@ -927,29 +928,6 @@ async def execute_task(task):
                         await checkpoint_assembly(task, result, artifact_path)
                     else:
                         STORE.checkpoint(task, result, artifact_path)
-                    def report_progress(stage, rows=None):
-                        progress = {"stage": stage, "saved": True, "rows": rows,
-                                    "modelChecks": result.get("modelChecks", []),
-                                    "files": result.get("files", []), "primaryFile": result.get("primaryFile"),
-                                    "modelSnapshots": result.get("modelSnapshots", {}),
-                                    "snapshotDigest": result.get("snapshotDigest")}
-                        if result.get("modelDelivery"):
-                            progress["modelDelivery"] = result["modelDelivery"]
-                        if result.get("motionStudies"):
-                            progress["motionStudies"] = result["motionStudies"]
-                        STORE.state(task, "verifying", acceptanceProgress=progress)
-
-                    if native_motion:
-                        from solidworks_native_preview import capture_native_preview
-
-                        try:
-                            result["nativePreview"] = await capture_native_preview(
-                                motions, result, artifact_path.parent, app.service, app.tool, report_progress,
-                                workers=WORKERS, preferred=task.get("parallelProgress", {}).get("_assembly", {}).get("worker")
-                                or plan.get("motionWorker"))
-                        except Exception as exc:
-                            logger.warning("Native motion preview unavailable", exc_info=True)
-                            result["nativePreview"] = {"runs": [], "error": str(getattr(exc, "detail", exc))[:240]}
             if plan.get("mechanicalProject"):
                 await asyncio.to_thread(verify_receipts, plan, result, digest)
                 if not result.get("acceptancePending") and not plan.get("motionTask") and "modelRequirements" in plan:
@@ -1311,6 +1289,39 @@ async def recover():
                 spawn_failure_note(task, note)
 
 
+def motion_geometry(task, key, version):
+    result = task.get("result") or {}
+    placement = result.get("assemblyPlacement") or {}
+    delivery = result.get("modelDelivery") or {}
+    if (not task["plan"].get("motionTask") or task["status"] != "completed" or placement.get("staticOnly")
+            or not delivery.get("digest") or delivery["digest"] != result.get("assemblyReference", {}).get("digest")
+            or not version or result.get("componentVersions", {}).get(key) != version):
+        return None
+    configs = {row["configuration"] for row in placement.get("instances", []) if row["part"] == key}
+    if len(configs) == 1:
+        return {"snapshot": version, "configuration": configs.pop()}
+
+
+def present_motion_couplings(task, data):
+    # Older deliveries kept the gear ratio / lead only in the assembly step report.
+    result = task.get("result") or {}
+    placement = result.get("assemblyPlacement") or {}
+    if not task["plan"].get("motionTask") or "couplings" in placement or task["status"] != "completed":
+        return
+    names = {r["coupling"]: key for key, r in placement.get("driveMates", {}).items() if r.get("coupling")}
+    if not names:
+        return
+    report = task_artifact(task, data).with_suffix(".units") / "_assembly.json"
+    try:
+        rows = json.loads(report.read_text(encoding="utf8"))["steps"]
+        mates = [row["result"]["mate"]["native"] for row in rows if row["tool"] == "add_mate"
+                 and (row.get("result", {}).get("mate") or {}).get("native")]
+        mates.extend(task["plan"]["motionTask"].get("staticMates", []))
+        placement["couplings"] = {names[m["name"]]: m for m in mates if m.get("name") in names}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return
+
+
 def present_solidworks_delivery(task):
     if task["kind"] != "solidworks_mcp" or task["status"] != "completed":
         return
@@ -1450,6 +1461,9 @@ async def request(body: TaskRequest):
                 if evidence := result.get("requestEvidence"):
                     task["result"] = {**result, "requestEvidence": link_delivery_records(task["plan"], result, evidence)}
             present_solidworks_delivery(task)
+            if task["status"] == "completed" and task["plan"].get("motionTask"):
+                task["cachedMotionParts"] = mesh_candidates(app.DATA / "solidworks", task.get("result") or {})
+                present_motion_couplings(task, app.DATA)
             present_live_preview_times(task, app.DATA)
             task['dependencyPending'] = STORE.is_dependency_pending(task)
             if task["kind"] in {"solidworks", "solidworks_mcp"}:
@@ -1663,7 +1677,7 @@ async def file_request(request):
         runs = native.get("runs", []) if native else (receipt or {}).get("motionStudies", [])
         if native and (not native.get("snapshot") or native["snapshot"] != receipt["assemblyReference"]["digest"]):
             raise HTTPException(409, "运动预览与总装版本不一致。")
-        geometry = next((g for run in runs
+        geometry = motion_geometry(task, key, body.mesh_version) or next((g for run in runs
                          if (g := (run.get("geometry") or {}).get(key)) and g.get("snapshot") == body.mesh_version
                          and not run.get("invalidVersion")), None)
         state = task.get("parallelProgress", {}).get(key, {})

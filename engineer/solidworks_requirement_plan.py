@@ -1749,7 +1749,9 @@ async def _batched_analysis(payload, prompt, workflow, concurrency, checkpoint_d
         chunks = batches(members)
         calls = [
             extract("origins", i, names, f"装配实例需求 {i+1}/{len(chunks)}",
-                    "按 batch.parts 中的零件代号分组，frame=assembly。保留每件实例数、全部实例名称及各自原点、方向、姿态和顺序。"
+                    "本批只分析静态装配实例，不需要运动分析。按 batch.parts 中的零件代号分组，frame=assembly。"
+                    "保留每种零件的实例数、全部实例名称和顺序。各实例的原点、方向和姿态仅取静态安装初态。"
+                    "不提取运动工况、驱动、行程、限位、传动比、运动轨迹或其他动态姿态。不得因缺少运动参数而追问或写入 issues。"
                     "每组 quantity 填该型号的总实例数，跨来源分组时保持相同。按原文明确数量或完整实例清单确定，缺失或矛盾填 null 并写入 issues。")
             for i, names in enumerate(chunks)]
         calls.append(extract("assembly", 0, members, "静态总装与接口需求",

@@ -101,6 +101,9 @@ export function createChatAdapter({
                 partial += frame.delta;
                 yield { content: [{ type: "text", text: partial }] };
               }
+              if (Array.isArray(frame.requirementsPreview?.parameters)) {
+                updateRun({ requirementsPreview: frame.requirementsPreview });
+              }
               if (Array.isArray(frame.activity)) {
                 events = frame.activity;
                 updateRun({ events, poll: false });

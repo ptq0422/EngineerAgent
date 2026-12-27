@@ -2132,21 +2132,23 @@ class CircuitBreakerAdapter(SolidWorksAdapter):
         )
 
     async def export_file(
-        self, file_path: str, format_type: str
-    ) -> AdapterResult[None]:
+        self, file_path: str, format_type: str, *, mesh_frame: bool = False
+    ) -> AdapterResult[Any]:
         """Export file through circuit breaker.
 
         Args:
             file_path (str): Path to the target file.
             format_type (str): The format type value.
+            mesh_frame (bool): Include the local part frame when exporting STL.
 
         Returns:
-            AdapterResult[None]: The result produced by the operation.
+            AdapterResult[Any]: The result produced by the operation.
         """
+        options = {"mesh_frame": True} if mesh_frame else {}
         return await self._execute_with_circuit_breaker(
             "export_file",
-            lambda: self.adapter.export_file(file_path, format_type),
-            input_dict={"file_path": file_path, "format_type": format_type},
+            lambda: self.adapter.export_file(file_path, format_type, **options),
+            input_dict={"file_path": file_path, "format_type": format_type, **options},
         )
 
     # Dimension operations

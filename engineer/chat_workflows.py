@@ -126,6 +126,12 @@ def _source_file(body, request, references, tasks, suffixes, *, active=None):
 
 async def _semantic_steps(app, body, origin, refs, tasks, project, pending):
     request = request_text(origin.content)
+    # An explicit single motion command already identifies the workflow.
+    if not pending and re.fullmatch(
+            r"(?:请|帮我|请帮我)?(?:给|为)?(?:当前|这个|该|选中的)?(?:总装模型|总装|装配体|模型)?"
+            r"(?:(?:按|根据|依据)(?:参数文档|参数表|附件))?(?:添加运动|生成运动任务单|创建运动任务单)[。！!]?",
+            request.strip()):
+        return origin, [WorkflowStep(action="motion_selected", request=request)]
     recent = []
     for message in body.messages:
         if message is origin:

@@ -20,6 +20,10 @@ class Probe:
         return AdapterResult(status=AdapterResultStatus.SUCCESS, data=[{"is_active": True, "path": "C:/work.sldasm"}])
 
     async def mechanism(self, request):
+        if request["action"] == "add_lock_mates":
+            assert len(request["mates"]) in (3, 50) and request["assembly_path"] == "C:/work.sldasm"
+            return AdapterResult(status=AdapterResultStatus.SUCCESS, data={
+                "mates": [{"components": [m["component_a"], m["component_b"]]} for m in request["mates"]]})
         return AdapterResult(status=AdapterResultStatus.SUCCESS, data={"received": request})
 
     async def add_mate(self, *args, **kw):
@@ -71,6 +75,14 @@ async def main():
     batch = {"assembly_path": "C:/work.sldasm", "mates": [
         {"component_a": name, "component_b": "b", "mate_type": "lock"} for name in ["a", "reject", "never"]
     ]}
+    locks = (await tools["add_mates"].run({"input_data": batch})).structured_content
+    assert locks["count"] == 3 and locks["results"][1]["mate"]["components"] == ["reject", "b"]
+    full = {**batch, "mates": [dict(component_a="base", component_b=f"part-{i}", mate_type="lock")
+                               for i in range(50)]}
+    large = (await tools["add_mates"].run({"input_data": full})).structured_content
+    assert large["count"] == 50 and large["results"][-1]["mate"]["components"] == ["base", "part-49"]
+    # Mixed batches still use the ordered single-mate path.
+    batch["mates"][2]["mate_type"] = "coincident"
     failed = (await tools["add_mates"].run({"input_data": batch})).structured_content
     assert failed["failed_index"] == 1 and len(failed["results"]) == 1
     assert failed["failure"]["code"] == "MATE_PARAMETER_MISMATCH"

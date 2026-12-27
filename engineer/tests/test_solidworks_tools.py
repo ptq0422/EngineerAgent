@@ -34,6 +34,25 @@ def call(step, tool, **arguments):
 
 
 class SolidWorksToolTests(unittest.IsolatedAsyncioTestCase):
+    def test_generated_feature_count_is_ignored_for_final_and_inline_checks(self):
+        from solidworks_mechanism import AssemblyVerification
+        from solidworks_tools import SolidWorksPartSequence
+
+        expected = {"feature_count": 9, "solid_body_count": 1}
+        for model in (SolidWorksSequence, SolidWorksPartSequence):
+            plan = model(output_title="XS-842", final_verification=expected,
+                         operations=[call("verify", "verify_model", input_data=expected)])
+            self.assertEqual({"solid_body_count": 1}, plan.final_verification.explicit_inputs())
+            self.assertEqual({"input_data": {"solid_body_count": 1}}, plan.operations[0].arguments)
+            self.assertNotIn("feature_count", str(model.model_json_schema()))
+        self.assertNotIn("feature_count", AssemblyVerification(feature_count=9).inputs(2))
+        self.assertEqual(9, expected["feature_count"])
+        row = {"name": "verify_model", "description": "`feature_count`, `solid_body_count`",
+               "schema": {"$defs": {"VerifyModelInput": {"properties": expected}}}}
+        definition = tool_definition(row)
+        self.assertNotIn("feature_count", str(definition))
+        self.assertIn("solid_body_count", definition["schema"]["$defs"]["VerifyModelInput"]["properties"])
+
     async def test_final_verification_uses_flat_mcp_expectations(self):
         from solidworks_tools import read_saved_checks
 
@@ -791,7 +810,7 @@ class SolidWorksToolTests(unittest.IsolatedAsyncioTestCase):
                             await execute_sequence(plan, artifact, service, tool, AsyncMock())
                         self.assertEqual([], edge_calls)
 
-    async def test_first_loft_failure_preserves_completed_sketches(self):
+    async def test_first_loft_failure_does_not_save_automatic_copies(self):
         names = ("create_part", "create_sketch", "exit_sketch", "create_loft", "save_as")
         cards = [SimpleNamespace(name=name, description=name, input_params={"type": "object"}) for name in names]
         client = SimpleNamespace(list_tools=AsyncMock(return_value=cards))
@@ -818,8 +837,8 @@ class SolidWorksToolTests(unittest.IsolatedAsyncioTestCase):
             plan = {"operations": operations, "outputFolder": directory, "outputNames": []}
             with self.assertRaisesRegex(HTTPException, "create_loft"):
                 await execute_sequence(plan, artifact, service, tool, AsyncMock())
-            self.assertEqual(3, resume_info(plan, artifact)["completed"])
-            self.assertEqual(["create_part", "create_sketch", "exit_sketch", "save_as", "create_loft"], calls)
+            self.assertIsNone(resume_info(plan, artifact))
+            self.assertEqual(["create_part", "create_sketch", "exit_sketch", "create_loft"], calls)
 
     async def test_guided_loft_preserves_already_executed_guide(self):
         names = ("create_part", "open_model", "close_model", "create_sketch",
@@ -1039,7 +1058,7 @@ class SolidWorksToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(["Floor"], evidence["baseline_changed_or_missing"])
         self.assertEqual([{"name": "Door", "sketch": "DoorSketch", "step": "Door"}], evidence["named_new_extrusions"])
 
-    async def test_guarded_s04_cut_discards_collateral_damage_and_resumes_from_verified_copy(self):
+    async def test_guarded_s04_cut_discards_collateral_damage_and_restarts_from_source(self):
         def body(name, width, volume):
             return {"name": name, "volume_mm3": volume,
                     "bounding_box_mm": {"min": [0, 0, 0], "max": [width, 10, 10]}}
@@ -1104,7 +1123,7 @@ class SolidWorksToolTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(output.exists())
             self.assertEqual(opened, closed)
             self.assertNotEqual(source, opened[0])
-            self.assertEqual(1, resume_info(plan, report)["completed"])
+            self.assertIsNone(resume_info(plan, report))
 
             corrupt = False
             await execute_sequence(plan, report, service, tool, AsyncMock())
@@ -1112,6 +1131,42 @@ class SolidWorksToolTests(unittest.IsolatedAsyncioTestCase):
             checked = json.loads(report.read_text(encoding="utf8"))["steps"][1]["result"]["body_verification"]
             self.assertEqual(["Shell"], checked["targets"])
             self.assertEqual(1, checked["protected_count"])
+
+    async def test_adjacent_cuts_reuse_only_current_body_snapshot(self):
+        names = ("create_part", "create_cut_extrude", "list_bodies", "close_model", "save_as")
+        client = SimpleNamespace(list_tools=AsyncMock(return_value=[
+            SimpleNamespace(name=name, description=name, input_params={}) for name in names
+        ]))
+        operations = [call("Part", "create_part")] + [
+            call(f"Cut{i}", "create_cut_extrude", input_data={"depth": 2}) for i in range(3)]
+        reads, volume = [], 100
+
+        @asynccontextmanager
+        async def service(_):
+            yield client
+
+        def report():
+            return {"snapshot_id": str(volume), "bodies": [{"name": "Body", "volume_mm3": volume,
+                    "bounding_box_mm": {"min": [0, 0, 0], "max": [10, 10, 10]}}]}
+
+        async def tool(_, name, **params):
+            nonlocal volume
+            if name == "list_open_documents":
+                return {"documents": [{"title": "Part", "is_active": True,
+                                       "body_snapshot_id": "98" if volume == 98 else None}]}
+            if name == "list_bodies":
+                reads.append(volume)
+                return report()
+            if name == "create_cut_extrude":
+                volume -= 2
+                return {"status": "success", "model_info": {"title": "Part"}, "body_report": report()}
+            self.assertNotEqual(name, "save_as")
+            return {"status": "success"}
+
+        with TemporaryDirectory() as folder:
+            plan = {"operations": operations, "outputFolder": folder, "outputNames": [], "geometryGuard": True}
+            await execute_sequence(plan, Path(folder) / "task.json", service, tool, AsyncMock())
+        self.assertEqual([100, 96], reads)
 
     async def test_guarded_task_saves_multiple_documents_and_assembles_them(self):
         def node(step, name, **inputs):
@@ -1543,8 +1598,8 @@ class SolidWorksToolTests(unittest.IsolatedAsyncioTestCase):
                     call("edit", "set_equation", input_data={"name": "Dim", "expression": "2"})
                     if edited else call("read", "get_model_info")
                 ]
-                operations.append(call("loft", "create_loft", input_data={}))
-                plan = {"operations": operations, "outputNames": [], "outputFolder": folder,
+                operations.append(call("copy", "save_as", input_data={"file_path": {"$output": "copy.sldprt"}, "as_copy": True}))
+                plan = {"operations": operations, "outputNames": ["copy.sldprt"], "outputFolder": folder,
                         "inputCheckpoint": {"path": str(source), "digest": digest(source)}}
                 with patch("solidworks_tools.asyncio.sleep", new_callable=AsyncMock):
                     if edited:
@@ -1553,11 +1608,11 @@ class SolidWorksToolTests(unittest.IsolatedAsyncioTestCase):
                     else:
                         result = await execute_sequence(plan, root / "task.json", service, tool, AsyncMock())
                         self.assertEqual(2, result["stepCount"])
-                self.assertEqual(1 if edited else 2, len(opened))
-                self.assertEqual(1 if edited else 3, len(saves))
+                self.assertEqual(1 if edited else 3, len(opened))
+                self.assertEqual(1 if edited else 2, len(saves))
                 if not edited:
                     self.assertEqual(saves[0], saves[1])
-                    self.assertNotEqual(saves[1], saves[2])
+                    self.assertEqual("copy.sldprt", saves[1].name)
                 self.assertNotEqual(source, opened[0])
                 self.assertEqual(b"original", source.read_bytes())
 
@@ -1641,7 +1696,7 @@ class SolidWorksToolTests(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(output.exists())
 
 
-    async def test_loft_failure_preserves_prior_sketches_without_replay(self):
+    async def test_loft_failure_does_not_checkpoint_or_replay_prior_sketches(self):
         points = [{"x": 0, "y": 0}, {"x": 10, "y": 8}, {"x": 0, "y": 20}]
         for mode in ("fresh_part", "stage_input"):
             with self.subTest(mode=mode), TemporaryDirectory() as folder:
@@ -1699,7 +1754,7 @@ class SolidWorksToolTests(unittest.IsolatedAsyncioTestCase):
                     plan.update(inputCheckpoint={"path": str(previous), "digest": digest(previous)}, modelingStage={"index": 1})
                 with self.assertRaisesRegex(HTTPException, "contour self-intersects"):
                     await execute_sequence(plan, artifact, service, tool, AsyncMock())
-                self.assertEqual("upper_exit", resume_info(plan, artifact)["lastStep"])
+                self.assertIsNone(resume_info(plan, artifact))
                 self.assertEqual([{"points": points}], spline_calls)
                 self.assertEqual(1, loft_calls)
                 self.assertEqual(1 if mode == "stage_input" else 0, len(restores))

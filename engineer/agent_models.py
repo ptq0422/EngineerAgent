@@ -7,6 +7,7 @@ from typing import Literal, get_args
 from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
+from pydantic import BaseModel, Field
 
 from openjiuwen.core.foundation.llm import LLMApiMode, ModelClientConfig, ModelRequestConfig
 
@@ -39,6 +40,12 @@ PROFILES = {
     "kimi-k3": OPENKUN_PROFILE,
     "kimi-k3.1-pro": OPENKUN_PROFILE,
 }
+
+
+class RequestModel(BaseModel):
+    url: str = Field(max_length=2048)
+    name: str = Field(max_length=250)
+    key: str = Field(max_length=4096, repr=False)
 
 
 def available_models():

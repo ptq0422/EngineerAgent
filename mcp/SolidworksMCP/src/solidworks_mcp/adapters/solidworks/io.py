@@ -866,13 +866,18 @@ def _component_inventory(adapter: Any, assembly: Any) -> list[tuple[str, str, An
     return rows
 
 
-def _active_assembly_inventory(adapter: Any) -> tuple[Any, Any, str, list[tuple[str, str, Any]]]:
+def _active_assembly(adapter: Any) -> tuple[Any, Any, str]:
     sync = getattr(adapter, "_sync_current_model_from_active", None)
     model = sync() if callable(sync) else adapter.currentModel
     if model is None or _doc_type(adapter) != 2:
         raise ValueError("The active SolidWorks document is not an assembly.")
     assembly = _sw_type_info.flagged(model, "IAssemblyDoc")
     identity = adapter._get_attr_or_call(model, "GetPathName") or adapter._get_attr_or_call(model, "GetTitle") or "(unknown assembly)"
+    return model, assembly, identity
+
+
+def _active_assembly_inventory(adapter: Any) -> tuple[Any, Any, str, list[tuple[str, str, Any]]]:
+    model, assembly, identity = _active_assembly(adapter)
     return model, assembly, identity, _component_inventory(adapter, assembly)
 
 
@@ -1780,16 +1785,29 @@ class SolidWorksIOMixin:
         active_model = (
             getattr(adapter.swApp, "ActiveDoc", None) if adapter.swApp else None
         )
-        if active_model is not None:
-            doc_type = adapter._get_attr_or_call(active_model, "GetType")
-            adapter._attempt(
-                lambda: _sw_type_info.flag_doc(
-                    active_model,
-                    int(doc_type) if isinstance(doc_type, (int, float)) else 1,
-                ),
-                default=0,
-            )
-            adapter.currentModel = active_model
+        if active_model is None:
+            adapter._part_snapshot = None
+            adapter._bound_model = None
+            adapter.currentModel = None
+            return None
+        # ActiveDoc may wrap the same COM identity in a fresh Python dispatch.
+        # Keep the flagged object only while the active COM identity is unchanged.
+        current = getattr(adapter, "currentModel", None)
+        if current is not None and current is getattr(adapter, "_bound_model", None):
+            if current is active_model or adapter._attempt(
+                    lambda: current._oleobj_ == active_model._oleobj_, default=False):
+                return current
+        adapter._part_snapshot = None
+        doc_type = adapter._get_attr_or_call(active_model, "GetType")
+        adapter._attempt(
+            lambda: _sw_type_info.flag_doc(
+                active_model,
+                int(doc_type) if isinstance(doc_type, (int, float)) else 1,
+            ),
+            default=0,
+        )
+        adapter.currentModel = active_model
+        adapter._bound_model = active_model
         return adapter.currentModel
 
     async def open_model(self, file_path: str, *, read_only: bool = False) -> AdapterResult[SolidWorksModel]:
@@ -2792,14 +2810,20 @@ class SolidWorksIOMixin:
             if active_only:
                 active = app.ActiveDoc
                 if active is None:
+                    adapter._part_snapshot = None
                     return []
                 title = adapter._get_attr_or_call(active, "GetTitle")
                 path = adapter._get_attr_or_call(active, "GetPathName")
                 if not title and not path:
                     raise LookupError("Could not identify the active SolidWorks document")
                 doc_type = adapter._get_attr_or_call(active, "GetType")
-                return [{"title": title, "path": path or "", "is_active": True,
-                         "type": _DOC_TYPE_NAMES.get(doc_type, "Unknown")}]
+                doc = {"title": title, "path": path or "", "is_active": True,
+                       "type": _DOC_TYPE_NAMES.get(doc_type, "Unknown")}
+                if getattr(adapter, "_part_snapshot", None):
+                    token = adapter._active_body_token(active)
+                    if token:
+                        doc["body_snapshot_id"] = token
+                return [doc]
 
             docs = _coerce_dispatch_sequence(app.GetDocuments())
             active = app.ActiveDoc
@@ -3573,14 +3597,12 @@ class SolidWorksIOMixin:
             status = _byref_int()
             verified = None
             if mate_key == "lock":
-                from .com_utils import dispatch_array
+                from .lock_batch import create_lock
 
                 if (mates_before is None or not set(names) <= transforms_before.keys()
                         or face_a is not None or face_b is not None):
                     raise ValueError("Lock requires two readable components and no face selectors")
-                data = _sw_type_info.flagged(assembly.CreateMateData(_MATE_TYPES["lock"]), "ILockMateFeatureData")
-                data.EntitiesToMate = dispatch_array([first[2], second[2]])
-                mate = assembly.CreateMate(data)
+                mate = create_lock(assembly, first[2], second[2])
                 error_status = None
             elif mate_key in TYPES:
                 if mates_before is None:

@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ..adapters.base import (
     AdapterResult,
+    AdapterResultStatus,
     ExtrusionParameters,
     HelixParameters,
     LoftParameters,
@@ -21,6 +22,7 @@ from ..adapters.base import (
     SweepParameters,
 )
 from ..adapters.entity_ids import Pick
+from ..adapters.modeling_scope import profile_before
 from ..adapters.component_identity import ComponentReference
 from .entity_picks import id_field, pick, require_one_pick
 from .input_compat import CompatInput
@@ -75,13 +77,43 @@ async def _read_summary(adapter: Any) -> AdapterResult[dict[str, Any]] | None:
     return result
 
 
+async def _feature_snapshot(adapter):
+    """One solid enumeration supplies mass, extents and per-body verification."""
+    reader = getattr(adapter, "list_bodies", None)
+    if reader is not None:
+        try:
+            result = await reader()
+            if result.is_success and isinstance(result.data, dict):
+                summary = result.data.get("geometry_summary")
+                if summary is not None:
+                    return AdapterResult(status=AdapterResultStatus.SUCCESS, data=summary), result.data
+        except (AttributeError, NotImplementedError):
+            pass
+    return await _read_summary(adapter), None
+
+
+async def _profile_before(adapter):
+    summary = profile_before.get()
+    if summary is not None:
+        return AdapterResult(status=AdapterResultStatus.SUCCESS, data=summary)
+    return (await _feature_snapshot(adapter))[0]
+
+
+async def _profile_after(adapter):
+    # Never replay a committed feature when its measurements are unavailable.
+    try:
+        return await _feature_snapshot(adapter)
+    except Exception as exc:
+        return AdapterResult(status=AdapterResultStatus.ERROR, error=str(exc)), None
+
+
 async def _feature_state(adapter: Any, reply: dict, *, bodies: bool = False) -> dict:
     """A read failure after a committed feature must never trigger a second write."""
     try:
         info = await adapter.get_model_info()
         if info.is_success and info.data:
             reply["model_info"] = info.data
-            if bodies:
+            if bodies and "body_report" not in reply:
                 measured = await adapter.list_bodies()
                 if measured.is_success:
                     reply["body_report"] = measured.data
@@ -1123,7 +1155,8 @@ class AddMateInput(CompatInput):
 
 class MateBatchInput(BaseModel):
     assembly_path: str = Field(min_length=1)
-    mates: list[AddMateInput] = Field(min_length=1, max_length=16)
+    mates: list[AddMateInput] = Field(min_length=1, max_length=50)
+    preserve_pose: bool = Field(default=False, description="Batch coincident/distance guides at the saved pose using default planes or origins.")
 
 
 class ReadMateInput(BaseModel):
@@ -1154,13 +1187,21 @@ class AngularDriveInput(BaseModel):
     follower: str = Field(min_length=1, description="Observed only, never driven")
 
 
-class SolvePoseInput(ComponentDofInput):
+class PoseTarget(BaseModel):
     passive_supports: bool = Field(default=False, description="Allow a temporary driver hold for passive supports on a read-only preview copy")
     angular_drive: AngularDriveInput | None = Field(default=None, description="Transient native angle drive for transmission tests on disposable assemblies")
-    draft_probe: bool = Field(default=False, description="Pre-save probe of a new unsaved assembly only")
     limit_drive: LimitDriveInput | None = Field(default=None, description="Drive an existing mate dimension on a read-only inspection copy or new assembly probe")
-    assembly_path: str = Field(min_length=1, description="Expected active assembly full path")
     transform: list[float] = Field(min_length=16, max_length=16, description="Absolute MathTransform ArrayData, translation in m")
+
+
+class SolvePoseInput(ComponentDofInput, PoseTarget):
+    draft_probe: bool = Field(default=False, description="Pre-save probe of a new unsaved assembly only")
+    assembly_path: str = Field(min_length=1, description="Expected active assembly full path")
+
+
+class SolvePosesInput(ComponentDofInput):
+    assembly_path: str = Field(min_length=1, description="Expected active read-only assembly copy")
+    targets: list[PoseTarget] = Field(min_length=1, max_length=16)
 
 
 class SetComponentStateInput(CompatInput):
@@ -2121,11 +2162,11 @@ async def register_modeling_tools(
             sketch_name=input_data.sketch_name,
         )
 
-        before = await _read_summary(adapter)
+        before = await _profile_before(adapter)
         result = await adapter.create_extrusion(params)
 
         require_success(result, context="Failed to create extrusion")
-        after = await _read_summary(adapter) if before is not None else None
+        after, report = await _profile_after(adapter)
         feature = result.data
         name = _result_value(feature, "feature_name", "name", default="Extrusion")
         applied = _result_value(feature, "parameters", default=None) or {}
@@ -2148,6 +2189,8 @@ async def register_modeling_tools(
             "extrusion": extrusion,
             "execution_time": result.execution_time,
         }
+        if report is not None:
+            reply["body_report"] = report
         return await _feature_state(adapter, _attach_measured_change(reply, before, after))
 
     @mcp.tool()
@@ -2358,10 +2401,10 @@ async def register_modeling_tools(
             sketch_name=input_data.sketch_name,
             scope_bodies=input_data.bodies or [],
         )
-        before = await _read_summary(adapter)
+        before = await _profile_before(adapter)
         result = await adapter.create_cut_extrude(params)
         require_success(result, context="Failed to create cut-extrude")
-        after = await _read_summary(adapter) if before is not None else None
+        after, report = await _profile_after(adapter)
         feature = result.data
         feature_params = _result_value(feature, "parameters", default={})
         sketch_used = (
@@ -2389,6 +2432,8 @@ async def register_modeling_tools(
             },
             "execution_time": result.execution_time,
         }
+        if report is not None:
+            reply["body_report"] = report
         return await _feature_state(adapter, _attach_measured_change(reply, before, after), bodies=True)
 
     @mcp.tool()
@@ -2741,6 +2786,11 @@ async def register_modeling_tools(
         return await mechanism("set_component_pose", input_data)
 
     @mcp.tool()
+    async def set_component_poses(input_data: SolvePosesInput) -> dict[str, Any]:
+        """Solve ordered targets on a read-only assembly copy. Return measured frames up to the first failure."""
+        return await mechanism("set_component_poses", input_data)
+
+    @mcp.tool()
     async def add_mate(input_data: AddMateInput) -> dict[str, Any]:
         """Mate two components of the active assembly. Use lock with components alone to preserve their relative pose.
         Other types include coincident, concentric, parallel, perpendicular, tangent, distance, angle, limit_distance, limit_angle, gear, screw or rack_pinion.
@@ -2807,11 +2857,30 @@ async def register_modeling_tools(
 
     @mcp.tool()
     async def add_mates(input_data: MateBatchInput) -> dict[str, Any]:
-        """Apply ordered mates on the named open assembly. Stop on first failure, returning the committed prefix."""
+        """Verify locks or explicit saved-pose guides together. Other batches return the committed prefix."""
         import ntpath
 
         batch = normalize_input(input_data, MateBatchInput)
         expected = ntpath.normcase(ntpath.normpath(batch.assembly_path))
+        if batch.preserve_pose or (len(batch.mates) > 1 and all(m.mate_type.strip().lower() == "lock" for m in batch.mates)):
+            # Never replay a timed-out or rejected batch as individual writes.
+            try:
+                if not ntpath.isabs(expected):
+                    raise ValueError("Mate batch requires an absolute assembly path")
+                action = "add_guide_mates" if batch.preserve_pose else "add_lock_mates"
+                result = await adapter.mechanism({"action": action, **batch.model_dump()})
+                require_success(result, context="Failed to add mates")
+                data = result.data
+                if "failure" in data:
+                    return {"status": "error", "failed_index": 0, "results": [], **data}
+                if len(data["mates"]) != len(batch.mates):
+                    raise ValueError("Incomplete mate batch receipt")
+                receipts = [{"status": "success", "mate": mate, "message": "Verified batch mate"}
+                            for mate in data["mates"]]
+                return {"status": "success", "results": receipts, "count": len(receipts),
+                        "execution_time": result.execution_time}
+            except Exception as exc:
+                return {"status": "error", "failed_index": 0, "results": [], "message": str(exc)}
         completed = []
         for index, item in enumerate(batch.mates):
             try:

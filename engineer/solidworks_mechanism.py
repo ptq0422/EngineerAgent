@@ -17,13 +17,20 @@ class VerifyModelInput(BaseModel):
     mass_kg: float | None = Field(None, description="预期质量，kg")
     volume_mm3: float | None = Field(None, description="预期体积，mm³")
     bounding_box_mm: tuple[float, float, float] | None = Field(None, description="整模包围盒 XYZ 尺寸，mm")
-    feature_count: int | None = Field(None, ge=0, description="建模特征数，不含草图和默认基准")
     solid_body_count: int | None = Field(None, ge=0, description="零件实体数")
     component_count: int | None = Field(None, ge=0, description="总装顶层组件数")
     mate_count: int | None = Field(None, ge=0, description="总装未压缩配合数")
     no_interference: bool | None = Field(None, description="总装是否要求无干涉")
     relative_tolerance: float = Field(0.01, ge=0, description="质量和体积的相对误差")
     length_tolerance_mm: float = Field(0.1, ge=0, description="包围盒各轴允许误差，mm")
+
+    @model_validator(mode="before")
+    @classmethod
+    def ignore_generated_feature_count(cls, data):
+        # Older drafts may still contain a count inferred from the modelling strategy.
+        if isinstance(data, dict) and "feature_count" in data:
+            return {key: value for key, value in data.items() if key != "feature_count"}
+        return data
 
     def explicit_inputs(self):
         return self.model_dump(mode="json", exclude_none=True, exclude_unset=True)

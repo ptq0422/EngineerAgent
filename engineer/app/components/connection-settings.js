@@ -143,7 +143,7 @@ export default function ConnectionSettings({ settings, onSaved, onModelConfigure
               return <option key={id} value={id}>{name} · {custom ? new URL(custom.url).host : id === "default" ? "默认" : "预设"}</option>;
             })}
           </select>
-          <small id="analysis-model-help">用于意图识别、SolidWorks 需求分析和局部纠错。主对话、建模及参数验收仍使用对话模型。</small>
+          <small id="analysis-model-help">用于意图识别、静态建模需求分析和局部纠错。运动任务单由对话模型直接生成。</small>
           {analysisStatus && <small role="status">{analysisStatus}</small>}
         </div>
         {mode === "model" && <label className="model-profile-picker">模型配置

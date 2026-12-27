@@ -28,7 +28,7 @@ from openjiuwen.core.foundation.tool.mcp.base import McpToolResult
 from openjiuwen.core.foundation.tool.mcp.client.stdio_client import StdioClient
 
 from agent_models import (AGENT_TIMEOUT, DEFAULT_MODEL, REQUEST_MODEL, REQUEST_REASONING_EFFORT, ReasoningEffort,
-                          available_models, reasoning_efforts)
+                          RequestModel, available_models, reasoning_efforts)
 from agent_activity import activity, read as read_activity, track
 from workspace_search import find_workspace_files, office_matches
 from agent_react import (
@@ -97,7 +97,7 @@ from solidworks_background import analysis_limit, instance_limit, watch_session
 from solidworks_instances import SolidWorksInstanceRequest, SolidWorksInstances
 from solidworks_parallel import WORKERS, checklist_manifest
 from live_modeling.runtime import LiveModeling
-from solidworks_tools import (CIRCLE_INPUT_GUIDANCE, DEFAULT_PLANNING_TOOLS, ELLIPSE_SECTION_GUIDANCE, EXPLICIT_DOCUMENT_START, GUARDED_BODY_TOOLS, MAX_TOOL_QUERY, PLANE_REFERENCE_GUIDANCE, SolidWorksOperation, SolidWorksSequence, SolidWorksToolQuery, active_document, capability_index, catalog_for,
+from solidworks_tools import (CIRCLE_INPUT_GUIDANCE, DEFAULT_PLANNING_TOOLS, ELLIPSE_SECTION_GUIDANCE, EXPLICIT_DOCUMENT_START, GUARDED_BODY_TOOLS, MAX_TOOL_QUERY, PLANE_REFERENCE_GUIDANCE, SolidWorksOperation, SolidWorksPartOperation, SolidWorksPartSequence, SolidWorksSequence, SolidWorksToolQuery, active_document, capability_index, catalog_for,
                               SolidWorksPlanError, inspect_saved_model, inspect_saved_models,
                               search_catalog, stage_body_evidence,
                               solidworks_output_paths, tool_definition, validate_guarded_sequence, validate_sequence)
@@ -337,12 +337,6 @@ class Message(BaseModel):
     cad_id: UUID | None = None
     request_id: str | None = Field(default=None, max_length=150)
     references: list[dict] | None = None
-
-
-class RequestModel(BaseModel):
-    url: str = Field(max_length=2048)
-    name: str = Field(max_length=250)
-    key: str = Field(max_length=4096, repr=False)
 
 
 class WpsChatContext(BaseModel):
@@ -905,6 +899,14 @@ class SolidWorksPlanRevision(BaseModel):
     edits: list[SolidWorksPlanEdit] = Field(min_length=1)
 
 
+class SolidWorksPartPlanEdit(SolidWorksPlanEdit):
+    operations: list[SolidWorksPartOperation] = Field(description="替换操作，空列表表示删除该节点。")
+
+
+class SolidWorksPartPlanRevision(SolidWorksPlanRevision):
+    edits: list[SolidWorksPartPlanEdit] = Field(min_length=1)
+
+
 async def explain_solidworks_failure(facts, profile):
     configured = available_models()
     preferred = profile if profile in configured else DEFAULT_MODEL
@@ -1340,6 +1342,14 @@ async def request_continuation_plan(request_plan, planned_tasks, task_id):
         return str(exc.detail)
 
 
+SCHEMA_GUIDANCE = (
+    "不得按建模特征数量设置验收条件，final_verification 和 verify_model 均省略 feature_count。"
+    "先检查 solidworks_tool_schemas 中预加载的参数定义，solidworks_capabilities 仅列工具名和用途。"
+    "禁止重复查询已有完整 schema 的工具。所需定义齐全时跳过 find_solidworks_tools，直接用 plan_solidworks_operations 提交完整任务图。"
+    "仅缺少必要定义时，汇总整条流程缺少的工具，一次用 find_solidworks_tools 的 names 或 queries 补齐。"
+    "若上下文压缩后只剩 full_schema_via 摘要，用 names 批量补取所需定义。"
+)
+
 BATCH_GUIDANCE = (
     CIRCLE_INPUT_GUIDANCE +
     "压力角作全局数值记录时，用 PressureAngle_deg 和纯数字，例如 20。角度尺寸另按核实的单位绑定。"
@@ -1347,8 +1357,9 @@ BATCH_GUIDANCE = (
     "独立滚珠先用 list_bodies 核对，再用 move_copy_body 围绕实测轴心旋转复制。齿槽这类特征可用 pattern_circular。"
     "自动装配用 insert_components 放置实例，按需用 list_components 回读。"
     "只有工具目录声明 VBA 源码已启用且用户要求使用时才计划源码宏。"
-    "任务单内同一设计阶段的连续操作可共用简短 phase，如“成形摇杆帽”“装配肩键与扳机”。不要在 phase 写工具名、节点编号或执行结论。"
-    "同一草图的连续图元优先用 add_sketch_entities，entities 每项含 tool 和 params（原工具 input_data 内容）。"
+    "同一草图的连续图元优先用 add_sketch_entities。批量草图、拉伸和切除的 entities 每项含 tool 和 params。"
+    "按 tool 对应的基础图元（add_line、add_circle、add_arc、add_rectangle、add_spline、add_slot）的 schema 填写 params，"
+    "直接使用其 input_data 内的字段，不嵌套 input_data。"
     "简单拉伸、切除和孔组优先用 create_extruded_profile、create_cut_profile、create_hole_group。"
     "sketch 填草图参数，feature 填拉伸或切除参数，省略 feature.sketch_name，多实体切除须指定 feature.bodies。"
     "同基准多截面优先 create_section_profiles，后续引用 sketch_names。稳定坐标的多组圆角用 apply_fillets。"
@@ -2421,7 +2432,7 @@ async def _plan_chat(body, origin, audit, *, continuation=None, workflow_action=
         rejected_solidworks_node = None
         catalog = {}
         try:
-            sequence = SolidWorksSequence.model_validate(solidworks_draft)
+            sequence = sequence_type.model_validate(solidworks_draft)
             operations = [operation.model_dump(exclude_none=True) for operation in sequence.operations]
             if not native_drawing:
                 for row in operations:
@@ -2558,7 +2569,7 @@ async def _plan_chat(body, origin, audit, *, continuation=None, workflow_action=
             return {**guard, "message": "任务单已提交。请结束 SolidWorks 规划。"} if guard["status"] == "planned" else guard
         if not solidworks_draft:
             return {"error": "请先提交一份 SolidWorks 任务单。"}
-        revision = SolidWorksPlanRevision.model_validate({"edits": edits})
+        revision = revision_type.model_validate({"edits": edits})
         patches = {edit.node: [row.model_dump(exclude_none=True, exclude_unset=True) for row in edit.operations]
                    for edit in revision.edits}
         draft_rows = solidworks_draft["operations"]
@@ -3052,6 +3063,9 @@ async def _plan_chat(body, origin, audit, *, continuation=None, workflow_action=
             return "edit"
         return "part"
 
+    # Send the table independently of model prose, which can be buffered or suppressed.
+    preview_sink = TEXT_STREAM.get()
+
     async def prepare_solidworks_requirements():
         nonlocal modeling_scope
         if "solidworks_requirements" in context:
@@ -3152,6 +3166,9 @@ async def _plan_chat(body, origin, audit, *, continuation=None, workflow_action=
                 context["solidworks_stage_position"] = {"current": scope["current"], "total": len(scope["stages"])}
         context["solidworks_requirements"], _ = partition_requirements(
             split_constraints(table))
+        preview = context["solidworks_requirements"]
+        if single_part and preview_sink and (preview.get("parameters") or preview.get("conditions")):
+            await preview_sink({"requirementsPreview": preview})
 
     async def search_components(query="", library=None, offset=0, spec="", queries=None):
         request = ComponentSearch(query=query, spec=spec, library=library, offset=offset, queries=queries or [])
@@ -3348,15 +3365,18 @@ async def _plan_chat(body, origin, audit, *, continuation=None, workflow_action=
         read_cad_tool,
         ability(modify_drawing, "在已核对的 DWG 上规划成组修改，支持线段端点、轻量多段线顶点和凸度、原生线性尺寸测量点。", CadModification),
     )
+    single_part = sw_action_name == "solidworks_part" and not native_drawing
+    sequence_type = SolidWorksPartSequence if single_part else SolidWorksSequence
+    revision_type = SolidWorksPartPlanRevision if single_part else SolidWorksPlanRevision
     solidworks_operations_spec = (
         plan_solidworks_operations,
         "提交 SolidWorks 设计任务图，可包含多个零件和总装。用 depends_on 或 $result 表示依赖。",
-        SolidWorksSequence,
+        sequence_type,
     )
     solidworks_submission_specs = (solidworks_operations_spec,) if continuation else (
         (create_solidworks_part, "规划 SolidWorks 圆盘、轮毂或法兰零件，单位毫米。", RadialPart),
         solidworks_operations_spec,
-        (revise_solidworks_operations, "修订本轮任务单并重新校验。可替换节点、在节点前插入操作，或用 operations=[] 删除节点并同步调整依赖。", SolidWorksPlanRevision),
+        (revise_solidworks_operations, "修订本轮任务单并重新校验。可替换节点、在节点前插入操作，或用 operations=[] 删除节点并同步调整依赖。", revision_type),
     )
     solidworks_read_specs = (
         (inspect_solidworks_stage, "按完整路径只读打开工作区已保存的 SolidWorks 成果，读取实体、特征、几何或尺寸。只传 task_id 时，若有多份成果会返回完整路径供选择。", StageInspection),
@@ -3369,7 +3389,7 @@ async def _plan_chat(body, origin, audit, *, continuation=None, workflow_action=
     solidworks_read_tools = tuple(ability(*spec) for spec in solidworks_read_specs)
     solidworks_tools = (
         *(ability(*spec) for spec in solidworks_submission_specs),
-        ability(find_solidworks_tools, f"无参数时列出本轮可调用的任务提交入口。指定名称或关键词可查找原生 MCP 操作，一次最多指定 {MAX_TOOL_QUERY} 个名称，返回参数结构及返回字段。already_provided 表示本轮已有定义。匹配的对话任务入口在 task_submission_tools 返回。", SolidWorksToolQuery),
+        ability(find_solidworks_tools, f"仅批量补查缺少完整 schema 的工具，禁止重复查询已提供的定义。指定名称或关键词可查找原生 MCP 操作，一次最多指定 {MAX_TOOL_QUERY} 个名称，返回参数结构及返回字段。already_provided 表示本轮已有定义。无参数时列出任务提交入口。", SolidWorksToolQuery),
         *solidworks_read_tools,
     )
     if continuation:
@@ -3411,7 +3431,7 @@ async def _plan_chat(body, origin, audit, *, continuation=None, workflow_action=
         async def request_plan():
             return await run_react(
                 json.dumps(context, ensure_ascii=False),
-                BATCH_GUIDANCE + PLANE_REFERENCE_GUIDANCE + ELLIPSE_SECTION_GUIDANCE + "你是当前对话的 SolidWorks 工程助手。"
+                SCHEMA_GUIDANCE + BATCH_GUIDANCE + PLANE_REFERENCE_GUIDANCE + ELLIPSE_SECTION_GUIDANCE + "你是当前对话的 SolidWorks 工程助手。"
                 + ("按 continuation.staticRepair 的原规格修复独立零件。上次读数仅作诊断。只纠正 rebuild 项，"
                    "保留已通过特征和尺寸，recheck 项仅补充定位与测量。无 rebuild 项时只打开原件并另存副本复测。"
                    "只交付一个新的 SLDPRT，禁止覆盖原件或放宽验收标准。本次为最终阶段。"
@@ -3493,6 +3513,7 @@ async def _plan_chat(body, origin, audit, *, continuation=None, workflow_action=
             return None, "原阶段要求交付总装，续建方案没有声明装配文件。"
         if not next_stage and old_plan.get("finalVerification"):
             new_plan["finalVerification"] = {**new_plan.get("finalVerification", {}), **old_plan["finalVerification"]}
+            new_plan["finalVerification"].pop("feature_count", None)
         if old_plan.get("continuationRequest"):
             new_plan["continuationRequest"] = old_plan["continuationRequest"]
         if old_plan.get("reasoningEffort"):
@@ -3589,9 +3610,8 @@ async def _plan_chat(body, origin, audit, *, continuation=None, workflow_action=
         "新建圆盘、圆环和均布通孔轮毂优先走 create_solidworks_part 复验流程。"
         "任务提交入口是当前对话工具，可直接调用。通用任务图用 plan_solidworks_operations。"
         "圆形零件还要求 STEP 等额外输出或其他专用操作时，使用能覆盖完整交付的原生工具序列。"
-        "SolidWorks 原生规划先看已有的 solidworks_capabilities（工具名和用途）和 solidworks_tool_schemas。"
+        + SCHEMA_GUIDANCE +
         "result_fields 是常用返回字段路径，数组路径中的 * 表示实际下标，写 $result 时须使用确定的下标。"
-        "缺少工具时，列出整条流水线还缺的工具，一次用 find_solidworks_tools 的 names 或 queries 补齐；匹配已带完整 schema，不再逐个按名称查。"
         "拿到所需定义后用 plan_solidworks_operations 提交一次。校验出错时，先检查同类节点及引用它们的节点，"
         "用一次 revise_solidworks_operations 提交所有已知错误节点和必要依赖，由后端整批校验。"
         "提交任务单后立即结束规划，由用户在任务卡确认执行。需要实际几何才能确定的新问题，等执行结果出来再修订。"
@@ -3758,6 +3778,10 @@ async def _plan_chat(body, origin, audit, *, continuation=None, workflow_action=
         "建模所需信息足够时提交任务单，等用户在任务卡确认后执行。"
         + solidworks_instructions + sw_guidance + web_prompt
     )
+    if single_part:
+        solidworks_prompt += "提交或修订零件操作时省略节点的 description 和 phase，界面按工具名显示中文步骤。"
+    else:
+        solidworks_prompt += "任务单内同一设计阶段的连续操作可共用简短 phase，如“成形摇杆帽”“装配肩键与扳机”。不要在 phase 写工具名、节点编号或执行结论。"
     linked_prompt = ("本轮修改已经发布的二维图纸。已登记的特征、尺寸和说明使用原计划 ID，"
                      "一次读取涉及视图后局部修改，新增验收引用实际图元或由几何链接自动生成。"
                      "复用已有链接。验收关系只校核，未被链接驱动的关联几何需一并修改。原计划遗漏的明确关系可用 add_requirements 补齐，不能只改验收数值。"

@@ -18,6 +18,7 @@ from typing import Any, TypeVar
 
 from ..exceptions import InputRefused, SolidWorksMCPError
 from . import sw_type_info
+from .modeling_scope import current_batch, drawing_entities
 from .base import (
     AdapterHealth,
     AdapterResult,
@@ -180,7 +181,16 @@ _DOCUMENT_OPERATIONS = frozenset(
     }
 )
 # Defaults in seconds; override with the environment variables below.
-_DEFAULT_COM_SETTLE_SECONDS = 0.25
+_SKETCH_ENTITIES = {"add_line", "add_arc", "add_circle", "add_rectangle", "add_slot", "add_spline"}
+_MODELING_OPERATIONS = _SKETCH_ENTITIES | {
+    "create_sketch", "exit_sketch", "rename_feature", "create_reference_plane",
+    "create_extrusion", "create_cut_extrude", "create_revolve", "create_loft", "create_sweep",
+    "add_fillet", "add_chamfer", "add_polygon", "add_centerline", "add_ellipse",
+    "add_sketch_constraint", "add_sketch_dimension", "create_linear_pattern", "create_circular_pattern",
+    "mirror_feature", "list_bodies", "get_model_geometry_summary", "get_model_info",
+    "list_features", "list_faces", "list_edges", "rebuild_model",
+}
+_DEFAULT_COM_SETTLE_SECONDS = 0.05
 _DEFAULT_DOC_SETTLE_SECONDS = 1.0
 
 
@@ -205,6 +215,8 @@ def _settle_after(operation_name: str) -> None:
     Args:
         operation_name: The ``_handle_com_operation`` name just completed.
     """
+    if drawing_entities.get() and operation_name in _SKETCH_ENTITIES:
+        return
     if operation_name in _DOCUMENT_OPERATIONS:
         pause = _settle_seconds(
             "SOLIDWORKS_MCP_DOC_SETTLE_SECONDS", _DEFAULT_DOC_SETTLE_SECONDS
@@ -2050,15 +2062,27 @@ class PyWin32Adapter(
         start_time = time.time()
         logger.debug("COM {} started", operation_name)
 
-        # Suppress per-dispatch UI processing only within a live-session call.
-        # File operations need the regular SolidWorks message pump.
+        # Assembly scans and mates make hundreds of COM calls. Defer UI work
+        # within that operation only. Keep normal message processing for file I/O.
+        assembly_call = operation_name in {
+            "add_lock_mates", "add_guide_mates", "add_mate", "list_components",
+            "list_mates", "inspect_mate", "list_open_documents",
+            "set_component_pose", "set_component_poses", "get_component_dof",
+        }
         live_call = os.getenv("ENGINEER_SW_LIVE") == "1" and operation_name not in {
             "open_model", "close_model", "create_part", "save_file",
         }
-        app = self.swApp if live_call else None
+        if operation_name not in {"list_open_documents", "get_model_info", "get_model_geometry_summary",
+                                   "list_bodies", "export_file"}:
+            self._part_snapshot = None
+        modeling = operation_name in _MODELING_OPERATIONS
+        scope = current_batch.get() if modeling else None
+        app = self.swApp if scope is None and (live_call or assembly_call or modeling) else None
         previous = self._attempt(lambda: app.CommandInProgress) if app is not None else None
         try:
-            if previous is not None:
+            if scope is not None:
+                scope.enable(self)
+            elif previous is not None:
                 app.CommandInProgress = True
             result = operation_func(*operation_args, **operation_kwargs)
             execution_time = time.time() - start_time
@@ -2071,6 +2095,7 @@ class PyWin32Adapter(
             )
         except pywintypes.com_error as e:
             execution_time = time.time() - start_time
+            self._part_snapshot = None
             self.update_metrics(execution_time, False)
             # Full traceback goes to the log file; the returned error string is
             # necessarily flattened (runbook item #5). Without this, a
@@ -2084,6 +2109,7 @@ class PyWin32Adapter(
             )
         except Exception as e:
             execution_time = time.time() - start_time
+            self._part_snapshot = None
             self.update_metrics(execution_time, False)
             if isinstance(e, LookupError):
                 # An expected answer ("no feature named X"), not a fault:
@@ -2609,7 +2635,7 @@ class PyWin32Adapter(
                 "(tried Extension.SaveAs2 and SaveAs3)"
             )
 
-    async def export_file(self, file_path: str, format_type: str) -> AdapterResult[Any]:
+    async def export_file(self, file_path: str, format_type: str, *, mesh_frame: bool = False) -> AdapterResult[Any]:
         """Export the current model to a file.
 
         Args:
@@ -2617,18 +2643,17 @@ class PyWin32Adapter(
             format_type (str): The format type value.
 
         Returns:
-            AdapterResult[Any]: No data, except an STL written by the SaveAs3
-            fallback, whose data is ``{"warning": ...}``.
+            AdapterResult[Any]: Optional STL frame and fallback warning.
 
         Raises:
             Exception: If the operation cannot be completed.
             RuntimeError: No active SolidWorks document for export.
         """
-        def _export_operation() -> dict[str, str] | None:
+        def _export_operation() -> dict[str, Any] | None:
             """Build internal export operation.
 
             Returns:
-                dict[str, str] | None: The fallback warning for an STL, else None.
+                dict[str, Any] | None: Optional STL frame and warning.
 
             Raises:
                 Exception: If the operation cannot be completed.
@@ -2681,12 +2706,31 @@ class PyWin32Adapter(
                 if ext is None:
                     raise RuntimeError("No Extension object available for STL export")
 
+                metadata = {}
+                if mesh_frame:
+                    from .solidworks.io import _extreme_point_box, _solid_bodies, _sw_type_info
+
+                    def read_frame():
+                        path = self._get_attr_or_call(target_doc, "GetPathName")
+                        if not path or not path.lower().endswith(".sldprt"):
+                            return None
+                        config = target_doc.ConfigurationManager.ActiveConfiguration.Name
+                        part = _sw_type_info.flagged(target_doc, "IPartDoc")
+                        box = _extreme_point_box(self, _solid_bodies(self, part) or [])
+                        if config and box:
+                            return {"path": path, "configuration": config, "bounding_box_mm": box}
+
+                    # A selection can restrict SaveAs to a single face or body.
+                    target_doc.ClearSelection2(True)
+                    frame = self._attempt(read_frame, default=None)
+                    if frame:
+                        metadata["mesh_frame"] = frame
                 with self._assembly_stl_options(target_doc):
                     stl_data = self._prepare_stl_export_data()
                     if self._save_stl_with_extension(ext, stl_data, resolved_path):
-                        return None
+                        return metadata or None
                     self._save_stl_with_fallback(target_doc, resolved_path)
-                    return {"warning": STL_OPTIONS_NOT_APPLIED}
+                    return {**metadata, "warning": STL_OPTIONS_NOT_APPLIED}
 
             # ----------------------------------------------------------------
             # All other formats — classic SaveAs3 path.

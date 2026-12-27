@@ -78,6 +78,7 @@ async function requestOnce(connection, mode, messages, signal, timeout, workspac
       for await (const line of streamLines(response.body)) {
         const frame = JSON.parse(line);
         if (Array.isArray(frame.activity)) await context.onActivity?.(frame.activity);
+        if (localUserId && frame.requirementsPreview) await context.onRequirementsPreview?.(frame.requirementsPreview);
         if (frame.delta) await context.onDelta?.(frame.delta);
         if (frame.heartbeat) await context.onHeartbeat?.();
         if (frame.final) return frame.final;

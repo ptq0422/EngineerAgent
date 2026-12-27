@@ -60,7 +60,7 @@ export function buildTaskSteps(task) {
       : task.kind === "modify" ? `修改 ${new Set(rows.map(row => row.handle)).size} 个实体`
       : task.dependencyPending ? "等待前置任务完成"
       : task.kind === "wps" ? "写入文档副本" : solidworks ? "绘制草图并拉伸零件" : "创建几何实体",
-    verify: componentOnly ? "核对 DWG 块定义和项目库登记" : nativeTools ? (motion ? "读取原生求解的组件位置" : "核对工具执行结果与声明的输出") : task.kind === "wps" ? "核对保存后的文档" : solidworks ? "重开零件并核对几何" : `图层与图纸结构检查${unit}`,
+    verify: componentOnly ? "核对 DWG 块定义和项目库登记" : nativeTools ? (motion ? "核对总装引用与初始位姿" : "核对工具执行结果与声明的输出") : task.kind === "wps" ? "核对保存后的文档" : solidworks ? "重开零件并核对几何" : `图层与图纸结构检查${unit}`,
     export: states[3] === "failed" ? "文件已生成，自动保存失败" : exported
       ? (task.result?.filename || (task.kind === "wps" ? "文档已就绪" : "输出文件已就绪"))
       : (componentOnly ? "保存至项目组件库" : nativeTools ? (task.partBatch ? "保存本批零件" : motion ? "完成后保存运动版总装" : plan.modelingStage ? "保存本阶段 SLDPRT" : "保存执行报告") : task.kind === "wps" ? "完成后导出文档" : solidworks ? "完成后保存 SLDPRT" : "完成后导出 DWG"),
@@ -71,7 +71,7 @@ export function buildTaskSteps(task) {
     title: step.key === "generate" && motion ? "生成运动总装"
       : step.key === "generate" ? kindLabels[task.kind] || step.title
       : step.key === "verify" && task.kind === "wps" ? "文档检查"
-      : step.key === "verify" && motion ? "读取运动轨迹"
+      : step.key === "verify" && motion ? "检查运动总装"
       : step.key === "export" && task.partBatch ? "交付本批零件"
       : step.key === "export" && motion ? "保存运动版总装"
       : step.key === "verify" && solidworks ? "零件复验"

@@ -1,3 +1,5 @@
+import { solidWorksToolLabel } from "./solidworks-review";
+
 const phases = [
   [/drawing|_view|_bom|balloon|dimension_table/, "制作工程图"],
   [/check_interference|verify_model|check_surface|inspect_geometry/, "检查模型质量"],
@@ -13,7 +15,7 @@ const phases = [
 function phaseAt(ops, index) {
   const op = ops[index];
   if (op?.phase?.trim()) return op.phase.trim().replace(/^正在\s*/, "");
-  const label = phases.find(([pattern]) => pattern.test(op?.tool))?.[1] || "构建实体";
+  const label = solidWorksToolLabel(op?.tool) || phases.find(([pattern]) => pattern.test(op?.tool))?.[1] || "构建实体";
   for (let i = index; i >= 0; i--) {
     const row = ops[i];
     if (/^(open_|activate_|close_|create_drawing)/.test(row.tool)) break;

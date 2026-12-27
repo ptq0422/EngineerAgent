@@ -9,7 +9,7 @@ import { useAttachmentBusy, useLiveActivity, useOpenPreview, useThreadTasks } fr
 import AgentMessage from "./agent-message";
 import { markdownParts } from "./markdown-text";
 import { MessageTime } from "../engineering-time";
-import { MotionHistory } from "../engineering-panel";
+import { MotionHistory, SolidWorksRequirements } from "../engineering-panel";
 import { referencesByMessage } from "../../lib/chat-history.mjs";
 
 function UserMessage() {
@@ -71,6 +71,9 @@ export default function MessageList({ prompts, selection, folderBusy, onStartTut
   const attachmentBusy = useAttachmentBusy();
   const { tasks } = useThreadTasks();
   const messages = useAuiState(state => state.thread.messages);
+  const { run } = useLiveActivity();
+  const preview = run?.status === "running" && messages.some(message => message.id === run.userMessageId)
+    && run.requirementsPreview;
   const linked = new Set(messages.flatMap(message => {
     const meta = message.metadata?.custom;
     return meta?.engineeringTaskIds?.length ? meta.engineeringTaskIds : [meta?.engineeringTaskId];
@@ -93,6 +96,10 @@ export default function MessageList({ prompts, selection, folderBusy, onStartTut
       </div>
     </ThreadPrimitive.Empty>
     <ThreadPrimitive.Messages components={{ UserMessage, AssistantMessage: AgentMessage }} />
+    {preview && <div className="message assistant agent-message requirements-preview">
+      <p role="status">已整理 {preview.parameters.length} 项参数，正在生成建模步骤…</p>
+      <SolidWorksRequirements requirements={preview} title="建模参数预览" />
+    </div>}
     <FailureConversationNotes />
     <MotionHistory tasks={tasks} linked={linked} />
     <ConversationTime />

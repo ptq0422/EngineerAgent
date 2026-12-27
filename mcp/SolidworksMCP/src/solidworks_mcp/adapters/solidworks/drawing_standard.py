@@ -637,7 +637,7 @@ class SolidWorksDrawingStandardMixin:
         async def set_units(self, unit_system: str) -> AdapterResult[Any]: ...
 
         async def export_file(
-            self, file_path: str, format_type: str
+            self, file_path: str, format_type: str, *, mesh_frame: bool = False
         ) -> AdapterResult[Any]: ...
 
     # -- BOM and sheet scale -------------------------------------------

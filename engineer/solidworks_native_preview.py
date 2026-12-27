@@ -5,7 +5,8 @@ import logging
 
 from solidworks_mechanism_probe import identify
 from solidworks_motion import (
-    DEG_EPS, MM_EPS, _binding, _drive_pose, _matches, _measure_pose, _rigid, target_pose,
+    DEG_EPS, MM_EPS, POSE_TIMEOUT, _binding, _drive_pose, _matches, _measure_pose,
+    _pose_receipt, _pose_target, _rigid, target_pose,
 )
 from solidworks_motion_drives import connected_to_reference
 from solidworks_motion_plan import MotionStudy
@@ -24,12 +25,56 @@ def _frame(index, target, rows):
             "transforms": {i["name"]: _rigid(i["transform"]) for i in rows}}
 
 
+async def _sample_frames(client, call, path, binding, before, inventory, goals):
+    # Only fall back before sending a solve. Never repeat an uncertain write.
+    batch = hasattr(client, "list_tools") and any(
+        card.name == "set_component_poses" for card in await client.list_tools(timeout=30)
+    )
+    if not batch:
+        for index, value, goal in goals:
+            await _drive_pose(call, path, binding, goal, value)
+            yield index, value, goal, await inventory()
+        return
+
+    previous = {r["name"]: r["transform"] for r in before}
+    for offset in range(0, len(goals), 16):
+        chunk = goals[offset:offset+16]
+        reply = await call("set_component_poses", assembly_path=str(path), component=binding["driver"],
+                           targets=[_pose_target(binding, goal, value) for _, value, goal in chunk])
+        initial = reply.get("initial") or {}
+        if (not same_document(reply.get("assembly_path"), str(path)) or reply.get("component") != binding["driver"]
+                or reply.get("configurations") != {r["name"]: r["configuration"] for r in before}
+                or initial.keys() != previous.keys()
+                or any(not _matches(_rigid(initial[n]), previous[n]) for n in previous)):
+            raise ValueError("批量采样的装配体、驱动件或起始位姿不一致。")
+        frames = reply.get("frames")
+        if not isinstance(frames, list) or len(frames) > len(chunk):
+            raise ValueError("批量采样回读数量异常。")
+        for pos, frame in enumerate(frames):
+            index, value, goal = chunk[pos]
+            receipt = frame["receipt"]
+            transforms = frame["transforms"]
+            if (frame["index"] != pos or transforms.keys() != previous.keys()
+                    or receipt.get("component") != binding["driver"]
+                    or not same_document(receipt.get("assembly_path"), str(path))
+                    or not _matches(_rigid(receipt["transform"]), _rigid(transforms[binding["driver"]]))):
+                raise ValueError("批量采样帧顺序或组件回读不一致。")
+            _pose_receipt(path, binding, value, receipt)
+            rows = [{**r, "transform": _rigid(transforms[r["name"]])} for r in before]
+            previous = transforms
+            yield index, value, goal, rows
+        if len(frames) != len(chunk) or reply.get("failed_index") is not None:
+            raise ValueError(reply.get("failure") or "批量采样未返回完整轨迹。")
+
+
 async def _trace_side(spec, studies, run, targets, saved, files, reference, folder, service, tool, worker,
                       passive=False):
     # Each side starts from disk. A failed negative move cannot spoil the positive track.
     options = {"solidworks_worker": worker} if worker is not None else {}
     async with service("solidworks", **options) as client:
         async def call(name, **args):
+            if name in {"set_component_pose", "set_component_poses"}:
+                return check_result(await tool(client, name, input_data=args, wait_seconds=POSE_TIMEOUT))
             return check_result(await tool(client, name, **({"input_data": args} if args else {})))
 
         async with open_inspection_copy(reference, folder, client, tool, cleanup_options={"wait_seconds": 10}) as path:
@@ -64,10 +109,9 @@ async def _trace_side(spec, studies, run, targets, saved, files, reference, fold
                     run[key] = binding[key]
             base = previous = driver["transform"]
             actual = spec.initial
-            for index, value in targets:
-                goal = target_pose(spec, base, value, lead)
-                await _drive_pose(call, path, binding, goal, value)
-                rows = await inventory()
+            goals = [(i, value, target_pose(spec, base, value, lead)) for i, value in targets]
+            async for index, value, goal, rows in _sample_frames(
+                    client, call, path, binding, before, inventory, goals):
                 previous, actual, reached = _measure_pose(
                     spec, rows, base, driver, anchor, goal, previous, actual
                 )
@@ -124,6 +168,10 @@ async def capture_native_preview(studies, result, folder, service, tool, publish
                     else:
                         await on_motion_worker(workers, "读取原生运动轨迹", sample, preferred=preferred)
                 except Exception as exc:
+                    # Cleanup can raise a sharing violation while a cancelled solver
+                    # is still releasing the copy. Do not start the next batch.
+                    if asyncio.current_task().cancelling():
+                        raise asyncio.CancelledError() from exc
                     logger.warning("Native preview stopped for %s", spec.name, exc_info=True)
                     run["warnings"].append(str(getattr(exc, "detail", exc))[:220])
             run["frames"].sort(key=lambda frame: frame["index"])

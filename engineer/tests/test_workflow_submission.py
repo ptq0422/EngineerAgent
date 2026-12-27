@@ -16,6 +16,15 @@ from workflow_routing import WorkflowRouting
 
 
 class WorkflowSubmissionTests(unittest.TestCase):
+    def test_explicit_motion_skips_intent_model(self):
+        from chat_workflows import _semantic_steps
+        from types import SimpleNamespace
+        origin = SimpleNamespace(content="帮我给该总装模型依据参数文档添加运动")
+        source, steps = asyncio.run(_semantic_steps(app, None, origin, ["a.SLDASM"], [], None, None))
+        self.assertIs(source, origin)
+        self.assertEqual(["motion_selected"], [step.action for step in steps])
+
+
     def test_explicit_build_intent_accepts_original_request_and_selected_files(self):
         submission = WorkflowSubmission(
             action="solidworks_assembly",

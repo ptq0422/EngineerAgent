@@ -22,8 +22,10 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
+from copy import deepcopy
 from itertools import combinations
 from typing import Any, cast
+from uuid import uuid4
 
 from ...exceptions import InputRefused
 from .. import body_rules as rules
@@ -41,6 +43,7 @@ from ..body_rules import BodyState
 from .com_utils import as_list, dispatch_array, string_array, temporary_bodies_interfere
 from .features import _delete_feature_impl
 from .io import _byref_variant, _extreme_point_box
+from .configurations import _active as _active_configuration
 
 #: ``swBodyType_e.swSolidBody``.
 _SOLID_BODY = 0
@@ -60,10 +63,35 @@ _SCALE_TYPES = {"centroid": 0, "origin": 1}
 Measured = tuple[BodyState, Any]
 
 
+def _part_version(adapter, model):
+    """Only reuse a complete read when the document, configuration and geometry are identifiable."""
+    try:
+        stamp = adapter._get_attr_or_call(model, "GetUpdateStamp")
+        config = _active_configuration(adapter)
+        if type(stamp) is not int or stamp < 0 or not config:
+            return None
+        path = adapter._get_attr_or_call(model, "GetPathName") or adapter._get_attr_or_call(model, "GetTitle")
+        return (path, config, stamp) if path else None
+    except Exception:
+        return None
+
+
 class SolidWorksBodiesMixin:
     """``list_bodies`` and the five body operations on SolidWorks."""
 
-    def _measure_bodies(self) -> list[Measured]:
+    def _active_body_token(self, active):
+        cached = getattr(self, "_part_snapshot", None)
+        if not cached:
+            return None
+        model, version, report = cached
+        if (self.currentModel is model and (active is model or self._attempt(
+                lambda: active._oleobj_ == model._oleobj_, default=False))
+                and _part_version(self, model) == version):
+            return report["snapshot_id"]
+        self._part_snapshot = None
+        return None
+
+    def _measure_bodies(self, *, listing_only=False) -> list[Measured]:
         """The active part's solid bodies, measured.
 
         Returns:
@@ -92,7 +120,11 @@ class SolidWorksBodiesMixin:
         )
         measured: list[Measured] = []
         for item in as_list(raw):
-            body = sw_type_info.flagged(item, "IBody2")
+            body = item
+            if listing_only:
+                sw_type_info.flag_members(body, "GetMassProperties", "GetBodyBox", "GetExtremePoint")
+            else:
+                sw_type_info.flagged(body, "IBody2")
             props = as_list(adapter._attempt(lambda b=body: b.GetMassProperties(1.0)))
             box = as_list(adapter._attempt(lambda b=body: b.GetBodyBox()))
             name = str(adapter._attempt(lambda b=body: b.Name, default="") or "")
@@ -171,7 +203,29 @@ class SolidWorksBodiesMixin:
             model = sync() if callable(sync) else adapter.currentModel
             if adapter._get_attr_or_call(model, "GetType") == _ASSEMBLY:
                 return self._list_assembly_bodies(model)
-            return rules.listing([state for state, _ in self._measure_bodies()])
+            version = _part_version(adapter, model)
+            cached = getattr(adapter, "_part_snapshot", None)
+            if version is not None and cached and cached[0] is model and cached[1] == version:
+                return deepcopy(cached[2])
+            adapter._part_snapshot = None
+            measured = self._measure_bodies(listing_only=True)
+            states = [state for state, _ in measured]
+            report = rules.listing(states)
+            # Use the same solid dispatches and mass properties for both consumers.
+            # GetBodyBox remains the per-body estimate. Feature extents need extreme points.
+            bounds = _extreme_point_box(adapter, [body for _, body in measured])
+            if bounds or not states:
+                report["geometry_summary"] = {
+                    "document_type": "part", "solid_body_count": len(states),
+                    "volume_mm3": round(sum(state.volume for state in states), 4),
+                    "bounding_box_mm": bounds,
+                }
+            if version is not None:
+                if _part_version(adapter, model) != version or (callable(sync) and sync() is not model):
+                    raise RuntimeError("The active part changed while reading solid bodies")
+                report["snapshot_id"] = uuid4().hex
+                adapter._part_snapshot = (model, version, deepcopy(report))
+            return report
 
         return cast(
             AdapterResult[dict[str, Any]],

@@ -1,5 +1,4 @@
 import { useState } from "react";
-import { rowSources } from "../lib/solidworks-requirements.mjs";
 import dynamic from "next/dynamic";
 import { useOpenPartPreview } from "../lib/chat-context";
 import Icon from "./ui-icon";
@@ -49,22 +48,8 @@ const motionMethods = {
   coaxial: "同轴", coplanar: "共面", parallel: "平行", perpendicular: "垂直",
 };
 
-export function MotionRequirements({ rows = [], motion }) {
-  const deferred = motion?.deferred || {};
-  const count = Object.keys(deferred).length;
+function MotionNotes({ motion }) {
   return <>
-    {rows.length > 0 && <details className="task-timeline-details sw-motion-requirements">
-      <summary><Icon name="chevron" />已整理的运动需求<span>{rows.length} 项{count > 0 && " · " + count + " 项待复核"}</span></summary>
-      {rows.map(row => {
-        const unit = row.comparison?.unit;
-        return <div key={row.id} className="sw-motion-binding">
-          <span><b>{row.id}</b>　{row.target && row.target + " · "}{row.parameter}</span>
-          <strong>{row.specification}{unit && !String(row.specification).includes(unit) && !/°/.test(row.specification) ? " " + unit : ""}</strong>
-          {row.source && <small>{[rowSources(row), row.original].filter(Boolean).join(" · ")}</small>}
-          {deferred[row.id] && <small>待复核 · {deferred[row.id]}</small>}
-        </div>;
-      })}
-    </details>}
     {motion?.issues?.map((text, i) => <p key={i} className="task-warning">{text}</p>)}
     {motion?.notes && <details className="task-timeline-details">
       <summary><Icon name="chevron" />运动说明</summary><p>{motion.notes}</p>
@@ -295,7 +280,7 @@ function ParallelUnit({ job, state, task, showPlan, onPreview, events = [] }) {
 
 const jointNames = { prismatic: "移动副", revolute: "转动副", cylindrical: "圆柱副" };
 
-function NativeMotionPlan({ task, progress, showPlan, events, open }) {
+function NativeMotionPlan({ task, progress, showPlan, open }) {
   const { motionTask: motion, parallelBuild: build, mechanicalProject } = task.plan;
   const state = progress._assembly || {};
   const groups = motion.mechanism?.rigid_groups || [];
@@ -311,7 +296,7 @@ function NativeMotionPlan({ task, progress, showPlan, events, open }) {
   const problems = build.parts.filter(p => ["failed", "interrupted"].includes(progress[p.id]?.status));
   return <section className="sw-parallel-progress sw-native-plan" aria-label="原生运动任务单">
     <header>
-      <strong>{refresh ? "重新读取运动轨迹" : motion.sourceAssembly.split(/[\\/]/).at(-1)}</strong>
+      <strong>{refresh ? "检查运动总装" : motion.sourceAssembly.split(/[\\/]/).at(-1)}</strong>
       <span>{motion.initialInstances.length} 个实例 · {build.assembly.motions.length} 个驱动工况</span>
     </header>
     {(fixed.length > 0 || groups.length > 0) && <details className="sw-native-groups">
@@ -347,7 +332,7 @@ function NativeMotionPlan({ task, progress, showPlan, events, open }) {
       </details>;
     })}
     {showPlan && <small>输出　{build.assembly.filename} · 复用 {build.parts.length} 种零件</small>}
-    {active && <small role="status">{task.status === "verifying" ? task.acceptanceProgress?.stage || "正在读取原生运动" :
+    {active && <small role="status">{task.status === "verifying" ? task.acceptanceProgress?.stage || "正在核对总装引用" :
       saved < build.parts.length ? `核对零件版本 ${saved} / ${build.parts.length}` :
       [state.status === "modeling" && stage ? (stage.completed ? `${stage.name}已完成` : stage.name) : statuses[state.status],
         state.restoredSteps > 0 && `已恢复 ${state.restoredSteps} 步`].filter(Boolean).join(" · ")}</small>}
@@ -357,19 +342,9 @@ function NativeMotionPlan({ task, progress, showPlan, events, open }) {
       <Button variant="primary" size="sm" icon="eye" onClick={() => open("_motion")}>预览运动</Button>}
     {native && !hasNativeMotion(task) && <p className="task-warning">
       {native.error || "总装已保存，暂无可拖动的原生轨迹。展开运动副查看原因。"}</p>}
-    <MotionRequirements rows={task.plan.modelRequirements?.parameters} motion={motion} />
+    <MotionNotes motion={motion} />
     {!!(state.error || task.error) && !retrying && <p className="task-warning">{state.error || task.error}</p>}
     {problems.map(p => <p key={p.id} className="task-warning">{p.filename} · {progress[p.id].error}</p>)}
-    {showPlan && <details>
-      <summary>装配与操作详情</summary>
-      {motion.note && <p>{motion.note}</p>}
-      <ul className="sw-parallel-units">
-        <ParallelUnit job={{ ...build.assembly, id: "_assembly", label: "运动总装", dependent: true, icon: "block" }}
-          state={state} events={events.get("_assembly")} task={task} showPlan onPreview={open && (() => open("_assembly"))} />
-        {build.parts.map(p => <ParallelUnit key={p.id} job={{ ...p, icon: "block" }} state={progress[p.id] || {}}
-          events={events.get(p.id)} task={task} showPlan onPreview={open && (() => open(p.id))} />)}
-      </ul>
-    </details>}
     {!showPlan && <SolidWorksRetry task={task} unit="_assembly" name={build.assembly.filename} />}
   </section>;
 }
@@ -378,6 +353,10 @@ export default function SolidWorksParallelProgress({ task, showPlan = false, bef
   const openPartPreview = useOpenPartPreview();
   const build = task.plan.parallelBuild;
   const progress = visibleParallelProgress(task);
+  if (task.plan.motionTask && build.assembly?.motions?.length && (showPlan || !task.result?.motionStudies?.length)) {
+    return <NativeMotionPlan task={task} progress={progress} showPlan={showPlan}
+      open={openPartPreview && (id => { beforePreview?.(); openPartPreview(task.id, id); })} />;
+  }
   const unitEvents = new Map();
   for (const run of Object.values(task.activityRuns || {})) {
     for (const event of run.events || []) {
@@ -386,10 +365,6 @@ export default function SolidWorksParallelProgress({ task, showPlan = false, bef
       if (!unitEvents.has(event.unit)) unitEvents.set(event.unit, []);
       unitEvents.get(event.unit).push(event);
     }
-  }
-  if (task.plan.motionTask && build.assembly?.motions?.length && !task.result?.motionStudies?.length) {
-    return <NativeMotionPlan task={task} progress={progress} showPlan={showPlan} events={unitEvents}
-      open={openPartPreview && (id => { beforePreview?.(); openPartPreview(task.id, id); })} />;
   }
   const openAssembly = openPartPreview && (() => {
     beforePreview?.();
@@ -402,7 +377,7 @@ export default function SolidWorksParallelProgress({ task, showPlan = false, bef
   return <section className={`sw-parallel-progress${showPlan ? " sw-parallel-progress--detail" : ""}`} aria-label="SolidWorks 并行建模进度">
     {build.assembly && <ProjectProgress task={task} build={build} progress={progress} finished={finished} />}
     {task.plan.motionTask && <>
-      <MotionRequirements rows={task.plan.modelRequirements?.parameters} motion={task.plan.motionTask} />
+      <MotionNotes motion={task.plan.motionTask} />
       {!replanningUnit(task) && <MotionViews task={task} />}
     </>}
     <div className="sw-parallel-summary" role="status">

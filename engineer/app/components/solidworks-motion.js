@@ -6,8 +6,8 @@ import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { STLLoader } from "three/addons/loaders/STLLoader.js";
 import Button from "./ui/button";
 import { motionReport, driveLabel } from "../lib/motion-report.mjs";
-import { buildMotionPreview, pose, previewMatrices } from "../lib/motion-preview.mjs";
-import { nativeMotionRuns } from "../lib/task-progress.mjs";
+import { buildDesignPreview, buildMotionPreview, pose, previewMatrices } from "../lib/motion-preview.mjs";
+import { hasDesignMotion, nativeMotionRuns } from "../lib/task-progress.mjs";
 
 const num = v => Number.isFinite(v) ? String(Number(v.toFixed(4))) : "—";
 const label = v => ({ passed: "采样通过", failed: "存在异常", missing: "待复核", checking: "正在采样" })[v];
@@ -36,11 +36,15 @@ function localMesh(bytes, box, part) {
 
 function previewBounds(preview, parts) {
   const bounds = new THREE.Box3();
-  const add = (name, matrix) => bounds.union(parts.get(name).geometry.boundingBox.clone().applyMatrix4(matrix));
+  const add = (name, matrix) => {
+    const mesh = parts.get(name);
+    if (mesh) bounds.union(mesh.geometry.boundingBox.clone().applyMatrix4(matrix));
+  };
   for (const [name, matrix] of preview.base) add(name, matrix);
   for (const track of preview.tracks) {
-    for (const { name, deltas } of track.moving) {
-      for (const delta of deltas) add(name, new THREE.Matrix4().multiplyMatrices(delta, preview.base.get(name)));
+    for (const { name, deltas, at } of track.moving) {
+      const limits = at ? [at(track.min), at(track.max)] : deltas;
+      for (const delta of limits) add(name, new THREE.Matrix4().multiplyMatrices(delta, preview.base.get(name)));
     }
   }
   return bounds;
@@ -48,7 +52,7 @@ function previewBounds(preview, parts) {
 
 function AssemblyScene({ task, run, frame, ghost }) {
   const [requested, setRequested] = useState(false);
-  if (!requested && !task.result?.nativePreview && !run.planned && task.plan.motionTask?.selectedAssembly &&
+  if (!requested && !run.design && !task.result?.nativePreview && !run.planned && task.plan.motionTask?.selectedAssembly &&
       run.instances.some(item => !run.geometry?.[item.part]?.box)) {
     return <Button size="sm" variant="secondary" onClick={() => setRequested(true)}>加载三维回放</Button>;
   }
@@ -61,6 +65,7 @@ function MotionScene({ task, run, frame, ghost }) {
   const [error, setError] = useState("");
   const [ready, setReady] = useState(false);
   const [loading, setLoading] = useState("");
+  const preferredParts = useRef(new Set(task.cachedMotionParts));
   const frameRef = useRef(frame);
   const ghostRef = useRef(ghost);
   const source = JSON.stringify(run.instances.map(item => ({
@@ -85,23 +90,13 @@ function MotionScene({ task, run, frame, ghost }) {
     setError("");
     async function build() {
       const instances = JSON.parse(source);
-      const total = new Set(instances.map(i => i.part)).size;
-      for (const { part, geometry, configuration, version } of instances) {
-        if (!version || !configuration || geometry?.configuration !== configuration)
-          throw new Error(part + " 的成品版本、配置或局部坐标尚未核实");
-        if (geometries.has(part)) continue;
-        setLoading(`正在加载零件网格 ${geometries.size + 1} / ${total}`);
-        const query = new URLSearchParams({ file: taskId, thread,
-          ...(planned ? { livePart: part, staticVersion: version } : { motionPart: part, v: version }) });
-        const response = await fetch("/api/tasks?" + query, { signal: abort.signal });
-        if (!response.ok) throw new Error(`${part} 网格不可用，请检查零件文件和配置。`);
-        const box = geometry.box || JSON.parse(response.headers.get("X-SW-Box") || "null");
-        if (!box?.min || !box?.size) throw new Error(part + " 的局部外包尺寸尚未核实");
-        const bytes = await response.arrayBuffer();
-        if (abort.signal.aborted) return;
-        geometries.set(part, localMesh(bytes, box, part));
+      const groups = new Map();
+      for (const item of instances) {
+        if (!groups.has(item.part)) groups.set(item.part, []);
+        groups.get(item.part).push(item);
       }
-      if (abort.signal.aborted) return;
+      const total = groups.size;
+      setLoading("正在加载零件网格 0 / " + total);
       const scene = new THREE.Scene();
       const camera = new THREE.PerspectiveCamera(32, 1, .01, 1e6);
       camera.up.set(0, 0, 1);
@@ -113,15 +108,6 @@ function MotionScene({ task, run, frame, ghost }) {
       const sun = new THREE.DirectionalLight(0xfffaf1, 2.3);
       sun.position.set(3, 6, 5);
       scene.add(sun);
-      for (const { name, part } of instances) {
-        const mat = new THREE.MeshStandardMaterial({
-          color: name === driver ? 0x078a93 : 0x899bb2, metalness: .2, roughness: .5, side: THREE.DoubleSide,
-        });
-        const mesh = new THREE.Mesh(geometries.get(part), mat);
-        mesh.matrixAutoUpdate = false;
-        parts.set(name, mesh);
-        scene.add(mesh);
-      }
       const render = () => renderer.render(scene, camera);
       const show = () => {
         cancelAnimationFrame(raf);
@@ -177,24 +163,29 @@ function MotionScene({ task, run, frame, ghost }) {
         draw(started);
       };
       api.current = { show };
-      show();
-      const preview = frameRef.current.preview;
-      const bounds = preview ? previewBounds(preview, parts) : new THREE.Box3().setFromObject(scene);
-      const sphere = bounds.getBoundingSphere(new THREE.Sphere());
-      const radius = Math.max(1, sphere.radius + (preview ? 0 : travel * .8));
-      camera.near = radius / 1000;
-      camera.far = radius * 150;
-      camera.position.set(1.6, -1, .9).normalize().multiplyScalar(radius * 4.7).add(sphere.center);
-      controls.target.copy(sphere.center);
-      controls.update();
-      if (preview) {
-        const aspect = el.clientWidth / el.clientHeight || 1;
-        const local = bounds.clone().translate(sphere.center.clone().negate())
-          .applyMatrix4(new THREE.Matrix4().makeRotationFromQuaternion(camera.quaternion.clone().invert()));
-        const { x, y, z } = local.max;
-        const fit = z + 1.16 * Math.max(x / aspect, y) / Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));
-        camera.position.sub(sphere.center).setLength(fit).add(sphere.center);
+      let adjusted = false;
+      controls.addEventListener("start", () => { adjusted = true; });
+      function fitScene() {
+        const preview = frameRef.current.preview;
+        const bounds = preview ? previewBounds(preview, parts) : new THREE.Box3().setFromObject(scene);
+        const sphere = bounds.getBoundingSphere(new THREE.Sphere());
+        const radius = Math.max(1, sphere.radius + (preview ? 0 : travel * .8));
+        camera.near = radius / 1000;
+        camera.far = radius * 150;
+        camera.position.set(1.6, -1, .9).normalize().multiplyScalar(radius * 4.7).add(sphere.center);
+        controls.target.copy(sphere.center);
         controls.update();
+        if (preview) {
+          const aspect = el.clientWidth / el.clientHeight || 1;
+          const local = bounds.clone().translate(sphere.center.clone().negate())
+            .applyMatrix4(new THREE.Matrix4().makeRotationFromQuaternion(camera.quaternion.clone().invert()));
+          const { x, y, z } = local.max;
+          const fit = z + 1.16 * Math.max(x / aspect, y) / Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));
+          camera.position.sub(sphere.center).setLength(fit).add(sphere.center);
+          controls.update();
+        }
+        camera.updateProjectionMatrix();
+        render();
       }
       controls.addEventListener("change", render);
       observer = new ResizeObserver(() => {
@@ -206,6 +197,52 @@ function MotionScene({ task, run, frame, ghost }) {
         render();
       });
       observer.observe(el);
+      const failures = [];
+      let completed = 0;
+      async function load(group) {
+        const { part, version, geometry, configuration } = group[0];
+        if (group.some(item => item.configuration !== configuration))
+          throw new Error(part + " 包含多个配置，无法共用同一网格。");
+        if (!version || !configuration || geometry?.configuration !== configuration)
+          throw new Error(part + " 的成品版本、配置或局部坐标尚未核实");
+        const query = new URLSearchParams({ file: taskId, thread,
+          ...(planned ? { livePart: part, staticVersion: version } : { motionPart: part, v: version }) });
+        const response = await fetch("/api/tasks?" + query, { signal: abort.signal });
+        if (!response.ok) throw new Error(`${part} 网格不可用，请检查零件文件和配置。`);
+        const box = geometry.box || JSON.parse(response.headers.get("X-SW-Box") || "null");
+        if (!box?.min || !box?.size) throw new Error(part + " 的局部外包尺寸尚未核实");
+        const bytes = await response.arrayBuffer();
+        if (abort.signal.aborted) return;
+        const local = localMesh(bytes, box, part);
+        geometries.set(part, local);
+        for (const { name } of group) {
+          const mat = new THREE.MeshStandardMaterial({
+            color: name === driver ? 0x078a93 : 0x899bb2, metalness: .2, roughness: .5, side: THREE.DoubleSide,
+          });
+          const mesh = new THREE.Mesh(local, mat);
+          mesh.matrixAutoUpdate = false;
+          parts.set(name, mesh);
+          scene.add(mesh);
+        }
+        show();
+        if (!adjusted) fitScene();
+      }
+      const queue = [...groups.values()].sort((a, b) => Number(preferredParts.current.has(b[0].part)) - Number(preferredParts.current.has(a[0].part)));
+      async function drain() {
+        while (!abort.signal.aborted && queue.length) {
+          const group = queue.shift();
+          try {
+            await load(group);
+          } catch (err) {
+            if (abort.signal.aborted) return;
+            failures.push(err.message || group[0].part);
+          }
+          if (!abort.signal.aborted) setLoading("正在加载零件网格 " + (++completed) + " / " + total);
+        }
+      }
+      await Promise.all(Array.from({ length: Math.min(6, total) }, drain));
+      if (abort.signal.aborted) return;
+      if (failures.length) setError(failures.length + " 种零件未显示 · " + failures[0]);
       setReady(true);
     }
     build().catch(e => { if (!abort.signal.aborted) setError(e.message || "无法显示三维视图"); });
@@ -224,7 +261,7 @@ function MotionScene({ task, run, frame, ghost }) {
   return <div className={"sw-motion-canvas" + (frame.preview ? " sw-motion-canvas--interactive" : "")}>
     <div ref={host} role="img" aria-label={frame.preview ? "自由预览装配姿态" :
       planned ? "按计划驱动值展示的目标姿态" : "按实测组件变换重建的装配姿态"} />
-    {!ready && <span>{error || loading || "正在读取运动总装…"}</span>}
+    {(!ready || error) && <span className="sw-motion-load" role="status">{error || loading || "正在读取运动总装…"}</span>}
   </div>;
 }
 
@@ -391,18 +428,47 @@ function Study({ run, task, compact }) {
 
 function InteractiveMotion({ task, preview }) {
   const [values, setValues] = useState({});
+  const design = preview.source.design;
+  const [selected, select] = useState(design ? preview.tracks[0].id : "");
+  const [playing, play] = useState(false);
+  const current = preview.tracks.find(t => t.id === selected);
+  const startValue = useRef(0);
+  useEffect(() => {
+    if (!playing || !current) return;
+    const { id, min, max } = current;
+    const start = performance.now(), offset = (startValue.current - min) / (max - min);
+    let raf;
+    function tick(now) {
+      const progress = (offset + (now - start) / 4500) % 2;
+      setValues(prev => ({ ...prev, [id]: min + (max - min) * (1 - Math.abs(1 - progress)) }));
+      raf = requestAnimationFrame(tick);
+    }
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, [playing, current]);
   const [ghost, fade] = useState(false);
   const frame = useMemo(() => ({ preview, matrices: previewMatrices(preview, values) }), [preview, values]);
   const changed = preview.tracks.some(t => (values[t.id] ?? t.initial) !== t.initial);
   return <>
     <AssemblyScene task={task} run={preview.source} frame={frame} ghost={ghost} />
     <div className="sw-motion-controls sw-motion-toolbar">
-      <strong>{task.result?.nativePreview ? "原生运动" : "自由预览"} · {preview.tracks.length} 个驱动</strong>
+      {design ? <>
+        <select aria-label="运动工况" value={selected} onChange={event => {
+          play(false); setValues({}); select(event.target.value);
+        }}>
+          {preview.tracks.map(t => <option key={t.id} value={t.id}>{t.run.name}</option>)}
+          {preview.tracks.length > 1 && <option value="">多轴联动</option>}
+        </select>
+        {current && <Button size="sm" variant="secondary" onClick={() => {
+          startValue.current = values[current.id] ?? current.initial;
+          play(!playing);
+        }}>{playing ? "暂停" : "播放"}</Button>}
+      </> : <strong>{task.result?.nativePreview ? "原生运动" : "自由预览"} · {preview.tracks.length} 个驱动</strong>}
       <label><input type="checkbox" checked={ghost} onChange={e => fade(e.target.checked)} />静止件透视</label>
-      <Button size="sm" disabled={!changed} onClick={() => setValues({})}>恢复初态</Button>
+      <Button size="sm" disabled={!changed && !playing} onClick={() => { play(false); setValues({}); }}>恢复初态</Button>
     </div>
     <div className="sw-motion-sliders">
-      {preview.tracks.map(({ id, run, moving, min, max, initial, partial }) => {
+      {(current ? [current] : preview.tracks).map(({ id, run, moving, min, max, initial, partial }) => {
         const value = values[id] ?? initial;
         const unit = run.kind === "linear" ? "mm" : "°";
         const axis = (run.direction < 0 ? "−" : "+") + run.axis + (run.kind === "linear" ? " 轴平移" : " 轴旋转");
@@ -417,6 +483,7 @@ function InteractiveMotion({ task, preview }) {
             <input type="range" min={min} max={max} step="any" value={value}
               aria-label={run.driver + " " + axis} aria-valuetext={num(value) + " " + unit}
               onChange={event => {
+                play(false);
                 const next = event.target.valueAsNumber;
                 setValues(current => ({ ...current, [id]: next }));
               }} />
@@ -428,21 +495,30 @@ function InteractiveMotion({ task, preview }) {
         </div>;
       })}
     </div>
-    <small>单轴轨迹来自 SolidWorks 求解。滑块中间位置采用插值，多轴叠加仅供预览。</small>
+    {design ? <small>按运动方案实时计算，仅供预览，未进行 SolidWorks 运动求解验证。</small> :
+      <small>单轴轨迹来自 SolidWorks 求解。滑块中间位置采用插值，多轴叠加仅供预览。</small>}
+    {preview.warnings?.map((warning, i) => <small key={i} data-state="failed">{warning}</small>)}
   </>;
 }
 
 export default function SolidWorksMotion({ task, compact = false }) {
   const live = task.status === "verifying";
   const native = task.result?.nativePreview;
-  const runs = native ? nativeMotionRuns(task) : (live ? task.acceptanceProgress : task.result)?.motionStudies || [];
+  const runs = useMemo(() => native ? nativeMotionRuns(task) : (live ? task.acceptanceProgress : task.result)?.motionStudies || [],
+    [task, native, live]);
   const [selection, select] = useState(null);
   const [mode, setMode] = useState(null);
   const studies = task.plan.parallelBuild?.assembly?.motions;
-  const preview = useMemo(() => buildMotionPreview(studies || [], runs), [studies, runs]);
+  const design = hasDesignMotion(task);
+  const preview = useMemo(() => design ? buildDesignPreview(task) : buildMotionPreview(studies || [], runs),
+    [design, task, studies, runs]);
   const interactive = preview && (mode === null ? compact && !live : mode === "preview");
   const run = runs.find(s => s.id === selection) ||
     runs.findLast(s => !s.invalidVersion && s.frames.some(f => f.reached)) || runs.at(-1);
+  if (design) return <section className="sw-motion sw-motion--compact" aria-label="运动方案预览">
+    {preview ? <InteractiveMotion key={task.id + preview.source.snapshot} task={task} preview={preview} /> :
+      <p>总装实例与运动方案不匹配，无法预览。</p>}
+  </section>;
   if (native) return <section className="sw-motion sw-motion--compact" aria-label="原生运动预览">
     {preview ? <InteractiveMotion key={task.id + preview.source.snapshot} task={task} preview={preview} /> :
       <p>{native.error || "未取得可连续拖动的原生运动轨迹。"}</p>}

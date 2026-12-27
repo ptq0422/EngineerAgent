@@ -60,6 +60,7 @@ def test_motion_planning_keeps_motion_contract_without_build_or_repair_instructi
     with patch.object(motion_task, "run_react", AsyncMock(return_value='{"clarification":"missing axis"}')) as model:
         with pytest.raises(HTTPException, match="missing axis"):
             asyncio.run(motion_task._plan_motion(None, {"rows": []}, "伸出", "", plan, receipt, [{"part": "guide"}], []))
+    model.assert_awaited_once()
     prompt = model.await_args.args[1]
     check_prompt(prompt, {"motion"})
     assert motion_task.guidance("motion") in prompt

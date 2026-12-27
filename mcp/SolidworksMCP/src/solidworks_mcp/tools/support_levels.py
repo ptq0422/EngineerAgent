@@ -257,6 +257,7 @@ SUPPORT_LEVELS: dict[str, Support] = {
     "export_pdf": _STABLE,
     "export_step": _STABLE,
     "export_stl": _STABLE,
+    "export_part_meshes": _STABLE,
     "export_glb": Support(
         SupportLevel.EXPERIMENTAL,
         "new: needs SolidWorks 2023+; never checked on real SolidWorks.",
@@ -303,6 +304,7 @@ SUPPORT_LEVELS: dict[str, Support] = {
     "inspect_mate": Support(SupportLevel.BETA, "Native mate feature data depends on the SolidWorks version."),
     "get_component_dof": Support(SupportLevel.BETA, "Some mates have no analytic DOF description."),
     "set_component_pose": Support(SupportLevel.BETA, "Solver requests require an active assembly."),
+    "set_component_poses": Support(SupportLevel.BETA, "Batch solves require a read-only assembly copy."),
     "add_mates": _STABLE,
     "add_mate": _STABLE,
     "close_model": _STABLE,

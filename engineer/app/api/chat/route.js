@@ -36,7 +36,8 @@ export async function POST(request) {
   void (async () => {
     try {
       const result = await chat(request, user, signal, delta => emit({ delta }), activity => emit({ activity }),
-        (phase, pollActivity) => emit({ phase, pollActivity }), () => emit({ heartbeat: true }));
+        (phase, pollActivity) => emit({ phase, pollActivity }), () => emit({ heartbeat: true }),
+        requirementsPreview => emit({ requirementsPreview }));
       await emit({ final: await result.json() });
       await writer.close();
     } catch (error) {
@@ -49,7 +50,7 @@ export async function POST(request) {
   return new Response(readable, { headers });
 }
 
-async function chat(request, user, signal = request.signal, onDelta, onActivity, onPhase, onHeartbeat) {
+async function chat(request, user, signal = request.signal, onDelta, onActivity, onPhase, onHeartbeat, onRequirementsPreview) {
   const body = await request.json().catch(() => null);
   if (!Array.isArray(body?.messages) || !["demo", "model", "agent"].includes(body.mode)) {
     return Response.json({ error: "无效的对话请求。" }, { status: 400 });
@@ -138,7 +139,7 @@ async function chat(request, user, signal = request.signal, onDelta, onActivity,
   const result = await requestUpstream(local ? { url: process.env.ENGINEER_AGENT_URL, key: process.env.AGENT_API_KEY } : connection,
     local ? "agent" : body.mode, modelMessages, signal,
     local ? LOCAL_MODEL_RESPONSE_TIMEOUT_MS : model ? 600_000 : 45_000, workspace, local ? user?.id : undefined,
-    { onDelta, onActivity, onHeartbeat, onPhase, attachmentIds, visualPaths, activityId: local && isId(body.activityId) ? body.activityId : undefined,
+    { onDelta, onActivity, onHeartbeat, onPhase, onRequirementsPreview, attachmentIds, visualPaths, activityId: local && isId(body.activityId) ? body.activityId : undefined,
       webSearch: local && body.webSearch !== false,
       reasoningEffort: local && preset ? body.reasoningEffort : undefined,
       analysisModel: local ? analysisModel(connections) : undefined,

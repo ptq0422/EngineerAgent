@@ -4,6 +4,7 @@ from math import hypot, isfinite
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from ..adapters.modeling_scope import drawing_entities, modeling_batch, profile_before
 from .tool_boundary import ToolOperationError
 from .modeling import (AddFilletInput, CreateCutExtrudeInput, CreateExtrusionInput,
                        CreateReferencePlaneInput)
@@ -198,8 +199,13 @@ class Batch:
         return reply
 
     async def draw(self, rows):
-        for name, params, node in rows:
-            await self.call(name, params, node=node)
+        with modeling_batch():
+            token = drawing_entities.set(True)
+            try:
+                for name, params, node in rows:
+                    await self.call(name, params, node=node)
+            finally:
+                drawing_entities.reset(token)
 
     async def profile(self, sketch, rows):
         opened = await self.call("create_sketch", sketch)
@@ -224,15 +230,21 @@ def register_batch_tools(mcp):
         batch = Batch(calls)
         if data.feature.sketch_name:
             raise ValueError("Set sketch.sketch_name only. The feature uses the actual closed sketch.")
-        if tool == "create_cut_extrude":
-            inventory = await calls["list_bodies"]()
-            if inventory.get("status") != "success":
-                raise ToolOperationError(f"Could not verify solids before creating a cut profile: {inventory.get('message')}")
-            if not inventory.get("bodies"):
-                raise ToolOperationError("No solid body to cut. Verify that the surfaces are closed and the knit formed a solid.")
-        sketch = await batch.profile(data.sketch, rows)
-        feature = data.feature.model_copy(update={"sketch_name": sketch["name"]})
-        reply = await batch.call(tool, feature)
+        with modeling_batch():
+            inventory = await calls["list_bodies"]() if "list_bodies" in calls else {}
+            if tool == "create_cut_extrude":
+                if inventory.get("status") != "success":
+                    raise ToolOperationError(f"Could not verify solids before creating a cut profile: {inventory.get('message')}")
+                if not inventory.get("bodies"):
+                    raise ToolOperationError("No solid body to cut. Verify that the surfaces are closed and the knit formed a solid.")
+            # Drawing an unconsumed sketch does not change solid geometry.
+            sketch = await batch.profile(data.sketch, rows)
+            feature = data.feature.model_copy(update={"sketch_name": sketch["name"]})
+            token = profile_before.set(inventory.get("geometry_summary"))
+            try:
+                reply = await batch.call(tool, feature)
+            finally:
+                profile_before.reset(token)
         return {**reply, **batch.result(sketch=sketch)}
 
     @mcp.tool()

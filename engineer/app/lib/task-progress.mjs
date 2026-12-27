@@ -1,3 +1,11 @@
+export function hasDesignMotion(task) {
+  const result = task?.result;
+  const placement = result?.assemblyPlacement;
+  return Boolean(task?.status === "completed" && task.plan?.motionTask?.mechanism?.joints?.length &&
+    task.plan.parallelBuild?.assembly?.motions?.length && placement?.instances?.length && !placement.staticOnly &&
+    result.modelDelivery?.digest && result.modelDelivery.digest === result.assemblyReference?.digest);
+}
+
 export function nativeMotionRuns(task) {
   const result = task?.result;
   const preview = result?.nativePreview;
@@ -6,7 +14,7 @@ export function nativeMotionRuns(task) {
 }
 
 export function hasNativeMotion(task) {
-  return nativeMotionRuns(task).some(run => run.driver && run.frames?.length > 1);
+  return hasDesignMotion(task) || nativeMotionRuns(task).some(run => run.driver && run.frames?.length > 1);
 }
 
 export const taskLabels = {

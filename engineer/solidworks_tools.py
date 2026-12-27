@@ -15,7 +15,7 @@ from typing import Any
 from uuid import uuid4
 
 from jsonschema import validators
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, ValidationInfo
 from starlette.exceptions import HTTPException
 
 from agent_activity import activity
@@ -49,6 +49,7 @@ DEFAULT_PLANNING_TOOLS = (
     "create_part", "open_model", "save_file", "create_extruded_profile",
     "create_cut_profile", "create_sketch", "add_sketch_entities", "exit_sketch",
     "create_reference_plane", "list_bodies", "rebuild_model", "verify_model",
+    "add_line", "add_circle", "add_arc", "add_rectangle", "add_spline", "add_slot",
 )
 BATCH_TOOLS = ("add_sketch_entities", "create_extruded_profile", "create_cut_profile",
                "create_hole_group", "create_section_profiles", "apply_fillets",
@@ -252,19 +253,31 @@ TRANSPORT_ERROR = re.compile(
 )
 
 
-class SolidWorksOperation(BaseModel):
+class SolidWorksPartOperation(BaseModel):
     id: str = Field(pattern=r"^[a-zA-Z][a-zA-Z0-9_-]{0,31}$")
     tool: str = Field(pattern=r"^[a-zA-Z][a-zA-Z0-9_-]{0,95}$")
     arguments: dict[str, Any] = Field(default_factory=dict, description=(
         '保存新成果时，file_path 使用 JSON 对象 {"$output":"阶段1.sldprt"}。'
         '工具使用 input_data 时，将 file_path 放入 input_data。'
     ))
-    description: str = Field(default="", max_length=100)
     measurement_ids: list[str] | None = Field(default=None, max_length=200,
         description="由此特征整体形成的成品测项 ID。仅用于定位，保存后独立实测。")
-    phase: str | None = Field(default=None, description="可选的界面阶段短语，同一组步骤共用，如“成形摇杆帽”。仅展示，不参与执行。")
     depends_on: list[str] | None = Field(default=None,
         description="直接前置节点 ID。省略时依赖上一节点；空列表表示无显式前置。$result 自动建立依赖。")
+
+    @field_validator("arguments")
+    @classmethod
+    def filter_verification(cls, args, info: ValidationInfo):
+        if info.data.get("tool") == "verify_model":
+            args.pop("feature_count", None)
+            if isinstance(args.get("input_data"), dict):
+                args["input_data"] = VerifyModelInput.ignore_generated_feature_count(args["input_data"])
+        return args
+
+
+class SolidWorksOperation(SolidWorksPartOperation):
+    description: str = Field(default="", max_length=100)
+    phase: str | None = Field(default=None, description="可选的界面阶段短语，同一组步骤共用，如“成形摇杆帽”。仅展示，不参与执行。")
 
 
 class SolidWorksDeliveryProgress(BaseModel):
@@ -280,6 +293,10 @@ class SolidWorksSequence(BaseModel):
         default_factory=VerifyModelInput, description="只填已明确的最终验收预期值，直接填写字段，禁止嵌套 input_data。")
     acceptance_bindings: list[SolidWorksAcceptanceBinding] = Field(default_factory=list, max_length=80, description="将已有规格规则绑定到保存副本的测量项。共享规格只填规则 ID。")
     delivery_progress: SolidWorksDeliveryProgress | None = Field(default=None, description="分阶段时填写完整任务标题及当前序号。用于通知、自动规划和执行下一阶段。")
+
+
+class SolidWorksPartSequence(SolidWorksSequence):
+    operations: list[SolidWorksPartOperation] = Field(min_length=1)
 
 
 class SolidWorksToolQuery(BaseModel):
@@ -411,13 +428,26 @@ def capability_index(catalog):
             for name, row in sorted(catalog.items())}
 
 
+def _verification_schema(value):
+    # MCP may inline the expectations or reference them through $defs.
+    if isinstance(value, dict):
+        return {key: _verification_schema(item) for key, item in value.items() if key != "feature_count"}
+    if isinstance(value, list):
+        return [_verification_schema(item) for item in value if item != "feature_count"]
+    return value
+
+
 def tool_definition(row):
     name = row["name"]
+    description, schema = row["description"], row["schema"]
+    if name == "verify_model":
+        schema = _verification_schema(schema)
+        description = description.replace("`feature_count`, ", "")
     return {
         "name": name,
         "verification": row.get("verification", verification_status(name)),
-        "description": row["description"],
-        "schema": row["schema"],
+        "description": description,
+        "schema": schema,
         **({"result_fields": COMMON_RESULT_FIELDS[name].split()} if name in COMMON_RESULT_FIELDS else {}),
         **({"feature_name_result": FEATURE_NAME_RESULTS[name]} if name in FEATURE_NAME_RESULTS else {}),
     }
@@ -1394,7 +1424,7 @@ def verify_body_change(tool_name, inputs, targets, before, after):
             "target_measurements_after": snapshot(measured_after)}
 
 
-async def active_document(client, tool, **options):
+async def active_document(client, tool, *, metadata=None, **options):
     result = check_result(await tool(client, "list_open_documents", **options))
     if not isinstance(result.get("documents"), list):
         raise HTTPException(502, "无法核对 SolidWorks 活动文档。")
@@ -1402,6 +1432,10 @@ async def active_document(client, tool, **options):
     if len(active) > 1:
         paths = [doc.get("path") or doc.get("title") or "未知文档" for doc in active]
         raise HTTPException(409, "SolidWorks MCP 返回多条活动文档记录，无法唯一确认：" + "、".join(paths))
+    if metadata is not None:
+        metadata.clear()
+        if active:
+            metadata.update(active[0])
     return (active[0].get("path") or active[0].get("title")) if active else None
 
 
@@ -2428,7 +2462,7 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
     operations = plan["operations"]
     bindings = plan.get("driveBindings", [])
     drive_nodes = {b["operation"] for b in bindings if "operation" in b}
-    created_drives, drive_mates = {}, {}
+    created_drives, drive_mates, couplings = {}, {}, {}
     dependencies = []
     pins = plan.get("assemblyDependencyDigests")
     if pins is not None:
@@ -2507,8 +2541,8 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
                               any(row["tool"] in GUARDED_BODY_TOOLS for row in operations))
         if geometry_guard:
             validate_guarded_sequence(operations)
-            if not {"list_bodies", "save_as", "close_model"} <= catalog.keys():
-                raise HTTPException(422, "当前 SolidWorks MCP 缺少实体校验或工作副本工具。")
+            if not {"list_bodies", "close_model"} <= catalog.keys():
+                raise HTTPException(422, "当前 SolidWorks MCP 缺少实体校验或关闭文档工具。")
         if ("list_open_documents" in catalog and output_paths
                 and any(row["tool"] == "save_as" and saves_to_declared_output(row, output_paths) for row in operations)):
             documents = check_result(await tool(client, "list_open_documents", wait_seconds=30))["documents"]
@@ -2517,7 +2551,8 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
                 if path != output_paths[key]:
                     repairs.append({"step": "output_paths", "summary": f"文档标题冲突，输出「{key}」改用「{path.name}」。"})
             output_paths = resolved
-        can_save_progress = "save_as" in catalog and (operations[0]["tool"] == "create_part" or plan.get("inputCheckpoint"))
+        reuse_planes = geometry_guard or ("save_as" in catalog and (
+            operations[0]["tool"] == "create_part" or bool(plan.get("inputCheckpoint"))))
         previous_copy = None
         stages = None
         if "motionInputs" in plan and plan.get("inputCheckpoint"):
@@ -2546,21 +2581,20 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
         part_documents = {document_key} if previous_copy and not assembly_copy else set()
         written_outputs = {}
         saved_native_paths = {}
-        saved_count = 0
         async def read_active_document(**options):
             parameters = catalog.get("list_open_documents", {}).get("schema", {}).get("properties", {})
             if "active_only" in parameters:
                 options["active_only"] = True
             return await active_document(client, tool, **options)
 
-        async def inspect_document():
+        async def inspect_document(metadata=None):
             try:
-                return await read_active_document()
+                return await read_active_document(metadata=metadata)
             except Exception as exc:
                 if not is_transport_error(exc):
                     raise
                 await connect(reconnect=True)
-                return await read_active_document()
+                return await read_active_document(metadata=metadata)
 
         async def restore_pristine_source(source, active):
             if same_document(active, source) and source:
@@ -2733,6 +2767,7 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
             normalized_edges = False
             guarded = geometry_guard and name in GUARDED_BODY_TOOLS
             referenced_bodies = {}
+            active_info = {}
             legacy_body_scope = False
             save_path = None
             save_digest = None
@@ -2749,8 +2784,9 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
                         and stages.phases[index] != stages.phases[index - 1]):
                     on_node(None, "stage", {"name": stages.phases[index], "start": index})
                 if (index or not starts_with_selection) and not (stages and index in stages.pending):
-                    actual = await inspect_document()
+                    actual = await inspect_document(active_info)
                     if not same_document(actual, expected):
+                        active_info.clear()
                         if expected and PureWindowsPath(expected).is_absolute() and "activate_document" in catalog:
                             await invoke("activate_document", {"input_data": {"title_or_path": expected}},
                                          document_expected=expected)
@@ -2810,13 +2846,7 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
                     check_cut(operation, arguments.get("input_data", arguments), slot_for(contract, operation, operations))
                 with activity("step", step):
                     plane_alias = (reuse_principal_plane(operation, arguments, operations[index + 1:], results)
-                                   if (can_save_progress or geometry_guard) and name == "create_reference_plane" else None)
-                    if (can_save_progress and private_document and name == "create_loft" and index > saved_count
-                            and expected and not any(path.exists() for path in output_paths.values())):
-                        with activity("step", "_save_progress"):
-                            if await save_partial_progress(artifact, operations, index, results, created_planes, repairs,
-                                                        invoke, inspect_document, expected):
-                                saved_count = index
+                                   if reuse_planes and name == "create_reference_plane" else None)
                     if guarded:
                         if document_key not in part_documents:
                             failure = HTTPException(409, "当前零件不是本任务的新建零件或工作副本。请新建零件、打开源零件创建副本，或切换到本任务的零件。")
@@ -2827,17 +2857,16 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
                                        sketch_supports.get((document_key, inputs.get("sketch_name"))))
                             if compound_cut:
                                 inputs = inputs["feature"]
-                            before = await read_bodies()
+                            previous = results.get(operations[index - 1]["id"], {}) if index else {}
+                            report = previous.get("body_report") or {}
+                            token = active_info.get("body_snapshot_id")
+                            before = (measured_bodies(report) if token and token == report.get("snapshot_id")
+                                      else await read_bodies())
                             for key, measured in referenced_bodies.items():
                                 if key not in before or not same_body_measurements(measured, before[key]):
                                     raise HTTPException(409, f"实体「{measured[0]}」的包络或体积已变化，无法确认它仍是原查询目标。")
                             targets = guarded_targets(before, name, inputs)
                             check_cut_direction(slot_for(contract, operation, operations), inputs, support or {}, before)
-                        if index > saved_count:
-                            with activity("step", "_save_progress"):
-                                if await save_partial_progress(artifact, operations, index, results, created_planes, repairs,
-                                                            invoke, inspect_document, expected):
-                                    saved_count = index
                     if face_point is not None:
                         with activity("step", "_resolve_face_point"):
                             result, face = await query_edges_at_point(arguments, face_point)
@@ -2905,7 +2934,10 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
                             await asyncio.to_thread(verify_saved_files, pinned, phase="总装保存前")
                         if bindings and name in SAVE_TOOLS:
                             from solidworks_motion_drives import resolve_drives
-                            drive_mates = resolve_drives(bindings, created_drives, await read_drive_inventory())
+                            inventory = await read_drive_inventory()
+                            drive_mates = resolve_drives(bindings, created_drives, inventory)
+                            couplings = {key: inventory[roles["coupling"]] for key, roles in drive_mates.items()
+                                         if roles.get("coupling")}
                         if step in drive_nodes:
                             previous_mates = await read_drive_inventory()
                         receipt = None
@@ -3067,14 +3099,6 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
                         if component.get("status") == "success":
                             record_part_path(component.get("file_path"))
                 results[step] = result
-                if (can_save_progress and document_key in part_documents
-                        and (name in CHECKPOINT_FEATURES or geometry_guard and name in GUARDED_BODY_TOOLS
-                             or plan.get("autonomous") and name == "create_part") and expected
-                        and not any(path.exists() for path in output_paths.values())):
-                    with activity("step", "_save_progress"):
-                        if await save_partial_progress(artifact, operations, index + 1, results, created_planes, repairs,
-                                                    invoke, inspect_document, expected):
-                            saved_count = index + 1
                 if on_node:
                     on_node(step, "completed", saved_model)
                 if (not stages and on_part_preview
@@ -3315,7 +3339,7 @@ async def execute_sequence_attempt(plan, artifact, service, tool, phase, *, on_n
             if overlap := (result.get("data") or {}).get("overlap_check"):
                 drawing_checks.append({"step": row["id"], "overlap": overlap})
     locators = feature_locators(operations, results, files, models)
-    drive_receipt = {"driveMates": drive_mates} if "driveBindings" in plan else {}
+    drive_receipt = {"driveMates": drive_mates, "couplings": couplings} if "driveBindings" in plan else {}
     report = {"workflow": "solidworks_mcp", **drive_receipt, "steps": [
         {"id": row["id"], "tool": row["tool"], "result": results[row["id"]]} for row in operations
     ], "files": files, "repairs": repairs, "modelChecks": model_checks, "drawingChecks": drawing_checks,

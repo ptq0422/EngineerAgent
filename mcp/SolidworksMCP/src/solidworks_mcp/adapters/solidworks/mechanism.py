@@ -49,7 +49,7 @@ def create_mechanical(assembly, selection, kind, alignment, params):
     return assembly.CreateMate(data)
 
 
-def describe_mate(adapter, feature, name):
+def describe_mate(adapter, feature, name, *, guide=False):
     from .io import _MATE_TYPES
 
     feature = sw_type_info.flagged(feature, "IFeature")
@@ -69,7 +69,18 @@ def describe_mate(adapter, feature, name):
         result["components"].append(
             adapter._attempt(lambda ent=entity: str(ent.ReferenceComponent.Name2), None)
         )
-        if kind == "coincident":
+        if guide:
+            # A component pair can have two identical distances on different planes.
+            # Read the selected datum in the component's own document language.
+            ref_type = int(entity.ReferenceType)
+            if ref_type == 3:
+                ref = ("plane", str(entity.Reference.Name))
+            elif ref_type == 0:
+                ref = ("point", tuple(round(float(x), 8) for x in entity.EntityParams[:3]))
+            else:
+                raise ValueError(f"Unexpected guide entity type {ref_type}")
+            result.setdefault("guideRefs", {})[result["components"][-1]] = ref
+        elif kind == "coincident":
             # Require an actual planar face. A point or a line can also be coincident.
             def plane_normal(ent=entity):
                 face = sw_type_info.flagged(ent.Reference, "IFace2")
@@ -591,7 +602,7 @@ def _angular_drive(adapter, model, assembly, inventory, before, request):
     receipt = {"mate": cfg["mate"], "restored": True, "passiveLimit": passive}
     if not native_drive:
         receipt.update(referencePlane=fixed, driverPlane=moving, start=start, end=end, removed=True)
-    return receipt
+    return receipt, released
 
 
 def _solve_with_driver_hold(adapter, model, assembly, part, transform):
@@ -626,24 +637,35 @@ def _solve_with_driver_hold(adapter, model, assembly, part, transform):
     finally:
         if part.IsFixed():
             hold(False)
+    released = _component_transforms(adapter, assembly)
     if (set(_assembly_mate_features(adapter, model) or {}) != set(initial)
-            or not _unchanged_pose(solved, _component_transforms(adapter, assembly))):
+            or not _unchanged_pose(solved, released)):
         raise ValueError("释放临时驱动后配合或求解位姿发生变化。")
+    return released
 
 
 def execute(adapter: Any, request: dict):
     from .io import (
+        _active_assembly,
         _active_assembly_inventory,
         _assembly_mate_features,
         _component_transforms,
     )
 
-    model, assembly, identity, inventory = _active_assembly_inventory(adapter)
     op = request["action"]
+    if op in {"list_mates", "inspect_mate"}:
+        model, assembly, identity = _active_assembly(adapter)
+    else:
+        model, assembly, identity, inventory = _active_assembly_inventory(adapter)
     if request.get("assembly_path") and ntpath.normcase(ntpath.normpath(identity)) != ntpath.normcase(
         ntpath.normpath(request["assembly_path"])
     ):
         raise ValueError("Assembly changed before pose operation")
+    if op in {"add_lock_mates", "add_guide_mates"}:
+        from .lock_batch import create_batch
+
+        return create_batch(adapter, model, assembly, identity, inventory, request["mates"],
+                            guide=op == "add_guide_mates")
     if op in {"list_mates", "inspect_mate"}:
         features = _assembly_mate_features(adapter, model)
         if features is None:
@@ -683,20 +705,59 @@ def execute(adapter: Any, request: dict):
         }
     if op == "get_component_dof":
         return {"component": name, **constraints(adapter, part)}
-    if op != "set_component_pose" or not request.get("assembly_path") or not rigid(request["transform"]):
+    batch = op == "set_component_poses"
+    targets = request["targets"] if batch else [request]
+    if (op not in {"set_component_pose", "set_component_poses"} or not request.get("assembly_path")
+            or not 1 <= len(targets) <= 16 or any(not rigid(t["transform"]) for t in targets)):
         raise ValueError("Expected an absolute rigid transform for the specified assembly")
     if part.IsSuppressed() or part.IsFixed():
         raise ValueError("Cannot drive a suppressed or fixed component")
     before = _component_transforms(adapter, assembly)
+    if not batch:
+        receipt, _ = _solve_pose(adapter, model, assembly, identity, inventory, name, part, before, request)
+        return receipt
+
+    sw_type_info.flag_members(model, "IsOpenedReadOnly")
+    if not model.IsOpenedReadOnly():
+        raise ValueError("Batch sampling requires a read-only assembly copy")
+    if (len(before) != len(inventory) or before.keys() != {row[0] for row in inventory}
+            or not all(rigid(t) for t in before.values())):
+        raise ValueError("Incomplete assembly pose before sampling")
+    result = {"component": name, "assembly_path": identity, "frames": [], "initial": before}
+    for index, target in enumerate(targets):
+        try:
+            active = adapter._get_attr_or_call(adapter.swApp.ActiveDoc, "GetPathName")
+            if not active or ntpath.normcase(ntpath.normpath(active)) != ntpath.normcase(ntpath.normpath(identity)):
+                raise ValueError("Active assembly changed during sampling")
+            step = {**target, "assembly_path": identity, "component": name, "draft_probe": False}
+            receipt, after = _solve_pose(adapter, model, assembly, identity, inventory, name, part, before, step)
+            if not all(rigid(t) for t in after.values()):
+                raise ValueError("Invalid solved component transform")
+            if receipt["translationErrorMm"] > 0.001 or receipt["rotationMatrixError"] > math.radians(0.001) * math.sqrt(2):
+                raise ValueError(f"Driver missed target: {receipt['translationErrorMm']:.6g} mm, "
+                                 f"rotation matrix error {receipt['rotationMatrixError']:.6g}")
+            result["frames"].append({"index": index, "receipt": receipt, "transforms": after})
+            before = after
+        except Exception as exc:
+            result.update(failed_index=index, failure=str(exc)[:500])
+            break
+    result["configurations"] = {n: obj.ReferencedConfiguration for n, _, obj in inventory}
+    return result
+
+
+def _solve_pose(adapter, model, assembly, identity, inventory, name, part, before, request):
+    from .io import _assembly_mate_features, _component_transforms
+
     drive = request.get("limit_drive")
     angular = request.get("angular_drive")
     used_hold = False
+    after = None
     if angular and drive:
         original = describe_mate(
             adapter, _assembly_mate_features(adapter, model)[drive["name"]], drive["name"]
         )
     if angular:
-        angle_receipt = _angular_drive(adapter, model, assembly, inventory, before, request)
+        angle_receipt, after = _angular_drive(adapter, model, assembly, inventory, before, request)
     elif drive:
         original = _drive_limit(adapter, model, name, drive, request.get("draft_probe", False))
     else:
@@ -707,11 +768,14 @@ def execute(adapter: Any, request: dict):
         if request.get("passive_supports") and not request.get("draft_probe") and (
             not solved or math.dist(part.Transform2.ArrayData[:12], request["transform"][:12]) > 1e-7
         ):
-            _solve_with_driver_hold(adapter, model, assembly, part, math_util.CreateTransform(double_array(request["transform"])))
+            after = _solve_with_driver_hold(
+                adapter, model, assembly, part, math_util.CreateTransform(double_array(request["transform"]))
+            )
             used_hold = True
         elif not solved:
             raise ValueError("SetTransformAndSolve3 failed")
-    if not model.EditRebuild3() or any(not x.is_warning for x in collect_rebuild_issues(adapter, model)):
+    # Temporary drivers already rebuilt on release and verified the resulting placement.
+    if (after is None and not model.EditRebuild3()) or any(not x.is_warning for x in collect_rebuild_issues(adapter, model)):
         raise ValueError("Unsolved assembly after pose change")
     receipt = {"angular": angle_receipt} if angular else {}
     if drive:
@@ -721,7 +785,8 @@ def execute(adapter: Any, request: dict):
         observed = describe_mate(adapter, feature, drive["name"])
         _verify_limit(original, observed, drive["value"])
         receipt["limit"] = observed
-    after = _component_transforms(adapter, assembly)
+    if after is None:
+        after = _component_transforms(adapter, assembly)
     if name not in after or set(before) != set(after):
         raise ValueError("Incomplete component transform readback")
     return {
@@ -739,4 +804,4 @@ def execute(adapter: Any, request: dict):
         "rotationMatrixError": math.dist(after[name][:9], request["transform"][:9]),
         "transform": list(after[name]),
         "moved": sorted(n for n in after if after[n] != before[n]),
-    }
+    }, after
