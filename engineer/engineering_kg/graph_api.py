@@ -81,7 +81,7 @@ def snapshot(path, edit):
             doc = json.loads(
                 db.execute("SELECT data FROM standard WHERE id=1").fetchone()[0]
             )
-            doc["digest"] = state["digest"]
+            doc["digest"] = state["reviewDigest"]
             doc["replaces"] = [code for code in doc["replaces"] if "-" in code]
             history = []
             latest = {}

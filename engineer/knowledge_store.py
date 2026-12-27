@@ -65,23 +65,19 @@ async def remove(kb, ids):
 
 async def sync_documents(kb, paths, signature, embedder):
     existing, complete = await asyncio.to_thread(inventory, kb)
-    active, skipped = set(), []
+    active, skipped = {}, []
     for path in paths:
         revision_id = await asyncio.to_thread(revision, path, signature)
-        # Reuse intact legacy collections without charging for a second embedding pass.
-        if revision_id in complete:
-            active.add(revision_id)
-            continue
         state, job = await asyncio.to_thread(schedule, path)
         if job and state["status"] != "failed":
             state = await asyncio.shield(asyncio.wrap_future(job))
         if state["status"] != "ready":
             skipped.append(path.name)
             continue
-        for start in range(1, state["count"] + 1, 64):
+        for start in range(0, state["chapters"], 32):
             # Core rejects repeated document IDs across writes. Each batch has
             # its own manifest and can resume independently after interruption.
-            doc_id = f"{revision_id}-ir{state['version'][0]}-{start}"
+            doc_id = f"{revision_id}-{state['reviewDigest'][:16]}-{start}"
             if doc_id not in complete:
                 documents = await kb.parser.parse(str(path), doc_id=doc_id, start=start)
                 if not documents:
@@ -91,33 +87,61 @@ async def sync_documents(kb, paths, signature, embedder):
                     existing.remove(doc_id)
                 kb.embed_model = embedder()
                 await kb.add_documents(documents)
-            active.add(doc_id)
+            active[doc_id] = (path, state["version"])
         if stamp(path) != state["version"]:
             raise RuntimeError("文档在索引期间更改，请重试")
-    await remove(kb, existing - active)
+    await remove(kb, existing - active.keys())
     return active, skipped
+
+
+def restore_chapters(results, active, kind):
+    from contextlib import closing
+    import sqlite3
+    from engineering_kg.store import LOCK, cache_file, current
+    from engineering_kg.chapters import chapter_text
+
+    hits = []
+    seen = set()
+    for result in results:
+        if result.doc_id not in active:
+            continue
+        path, version = active[result.doc_id]
+        meta = result.metadata
+        block = meta["block"]
+        key = (path, block)
+        if key in seen:
+            continue
+        seen.add(key)
+        with LOCK:
+            info = current(cache_file(path))
+            if info.get("version") != version or info.get("status") != "ready":
+                continue
+            with closing(sqlite3.connect(cache_file(path))) as db:
+                text = chapter_text(db, block)
+        hits.append(
+            (
+                result.score,
+                {
+                    "kind": kind,
+                    "name": meta["name"],
+                    "section": meta["section"],
+                    "text": text,
+                    **(
+                        {"block": block}
+                        if block > 1 or meta["section"] != "正文"
+                        else {}
+                    ),
+                },
+            )
+        )
+        if len(hits) == 5:
+            break
+    return hits
 
 
 async def lookup(kb, query, active, embedder):
     if not active:
         return []
     kb.embed_model = embedder()
-    results = await kb.retrieve(query, RetrievalConfig(top_k=5))
-    hits = []
-    for result in results:
-        if result.doc_id not in active:
-            continue
-        meta = result.metadata
-        hits.append(
-            (
-                result.score,
-                {
-                    "kind": kb.config.kb_id,
-                    "name": meta["name"],
-                    "section": meta["section"],
-                    "text": result.text[meta["prefix_length"] :],
-                    **({"block": meta["block"]} if meta.get("block", 1) > 1 else {}),
-                },
-            )
-        )
-    return hits
+    results = await kb.retrieve(query, RetrievalConfig(top_k=30))
+    return await asyncio.to_thread(restore_chapters, results, active, kb.config.kb_id)

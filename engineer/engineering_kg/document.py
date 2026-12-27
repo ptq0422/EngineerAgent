@@ -133,9 +133,47 @@ def raw_blocks(path):
                         )
 
 
-def blocks(path):
+def records(path, state):
+    if state is not None and path.suffix.lower() in {".pdf", ".docx", ".xlsx"}:
+        from .mineru_adapter import parse
+
+        if path.suffix.lower() in OFFICE_SUFFIXES:
+            validate_office_archive(path)
+        try:
+            rows = list(parse(path))
+            if not rows:
+                raise ValueError("未检测到内容")
+        except Exception as exc:
+            state["engine"] = "原生解析"
+            state["fallback"] = (
+                f"MinerU 未完成（{type(exc).__name__}），已回退到原生解析。"
+            )
+        else:
+            state["engine"] = "MinerU 4.5.6"
+            if path.suffix.lower() != ".xlsx":
+                yield from rows
+                return
+            formulas = {}
+            for item in raw_blocks(path):
+                if item[1] == "formula":
+                    formulas.setdefault(item[0].rsplit("!", 1)[0], []).append(item)
+            sheet = None
+            for item in rows:
+                if item[1] == "heading":
+                    yield from formulas.pop(sheet, [])
+                    sheet = item[2]
+                yield ((f"{sheet} · " + item[0]) if sheet else item[0], *item[1:])
+            yield from formulas.pop(sheet, [])
+            for missing, items in formulas.items():
+                yield missing, "heading", missing, 1, None
+                yield from items
+            return
+    yield from raw_blocks(path)
+
+
+def blocks(path, state=None):
     parents = []
-    for index, (source, kind, text, depth, cells) in enumerate(raw_blocks(path), 1):
+    for index, (source, kind, text, depth, cells) in enumerate(records(path, state), 1):
         if depth:
             while parents and parents[-1][0] >= depth:
                 parents.pop()

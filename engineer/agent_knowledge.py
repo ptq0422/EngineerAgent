@@ -65,7 +65,7 @@ async def search(query: str, kind: LibraryKind):
                 kb = await asyncio.to_thread(knowledge_base, STORE, library)
                 files = await asyncio.to_thread(list, library_files(library))
                 paths = [path for _, path in files]
-                signature = (MODEL, URL, kb.config.chunk_size, kb.config.chunk_overlap, 1)
+                signature = (MODEL, URL, kb.config.chunk_size, kb.config.chunk_overlap, 3)
                 active, failed = await sync_documents(kb, paths, signature, embedder)
                 skipped.extend(failed)
                 ranked.extend(await lookup(kb, query.strip(), active, embedder))

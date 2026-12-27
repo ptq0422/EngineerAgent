@@ -58,7 +58,7 @@ export default function KnowledgeLibrary() {
 
 function LibraryContents({ kind }: { kind: Library }) {
   const [files, setFiles] = useState<string[] | null>(null);
-  const [opened, setOpened] = useState<{name:string; block?:number} | null>(null);
+  const [opened, setOpened] = useState<{name:string; block?:number;chapter?:boolean} | null>(null);
   const { states, refresh, notice } = useDocuments(kind, files);
   const [loadError, setLoadError] = useState("");
   const [reload, setReload] = useState(0);
@@ -164,7 +164,7 @@ function LibraryContents({ kind }: { kind: Library }) {
   }
 
   return <div className="knowledge-layout">
-    {opened && <DocumentReader key={opened.name} onSource={(name,block)=>setOpened({name,block})} name={opened.name} block={opened.block} kind={kind} url={fileUrl(kind, opened.name)}
+    {opened && <DocumentReader chapter={opened.chapter} key={opened.name} onSource={(name,block)=>setOpened({name,block})} name={opened.name} block={opened.block} kind={kind} url={fileUrl(kind, opened.name)}
       onExit={() => {setOpened(null); refresh();}} />}
       <div className="resource-surface">
         <section className="resource-group" aria-labelledby="standards-title">
@@ -187,7 +187,7 @@ function LibraryContents({ kind }: { kind: Library }) {
               action={<Button size="sm" onClick={() => { setQuery(""); setResult(null); }}>清除筛选</Button>} />}
             {!!currentResult.skipped?.length && <p className="resource-muted">未能索引正文的文件：{currentResult.skipped.join("、")}</p>}
             {hits?.map((hit, index) => <article className="knowledge-hit" key={index} data-tutorial-target="knowledge-hit">
-              <div><h4><button className="ir-open" onClick={() => setOpened(hit)}>{hit.name}</button></h4>{hit.section && <p className="resource-muted">{hit.section}</p>}</div>
+              <div><h4><button className="ir-open" onClick={() => setOpened({...hit,chapter:true})}>{hit.name}</button></h4>{hit.section && <p className="resource-muted">{hit.section}</p>}</div>
               <a href={fileUrl(kind, hit.name)} aria-label={`下载原文 ${hit.name}`}><Icon name="download" />下载原文</a>
               <SearchExcerpt text={hit.text} pattern={pattern} />
             </article>)}

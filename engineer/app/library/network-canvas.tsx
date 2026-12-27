@@ -13,26 +13,34 @@ function layout(nodes:Map<string,Item>,center:Item,hops:number,page:number){
   const n=pageSize(center);
   const slice=center.links.slice(page*n,(page+1)*n);
   slice.forEach(l=>seen.add(l.id));
-  for(const side of [-1,1]){
-    const first=slice.filter(l=>l.out===(side===1));
-    const branches=first.map(link=>{
-      const item=nodes.get(link.id)!;
-      const children=hops===1?[]:item.links.filter(l=>!seen.has(l.id)).slice(0,first.length>2?1:3);
-      children.forEach(l=>seen.add(l.id));
-      return {link,item,children,rows:Math.max(children.length,1)};
-    });
-    let row=(1-branches.reduce((n,b)=>n+b.rows,0))/2;
+  type Link=Item["links"][number];
+  type Branch={link:Link; item:Item; children:Branch[]; rows:number};
+  function branch(link:Link,depth:number):Branch {
+    const item=nodes.get(link.id)!;
+    const links:Link[]=[];
+    if(depth<hops){
+      for(const next of item.links){
+        if(seen.has(next.id)) continue;
+        links.push(next);
+        seen.add(next.id);
+        if(links.length>=(depth===1 && slice.length<=2?2:1)) break;
+      }
+    }
+    const children=links.map(next=>branch(next,depth+1));
+    return {link,item,children,rows:Math.max(1,children.reduce((sum,c)=>sum+c.rows,0))};
+  }
+  function place(parent:Point,branches:Branch[],side:number,row:number){
     for(const {link,item,children,rows} of branches){
-      const p={item,x:side*step,y:(row+(rows-1)/2)*gap};
-      placed.push(p);
-      paths.push({left:placed[0],right:p,label:link.relation,forward:link.out});
-      children.forEach((c,i)=>{
-        const q={item:nodes.get(c.id)!,x:2*side*step,y:(row+i)*gap};
-        placed.push(q);
-        paths.push({left:p,right:q,label:c.relation,forward:c.out});
-      });
+      const point={item,x:parent.x+side*step,y:(row+(rows-1)/2)*gap};
+      placed.push(point);
+      paths.push({left:parent,right:point,label:link.relation,forward:link.out});
+      place(point,children,side,row);
       row+=rows;
     }
+  }
+  for(const side of [-1,1]){
+    const branches=slice.filter(l=>l.out===(side===1)).map(link=>branch(link,1));
+    place(placed[0],branches,side,(1-branches.reduce((n,b)=>n+b.rows,0))/2);
   }
   const xs=placed.map(p=>p.x),ys=placed.map(p=>p.y);
   return {placed,paths,cx:(Math.max(...xs)+Math.min(...xs))/2,cy:(Math.max(...ys)+Math.min(...ys))/2,
@@ -40,7 +48,7 @@ function layout(nodes:Map<string,Item>,center:Item,hops:number,page:number){
 }
 
 export function Canvas({nodes,center,choose}:{nodes:Map<string,Item>;center:Item;choose:(id:string)=>void}){
-  const [hops,setHops]=useState(1),[page,setPage]=useState(0);
+  const [hops,setHops]=useState(2),[page,setPage]=useState(0);
   const [size,setSize]=useState({w:760,h:440});
   const [pan,setPan]=useState({x:0,y:0}),[zoom,setZoom]=useState(1);
   const box=useRef<HTMLDivElement>(null), drag=useRef<{x:number;y:number}|null>(null);
@@ -71,14 +79,14 @@ export function Canvas({nodes,center,choose}:{nodes:Map<string,Item>;center:Item
             <text x={tx} y={y-5} fontSize="12" textAnchor="middle" stroke="var(--surface-panel)" strokeWidth="4" paintOrder="stroke" fill="var(--text-secondary)">{label}</text></g>;
         })}
       </svg>
-      {graph.placed.map(({item,x,y})=><button className="kg-node" key={item.id} title={item.label} aria-pressed={item===center}
+      {graph.placed.map(({item,x,y})=><button className="kg-node" data-depth={Math.abs(x/step)} key={item.id} title={item.label} aria-pressed={item===center}
         style={{left:x-w/2,top:y-h/2,width:w,height:h,borderColor:colors[item.type],background:item===center?colors[item.type]:undefined}}
         onClick={()=>choose(item.id)}>
         <span style={{color:item===center?"white":colors[item.type]}}>{item.type} · {item.links.length}</span>
         <b>{item.label}</b></button>)}
     </div>
     <div className="kg-controls">
-      {[1,2].map(n=><button key={n} aria-pressed={hops===n} onClick={()=>{setHops(n);reset();}}>{n} 跳</button>)}
+      {[2,3,4].map(n=><button key={n} aria-pressed={hops===n} onClick={()=>{setHops(n);reset();}}>{n} 跳</button>)}
       <button aria-label="缩小" onClick={()=>setZoom(Math.max(.4,zoom/1.25))}>−</button>
       <button aria-label="放大" onClick={()=>setZoom(Math.min(5,zoom*1.25))}>＋</button>
       <button onClick={reset}>适配</button>

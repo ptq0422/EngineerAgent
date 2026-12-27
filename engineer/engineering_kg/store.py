@@ -21,7 +21,7 @@ CACHE = Path(__file__).resolve().parents[1] / ".data" / "document-ir"
 POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="document-ir")
 LOCK = RLock()
 JOBS = {}
-SCHEMA = 1
+SCHEMA = 3
 PAGE = 40
 
 
@@ -29,6 +29,9 @@ class Request(BaseModel):
     kind: Literal["standards", "design"]
     name: str = ""
     retry: bool = False
+    tree: bool = False
+    term: str = Field(default="", max_length=100)
+    chapter: int = Field(default=0, ge=0)
     offset: int = Field(default=0, ge=0)
     view: Literal["all", "heading", "formula", "table", "bom", "warning", "caption"] = (
         "all"
@@ -75,7 +78,12 @@ def build(path, target, version):
         try:
             with path.open("rb") as stream:
                 state["digest"] = hashlib.file_digest(stream, "sha256").hexdigest()
-            for item in blocks(path):
+            from .chapters import index_chapters
+
+            state["engine"] = "原生解析"
+            fingerprint = hashlib.sha256()
+            for item in blocks(path, state):
+                fingerprint.update(json.dumps(item, ensure_ascii=False).encode())
                 db.execute("INSERT INTO blocks VALUES (?,?,?,?,?,?,?)", item)
                 n, _, _, kind, *_ = item
                 state["count"] = n
@@ -85,6 +93,15 @@ def build(path, target, version):
                     save(db, state)
             if state["count"] <= state["counts"].get("warning", 0):
                 raise ValueError("没有可提取的文字，请检查是否为扫描件或空文件")
+            state["chapters"] = index_chapters(db)
+            state["reviewDigest"] = hashlib.sha256(
+                (
+                    state["digest"]
+                    + str(SCHEMA)
+                    + state["engine"]
+                    + fingerprint.hexdigest()
+                ).encode()
+            ).hexdigest()
             if stamp(path) != version:
                 raise ValueError("文件已更改，请重新解析")
             if path.parent.name in ("standards", "cad"):
@@ -181,6 +198,46 @@ def details(path, body):
             return state
         with closing(sqlite3.connect(cache_file(path))) as db:
             db.row_factory = sqlite3.Row
+            if body.tree:
+                from .chapters import outline
+
+                sections = outline(db, body.term.strip())
+                if path.parent.name in ("standards", "cad"):
+                    latest = {}
+                    for key, decision in db.execute(
+                        "SELECT rule,data FROM reviews WHERE digest=? ORDER BY id",
+                        (state["reviewDigest"],),
+                    ):
+                        latest[key] = json.loads(decision)
+                    for section in sections:
+                        for key, decision in latest.items():
+                            idx = int(key.split(".")[0])
+                            subject = decision["subject"]
+                            if (
+                                section["start"] <= idx < section["stop"]
+                                and subject
+                                and decision["status"] != "已驳回"
+                                and subject not in section["subjects"]
+                            ):
+                                section["subjects"].append(subject)
+                return {**state, "sections": sections}
+            if body.chapter:
+                span = db.execute(
+                    "SELECT stop FROM chapters WHERE start=?", (body.chapter,)
+                ).fetchone()
+                if not span:
+                    raise HTTPException(404, "章节不存在，请刷新资料")
+                items = [
+                    dict(r)
+                    for r in db.execute(
+                        "SELECT * FROM blocks WHERE id>=? AND id<? ORDER BY id",
+                        (body.chapter, span[0]),
+                    )
+                ]
+                for r in items:
+                    if r["cells"]:
+                        r["cells"] = json.loads(r["cells"])
+                return {**state, "items": items}
             where = "" if body.view == "all" else " WHERE kind=?"
             params = [] if not where else [body.view]
             state["total"] = (

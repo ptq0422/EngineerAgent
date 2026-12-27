@@ -111,3 +111,54 @@ def test_pdf_page_source(folder):
     (warning,) = blocks(path)
     assert warning[3:5] == ("warning", "第 1 页")
     assert store.schedule(path)[1].result()["status"] == "failed"
+
+
+def test_chapter_paths_and_object_evidence(folder):
+    path = folder / "spec.md"
+    path.write_text(
+        "# 结构\n## 轴承\n内孔应为25mm。\n|材料|规格|\n# 装配\n轴承不得倾斜。\n专用垫块应定位。",
+        "utf8",
+    )
+    info = store.schedule(path)[1].result()
+    assert info["chapters"] == 3
+    tree = store.request_data(
+        store.Request(kind="design", name=path.name, tree=True, term="专用垫块")
+    )
+    structure, bearing, assembly = tree["sections"]
+    assert (
+        bearing["parent"] == structure["start"]
+        and bearing["path"] == "# 结构 / ## 轴承"
+    )
+    assert [s["start"] for s in tree["sections"] if "轴承" in s["subjects"]] == [2, 5]
+    assert "专用垫块" in assembly["subjects"]
+    assert bearing["requirements"][0]["block"] == 3
+    assert assembly["requirements"][0]["explicit"] == ["轴承"]
+    chapter = store.request_data(
+        store.Request(kind="design", name=path.name, chapter=2)
+    )
+    assert chapter["items"][-1]["cells"] == ["材料", "规格"]
+    assert [b["id"] for b in chapter["items"]] == [2, 3, 4]
+
+
+def test_mineru_merged_headers_and_math():
+    from engineering_kg.mineru_adapter import table_rows, translate
+
+    table = "<table><tr><td rowspan=2>型号</td><td colspan=2>长度</td></tr><tr><td>长</td><td>短</td></tr></table>"
+    assert list(table_rows(table)) == [["型号", "长度", "长度"], ["型号", "长", "短"]]
+    entry = {"type": "equation", "content": "F = ma", "page": 7, "position": 3}
+    assert next(translate(entry, True))[:3] == ("第 7 页 · 块 3", "formula", "F = ma")
+    entry.update(type="paragraph_title", content="**一、轴承**", level=2)
+    assert next(translate(entry, False))[2:4] == ("一、轴承", 1)
+
+
+def test_mineru_failed_import_uses_native(folder, monkeypatch):
+    from engineering_kg import mineru_adapter
+
+    monkeypatch.setattr(mineru_adapter, "PYTHON", folder / "absent.exe")
+    doc = Document()
+    doc.add_heading("零件", 1)
+    doc.save(folder / "test.docx")
+    info = store.schedule(folder / "test.docx")[1].result()
+    assert (
+        info["status"] == "ready" and info["engine"] == "原生解析" and info["fallback"]
+    )

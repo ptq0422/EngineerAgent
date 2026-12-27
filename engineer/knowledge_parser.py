@@ -54,60 +54,39 @@ def file_chunks(path: Path, *, cell_addresses=False):
 
 
 class SectionParser(Parser):
-    """Read bounded batches of IR blocks with stable source labels."""
+    """A physical write may include several independent logical chapters."""
 
     @staticmethod
-    def batch(path, doc_id, start, size=64):
+    def batch(path, doc_id, start, size=32):
         from engineering_kg.store import LOCK, cache_file, current
+        from engineering_kg.chapters import chapter_text
 
         documents = []
-        previous = None
         with LOCK, closing(sqlite3.connect(cache_file(path))) as db:
             if current(cache_file(path)).get("status") != "ready":
                 raise RuntimeError("文档正在重新解析")
-            rows = db.execute(
-                """
-                SELECT b.id,b.kind,b.source,b.text,h.text FROM blocks b
-                LEFT JOIN blocks h ON h.id=b.parent WHERE b.id BETWEEN ? AND ?
-                ORDER BY b.id""",
-                (start, start + size - 1),
-            )
-            for index, kind, source, text, heading in rows:
-                if kind == "warning" or not text.strip():
-                    continue
-                group = (
-                    heading,
-                    source.split(" · ")[0] if path.suffix.lower() == ".pdf" else "",
-                )
-                if (
-                    kind == "text"
-                    and documents
-                    and previous == group
-                    and len(documents[-1].text) + len(text) < 550
-                ):
-                    documents[-1].text += "\n" + text.strip()
-                    documents[-1].metadata["last_block"] = index
-                    continue
-                previous = group if kind == "text" else None
-                label = (
-                    source
-                    if path.suffix.lower() not in {".md", ".txt"} or index > 1
-                    else "正文"
-                )
-                if heading:
-                    label = heading[:120] + " · " + label
-                documents.append(
-                    Document(
-                        id_=doc_id,
-                        text=text.strip(),
-                        metadata={"name": path.name, "section": label, "block": index},
+            for first, label in db.execute(
+                "SELECT start,path FROM chapters ORDER BY start LIMIT ? OFFSET ?",
+                (size, start),
+            ):
+                text = chapter_text(db, first)
+                if text.strip():
+                    documents.append(
+                        Document(
+                            id_=doc_id,
+                            text=text,
+                            metadata={
+                                "name": path.name,
+                                "section": label,
+                                "block": first,
+                            },
+                        )
                     )
-                )
         return documents
 
     async def parse(self, doc, doc_id="", llm_client=None, **kwargs):
         return await asyncio.to_thread(
-            self.batch, Path(doc), doc_id, kwargs.get("start", 1)
+            self.batch, Path(doc), doc_id, kwargs.get("start", 0)
         )
 
 
@@ -126,7 +105,7 @@ class FileChunker(HybridChunker):
             meta = chunk.metadata
             meta["file_chunks"] = len(chunks)
             # Index the title and section as before, but only quote the body.
-            prefix = f"{Path(meta['name']).stem}\n{meta['section']}\n"
+            prefix = f"{Path(meta['name']).stem}\n{meta['section'][-400:]}\n"
             meta["prefix_length"] = len(prefix)
             chunk.text = prefix + chunk.text
         return chunks

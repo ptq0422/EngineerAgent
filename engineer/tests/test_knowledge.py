@@ -88,13 +88,13 @@ def test_update_failure_retry_restart_and_delete(model, tmp_path):
     assert kb.vector_store.collection.count() == 0
 
 
-def test_partial_index_rebuild_and_top_five(model, tmp_path):
+def test_partial_index_rebuild_and_chapter_deduplication(model, tmp_path):
     (tmp_path / "design" / "manual.txt").write_text("bearing guide " * 500)
-    assert len(search("design")["hits"]) == 5
+    assert [h["text"] for h in search("design")["hits"]] == ["bearing guide " * 500]
     count = model.writes
     collection = knowledge_base(library.STORE, "design").vector_store.collection
     collection.delete(ids=collection.get(limit=1)["ids"])
-    assert len(search("design")["hits"]) == 5
+    assert [h["text"] for h in search("design")["hits"]] == ["bearing guide " * 500]
     assert collection.count() == count
     assert model.writes == count * 2
 
@@ -103,19 +103,20 @@ def test_long_document_batches_resume(model, tmp_path):
     path = tmp_path / "standards" / "long.md"
     path.write_text("row\n" * 190 + "bearing")
     hit = search("standards")["hits"][0]
-    assert hit["text"].endswith("bearing") and hit["block"] == 129
-    assert model.writes == 3
+    assert hit["text"].splitlines() == ["row"] * 190 + ["bearing"]
+    assert model.writes >= 1
+    written = model.writes
     knowledge_base.cache_clear()
     assert not search("standards")["skipped"]
-    assert model.writes == 3
+    assert model.writes == written
     path.write_text("short")
     assert search("standards")["hits"][0]["text"] == "short"
-    assert model.writes == 4
+    assert model.writes == written + 1
 
 
 def test_interrupted_batch_reuses_completed_rows(model, tmp_path, monkeypatch):
     path = tmp_path / "standards" / "parts.md"
-    path.write_text("part\n" * 128 + "bearing")
+    path.write_text("".join(f"# part {i}\n" for i in range(64)) + "# bearing")
     original = model.embed_documents
 
     async def interrupted(texts, **kwargs):
@@ -127,6 +128,18 @@ def test_interrupted_batch_reuses_completed_rows(model, tmp_path, monkeypatch):
         context.setattr(model, "embed_documents", interrupted)
         with pytest.raises(HTTPException):
             search("standards")
-    assert model.writes == 1
-    assert search("standards")["hits"][0]["block"] == 129
-    assert model.writes == 3
+    assert model.writes == 32
+    assert search("standards")["hits"][0]["block"] == 65
+    assert model.writes == 65
+
+
+def test_hit_recovers_whole_chapter_without_siblings(model, tmp_path):
+    part = "## Inner ring\n" + "long paragraph. " * 80 + "bearing\n|A|B|\nF = ma"
+    (tmp_path / "standards" / "design.md").write_text(
+        "# Assembly\n" + part + "\n## Other\nnot relevant"
+    )
+    hit = search("standards")["hits"][0]
+    assert hit["block"] == 2 and hit["section"] == "# Assembly / ## Inner ring"
+    assert hit["text"].startswith("## Inner ring\nlong paragraph.")
+    assert hit["text"].endswith("bearing\nA | B\nF = ma")
+    assert "Other" not in hit["text"]

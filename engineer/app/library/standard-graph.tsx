@@ -4,8 +4,8 @@ import {Canvas} from "./network-canvas";
 import {applicable, draftOf, limit, network, type Item, type Rule, type Review, type Snapshot} from "./standard-network";
 import "./standard-graph.css";
 
-type Props={name:string; source:(name:string,id:number)=>void};
-export function StandardGraph({name,source}:Props) {
+type Props={name:string; anchor:number; toTree:(block:number,subject?:string)=>void; source:(name:string,id:number)=>void};
+export function StandardGraph({name,source,anchor,toTree}:Props) {
   const [library,setLibrary]=useState(false);
   const [data,setData]=useState<Snapshot>();
   const [error,setError]=useState("");
@@ -33,7 +33,9 @@ export function StandardGraph({name,source}:Props) {
     return local.find(t=>t.rule?.bound)??local.find(t=>t.rule?.parameter)??local[0]??
       list.find(t=>t.doc.name===name && t.type==="章节")??nodes.get("doc:"+name);
   },[rules,name,nodes,list]);
-  const item=nodes.get(selected)??home;
+  const atSource=(t:Item)=>t.doc.name===name&&t.clause&&t.clause.block<=anchor&&t.clause.end>=anchor;
+  const linked=anchor?(rules.find(atSource)??list.find(atSource)):undefined;
+  const item=nodes.get(selected)??linked??home;
   const conflict=(n:Item)=>n.rule?.issues.some(i=>i.startsWith("潜在冲突"));
   const results=useMemo(()=>list.filter(t=>(!filter||t.type===filter||t.rule?.status===filter||
     (filter==="冲突"&&conflict(t)))&&(!query||[t.label,t.doc.name,t.clause?.section,t.rule?.parameter,t.rule?.subject,t.rule?.condition].join(" ").toLowerCase().includes(query.trim().toLowerCase()))),[list,filter,query]);
@@ -98,6 +100,8 @@ export function StandardGraph({name,source}:Props) {
             <small>{c.section&&c.section.length<40?c.section+" · ":""}{c.source} · #{c.block}{c.end!==c.block?" – "+c.end:""}</small>
             {item.label!==c.original&&<blockquote>{c.original}</blockquote>}
             <button onClick={()=>source(doc.name,c.block)}>定位原文</button>
+            {doc.name===name&&<><button onClick={()=>toTree(c.block)}>所属章节</button>
+              <button onClick={()=>toTree(c.block,item.rule?.subject||(item.type==="对象"?item.label:""))}>工程对象</button></>}
           </>}
           {doc.ocr>0&&<p>含 OCR 识别内容，请对照原件核实数字与符号。</p>}
           {doc.warnings>0&&<p>{doc.warnings} 个内容块未解析，请查看解析提示。</p>}
