@@ -5,7 +5,7 @@ import json
 import shutil
 import logging
 from pathlib import Path
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from uuid import UUID, uuid4
 
 from starlette.exceptions import HTTPException
@@ -14,6 +14,7 @@ from solidworks_live_preview import LivePartPreview
 from solidworks_tools import active_document, check_result, same_document
 from .features import LABELS, compile_step
 from .geometry import Geometry
+from .memory import Exchange, edit_result
 
 
 @dataclass(frozen=True)
@@ -22,8 +23,20 @@ class Revision:
     steps: list
     dimensions: list
     mesh: str | None
-    query: str
-    observations: list | None = None
+    exchange: Exchange | None
+    notes: tuple[Exchange, ...] = ()
+
+    @property
+    def query(self):
+        return self.exchange.query if self.exchange else ""
+
+    @property
+    def observations(self):
+        return self.exchange.observations if self.exchange else []
+
+    @property
+    def documents(self):
+        return self.exchange.documents if self.exchange else []
 
 
 class Part:
@@ -44,6 +57,24 @@ class Part:
         self.source = self.output = self.exported = None
         self.mesh_index = None
         self.dimensions = []
+        self.store = None
+        self.background = []
+        self.inherited = []
+        self.blank_source = False
+        self.remembered = None
+        self.last_failure = None
+
+    def conversation(self):
+        turns = list(self.inherited)
+        for revision in self.history[:self.index + 1]:
+            if revision.exchange:
+                turns.append(revision.exchange)
+            turns.extend(revision.notes)
+        return turns
+
+    def remember(self, note):
+        self.history[self.index] = replace(self.head, notes=(*self.head.notes, note))
+        self.last_failure = None
 
     def configure(self, directory, source):
         self.source = Path(source) if source else None
@@ -52,18 +83,23 @@ class Part:
         stem = self.source.stem[:60] if self.source else "零件"
         self.output = Path(directory) / f"{stem}-实时-{self.folder.name[:10]}.SLDPRT"
 
-    def _cache_entry(self, path):
-        # An immutable file copy identifies the preview even after a rename.
-        if self.mesh_index is None or path.stat().st_size > 64 * 1024 * 1024:
-            return None
+    def _fingerprint(self, path):
+        # Hash the immutable copy once for both caches. Only preview reuse has a size cap.
+        preview = self.mesh_index is not None and path.stat().st_size <= 64 * 1024 * 1024
+        if not self.store and not preview:
+            return None, None
         with path.open("rb") as stream:
-            return self.mesh_index / hashlib.file_digest(stream, "sha256").hexdigest()
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        return digest, self.mesh_index / digest if preview else None
 
     def prepare_source(self):
         self.folder.mkdir(parents=True)
         shutil.copyfile(self.source, self.path)
         try:
-            entry = self._cache_entry(self.path)
+            digest, entry = self._fingerprint(self.path)
+            if self.store and (transcript := self.store.load(self.source, digest)):
+                self.inherited = transcript.turns
+                self.blank_source = transcript.blank
             if not entry or not entry.is_file():
                 return
             session, mesh = (UUID(token).hex for token in entry.read_text("ascii").split())
@@ -77,29 +113,40 @@ class Part:
             return
 
     async def publish_idle(self):
-        if not self.output or not self.history or self.exported == self.head.key or self.dirty:
+        if not self.output or not self.history or self.dirty:
             return
         revision = self.head
+        publish_file = self.exported != revision.key
+        if not publish_file and (not self.store or self.remembered is revision):
+            return
+        snapshot = self.folder / (revision.key + ".SLDPRT")
+        turns = self.conversation() if self.store else []
+
         def write():
-            self.output.parent.mkdir(parents=True, exist_ok=True)
-            pending = self.output.with_name("." + self.folder.name + ".tmp")
-            try:
-                shutil.copyfile(self.folder / (revision.key + ".SLDPRT"), pending)
-                pending.replace(self.output)
-            finally:
-                pending.unlink(missing_ok=True)
-            if revision.mesh and self.geometry.key == revision.mesh:
+            if publish_file:
+                self.output.parent.mkdir(parents=True, exist_ok=True)
+                pending = self.output.with_name("." + self.folder.name + ".tmp")
                 try:
-                    entry = self._cache_entry(self.folder / (revision.key + ".SLDPRT"))
-                    if entry:
-                        entry.parent.mkdir(parents=True, exist_ok=True)
-                        tmp = entry.with_suffix("." + self.folder.name)
-                        tmp.write_text(f"{self.folder.name} {revision.mesh}", encoding="ascii")
-                        tmp.replace(entry)
+                    shutil.copyfile(snapshot, pending)
+                    pending.replace(self.output)
+                finally:
+                    pending.unlink(missing_ok=True)
+            digest, entry = self._fingerprint(snapshot)
+            if entry and publish_file and revision.mesh and self.geometry.key == revision.mesh:
+                try:
+                    entry.parent.mkdir(parents=True, exist_ok=True)
+                    tmp = entry.with_suffix("." + self.folder.name)
+                    tmp.write_text(f"{self.folder.name} {revision.mesh}", encoding="ascii")
+                    tmp.replace(entry)
                 except OSError:
                     logging.getLogger(__name__).warning("Could not index preview", exc_info=True)
-        await asyncio.to_thread(write)
+            return digest
+
+        digest = await asyncio.to_thread(write)
         self.exported = revision.key
+        if self.store:
+            await asyncio.to_thread(self.store.save, self.output, digest, turns, not revision.mesh)
+        self.remembered = revision
 
     @property
     def head(self):
@@ -120,6 +167,9 @@ class Part:
             await self.call("open_model", file_path=str(self.path))
             await self.guard()
             self.bound = True
+            if self.blank_source:
+                await self.commit([], "", [])
+                return
             if not await self.preview("save_file"):
                 raise ValueError("无法打开所选零件的三维预览")
             self.publish("正在缓存零件尺寸…")
@@ -167,16 +217,23 @@ class Part:
         await self.guard()
         await self.restore(self.history[target])
         self.index = target
+        self.last_failure = None
 
-    async def commit(self, steps, query, dimensions, observations=None):
+    async def commit(self, steps, query, dimensions, observations=None, documents=None):
         key = uuid4().hex
-        revision = Revision(key, steps, dimensions, self.mesh, query, observations)
+        exchange = None
+        if query:
+            before = self.head.steps if self.history else []
+            exchange = Exchange(query=query, reply=edit_result(before, steps),
+                                observations=observations or [], documents=documents or [])
+        revision = Revision(key, steps, dimensions, self.mesh, exchange)
         await asyncio.to_thread(shutil.copyfile, self.path, self.folder / (key + ".SLDPRT"))
         (self.folder / (key + ".json")).write_text(json.dumps({
             "steps": [step.model_dump() for step in steps], "dimensions": dimensions,
             "mesh": self.mesh, "query": query, "observations": observations}, ensure_ascii=False), encoding="utf8")
         self.history[self.index + 1:] = [revision]
         self.index += 1
+        self.last_failure = None
         self.dimensions = dimensions
         self.dirty = False
 

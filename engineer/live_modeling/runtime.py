@@ -17,7 +17,8 @@ from solidworks_tools import fetch_catalog
 from .agent import Turn
 from .document import Part
 from .geometry import Pick
-from .references import ReferenceImage
+from .memory import Exchange, Message, TranscriptStore
+from .references import ReferenceDocument, ReferenceImage
 
 log = logging.getLogger(__name__)
 
@@ -30,18 +31,21 @@ class Request(BaseModel):
     directory: str | None = None
     source: str | None = None
     thread: str | None = None
+    messages: list[Message] = Field(default_factory=list)
     task: str | None = None
     part: str | None = None
     filename: str | None = None
     pick: Pick | None = None
     picks: list[Pick] = Field(default_factory=list, max_length=12)
     images: list[ReferenceImage] = Field(default_factory=list, max_length=4)
+    documents: list[ReferenceDocument] = Field(default_factory=list, max_length=4)
 
 
 class Session:
     def __init__(self, host, owner):
         self.host = host
         self.owner = owner
+        self.thread = None
         self.id = uuid4()
         self.part = Part(host.folder / self.id.hex, host.tool, self.publish)
         self.part.mesh_index = host.folder / "mesh-index" / str(owner)
@@ -56,6 +60,7 @@ class Session:
         self.worker = None
         self.generation = 0
         self.saving = False
+        self.usage = None
 
     def publish(self, status=None):
         if status is not None:
@@ -65,6 +70,9 @@ class Session:
 
     def state(self):
         return dict(session=str(self.id), status=self.status, busy=self.busy, saving=self.saving,
+                    contextUsage=self.usage, restored=[t.query for t in self.part.inherited[-5:]],
+                    saved=bool(self.part.remembered and (self.part.remembered.mesh or self.part.remembered.notes
+                                                        or self.part.inherited)),
                     directory=str(self.part.output.parent) if self.part.output else None,
                     filename=self.part.output.name if self.part.output else None,
                     mesh=self.part.mesh, native=bool(self.part.geometry.key), failed=self.failed)
@@ -100,12 +108,15 @@ class Session:
             await self.part.publish_idle()
         except OSError:
             log.warning("Could not save live copy", exc_info=True)
-            self.publish("自动保存失败，工作副本已保留，将在空闲时重试")
+            if self.part.history and self.part.exported == self.part.head.key:
+                self.publish("模型已保存，对话记忆将在空闲时重试保存")
+            else:
+                self.publish("自动保存失败，工作副本已保留，将在空闲时重试")
         finally:
             self.saving = False
             self.publish()
 
-    async def execute(self, text, pick=None, images=None):
+    async def execute(self, text, pick=None, images=None, documents=None):
         self.busy = True
         self.publish("正在更新模型…")
         try:
@@ -114,9 +125,12 @@ class Session:
             elif text in ("保存", "save"):
                 await self.part.save()
             else:
-                self.turn = Turn(self.part, pick, images)
+                self.turn = Turn(self.part, pick, images, documents, owner=self.owner,
+                                 data_dir=self.host.folder.parent, thread=self.thread)
                 await self.turn.run(text)
             self.status = "已保存" if text in ("保存", "save") else ""
+            if self.turn and self.turn.notices:
+                self.status = " · ".join(self.turn.notices)
         except Exception as exc:
             stopped = isinstance(exc, InterruptedError)
             if not stopped:
@@ -127,11 +141,16 @@ class Session:
                 await self.part.restore(self.part.head)
                 message += "，已恢复上一版本"
             self.status = message
+            if self.turn and not stopped:
+                self.part.last_failure = Exchange(query=text, reply="未完成，模型未变。" + message,
+                                                  documents=self.turn.texts, observations=self.turn.observations)
             # A queued relative edit must not target a different result.
             if not stopped:
                 while not self.queue.empty():
                     self.queue.get_nowait()
         finally:
+            if self.turn and self.turn.usage:
+                self.usage = self.turn.usage
             self.turn = None
             self.busy = not self.queue.empty()
             await self.idle_save()
@@ -228,6 +247,10 @@ class LiveModeling:
             if len(self.sessions) >= 16:
                 raise HTTPException(429, "实时建模会话已满")
             s = Session(self, body.user_id)
+            s.thread = body.thread
+            s.part.store = TranscriptStore(self.folder / "conversations" / str(s.owner), s.thread)
+            if s.thread:
+                s.part.background = body.messages
             if body.task:
                 from engineering_runtime import STORE
                 from agent_backend import saved_solidworks_paths
@@ -263,7 +286,13 @@ class LiveModeling:
                 if picks and not s.busy and not s.failed and s.part.mesh and s.queue.empty():
                     s.queue.put_nowait((s.generation, None, picks))
                 return s.state()
-            if body.images and not text:
+            if len(body.documents) + len(body.images) > 4:
+                raise HTTPException(422, "每条指令最多引用 4 个附件")
+            if sum(len(d.content.encode("utf8")) for d in body.documents) > 48_000:
+                raise HTTPException(413, "本轮文档正文合计超过 48 KB，请拆分后发送")
+            if body.documents and not text:
+                text = "根据所附文档和参数建模"
+            elif body.images and not text:
                 text = "根据参考图建模"
             if body.action in ("close", "stop") or text in ("停止", "停一下", "取消", "stop"):
                 s.stop()
@@ -276,7 +305,7 @@ class LiveModeling:
             elif s.queue.full():
                 raise HTTPException(429, "等待执行的指令过多")
             else:
-                s.queue.put_nowait((s.generation, text, picks, body.images))
+                s.queue.put_nowait((s.generation, text, picks, body.images, body.documents))
                 s.busy = True
                 s.publish()
         return s.state()

@@ -3,16 +3,37 @@
 import { useEffect, useRef, useState } from "react";
 import { useReferences } from "./references";
 import ModelPreview from "../components/model-preview";
+import ContextMeter from "../components/agent/context-meter";
+import { readStoredConversation } from "../lib/chat-history.mjs";
 import styles from "./live.module.css";
 import Files, { liveContext } from "./files";
 
 const labels = { face: "面", edge: "边", vertex: "顶点", point: "点" };
 const empty = [];
-async function control(action, session, text, selection, images) {
+
+function startContext() {
+  const context = liveContext();
+  const saved = window.history.state?.livePart;
+  if (saved?.url === location.href) {
+    delete context.task;
+    delete context.part;
+    context.source = saved.filename;
+  }
+  let messages;
+  if (context.thread) {
+    messages = readStoredConversation(context.thread).map(({ role, content }) => ({ role, content }));
+  }
+  return { context, messages };
+}
+
+async function control(action, session, text, selection, attachments) {
+  const images = attachments?.filter(item => item.data);
+  const documents = attachments?.filter(item => !item.data);
   const picks = selection?.map(({mesh, face, kind, point}) => ({mesh, face, kind, point}));
   const response = await fetch("/api/live", {
     method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ action, session, text, picks, images, context: action === "start" ? liveContext() : undefined }), keepalive: action === "close",
+    body: JSON.stringify({ action, session, text, picks, images, documents, ...(action === "start" && startContext()) }),
+    keepalive: action === "close",
   });
   const body = await response.json();
   if (!response.ok) throw new Error(body.error || body.detail || "连接失败");
@@ -32,7 +53,7 @@ export default function Live() {
   const input = useRef(null);
   const sending = useRef(false);
   const refs = useReferences(input, setError);
-  const hasInput = text.trim() || refs.images.length;
+  const hasInput = text.trim() || refs.items.length;
   useEffect(() => {
     if (!picks.length || !state.session || state.busy) return;
     const timer = setTimeout(() => control("inspect", state.session, "", picks).catch(() => {}), 120);
@@ -52,6 +73,8 @@ export default function Live() {
   useEffect(() => {
     let disposed = false, stream, id;
     setState({ busy: true, status: "正在准备建模环境…" });
+    setMessages([]);
+    select(empty);
     setError("");
     const close = () => {
       disposed = true;
@@ -67,8 +90,14 @@ export default function Live() {
         setState(initial);
         stream = new EventSource("/api/live?session=" + id);
         stream.onmessage = event => {
+          if (disposed) return;
           const update = JSON.parse(event.data);
           setState(update);
+          if (update.saved && update.filename && window.history.state?.livePart?.filename !== update.filename) {
+            // Keep refresh/reconnect tied to this tab's last saved copy, never the global /live URL.
+            window.history.replaceState({ ...window.history.state,
+              livePart: { url: location.href, filename: update.filename } }, "");
+          }
           if (update.failed) stream.close();
         };
         stream.onerror = () => {
@@ -91,17 +120,17 @@ export default function Live() {
   async function send(stop = false) {
     if (state.failed) return retry(n => n + 1);
     if (!state.session || sending.current || refs.loading) return;
-    const query = text.trim() || (refs.images.length ? "根据参考图建模" : "");
+    const query = text.trim() || (refs.hasDocuments ? "根据所附文档和参数建模" : refs.items.length ? "根据参考图建模" : "");
     if (!stop && !query) return;
     sending.current = true;
     setError("");
     try {
-      await control(stop ? "stop" : "send", state.session, stop ? "" : query, stop ? undefined : picks, stop ? undefined : refs.images);
+      await control(stop ? "stop" : "send", state.session, stop ? "" : query, stop ? undefined : picks, stop ? undefined : refs.items);
       if (!stop) {
-        const message = { id: ++sequence.current, query, images: refs.images, kind: picks.map(p => labels[p.kind]).join("·") };
+        const message = { id: ++sequence.current, query, attachments: refs.items, kind: picks.map(p => labels[p.kind]).join("·") };
         setMessages(items => [...items.slice(-4), message]);
         setText(value => value === text ? "" : value);
-        refs.clear(refs.images);
+        refs.clear(refs.items);
         select(empty);
       }
     } catch (e) { setError(e.message); }
@@ -109,17 +138,19 @@ export default function Live() {
   }
 
   const mesh = state.mesh && `/api/live?session=${state.session}&mesh=${state.mesh}`;
+  const recent = [...(state.restored || []).map((query, i) => ({ id: "saved-" + i, query })), ...messages].slice(-5);
   const stop = state.busy && !hasInput && !state.failed;
-  const status = (refs.loading && "正在处理参考图…") || error || previewError || state.status || (state.mesh && !state.native ? "简化预览，暂不支持点选" : "");
+  const status = (refs.loading && "正在读取附件…") || error || previewError || state.status || (state.mesh && !state.native ? "简化预览，暂不支持点选" : "");
   return <main className={styles.page} onDragOver={e => e.preventDefault()} onDrop={refs.onDrop}>
     <ModelPreview url={mesh} format="stl" live rememberView onStatusChange={setPreviewError}
       selected={picks} onSelect={choose} />
-    <Files state={state} />
+    <Files state={state} onAttach={refs.fromFolder} />
     <ol className={styles.messages} aria-label="最近指令">
-      {messages.map(m => <li key={m.id} title={m.query}>
-        {m.images?.length > 0 && <button type="button" title="再次引用这些图片" onClick={() => refs.reuse(m.images)}>
-          <img src={"data:image/jpeg;base64," + m.images[0].data} alt="" />{m.images.length} 张图
-        </button>}
+      {recent.map(m => <li key={m.id} title={m.query}>
+        {m.attachments?.map((item,i) => <button key={i} type="button" title={"再次引用 " + item.name}
+          onClick={() => refs.reuse([item])}>
+          {item.data ? <><img src={"data:image/jpeg;base64," + item.data} alt="" />参考图</> : item.name}
+        </button>)}
         {m.kind && <b>{m.kind}</b>}{m.query}
       </li>)}
     </ol>
@@ -140,8 +171,9 @@ export default function Live() {
             if (e.key === "Escape") { if (picks.length) select(empty); else if (state.busy) send(true); }
             if (e.key === "Enter" && !hasInput && !state.failed) e.preventDefault();
           }}
-          placeholder={state.failed ? "按回车重试" : refs.images.length ? "描述如何使用参考图…" : picks.length > 1 ? "例如，在面 1 和面 2 之间添加连接梁…" : picks.length ? "描述相对位置、尺寸或修改方式…" : "描述模型，或粘贴参考图…"} />
+          placeholder={state.failed ? "按回车重试" : refs.hasDocuments ? "指定型号、参数或要修改的部位…" : refs.items.length ? "描述如何使用参考图…" : picks.length > 1 ? "例如，在面 1 和面 2 之间添加连接梁…" : picks.length ? "描述相对位置、尺寸或修改方式…" : "描述模型，或添加参数文档和图片…"} />
       </div>
+      {state.contextUsage && <ContextMeter usage={state.contextUsage} />}
       <button type="submit" disabled={!state.failed && (refs.loading || !state.session || (!stop && !hasInput))}
         aria-label={state.failed ? "重新连接" : stop ? "停止执行" : "发送指令"}>
         <svg width="21" height="21" viewBox="0 0 24 24" aria-hidden="true">

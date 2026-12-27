@@ -14,15 +14,19 @@ export async function POST(request) {
       const preference = await locationSettings(user, body.action, request.signal);
       return preference instanceof Response ? preference : user.reply(preference);
     }
-    if (["start", "files"].includes(body.action)) {
+    if (["start", "files", "reference"].includes(body.action)) {
       location = await liveLocation(user, body, request.signal);
+      if (body.action === "start" && location.thread) location.messages = body.messages;
+      if (body.action === "reference") return new Response(location, { headers: {
+        "Content-Type": "application/octet-stream", "X-Content-Type-Options": "nosniff", "Cache-Control": "no-store",
+      } });
       if (body.action === "files") return user.reply(location);
     }
   } catch (error) {
     return user.reply({ error: error.code ? "无法访问工程文件夹或零件" : error.message }, 422);
   }
-  const { action, session, text, pick, picks, images } = body;
-  const result = await callLocalAgent("/live", { action, session, text, pick, picks, images, ...location, user_id: user.id }, request.signal);
+  const { action, session, text, pick, picks, images, documents } = body;
+  const result = await callLocalAgent("/live", { action, session, text, pick, picks, images, documents, ...location, user_id: user.id }, request.signal);
   return user.reply(result.data, result.status);
 }
 

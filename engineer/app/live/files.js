@@ -2,6 +2,7 @@ import Link from "next/link";
 import { useEffect, useState } from "react";
 import Icon from "../components/ui-icon";
 import styles from "./live.module.css";
+import { isReference } from "./formats.mjs";
 
 export function liveContext() {
   const query = new URLSearchParams(location.search);
@@ -9,7 +10,7 @@ export function liveContext() {
     .map(key => [key, query.get(key)]));
 }
 
-export default function Files({ state }) {
+export default function Files({ state, onAttach }) {
   const [open, toggle] = useState(false);
   const [directory, navigate] = useState("");
   const [data, setData] = useState(null);
@@ -49,6 +50,8 @@ export default function Files({ state }) {
         {data?.files?.map(entry => {
           const label = <><Icon name={entry.kind === "folder" ? "folder" : "file"} /><span>{entry.name}</span></>;
           if (entry.kind === "folder") return <button key={entry.path} onClick={() => navigate(entry.path)}>{label}</button>;
+          if (isReference(entry.name)) return <button key={entry.path} title={"引用 " + entry.name}
+            onClick={() => { toggle(false); onAttach(entry, liveContext()); }}>{label}<em>引用</em></button>;
           if (/\.sldprt$/i.test(entry.name) && entry.path !== state.filename)
             return <a key={entry.path} href={link(entry.path)} title="在新页面编辑零件副本" target="_blank" rel="noopener">{label}</a>;
           return <div key={entry.path} aria-current={entry.path === state.filename ? "true" : undefined}>{label}</div>;
