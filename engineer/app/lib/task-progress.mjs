@@ -32,7 +32,7 @@ export function isStaticAssembly(task) {
 
 export function taskState(task) {
   const { status } = task;
-  if (replanningUnit(task)) return { label: status === "executing" ? "已安排重试" : "重新规划中", tone: "brand", icon: "spinner" };
+  if (replanningUnit(task)) return { label: "重新规划中", tone: "brand", icon: "spinner" };
   if (task.continuation?.status === "failed" && (task.continuation.retryUnit || status === "completed"))
     return { label: task.continuation.retryUnit ? "重试规划失败" : "续建规划失败", tone: "danger", icon: "alert" };
   if (task.reportOutdated) return { label: "旧版报告", tone: "neutral", icon: "clock" };
@@ -104,7 +104,8 @@ export function retryRequest(task, unit) {
       !task.solidworksRetryTargets?.includes(unit) || task.outdated || task.dependencyPending ||
       task.projectSuccessor || task.continuation?.taskId || ["planning", "queued"].includes(task.continuation?.status)) return null;
   return { action: "retry", task_id: task.id, thread_id: task.thread, revision: task.revision,
-    version: task.attempt ?? 0, retry_unit: unit, retry_generation: task.retryGeneration ?? 0 };
+    version: task.attempt ?? 0, retry_unit: unit, retry_generation:
+      (task.status === "executing" ? task.parallelProgress?.[unit] : task)?.retryGeneration ?? 0 };
 }
 
 export function visibleParallelProgress(task) {
@@ -112,7 +113,7 @@ export function visibleParallelProgress(task) {
   const unit = replanningUnit(task);
   if (!unit) return progress;
   return { ...progress, _assembly: { status: "waiting" },
-    [unit]: { status: task.status === "executing" ? "retryPending" : "planning" } };
+    [unit]: { status: "planning" } };
 }
 
 export function solidWorksAcceptanceState(row) {

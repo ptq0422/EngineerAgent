@@ -177,6 +177,20 @@ def retry_targets(task):
     return [*parts, "_assembly"] if task["status"] == "completed" else ["_assembly"]
 
 
+def retry_evidence(source, unit):
+    states = source.get("parallelProgress", {})
+    previous = states.get(unit, {})
+    failed = previous.get("operation")
+    return {
+        "error": (previous.get("error") or source.get("error") or "")[:1000],
+        "failed_node": next((op for op in previous.get("operations", []) if op["id"] == failed), None),
+        "detail": previous.get("nodeStates", {}).get(failed, {}).get("detail"),
+        "attempt": previous.get("attempt", 1),
+        "failed_checks": [row for row in (source.get("result") or {}).get("requirementAcceptance", [])
+                          if row.get("passed") is False][:12],
+    }
+
+
 def initialize_retry(task, source):
     request = source["continuation"]
     unit = request["retryUnit"]
@@ -186,16 +200,7 @@ def initialize_retry(task, source):
     if not build:
         return
     states = source.get("parallelProgress", {})
-    previous = states.get(unit, {})
-    failed = previous.get("operation")
-    task["manualRetry"]["evidence"] = {
-        "error": (previous.get("error") or source.get("error") or "")[:1000],
-        "failed_node": next((op for op in previous.get("operations", []) if op["id"] == failed), None),
-        "detail": previous.get("nodeStates", {}).get(failed, {}).get("detail"),
-        "attempt": previous.get("attempt", 1),
-        "failed_checks": [row for row in (source.get("result") or {}).get("requirementAcceptance", [])
-                          if row.get("passed") is False][:12],
-    }
+    task["manualRetry"]["evidence"] = retry_evidence(source, unit)
     progress = task["parallelProgress"] = {unit: {"status": "queued"}}
     for part in build["parts"]:
         key = part["id"]

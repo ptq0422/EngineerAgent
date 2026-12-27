@@ -24,8 +24,10 @@ test("replanning clears only the selected part and dependent assembly, then rest
     pin: { status: "failed", error: "outage" }, _assembly: { status: "failed", preview: "old" } };
   const task = { kind: "solidworks_mcp", status: "executing", parallelProgress, solidworksRetryTargets: ["rod"],
     continuation: { status: "planning", retryUnit: "rod" } };
-  assert.equal(taskState(task).label, "已安排重试");
-  assert.deepEqual(visibleParallelProgress(task).rod, { status: "retryPending" });
+  const live = { ...task, continuation: null, solidworksRetryTargets: ["rod", "pin"],
+    parallelProgress: { ...parallelProgress, rod: { status: "failed", retryGeneration: 2 } } };
+  assert.equal(retryRequest(live, "rod").retry_generation, 2);
+  assert.equal(retryRequest(live, "pin").retry_generation, 0);
   task.status = "failed";
   assert.equal(taskState(task).label, "重新规划中");
   assert.deepEqual(visibleParallelProgress(task), { ...parallelProgress, rod: { status: "planning" }, _assembly: { status: "waiting" } });

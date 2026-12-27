@@ -37,7 +37,7 @@ export default function SolidWorksRetry({ task, unit = "_model", name }) {
     {!pending && (error || failed) && <small role="alert">{error || failed}</small>}
     {(request || busy || pending) && <Button size="sm" icon="refresh" disabled={busy || pending || !request}
       aria-label={name ? "重试 " + name : "重试"} title={title} onClick={submit}>
-      {busy ? "提交中…" : pending ? task.status === "executing" ? "已安排重试" : "重新规划中…" : "重试"}
+      {busy ? "提交中…" : pending ? "重新规划中…" : "重试"}
     </Button>}
   </div>;
 }

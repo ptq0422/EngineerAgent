@@ -15,7 +15,7 @@ const MotionPlayback = dynamic(() => import("./solidworks-motion"), { ssr: false
 const statuses = {
   pending: "待规划", waiting: "等待前置成果", planning: "准备参数和建模方案", queued: "等待执行器",
   modeling: "执行中", repairing: "修复中", verifying: "检查中", drawing: "装配出图中",
-  completed: "已保存", failed: "失败", interrupted: "已停止", blocked: "未执行", retryPending: "等待其他零件完成",
+  completed: "已保存", failed: "失败", interrupted: "已停止", blocked: "未执行",
 };
 
 function operationSteps(state, status) {
@@ -130,7 +130,7 @@ function ProjectProgress({ task, build, progress, finished }) {
     <div className="sw-project-title">
       <strong>{mode[project.mode] || "机械工程"} · 第 {project.generation || 1} 次</strong>
       <span data-state={terminal || (blocked ? "failed" : staticComplete ? "passed" : "active")}>
-        {replanningUnit(task) ? task.status === "executing" ? "已安排重试" : "重新规划中" :
+        {replanningUnit(task) ? "重新规划中" :
           manual ? (manual === "active" ? "验收中" : "已交付 · 未验收") :
           staticComplete ? (delivered ? "已交付" : "已完成") :
           terminal ? "验收" + status[terminal] : blocked ? "等待恢复" :

@@ -289,8 +289,10 @@ class TaskStore:
         from solidworks_project import retry_targets
 
         def reserve(row):
+            live = row["status"] == "executing"
+            scope = row.get("parallelProgress", {}).get(unit, {}) if live else row
             if (row["revision"] != revision or row.get("attempt", 0) != attempt
-                    or row.get("retryGeneration", 0) != generation or unit not in retry_targets(row)):
+                    or scope.get("retryGeneration", 0) != generation or unit not in retry_targets(row)):
                 raise HTTPException(409, "任务状态已变化，请在最新任务单选择需要重试的项目。")
             if self.parameters(row["owner"], row["thread"]) != {
                 "version": row["parameterVersion"], "rows": row["parameters"]
@@ -298,6 +300,9 @@ class TaskStore:
                 raise HTTPException(409, "工程参数已变化，请重新规划并确认。")
             if self.is_dependency_pending(row):
                 raise HTTPException(409, "请先完成前置任务，再重试本任务。")
+            if live:
+                row["parallelProgress"][unit] = {"status": "planning", "retryGeneration": generation + 1}
+                return
             row.pop("stopRequestedAt", None)
             previous = row.get("continuation") or {}
             for note in row.get("failureNotes", {}).values():

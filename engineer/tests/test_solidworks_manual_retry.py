@@ -165,33 +165,74 @@ def test_retry_guards_and_changed_part_never_schedule_writes(store, tmp_path):
     runtime.spawn.assert_not_called()
 
 
-def test_failed_part_can_be_reserved_before_last_sibling_finishes(store, tmp_path, monkeypatch):
-    task = failed_parts(store, tmp_path, True)
-    queued = store.state(task, "queued")
-    dispatch = Mock()
-    monkeypatch.setattr(runtime, "spawn_solidworks_continuation", dispatch)
+def test_live_retries_finish_before_sibling_and_feed_assembly(store, tmp_path, monkeypatch):
+    source = failed_parts(store, tmp_path, True)
+    task = store.state(source, "queued", parallelProgress={})
+    release = asyncio.Event()
+    planned = []
+    executed = []
 
-    async def execute(row):
-        store.claim(row)
-        active = store.get("user", row["id"])
-        pending = await runtime.request(request(active, "rod"))
-        assert pending["status"] == "executing"
-        dispatch.assert_not_called()
-        with pytest.raises(HTTPException):
+    async def plan(job, manifest, catalog, *, components, recovery):
+        key = job.get("id", "_assembly")
+        planned.append(key)
+        if key == "base":
+            await release.wait()
+        elif key in ("rod", "pin"):
+            if not recovery:
+                raise HTTPException(422, key + " failed")
+            assert recovery["manual_retry"] and recovery["error"] == key + " failed"
+        else:
+            assert [part["part_id"] for part in components] == ["base", "rod", "pin"]
+        return {"operations": [{"id": "fresh", "tool": "save_file", "arguments": {}}],
+                "outputNames": [job["filename"]], **({"assemblyInventory": "saved"} if components else {})}
+
+    async def execute(plan, path, *args, **kwargs):
+        executed.append(path.stem)
+        output = next(iter(solidworks_output_paths(plan).values()))
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_bytes(b"new model")
+        return {"files": [str(output)], "modelChecks": [{"result": {"verdict": "pass"}}]}
+
+    monkeypatch.setattr(parallel, "plan_unit", plan)
+    monkeypatch.setattr(parallel, "execute_sequence", execute)
+    monkeypatch.setattr(parallel, "catalog_for", AsyncMock(return_value=dict.fromkeys(
+        ["list_components", "verify_model", "open_model", "close_model", "check_interference"], {})))
+    monkeypatch.setattr(parallel, "verify_assembly_references", lambda *args: {"verdict": "pass"})
+    monkeypatch.setattr(parallel, "WORKERS", parallel.SolidWorksWorkers(2))
+
+    async def wait_parts(status):
+        while True:
+            row = store.get("user", task["id"])
+            if all(row["parallelProgress"].get(key, {}).get("status") == status for key in ("rod", "pin")):
+                return row
+            await asyncio.sleep(0.01)
+
+    async def run():
+        worker = asyncio.create_task(runtime.execute_task(task))
+        try:
+            active = await asyncio.wait_for(wait_parts("failed"), 5)
+            leftover = tmp_path / "02_零件" / ("Fixture-" + task["id"][:8]) / "rod.sldprt"
+            leftover.parent.mkdir(parents=True, exist_ok=True)
+            leftover.write_bytes(b"partial")
+            pending = await runtime.request(request(active, "rod"))
+            assert pending["parallelProgress"]["rod"]["status"] == "planning"
+            assert pending["solidworksRetryTargets"] == ["pin"]
+            assert not pending.get("continuation")
+            with pytest.raises(HTTPException):
+                await runtime.request(request(active, "rod"))
             await runtime.request(request(active, "pin"))
-        pin = tmp_path / "pin.sldprt"
-        pin.write_bytes(b"finished after request")
-        active["parallelProgress"]["pin"] = {"status": "completed", "digest": digest(pin), "savedPath": str(pin)}
-        store.state(row, "failed", parallelProgress=active["parallelProgress"])
+            await asyncio.wait_for(wait_parts("completed"), 5)
+            assert sorted(executed) == ["pin", "rod"]
+            assert leftover.read_bytes() == b"partial"
+        finally:
+            release.set()
+            await worker
+        assert executed[-2:] == ["base", "_assembly"]
+        assert planned.count("base") == 1
+        assert task["id"] not in parallel.ACTIVE_PART_RETRIES
+        assert store.get("user", task["id"])["status"] == "completed"
 
-    monkeypatch.setattr(runtime, "execute_task", execute)
-    asyncio.run(runtime.run(queued))
-    dispatch.assert_called_once()
-    source = dispatch.call_args.args[0]
-    asyncio.run(runtime.continue_solidworks(source))
-    child = runtime.spawn.call_args.args[0]
-    assert set(child["plan"]["mechanicalProject"]["inputs"]) == {"base", "pin"}
-    assert child["parallelProgress"]["pin"]["status"] == "completed"
+    asyncio.run(run())
 
 
 def test_assembly_retry_replans_even_if_failed_draft_has_a_saved_receipt(store, tmp_path):

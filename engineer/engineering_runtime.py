@@ -24,8 +24,8 @@ from solidworks_workflow import RadialPart, build_radial_part
 from solidworks_tools import execute_sequence, is_final_delivery_stage, primary_solidworks_file, read_resume, resume_manifest, verified_feature_reference
 from solidworks_trace import CURRENT_TRACE, SolidWorksTrace
 from solidworks_project import (acceptance_summary, motion_summary, blocked_project, recovery_plan, require_delivery,
-                                verify_receipts, parallel_retry_plan, retry_targets)
-from solidworks_parallel import WORKERS, execute_parallel_build
+                                verify_receipts, parallel_retry_plan, retry_evidence, retry_targets)
+from solidworks_parallel import ACTIVE_PART_RETRIES, WORKERS, execute_parallel_build
 from solidworks_delivery_evidence import load_part_snapshots
 from solidworks_requirement_acceptance import accept_required_parameters, acceptance_state, unavailable_acceptance
 from solidworks_shell_acceptance import inspect_shell_parameters
@@ -1575,10 +1575,15 @@ async def request(body: TaskRequest):
             if ((planning and not planning.done()) or
                     (worker and not worker.done() and task["status"] != "executing")):
                 raise HTTPException(409, "当前任务仍在收尾，请稍后重试。")
+            restart = ACTIVE_PART_RETRIES.get(task["id"])
+            if task["status"] == "executing" and not restart:
+                raise HTTPException(409, "零件建模正在收尾，请刷新任务后重试。")
+            source = task
             task = STORE.begin_solidworks_retry(task, body.revision, body.version, body.retry_unit, body.retry_generation)
-            # A failed part can be selected while its siblings are running. run()
-            # will start the continuation once their final receipts are available.
-            if task["status"] != "executing":
+            if task["status"] == "executing":
+                restart(body.retry_unit, retry_evidence(source, body.retry_unit), body.retry_generation + 1)
+                task["solidworksRetryTargets"] = retry_targets(task)
+            else:
                 spawn_solidworks_continuation(task)
             return {key: value for key, value in task.items() if key not in {"failureNotes", "progressNotes"}}
         task = STORE.retry(task, body.revision, body.version)

@@ -6,6 +6,7 @@ import logging
 import re
 import shutil
 from collections import Counter
+from contextvars import copy_context
 from copy import deepcopy
 from functools import partial
 from hashlib import sha256
@@ -51,6 +52,7 @@ from solidworks_trace import CURRENT_TRACE, SolidWorksTrace
 logger = logging.getLogger(__name__)
 WORKER_COUNT = parallel_worker_count()
 WORKERS = SolidWorksWorkers(WORKER_COUNT)
+ACTIVE_PART_RETRIES = {}
 ASSEMBLY_JOB = "_assembly"
 ASSEMBLY_TOOLS = {
     "create_assembly", "insert_components", "insert_component", "set_component_state", "set_component_states",
@@ -1213,16 +1215,16 @@ async def execute_parallel_build(task, artifact, service, tool, phase, update, *
         update(key, verifiedReferences=True, componentDigests={c["part_id"]: c["digest"] for c in components},
                verification=ref.get("verification"), assemblyPlacement=result["assemblyPlacement"])
 
-    async def build(job, key, *, components=()):
+    async def build(job, key, *, components=(), retry=None):
         with activity_unit(key):
             if key in pins:
                 return await reuse(job, key, components)
-            if retry_unit and key not in {retry_unit, ASSEMBLY_JOB}:
+            if not retry and retry_unit and key not in {retry_unit, ASSEMBLY_JOB}:
                 # Leave other unfinished parts on their own cards for an explicit retry.
                 return None
-            return await build_unit(job, key, components=components)
+            return await build_unit(job, key, components=components, retry=retry)
 
-    async def build_unit(job, key, *, components):
+    async def build_unit(job, key, *, components, retry=None):
         trace = SolidWorksTrace(report_folder / f"{key}.trace")
         token = CURRENT_TRACE.set(trace)
         async def prepare(unit, **options):
@@ -1264,6 +1266,9 @@ async def execute_parallel_build(task, artifact, service, tool, phase, update, *
                 plan = {**draft, **delivery, "verifyFinalModel": bool(components and not motion_task),
                         "manualModelAcceptance": True,
                         "acceptanceRules": assembly_rules if components else []}
+                if retry and any(path.exists() or path.is_symlink() for path in solidworks_output_paths(plan).values()):
+                    # Preserve files left by a failed save or post-save check.
+                    plan["outputBatch"] += f"-retry{retry['generation']}"
                 if is_part_batch(task["plan"]):
                     plan["deferPartReview"] = True
                 if components:
@@ -1434,8 +1439,8 @@ async def execute_parallel_build(task, artifact, service, tool, phase, update, *
             update(key, status="planning", attempt=1)
             prior = active_mate_failures(project)[-3:] if components else None
             recovery = {"prior_failures": prior} if prior else {}
-            if retry_unit == key:
-                recovery.update(await asyncio.to_thread(manual_retry_evidence, artifact, manual))
+            if retry or retry_unit == key:
+                recovery.update(await asyncio.to_thread(manual_retry_evidence, artifact, retry or manual))
             draft = await prepare(job, recovery=recovery or None)
             update(key, status="queued")
             title = f"{manifest['output_title']} · {job['filename']}"
@@ -1561,7 +1566,28 @@ async def execute_parallel_build(task, artifact, service, tool, phase, update, *
     try:
         # A catalog refresh always shares the protected primary session.
         catalog = await catalog_for(partial(service, solidworks_worker=1))
-        parts = await asyncio.gather(*(build(job, job["id"]) for job in manifest["parts"]))
+        jobs = {job["id"]: job for job in manifest["parts"]}
+        context = copy_context()
+        runs = {key: asyncio.create_task(build(job, key)) for key, job in jobs.items()}
+
+        def restart(key, evidence, generation):
+            # Inherit the build's model and activity context, not the HTTP request's.
+            retry = {"sourceId": task["id"], "unit": key, "evidence": evidence, "generation": generation}
+            runs[key] = context.run(asyncio.create_task, build(jobs[key], key, retry=retry))
+
+        ACTIVE_PART_RETRIES[task["id"]] = restart
+        try:
+            # A click replaces a failed run while the previous set is being awaited.
+            while pending := [run for run in runs.values() if not run.done()]:
+                await asyncio.wait(pending)
+            parts = [run.result() for run in runs.values()]
+        finally:
+            ACTIVE_PART_RETRIES.pop(task["id"], None)
+            pending = [run for run in runs.values() if not run.done()]
+            for run in pending:
+                run.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
         if None in parts:
             if retry_unit and any(p["id"] != retry_unit and p["id"] not in pins for p in manifest["parts"]):
                 raise HTTPException(422, "仍有零件未完成，请在对应零件上重试。已完成的零件将保留。")
