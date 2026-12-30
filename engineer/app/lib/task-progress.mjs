@@ -17,6 +17,20 @@ export function hasNativeMotion(task) {
   return hasDesignMotion(task) || nativeMotionRuns(task).some(run => run.driver && run.frames?.length > 1);
 }
 
+export function deliveredModelFile(task, part, resultFiles) {
+  if (task.status !== "completed" || !task.result) return;
+  const files = resultFiles.filter(file => ["sldprt", "sldasm"].includes(file.kind));
+  if (part.id === "_model") return files[0];
+  const kind = part.id === "_assembly" ? "sldasm" : "sldprt";
+  const state = task.parallelProgress?.[part.id];
+  const normalize = path => path.replaceAll("\\", "/").toLowerCase();
+  const candidates = files.filter(file => file.kind === kind);
+  if (state?.savedPath) return candidates.find(file => normalize(file.path) === normalize(state.savedPath));
+  // Older tasks may only identify a part by filename. Never guess between duplicates.
+  const matches = candidates.filter(file => normalize(file.name) === normalize(state?.filename || part.filename || ""));
+  if (matches.length === 1) return matches[0];
+}
+
 export const taskLabels = {
   superseded: "已由新任务接续", awaiting_input: "待补充", awaiting_confirmation: "待确认",
   queued: "排队中", executing: "执行中", verifying: "校验中", completed: "已完成",

@@ -2631,9 +2631,15 @@ html:has(.resource-page) { scrollbar-gutter: stable; }
   border-radius: var(--radius-md); background: var(--surface-panel);
   color: var(--text-secondary); font-size: var(--font-size-xs);
 }
-.sw-model-params { flex: none; max-height: 46%; overflow-y: auto; padding: var(--space-3); border-top: 1px solid var(--border-default); background: var(--surface-panel); }
-.sw-params-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); margin-bottom: var(--space-2); }
-.sw-params-head strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--font-size-sm); }
+.sw-model-params { flex: none; height: min(42%, 310px); border-top: 1px solid var(--border-default); background: var(--surface-panel); font-size: var(--font-size-sm); }
+.sw-model-params .dock-title { flex: none; }
+.sw-model-params .dock-title strong { min-width: 0; margin-right: auto; }
+.sw-model-params .dock-title .ui-icon-button { flex: none; }
+.sw-model-params .entity-properties { padding-bottom: 6px; }
+.sw-model-params .entity-properties summary { font-weight: 500; color: var(--text-primary); }
+.sw-model-params dt { color: var(--text-secondary); overflow-wrap: anywhere; }
+.sw-model-params dd { margin: 0; font-variant-numeric: tabular-nums; }
+.sw-model-params dd small { display: block; color: var(--text-secondary); }
 .sw-model-view > .sw-note { flex: none; padding: var(--space-2) var(--space-3); border-top: 1px solid var(--border-subtle); }
 .model p.model-pick-hint { inset: auto 12px 12px auto; color: var(--text-tertiary); font-size: var(--font-size-xs); }
 

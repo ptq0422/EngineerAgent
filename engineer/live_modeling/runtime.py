@@ -12,6 +12,7 @@ from starlette.exceptions import HTTPException
 from starlette.responses import FileResponse, StreamingResponse
 from starlette.routing import Route
 
+from agent_models import REQUEST_MODEL, RequestModel
 from solidworks_background import solidworks_task
 from solidworks_tools import fetch_catalog
 from .agent import Turn
@@ -26,6 +27,9 @@ log = logging.getLogger(__name__)
 class Request(BaseModel):
     user_id: UUID
     action: Literal["start", "send", "stop", "close", "inspect"]
+    web_search: bool = True
+    model_profile: str | None = None
+    model_config_override: RequestModel | None = Field(default=None, repr=False)
     session: UUID | None = None
     text: str = Field(default="", max_length=4000)
     directory: str | None = None
@@ -61,6 +65,7 @@ class Session:
         self.generation = 0
         self.saving = False
         self.usage = None
+        self.web_sources = []
 
     def publish(self, status=None):
         if status is not None:
@@ -70,7 +75,7 @@ class Session:
 
     def state(self):
         return dict(session=str(self.id), status=self.status, busy=self.busy, saving=self.saving,
-                    contextUsage=self.usage, restored=[t.query for t in self.part.inherited[-5:]],
+                    webSources=self.web_sources, contextUsage=self.usage, restored=[t.query for t in self.part.inherited[-5:]],
                     saved=bool(self.part.remembered and (self.part.remembered.mesh or self.part.remembered.notes
                                                         or self.part.inherited)),
                     directory=str(self.part.output.parent) if self.part.output else None,
@@ -116,7 +121,9 @@ class Session:
             self.saving = False
             self.publish()
 
-    async def execute(self, text, pick=None, images=None, documents=None):
+    async def execute(self, text, pick=None, images=None, documents=None, model=None, web_search=True):
+        self.web_sources = []
+        token = REQUEST_MODEL.set(model)
         self.busy = True
         self.publish("正在更新模型…")
         try:
@@ -126,7 +133,7 @@ class Session:
                 await self.part.save()
             else:
                 self.turn = Turn(self.part, pick, images, documents, owner=self.owner,
-                                 data_dir=self.host.folder.parent, thread=self.thread)
+                                 data_dir=self.host.folder.parent, thread=self.thread, web_search=web_search)
                 await self.turn.run(text)
             self.status = "已保存" if text in ("保存", "save") else ""
             if self.turn and self.turn.notices:
@@ -149,6 +156,13 @@ class Session:
                 while not self.queue.empty():
                     self.queue.get_nowait()
         finally:
+            REQUEST_MODEL.reset(token)
+            if self.turn and self.turn.research:
+                research = self.turn.research
+                self.web_sources = [{k: hit.get(k) for k in ("title", "url", "host", "date", "official")}
+                                    for hit in list(research.hits.values())[:8]]
+                if research.warnings:
+                    self.status = " · ".join(filter(None, (self.status, research.warnings[0])))
             if self.turn and self.turn.usage:
                 self.usage = self.turn.usage
             self.turn = None
@@ -305,7 +319,8 @@ class LiveModeling:
             elif s.queue.full():
                 raise HTTPException(429, "等待执行的指令过多")
             else:
-                s.queue.put_nowait((s.generation, text, picks, body.images, body.documents))
+                s.queue.put_nowait((s.generation, text, picks, body.images, body.documents,
+                                     REQUEST_MODEL.get(), body.web_search))
                 s.busy = True
                 s.publish()
         return s.state()

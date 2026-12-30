@@ -14,25 +14,31 @@ const LOADING_MODEL = "正在加载三维模型…";
 
 // SolidWorks 的 glTF 节点名与零部件实例名不一定逐字相同：先按全名匹配，
 // 再按去掉实例序号的基名匹配，且只在基名唯一时才认定，避免 bracket-1/-2 混淆。
-function componentName(object, components) {
-  const chain = [];
-  for (let node = object; node; node = node.parent) if (node.name) chain.push(node.name);
-  if (!chain.length) return "";
-  if (!components?.length) return chain[0];
-  for (const raw of chain) {
-    const key = clean(raw);
-    const exact = components.find(item => clean(item.name) === key);
-    if (exact) return exact.name;
+function componentIndex(instances) {
+  const exact = new Map(), unique = new Map();
+  for (const item of instances || []) {
+    const key = clean(item.name), base = withoutInstance(key);
+    exact.set(key, item);
+    unique.set(base, unique.has(base) ? null : item);
   }
-  for (const raw of chain) {
-    const key = withoutInstance(clean(raw));
-    const matches = components.filter(item => withoutInstance(clean(item.name)) === key);
-    if (matches.length === 1) return matches[0].name;
-  }
-  return chain[0];
+  return mesh => {
+    const chain = [];
+    for (let node = mesh; node; node = node.parent) {
+      const name = node.userData?.name || node.name;
+      if (!name) continue;
+      const item = exact.get(clean(name));
+      if (item) return item;
+      chain.push(name);
+    }
+    for (const name of chain) {
+      const item = unique.get(withoutInstance(clean(name)));
+      if (item) return item;
+    }
+    return { name: chain[0] || "" };
+  };
 }
 
-export default function ModelPreview({ url, format = "sample", components, partName, selected, onSelect, rememberView = false, onStatusChange, live = false }) {
+export default function ModelPreview({ url, format = "sample", partName, selected, onSelect, rememberView = false, onStatusChange, live = false }) {
   const assetUrl = live ? null : url;
   const updateMesh = useRef(null);
   const host = useRef(null);
@@ -212,12 +218,17 @@ export default function ModelPreview({ url, format = "sample", components, partN
     // 点选：只在按下与抬起几乎同位时才算点击，拖动旋转不会误选。
     function enablePicking(model, frame) {
       const marked = new THREE.MeshStandardMaterial({ color: "#f2a93b", emissive: "#5c3600", roughness: 0.45 });
-      const picks = [];
-      model.traverse(object => {
-        if (!object.isMesh) return;
-        picks.push({ mesh: object, name: partName || componentName(object, components), material: object.material });
+      const resolve = componentIndex(model.userData?.swInstances);
+      const meshes = [], byMesh = new Map(), groups = new Map();
+      model.traverse(mesh => {
+        if (!mesh.isMesh) return;
+        const item = partName ? { name: partName } : resolve(mesh);
+        meshes.push(mesh);
+        byMesh.set(mesh, item);
+        if (!groups.has(item.name)) groups.set(item.name, []);
+        groups.get(item.name).push({ mesh, material: mesh.material });
       });
-      if (!picks.length) return;
+      if (!meshes.length) { marked.dispose(); return; }
       const raycaster = new THREE.Raycaster();
       const pointer = new THREE.Vector2();
       const canvas = renderer.domElement;
@@ -234,17 +245,19 @@ export default function ModelPreview({ url, format = "sample", components, partN
         const rect = canvas.getBoundingClientRect();
         pointer.set((event.clientX - rect.left) / rect.width * 2 - 1, -((event.clientY - rect.top) / rect.height) * 2 + 1);
         raycaster.setFromCamera(pointer, camera);
-        const hit = raycaster.intersectObjects(picks.map(pick => pick.mesh), false)[0];
-        const name = hit ? picks.find(pick => pick.mesh === hit.object)?.name : "";
-        highlight.current?.(name || null);
-        select.current?.(name || "");
+        const hit = raycaster.intersectObjects(meshes, false)[0];
+        const item = hit && byMesh.get(hit.object);
+        highlight.current?.(item?.name || null);
+        select.current?.(item?.name || "", item);
       };
       canvas.addEventListener("pointerdown", down);
       canvas.addEventListener("pointerup", up);
+      let highlighted;
       highlight.current = name => {
-        for (const pick of picks) {
-          pick.mesh.material = name && pick.name === name ? marked : pick.material;
-        }
+        if (highlighted === name) return;
+        for (const pick of groups.get(highlighted) || []) pick.mesh.material = pick.material;
+        if (name) for (const pick of groups.get(name) || []) pick.mesh.material = marked;
+        highlighted = name;
         draw();
       };
       frame.updateMatrixWorld(true);
@@ -270,7 +283,7 @@ export default function ModelPreview({ url, format = "sample", components, partN
       renderer.dispose();
       renderer.domElement.remove();
     };
-  }, [assetUrl, format, components, partName, rememberView, live]);
+  }, [assetUrl, format, partName, rememberView, live]);
 
   useEffect(() => {
     if (!live) return;

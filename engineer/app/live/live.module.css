@@ -122,3 +122,12 @@
   .messages li { -webkit-line-clamp: 1; padding: 5px 10px; font-size: 12px; flex-shrink: 0; }
   .files { top: 14px; left: 14px; }
 }
+
+.bar .attach[aria-pressed=true] { color: #125ebe; background: #e8f2ff; }
+.bar .attach svg { width: 21px; height: 21px; }
+.sources { position: absolute; bottom: calc(100% + 12px); left: 0; max-width: 100%; max-height: 28vh; overflow: auto; background: white; border-radius: 12px; }
+.sources:empty { display: none; }
+.sources details { margin: 0; padding: 8px 12px; font-size: 13px; }
+@media (max-width:600px) {
+  .bar:has(.images) .sources { bottom: calc(100% + 75px); }
+}

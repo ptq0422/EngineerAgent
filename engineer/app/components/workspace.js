@@ -26,7 +26,7 @@ import Button from "./ui/button";
 import IconButton from "./ui/icon-button";
 import { LiveActivity, OpenPartPreview, OpenPreview, markThreadRunning } from "../lib/chat-context";
 import { liveModelEntries, solidWorksResultFiles } from "./solidworks-result";
-import { currentTask, hasNativeMotion, replanningUnit } from "../lib/task-progress.mjs";
+import { currentTask, deliveredModelFile, hasNativeMotion, replanningUnit } from "../lib/task-progress.mjs";
 import { WorkspaceBrowser, LocalFileContent } from "./workspace-browser";
 import { commitConversationDraft, conversationScope, conversationsKey, conversationTitle, restoreConversations,
   startConversationDraft, updateConversation } from "../lib/conversation-state.mjs";
@@ -35,7 +35,7 @@ import ThemeToggle from "./theme-toggle";
 import { WorkbenchBrand } from "./workbench-navigation";
 import DesktopApps from "./desktop-apps";
 import WorkbenchPanel from "./workbench-panel";
-import { FilePreviewDialog } from "./file-preview";
+import { FilePreviewDialog, RemoteFilePreview } from "./file-preview";
 import useCadAnalysis from "../hooks/use-cad-analysis";
 import useWorkspaceFiles from "../hooks/use-workspace-files";
 import useCadDocument from "../hooks/use-cad-document";
@@ -127,9 +127,9 @@ function Preview({ references, threadTasks, active, setActive, local, generatedC
   const [retry, setRetry] = useState(0);
   const inspectorTrigger = useRef(null);
   const fileInput = useRef(null);
-  const drawingUrl = tutorialSample ? "/samples/tutorial-plate.dwg"
+  const drawingUrl = tutorialSample ? "/samples/tutorial-plate.dwg?v=7f815f91"
     : generatedCad ? `/api/cad/${encodeURIComponent(generatedCad)}` : null;
-  const remoteName = tutorialSample ? "矩形孔板.dwg" : `图纸-${generatedCad}.dwg`;
+  const remoteName = tutorialSample ? "M15-K 三轴数控铣床 · 零位总装三视图.dwg" : `图纸-${generatedCad}.dwg`;
   useEffect(() => {
     if (!drawingUrl) return;
     const controller = new AbortController();
@@ -245,7 +245,7 @@ function Preview({ references, threadTasks, active, setActive, local, generatedC
         <div ref={playTrigger} inert={playing ? true : undefined} className="asset-title" data-tutorial-target="preview-header">
           <div className="asset-heading">
             <Icon name={partSnapshot ? "block" : empty ? "layers" : isDrawing ? "drawing" : "file"} />
-            {name && <small className="asset-context">{partSnapshot?.motion ? "运动视图" : partSnapshot ? "建模快照" : tutorialSample ? "内置教学示例" : isDrawing ? checked ? `DWG 已回读${issues ? " · " + issues + " 项未通过" : ""}` : "当前图纸" : "当前文件"}</small>}
+            {name && <small className="asset-context">{partSnapshot?.motion ? "运动视图" : partSnapshot?.file ? "模型预览" : partSnapshot ? "建模快照" : tutorialSample ? "内置教学示例" : isDrawing ? checked ? `DWG 已回读${issues ? " · " + issues + " 项未通过" : ""}` : "当前图纸" : "当前文件"}</small>}
             <h2 title={local?.path || name} aria-label={name}>
               <span className="asset-name-start">{nameStart || name || (generatedCad ? "正在加载图纸…" : emptyTitle)}</span>
               {nameEnd && <span className="asset-name-end">{nameEnd}</span>}
@@ -298,6 +298,10 @@ function Preview({ references, threadTasks, active, setActive, local, generatedC
         </section>}
         <div className="viewer" inert={playing ? true : undefined} data-tutorial-target={/\.docx$/i.test(local?.name || "") ? "wps-result-preview" : undefined}>
           {partSnapshot?.motion ? <SolidWorksMotion key={sourceKey} task={partSnapshot.motion} compact /> :
+            partSnapshot?.file ? <RemoteFilePreview key={sourceKey + partSnapshot.file.url}
+              url={partSnapshot.file.url + "&preview=1"} name={partSnapshot.file.name}
+              referencePath={partSnapshot.file.path} onReference={onReference}
+              meshSnapshot={<ModelPreview url={partSnapshot.url} format="stl" rememberView />} /> :
             partSnapshot ? <ModelPreview key={sourceKey} url={partSnapshot.url} format="stl" rememberView /> :
             local ? <LocalFileContent key={sourceKey} entry={local} ModelPreview={ModelPreview} inspector={inspector} displayFilters={cadDisplay} onReference={onReference} /> :
             cad ? (drawingUrl && !remoteFile ? failedUrl === drawingUrl
@@ -618,8 +622,7 @@ function Conversation({ threadId, currentThread, restored, selection, setSelecti
           !(task.plan?.deliveryId && task.id === selectedId))) continue;
       const retrying = replanningUnit(task);
       const motion = (task.status === "verifying" ? task.acceptanceProgress : task.result)?.motionStudies;
-      if (!retrying && motion?.some(run => run.frames.length) && (task.status === "verifying" && !previewChoice ||
-          selectedId === task.id && previewChoice?.partId === "_assembly")) {
+      if (!retrying && motion?.some(run => run.frames.length) && task.status === "verifying" && !previewChoice) {
         return { key: task.id + ":motion", name: task.plan.outputTitle, motion: task };
       }
       for (const part of liveModelEntries(task)) {
@@ -633,7 +636,10 @@ function Conversation({ threadId, currentThread, restored, selection, setSelecti
           key: `${task.id}:${part.id}`, name: part.filename, publishedAt,
           url: `/api/tasks?${new URLSearchParams({ thread: threadId, file: task.id, livePart: part.id, v: preview.version })}`,
         };
-        if (selected) return snapshot;
+        if (selected) {
+          const file = deliveredModelFile(task, part, solidWorksResultFiles(task, threadId));
+          return file ? { ...snapshot, file, name: file.name } : snapshot;
+        }
         latest = snapshot;
       }
     }

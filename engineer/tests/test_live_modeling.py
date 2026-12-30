@@ -1,4 +1,5 @@
 import asyncio
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
@@ -135,4 +136,69 @@ def test_current_branch_context_and_edit(tmp_path, monkeypatch):
         monkeypatch.setattr("live_modeling.agent.run_react", run)
         await Turn(part).run("中心孔")
         assert [s.kind for s in part.head.steps] == ["plate", "hole"]
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("kind", ["create_extruded_profile", "create_cut_profile"])
+def test_spline_points_normalized_before_native_batch(kind):
+    points = [[0, 40], {"x": 24, "y": 42}, [48, 42], [0, 40]]
+    params = dict(entities=[dict(tool="add_spline", params=dict(points=points))])
+    step = Step(kind=kind, params=params)
+    _, compiled, _ = compile_step(step, None, CATALOG)
+    assert compiled["entities"][0]["params"]["points"] == [
+        dict(x=0, y=40), dict(x=24, y=42), dict(x=48, y=42), dict(x=0, y=40)]
+    with pytest.raises(ValueError, match="add_spline"):
+        Step(kind=kind, params=dict(entities=[dict(tool="add_spline", params=dict(points=[[0], [1, 2]]))]))
+
+
+def test_edit_corrects_invalid_batch_and_commits_once(tmp_path, monkeypatch):
+    async def scenario():
+        part = Part(tmp_path, None, lambda *_: None)
+        part.path.write_bytes(b"base")
+        await part.commit([], "", [])
+        part.catalog = CATALOG
+        part.guard = AsyncMock()
+        part.save = AsyncMock()
+        part.preview = AsyncMock(return_value=True)
+        part.read_dimensions = AsyncMock(return_value=[])
+        part.call = AsyncMock(side_effect=[{}, HTTPException(502, "Invalid input: circles.0"), {}, {}])
+
+        async def restore(revision):
+            assert revision is part.head and part.dirty
+            part.dirty = False
+
+        part.restore = AsyncMock(side_effect=restore)
+        batch = json.dumps([PLATE.model_dump(), HOLES.model_dump()])
+
+        async def react(query, prompt, *tools, completed, **kwargs):
+            edit = next(tool for tool in tools if tool.name == "edit_part")
+            args = dict(steps_json=batch, replace_from=0, final=True)
+            await edit.invoke(args)
+            assert completed() is None and not part.dirty
+            part.restore.assert_awaited_once()
+            await edit.invoke(args)
+            assert completed() == "结束"
+
+        monkeypatch.setattr("live_modeling.agent.run_react", react)
+        await Turn(part).run("创建带四角孔的底板")
+        assert part.head.steps == [PLATE, HOLES] and len(part.history) == 2
+        part.save.assert_awaited_once()
+    asyncio.run(scenario())
+
+
+def test_edit_retry_limits_and_document_guard(tmp_path):
+    async def scenario():
+        part = Part(tmp_path, None, lambda *_: None)
+        part.path.write_bytes(b"base")
+        await part.commit([], "", [])
+        turn = Turn(part)
+        for _ in range(3):
+            error = await turn.edit_part("bad json", 0, True)
+            assert error["retryable"] and not turn.failure
+        await turn.edit_part("bad json", 0, True)
+        assert turn.failure
+        part.apply = AsyncMock(side_effect=HTTPException(409, "活动文档已变化"))
+        turn = Turn(part)
+        await turn.edit_part(json.dumps([PLATE.model_dump()]), 0, True)
+        assert turn.failure.status_code == 409 and turn.retries == 0
     asyncio.run(scenario())

@@ -80,7 +80,7 @@ def test_draft_constraints_and_document_only_send(tmp_path):
         assert session.queue.empty()
         await host.control(send("直径,20"))
         item = session.queue.get_nowait()
-        assert "文档" in item[1] and item[-1][0].content == "直径,20"
+        assert "文档" in item[1] and item[4][0].content == "直径,20"
     asyncio.run(scenario())
 
 
@@ -113,4 +113,61 @@ def test_selected_reference_and_undo_history(tmp_path, monkeypatch):
         await Turn(part).decide("检查之前的型号")
         assert "A17" in prompts[0] and "A17" in prompts[1] and "A17" not in prompts[2]
         assert "A17" not in json.dumps(json.loads((tmp_path / (part.history[1].key+".json")).read_text("utf8")))
+    asyncio.run(scenario())
+
+
+def test_live_queued_model_and_web_tools(tmp_path, monkeypatch):
+    from agent_backend import invoke_request
+    from agent_models import REQUEST_MODEL
+
+    async def scenario():
+        host = LiveModeling(tmp_path, None, None, None, None)
+        session = Session(host, uuid4())
+        host.sessions[session.id] = session
+        part = session.part
+        part.folder.mkdir()
+        part.path.write_bytes(b"part")
+        await part.commit([], "", [])
+        session.idle_save = AsyncMock()
+        buf = io.BytesIO()
+        Image.new("RGB", (30, 30)).save(buf, "PNG")
+        picture = dict(name="part.png", data=base64.b64encode(buf.getvalue()).decode())
+        url = "https://example.org/spec"
+        lookup = AsyncMock(return_value={"hits": [dict(title="Spec", url=url, host="example.org")]})
+        monkeypatch.setattr("live_modeling.agent.search_web", lookup)
+        monkeypatch.setattr("live_modeling.agent.fetch_document", AsyncMock(return_value={"content": "26 mm"}))
+        monkeypatch.setattr("live_modeling.agent.web_visuals", AsyncMock(return_value=(
+            [dict(path=url, location="图1", image=picture["data"])], [])))
+        models = []
+
+        async def vision(config, urls, question):
+            models.append(config.model)
+            assert "二维复绘" not in config.instructions
+            return '{"observations":[{"image":1,"detail":"26 mm","evidence":"尺寸","status":"observed"}]}'
+
+        async def react(query, prompt, *tools, **kwargs):
+            available = {tool.name: tool for tool in tools}
+            if REQUEST_MODEL.get()["name"] == "first":
+                await available["search_online"].invoke({"query": "spec"})
+                await available["read_web_document"].invoke({"url": url})
+                await available["inspect_web_images"].invoke({"url": url})
+            else:
+                assert not {"search_online", "read_web_document", "inspect_web_images"} & available.keys()
+            await available["remember_context"].invoke({})
+            return "结束"
+
+        monkeypatch.setattr("document_sources.ask_images", vision)
+        monkeypatch.setattr("live_modeling.agent.run_react", react)
+        for name in ("first", "second"):
+            body = Request(action="send", user_id=session.owner, session=session.id, text="记住参数",
+                           images=[picture], web_search=name == "first",
+                           model_config_override=dict(name=name, url="https://example.org/v1", key="test"))
+            await invoke_request(body, host.control)
+        for enabled in (True, False):
+            await session.execute(*session.queue.get_nowait()[1:])
+            assert "已记住" in session.status
+            assert bool(session.state()["webSources"]) == enabled
+            assert REQUEST_MODEL.get() is None
+        assert models == ["first", "first", "second"]
+        lookup.assert_awaited_once_with("spec")
     asyncio.run(scenario())

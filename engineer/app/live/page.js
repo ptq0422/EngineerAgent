@@ -3,6 +3,8 @@
 import { useEffect, useRef, useState } from "react";
 import { useReferences } from "./references";
 import ModelPreview from "../components/model-preview";
+import Icon from "../components/ui-icon";
+import { WebReferences } from "../components/web-reference";
 import ContextMeter from "../components/agent/context-meter";
 import { readStoredConversation } from "../lib/chat-history.mjs";
 import styles from "./live.module.css";
@@ -26,13 +28,17 @@ function startContext() {
   return { context, messages };
 }
 
-async function control(action, session, text, selection, attachments) {
+async function control(action, session, text, selection, attachments, webSearch) {
+  let modelProfile;
+  if (action === "send") {
+    try { modelProfile = localStorage.getItem("engineering-chat:last-connection"); } catch {}
+  }
   const images = attachments?.filter(item => item.data);
   const documents = attachments?.filter(item => !item.data);
   const picks = selection?.map(({mesh, face, kind, point}) => ({mesh, face, kind, point}));
   const response = await fetch("/api/live", {
     method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ action, session, text, picks, images, documents, ...(action === "start" && startContext()) }),
+    body: JSON.stringify({ action, session, text, picks, images, documents, modelProfile, webSearch, ...(action === "start" && startContext()) }),
     keepalive: action === "close",
   });
   const body = await response.json();
@@ -43,6 +49,7 @@ async function control(action, session, text, selection, attachments) {
 export default function Live() {
   const [state, setState] = useState({});
   const [attempt, retry] = useState(0);
+  const [webSearch, setWebSearch] = useState(true);
   const [text, setText] = useState("");
   const [picked, select] = useState(empty);
   const [messages, setMessages] = useState([]);
@@ -125,7 +132,7 @@ export default function Live() {
     sending.current = true;
     setError("");
     try {
-      await control(stop ? "stop" : "send", state.session, stop ? "" : query, stop ? undefined : picks, stop ? undefined : refs.items);
+      await control(stop ? "stop" : "send", state.session, stop ? "" : query, stop ? undefined : picks, stop ? undefined : refs.items, webSearch);
       if (!stop) {
         const message = { id: ++sequence.current, query, attachments: refs.items, kind: picks.map(p => labels[p.kind]).join("·") };
         setMessages(items => [...items.slice(-4), message]);
@@ -155,7 +162,11 @@ export default function Live() {
       </li>)}
     </ol>
     <form className={styles.bar} onSubmit={e => { e.preventDefault(); send(stop); }}>
+      <div className={styles.sources}><WebReferences sources={state.webSources} /></div>
       {refs.button}
+      <button type="button" className={styles.attach} aria-label="联网搜索" aria-pressed={webSearch}
+        title={webSearch ? "联网搜索已开启，按需搜索" : "开启后按需联网搜索"}
+        onClick={() => setWebSearch(value => !value)}><Icon name="web" /></button>
       {refs.strip}
       <div className={styles.field}>
         {picks.length > 0 && <div className={styles.picks}>

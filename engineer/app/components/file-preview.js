@@ -72,22 +72,23 @@ function PdfPreview({ data, page, onPageChange, loading }) {
   </section>;
 }
 
-function SavedModelPreview({ snapshotUrl, name, data, error, onRetry, onReference, referencePath }) {
+function SavedModelPreview({ snapshotUrl, meshSnapshot, name, data, error, onRetry, onReference, referencePath }) {
   const [image, setImage] = useState("loading");
   const [modelStatus, setModelStatus] = useState(null);
   const model = data?.format === "stl" || data?.format === "glb";
-  const ready = model && modelStatus === "" && image !== "loading";
+  const ready = model && modelStatus === "";
   const failure = error || modelStatus || (data && !model ? "预览服务未返回三维模型。" : "");
   return <section className="saved-model-preview" aria-label="保存的三维模型">
     {model && <div className="saved-model-interactive" aria-hidden={!ready}>
-      <SwModelView url={data.url} format={data.format} source={data.source} name={name}
+      <SwModelView key={data.url} url={data.url} format={data.format} source={data.source} name={name}
         referencePath={referencePath} onReference={onReference} onStatusChange={setModelStatus} />
     </div>}
     {!ready && <div className="saved-model-poster">
-      {image !== "missing" && <img src={snapshotUrl} alt={`${name} 的保存快照`}
-        onLoad={() => setImage("ready")} onError={() => setImage("missing")} />}
+      {meshSnapshot || (image !== "missing" && <img src={snapshotUrl} alt={`${name} 的保存快照`}
+        onLoad={() => setImage("ready")} onError={() => setImage("missing")} />)}
       <div className="saved-model-status" role="status">
-        <span>{failure ? (image === "ready" ? `已保留快照，${failure}` : failure)
+        <span>{meshSnapshot ? failure || "正在后台加载实际三维网格…"
+          : failure ? (image === "ready" ? `已保留快照，${failure}` : failure)
           : image === "ready" ? "正在显示保存快照，交互模型在后台加载…" : "正在加载三维模型…"}</span>
         {failure && <Button size="sm" onClick={onRetry}>重试</Button>}
       </div>
@@ -95,7 +96,7 @@ function SavedModelPreview({ snapshotUrl, name, data, error, onRetry, onReferenc
   </section>;
 }
 
-export function RemoteFilePreview({ url, name, onReference, referencePath, snapshotUrl }) {
+export function RemoteFilePreview({ url, name, onReference, referencePath, snapshotUrl, meshSnapshot }) {
   const [index, setIndex] = useState(0);
   const [data, setData] = useState(null);
   const [error, setError] = useState("");
@@ -138,7 +139,7 @@ export function RemoteFilePreview({ url, name, onReference, referencePath, snaps
     setData(null);
     setRetry(value => value + 1);
   }
-  if (snapshotUrl) return <SavedModelPreview key={retry} snapshotUrl={snapshotUrl} name={name} data={data}
+  if (snapshotUrl || meshSnapshot) return <SavedModelPreview key={retry} snapshotUrl={snapshotUrl} meshSnapshot={meshSnapshot} name={name} data={data}
     error={error} onRetry={retryPreview} onReference={onReference} referencePath={referencePath} />;
   if (error) return <EmptyState icon="alert" title="无法预览文件" description={error}
     action={<Button size="sm" onClick={retryPreview}>重试</Button>} />;
@@ -149,7 +150,7 @@ export function RemoteFilePreview({ url, name, onReference, referencePath, snaps
       /\.slddrw$/i.test(name) ? "正在从 SolidWorks 生成图纸预览…" : "正在准备文件预览…"}
   </p>;
   if (data.format === "stl" || data.format === "glb") {
-    return <SwModelView url={data.url} format={data.format} source={data.source} name={name}
+    return <SwModelView key={data.url} url={data.url} format={data.format} source={data.source} name={name}
       referencePath={referencePath} onReference={onReference} />;
   }
   return <WordPreview data={data} />;

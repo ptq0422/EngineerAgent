@@ -1235,12 +1235,18 @@ def _describe_open_document(
         is_active = _same_document_path(path, active_path)
     elif not path and title and active_title:
         is_active = title == active_title
-    return {
+    info = {
         "title": str(title) if title else None,
         "path": str(path) if path else "",
         "type": type_name,
         "is_active": is_active,
     }
+    if os.environ.get("ENGINEER_SW_PREVIEW") == "1":
+        dirty = adapter._attempt(lambda: adapter._get_attr_or_call(doc, "GetSaveFlag"), default=None)
+        info["dirty"] = bool(dirty) if dirty is not None else None
+        info["stamp"] = adapter._attempt(lambda: adapter._get_attr_or_call(doc, "GetUpdateStamp"), default=None)
+        info["configuration"] = adapter._attempt(lambda: doc.ConfigurationManager.ActiveConfiguration.Name, default=None)
+    return info
 
 
 def _open_documents(adapter: Any, *, strict: bool = False) -> list[dict[str, Any]]:
@@ -2974,9 +2980,11 @@ class SolidWorksIOMixin:
 
         def _get() -> MassProperties:
             """Get mass properties."""
-            adapter._attempt(
-                lambda: adapter.currentModel.ForceRebuild3(False), default=None
-            )
+            # Rebuilding on a preview read dirties the document and invalidates its version.
+            if os.environ.get("ENGINEER_SW_PREVIEW") != "1":
+                adapter._attempt(
+                    lambda: adapter.currentModel.ForceRebuild3(False), default=None
+                )
 
             # Primary: Extension.CreateMassProperty() object API (most detailed)
             mass_props = adapter._attempt(

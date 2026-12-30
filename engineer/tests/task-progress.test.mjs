@@ -1,11 +1,33 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { motionReport } from "../app/lib/motion-report.mjs";
-import { currentTask, messageBatches, drawingOwner, replanningUnit, retryRequest, solidWorksAcceptanceState, solidWorksAssemblyChecks,
+import { currentTask, deliveredModelFile, messageBatches, drawingOwner, replanningUnit, retryRequest, solidWorksAcceptanceState, solidWorksAssemblyChecks,
   taskStages, taskState, unresolvedRequirements, visibleParallelProgress } from "../app/lib/task-progress.mjs";
 
 const events = (...statuses) => statuses.map(status => ({ status }));
 const drawing = (cadId, kind = "create") => ({ kind, status: "completed", result: { cadId } });
+
+test("task previews use only the matching delivered model after completion", () => {
+  const files = [
+    { kind: "sldasm", name: "A.SLDASM", path: "C:/A.SLDASM" },
+    { kind: "sldprt", name: "P.SLDPRT", path: "C:/old/P.SLDPRT" },
+    { kind: "sldprt", name: "P.SLDPRT", path: "C:/new/P.SLDPRT" },
+  ];
+  const part = { id: "p", filename: "P.SLDPRT" };
+  const task = { status: "completed", result: {}, parallelProgress: {
+    p: { savedPath: "c:\\new\\P.sldprt" }, _assembly: { savedPath: "C:/A.SLDASM" },
+  } };
+  for (const status of ["executing", "verifying", "interrupted", "failed"]) {
+    assert.equal(deliveredModelFile({ ...task, status }, part, files), undefined);
+  }
+  assert.equal(deliveredModelFile(task, part, files), files[2]);
+  assert.equal(deliveredModelFile(task, { id: "_assembly" }, files), files[0]);
+  assert.equal(deliveredModelFile(task, { id: "_model" }, files.slice(1)), files[1]);
+  assert.equal(deliveredModelFile(task, part, files.slice(0, 2)), undefined);
+  delete task.parallelProgress.p;
+  assert.equal(deliveredModelFile(task, part, files), undefined);
+  assert.equal(deliveredModelFile(task, part, files.slice(0, 2)), files[1]);
+});
 
 test("SolidWorks retry submits a versioned request for the chosen target only", () => {
   const task = { id: "old", thread: "chat", kind: "solidworks_mcp", status: "failed",

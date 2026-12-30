@@ -119,7 +119,7 @@ export function isPlanning(run) {
   return Boolean(run?.requirementsPreview || run?.planning);
 }
 
-export default function ToolCallList({ run, model, setRun, label, progress = false, children }) {
+export default function ToolCallList({ run, model, setRun, label, progress = false, children = null }) {
   const id = run?.id;
   const activityId = run?.activityId ?? id;
   const running = run?.status === "running";

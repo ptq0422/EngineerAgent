@@ -2,7 +2,7 @@
 import json
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, PositiveFloat, TypeAdapter
+from pydantic import BaseModel, ConfigDict, Field, PositiveFloat, TypeAdapter, model_validator
 
 from solidworks_tools import validate_arguments
 
@@ -36,6 +36,31 @@ class Step(Params):
     kind: Literal["picked", "plate", "corners", "hole", "round", "create_extruded_profile",
                   "create_cut_profile", "create_hole_group", "add_fillet", "set_dimension"]
     params: dict
+
+    @model_validator(mode="after")
+    def normalize_splines(self):
+        if self.kind not in ("create_extruded_profile", "create_cut_profile"):
+            return self
+        entities = self.params.get("entities")
+        if not isinstance(entities, list):
+            return self
+        for index, entity in enumerate(entities):
+            if not isinstance(entity, dict) or entity.get("tool") != "add_spline":
+                continue
+            params = entity.get("params")
+            points = params.get("points") if isinstance(params, dict) else None
+            field = f"entities[{index}].add_spline.points"
+            if not isinstance(points, list) or len(points) < 2:
+                raise ValueError(f"{field} 至少需要两个二维坐标点")
+            normalized = []
+            for i, point in enumerate(points):
+                if isinstance(point, (list, tuple)) and len(point) == 2:
+                    point = {"x": point[0], "y": point[1]}
+                if not isinstance(point, dict) or not all(type(point.get(k)) in (int, float) for k in ("x", "y")):
+                    raise ValueError(f'{field}[{i}] 需要数值坐标，例如 {{"x": 0, "y": 40}}')
+                normalized.append(point)
+            params["points"] = normalized
+        return self
 
 
 class Edit(Params):
@@ -105,5 +130,6 @@ replace_from=0 追加。改长宽、孔径等无驱动尺寸时，replace_from=�
 厚度优先用 set_dimension 参数 name(真实 full_name),value，replace_from=0。
 其他轮廓可用 create_extruded_profile/create_cut_profile，参数 sketch:{plane:'Front Plane'},
 entities:[{tool:'add_circle',params:{center_x,center_y,radius}}],feature:{depth}。
+样条使用 add_spline，params.points 为 [{"x":0,"y":40},{"x":24,"y":42},...]，按轮廓顺序排列。
 可调用 describe_feature 查询原生工具参数，原生 params 是 input_data 内部对象。
 完成本次请求设 final=true。不执行文件操作。无法完成时只给一句简短原因。"""

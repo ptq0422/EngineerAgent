@@ -40,7 +40,7 @@ async def read_documents(documents, data_dir, owner, query):
             raise ValueError(f"{doc.name} 没有可读的正文或图片")
         if images:
             try:
-                rows = await read_visual_sources(images, query, cad_drawing=True)
+                rows = await read_visual_sources(images, query)
             except HTTPException:
                 if not doc.content.strip():
                     raise
@@ -69,7 +69,7 @@ def decode(image):
 
 async def observe(images, text):
     prepared = await asyncio.to_thread(lambda: [decode(image) for image in images])
-    rows = await read_visual_sources(prepared, text, cad_drawing=True)
+    rows = await read_visual_sources(prepared, text)
     if not rows or not any(row["status"] == "observed" for row in rows):
         raise ValueError("没有识别到可靠的图像信息，请换一张清晰的参考图")
     return rows

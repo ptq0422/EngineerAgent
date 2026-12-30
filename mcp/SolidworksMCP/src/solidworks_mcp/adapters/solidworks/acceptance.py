@@ -11,6 +11,7 @@ whole inspection.
 
 from __future__ import annotations
 
+import os
 from typing import Any, cast
 
 from .. import sw_type_info as _sw_type_info
@@ -48,7 +49,8 @@ def _component_mass(adapter: Any, doc: Any) -> dict[str, Any] | None:
         ``moment_of_inertia`` (nine values, kg·m², about the centre of
         mass); ``None`` when neither API could be read.
     """
-    adapter._attempt(lambda: doc.ForceRebuild3(False), default=None)
+    if os.environ.get("ENGINEER_SW_PREVIEW") != "1":
+        adapter._attempt(lambda: doc.ForceRebuild3(False), default=None)
 
     mass_props = adapter._attempt(
         lambda: doc.Extension.CreateMassProperty(), default=None

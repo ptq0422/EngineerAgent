@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field
 from starlette.exceptions import HTTPException
 
 from file_preview import solidworks_document
+from sw_preview_session import PREVIEWS
 
 logger = logging.getLogger(__name__)
 
@@ -68,7 +69,7 @@ async def run_operation(body: SolidWorksAcceptanceRequest, service, tool):
     if body.op == "interference" and not assembly:
         raise HTTPException(422, "干涉检查需要装配体（.sldasm）。")
 
-    async with solidworks_document(path, service, tool) as (call, _opened, _directory):
+    async def read(call):
         result = {"op": body.op, "path": str(path), "kind": kind,
                   "target": body.component if assembly else None}
         if body.op == "components":
@@ -96,3 +97,11 @@ async def run_operation(body: SolidWorksAcceptanceRequest, service, tool):
         if body.op in {"inspect", "dimensions"}:
             result["dimensions"] = (await call("list_model_dimensions")).get("data") or []
         return result
+    if body.op == "inspect":
+        async def inspect(call, folder):
+            result = await read(call)
+            return result, [result.get("file_path")]
+
+        return await PREVIEWS.read(path, service, tool, ("inspect", body.component), inspect)
+    async with solidworks_document(path, service, tool) as (call, _, _folder):
+        return await read(call)

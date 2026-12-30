@@ -1,4 +1,5 @@
 import { callLocalAgent, localRequest, localUser } from "../../lib/local-agent";
+import { cookieName, getConnections, presetModel, resolveConnection } from "../../lib/connections";
 import { liveLocation, locationSettings } from "./location";
 
 export const runtime = "nodejs";
@@ -26,7 +27,21 @@ export async function POST(request) {
     return user.reply({ error: error.code ? "无法访问工程文件夹或零件" : error.message }, 422);
   }
   const { action, session, text, pick, picks, images, documents } = body;
-  const result = await callLocalAgent("/live", { action, session, text, pick, picks, images, documents, ...location, user_id: user.id }, request.signal);
+  const model = {};
+  if (action === "send" && typeof body.modelProfile === "string" && body.modelProfile.startsWith("model:")) {
+    const id = body.modelProfile.slice(6);
+    const preset = presetModel(id);
+    if (preset) model.model_profile = preset;
+    else {
+      const connection = resolveConnection(getConnections(request.cookies.get(cookieName)?.value), "model", id);
+      if (!connection?.url || !connection.name || !connection.key) return user.reply({ error: "模型 API 配置不完整。" }, 400);
+      model.model_config_override = connection;
+    }
+  }
+  const result = await callLocalAgent("/live", {
+    action, session, text, pick, picks, images, documents, ...location, user_id: user.id,
+    web_search: body.webSearch !== false, ...model,
+  }, request.signal);
   return user.reply(result.data, result.status);
 }
 

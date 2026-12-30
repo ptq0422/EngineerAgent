@@ -31,45 +31,46 @@ function Table({ caption, note, head, rows }) {
   </table>;
 }
 
-function MassTable({ mass }) {
-  if (!mass) return null;
-  const rows = [
-    ["质量", num(mass.mass_kg, 6), "kg"],
-    ["体积", num(mass.volume_mm3), "mm³"],
-    ["表面积", num(mass.surface_area_mm2), "mm²"],
-    ["重心", vector(mass.center_of_mass_mm), "mm"],
-  ];
-  for (const key of moments) {
-    const value = mass.moments_kg_mm2?.[key];
-    if (typeof value === "number") rows.push([`惯性矩 ${key}`, num(value, 2), "kg·mm²"]);
+function Properties({ title, rows, expanded = false }) {
+  if (!rows.length) return null;
+  return <details className="entity-properties" open={expanded}>
+    <summary>{title}</summary>
+    <dl>{rows.map(([label, value, note], index) => <div key={index}>
+      <dt>{label}</dt><dd>{value}{note && <small>{note}</small>}</dd>
+    </div>)}</dl>
+  </details>;
+}
+
+function ModelProperties({ data }) {
+  const { mass, bounding_box_mm: box, properties, dimensions } = data;
+  const basic = mass ? [
+    ["质量", num(mass.mass_kg, 6) + " kg"],
+    ["体积", num(mass.volume_mm3) + " mm³"],
+    ["表面积", num(mass.surface_area_mm2) + " mm²"],
+    ["重心", vector(mass.center_of_mass_mm) + " mm", "模型坐标系"],
+  ] : [];
+  const inertia = moments.filter(key => typeof mass?.moments_kg_mm2?.[key] === "number")
+    .map(key => [key, num(mass.moments_kg_mm2[key], 2) + " kg·mm²"]);
+  const bounds = Array.isArray(box?.size) ? axes.map((axis, i) => [
+    axis + " 方向", num(box.size[i]) + " mm", num(box.min?.[i]) + " 至 " + num(box.max?.[i]) + " mm",
+  ]) : [];
+  const custom = Object.entries(properties ?? {}).map(([name, entry]) =>
+    [name, entry?.resolved || entry?.value || "—", entry?.resolved && entry.value !== entry.resolved && entry.value]);
+  const sizes = (dimensions || []).map(row => {
+    const value = typeof row.value_mm === "number" ? num(row.value_mm, 4) + " mm"
+      : typeof row.value_deg === "number" ? num(row.value_deg, 4) + "°" : num(row.value, 4) + "（文档单位）";
+    return [row.full_name || "—", value, [row.feature, row.read_only ? "只读" : "可编辑"].filter(Boolean).join(" · ")];
+  });
+  if (!(basic.length || bounds.length || custom.length || sizes.length)) {
+    return <p className="sw-note">没有可读的参数，请检查零部件是否已还原。</p>;
   }
-  return <Table caption="质量与重心" note="重心为模型坐标系" head={["项目", "数值", "单位"]} rows={rows} />;
-}
-
-function BoxTable({ box }) {
-  if (!box || !Array.isArray(box.size)) return null;
-  return <Table caption="包围盒" note="模型坐标系，mm"
-    head={["方向", "最小", "最大", "尺寸"]}
-    rows={axes.map((axis, index) => [axis, num(box.min?.[index]), num(box.max?.[index]), num(box.size[index])])} />;
-}
-
-function PropertyTable({ properties }) {
-  const entries = Object.entries(properties ?? {});
-  if (!entries.length) return null;
-  return <Table caption="自定义属性" note="文件级" head={["属性名", "值", "计算值"]}
-    rows={entries.map(([name, entry]) => [name, entry?.value || "—", entry?.resolved || "—"])} />;
-}
-
-function DimensionTable({ dimensions }) {
-  if (!dimensions?.length) return null;
-  return <Table caption="尺寸" note={`共 ${dimensions.length} 项`}
-    head={["尺寸名", "所属特征", "数值", "单位", "只读"]}
-    rows={dimensions.map(row => {
-      const [value, unit] = typeof row.value_mm === "number" ? [row.value_mm, "mm"]
-        : typeof row.value_deg === "number" ? [row.value_deg, "°"]
-          : [row.value, "文档单位"];
-      return [row.full_name || "—", row.feature || "—", num(value, 4), unit, row.read_only ? "是" : "否"];
-    })} />;
+  return <>
+    <Properties title="质量与重心" rows={basic} expanded />
+    <Properties title="包围盒 · 模型坐标系" rows={bounds} expanded />
+    <Properties title={"尺寸 · " + sizes.length} rows={sizes} expanded={!basic.length && !bounds.length} />
+    <Properties title="自定义属性" rows={custom} expanded={!basic.length && !sizes.length} />
+    <Properties title="惯性矩" rows={inertia} />
+  </>;
 }
 
 function InterferenceTable({ interference }) {
@@ -91,19 +92,11 @@ function InterferenceTable({ interference }) {
   </section>;
 }
 
-// 验收读取结果：后端返回哪几段就渲染哪几段，全部用表格呈现。
+
 export default function SwParameterTable({ data, loading, error, onRetry, empty = "尚未读取参数。" }) {
   if (error) return <EmptyState icon="alert" title="读取失败" description={error}
     action={onRetry && <Button size="sm" icon="refresh" onClick={onRetry}>重试</Button>} />;
-  if (loading) return <p className="sw-note" role="status"><span className="progress-spinner" aria-hidden="true" />正在通过 SolidWorks COM 读取…</p>;
+  if (loading) return <p className="sw-note" role="status"><span className="progress-spinner" aria-hidden="true" />正在读取质量、属性和尺寸…</p>;
   if (!data) return <p className="sw-note">{empty}</p>;
-  const sections = [
-    <InterferenceTable key="interference" interference={data.interference} />,
-    <MassTable key="mass" mass={data.mass} />,
-    <BoxTable key="box" box={data.bounding_box_mm} />,
-    <PropertyTable key="properties" properties={data.properties} />,
-    <DimensionTable key="dimensions" dimensions={data.dimensions} />,
-  ].filter(Boolean);
-  if (!sections.length) return <p className="sw-note">该零部件没有可读的参数，可能已被压缩或轻化。请先在 SolidWorks 中还原。</p>;
-  return <div className="sw-tables">{sections}</div>;
+  return data.interference ? <InterferenceTable interference={data.interference} /> : <ModelProperties data={data} />;
 }

@@ -7,7 +7,7 @@ import json
 import logging
 import shutil
 import subprocess
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from itertools import islice
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -29,6 +29,7 @@ from starlette.exceptions import HTTPException
 from starlette.responses import JSONResponse, Response
 
 from office_documents import validate_office_archive
+from sw_preview_session import PREVIEWS
 
 logger = logging.getLogger(__name__)
 SOLIDWORKS_DOCUMENTS = {"sldprt", "sldasm", "slddrw"}
@@ -138,7 +139,7 @@ def office_preview(path, kind, sheet):
 
 
 @asynccontextmanager
-async def solidworks_document(path, service, tool):
+async def solidworks_document(path, service, tool, *, client=None):
     """Make `path` the active SolidWorks document, then restore what was active.
 
     Yields ``(call, opened, directory)``: a tool wrapper that raises on a failed
@@ -150,9 +151,8 @@ async def solidworks_document(path, service, tool):
     with TemporaryDirectory(prefix="engineer-preview-", ignore_cleanup_errors=True) as directory:
         in_place = kind in SOLIDWORKS_REFERENCED_DOCUMENTS
         opened = path.resolve() if in_place else Path(directory) / f"preview-{uuid4().hex}{path.suffix}"
-        if not in_place:
-            await asyncio.to_thread(shutil.copyfile, path, opened)
-        async with service("solidworks") as client:
+        managed = client is not None
+        async with (nullcontext(client) if managed else service("solidworks")) as client:
             async def call(name, **params):
                 result = await tool(client, name, **({"input_data": params} if params else {}))
                 if result.get("status") == "error" or result.get("success") is False or result.get("error"):
@@ -170,19 +170,39 @@ async def solidworks_document(path, service, tool):
                 return selected[0] if len(selected) == 1 else {}
 
             before = await documents()
+            if not in_place:
+                if managed and any(Path(doc.get("path") or "") == path.resolve() for doc in before):
+                    opened = path.resolve()
+                else:
+                    await asyncio.to_thread(shutil.copyfile, path, opened)
             previous = active(before)
+            initial = {}
             already_open = any(is_opened(doc) for doc in before)
             try:
                 if not already_open:
                     await call("open_model", file_path=str(opened))
                 elif not is_opened(previous):
                     await call("activate_document", title_or_path=str(opened))
-                if not is_opened(active(await documents())):
+                initial = active(await documents())
+                if not is_opened(initial):
                     raise HTTPException(409, "SolidWorks 活动文档已切换，请重试。")
                 yield call, opened, Path(directory)
             finally:
                 try:
-                    if is_opened(active(await documents())):
+                    remaining = await documents()
+                    final = active(remaining)
+                    new_edits = any(
+                        doc.get("dirty") and not any(old.get("path") == doc.get("path") and old.get("dirty")
+                                                     for old in before)
+                        for doc in remaining
+                    )
+                    if managed and not already_open and (
+                        new_edits or final.get("dirty") is not False or final.get("stamp") is None
+                        or final["stamp"] != initial.get("stamp")
+                        or final.get("configuration") != initial.get("configuration")
+                    ):
+                        logger.info("Leaving changed preview document open")
+                    elif is_opened(final):
                         if not already_open:
                             await call("close_model", save=False)
                         if not is_opened(previous):
@@ -236,26 +256,42 @@ def glb_has_geometry(path):
     return True
 
 
+def mesh_with_inventory(data, instances):
+    """Bundle the picking index without a second request or a large response header."""
+    length = int.from_bytes(data[12:16], "little")
+    model = json.loads(data[20:20 + length])
+    scene = model["scenes"][model.get("scene", 0)]
+    scene.setdefault("extras", {})["swInstances"] = [
+        {key: row[key] for key in ("name", "configuration", "fixed", "suppressed") if key in row}
+        for row in instances
+    ]
+    chunk = json.dumps(model, ensure_ascii=False, separators=(",", ":")).encode()
+    chunk += b" " * (-len(chunk) % 4)
+    total = len(data) + len(chunk) - length
+    return b"".join((data[:8], total.to_bytes(4, "little"), len(chunk).to_bytes(4, "little"),
+                     b"JSON", chunk, data[20 + length:]))
+
+
 async def solidworks_preview(path, service, tool, kind, index):
-    drawing = kind == "slddrw"
-    async with solidworks_document(path, service, tool) as (call, _opened, directory):
+    async def export(call, directory):
+        drawing = kind == "slddrw"
         if drawing:
             converted = directory / "preview.pdf"
             await call("export_pdf", file_path=str(converted))
         else:
             # STL first: it resolves lightweight components and builds the
             # tessellation the glTF exporter needs, and it is also the fallback.
-            converted = directory / "preview.stl"
+            converted = directory / f"{uuid4().hex}.stl"
             await call("export_stl", file_path=str(converted))
             mesh = "stl"
-            glb = directory / "preview.glb"
+            glb = converted.with_suffix(".glb")
             try:
                 await call("export_glb", file_path=str(glb))
                 if await asyncio.to_thread(glb_has_geometry, glb):
                     mesh, converted = "glb", glb
                 else:
                     logger.warning("GLB preview export carried no geometry, keeping STL")
-            except HTTPException:
+            except (HTTPException, OSError):
                 logger.warning("GLB preview export failed, keeping STL", exc_info=True)
         if not converted.is_file() or converted.stat().st_size <= 84:
             raise HTTPException(422, "没有可预览的工程图页面。" if drawing else
@@ -264,9 +300,24 @@ async def solidworks_preview(path, service, tool, kind, index):
             raise HTTPException(413, "转换后的预览超过 50 MB 上限。")
         if drawing:
             return JSONResponse(await asyncio.to_thread(pdf_preview, converted, index))
-        return Response(await asyncio.to_thread(converted.read_bytes),
-                        media_type="model/gltf-binary" if mesh == "glb" else "model/stl",
-                        headers={"X-SW-Mesh": mesh, "X-SW-Source": quote(str(path.resolve()))})
+        data = await asyncio.to_thread(converted.read_bytes)
+        refs = []
+        if kind == "sldasm" and mesh == "glb":
+            try:
+                rows = (await call("list_components"))["instances"]
+                refs = [row.get("file_path") for row in rows]
+                packed = await asyncio.to_thread(mesh_with_inventory, data, rows)
+                if len(packed) <= LIMITS[kind]:
+                    data = packed
+            except (HTTPException, KeyError, TypeError, IndexError, ValueError):
+                logger.warning("Component index unavailable, keeping original GLB", exc_info=True)
+        return Response(data, media_type="model/gltf-binary" if mesh == "glb" else "model/stl",
+                        headers={"X-SW-Mesh": mesh, "X-SW-Source": quote(str(path.resolve()))}), refs
+
+    if kind == "slddrw":
+        async with solidworks_document(path, service, tool) as (call, _, directory):
+            return await export(call, directory)
+    return await PREVIEWS.read(path, service, tool, None, export)
 
 
 async def step_preview(path):
