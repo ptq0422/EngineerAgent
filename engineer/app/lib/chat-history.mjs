@@ -28,7 +28,7 @@ export function chatMessages(messages, references = referencesByMessage(messages
     const refs = message.role === "user" ? references.get(message.id) : undefined;
     return {
       role: message.role,
-      content: messageWithReferences(text, refs?.filter(ref => !ref.wpsRole), message.id === currentUserId ? currentUploads : []),
+      content: messageWithReferences(text, refs, message.id === currentUserId ? currentUploads : []),
       cadId: message.metadata?.custom?.cadId,
       ...(message.role === "user" && { requestId: message.id, references: refs }),
     };

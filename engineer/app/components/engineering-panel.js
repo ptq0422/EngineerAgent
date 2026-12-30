@@ -379,7 +379,6 @@ function ResultRow({ task, threadId, currentVersion, onAcceptance }) {
     <span className="result-icon"><Icon name={wps ? "file" : "drawing"} /></span>
     <div className="result-description">
       <div className="result-name" title={name}>{name}</div>
-      {wps && task.result?.draft && <small className="task-warning">草稿 · {task.result.reviewWarnings.length} 项待复核，请查看任务单</small>}
       {!wps && <CadDeliveryStatus task={task} compact />}
       {task.reportOutdated && <small className="task-warning">历史报告，仅适用于修订前的图纸</small>}
       {!wps && <TaskVersion task={task} currentVersion={currentVersion} result showDesktop={cadResult} />}
@@ -388,8 +387,8 @@ function ResultRow({ task, threadId, currentVersion, onAcceptance }) {
     </div>
     <div className="result-actions" data-tutorial-artifact={task.result?.cadId}>
       {wps
-        ? (task.plan.planVersion === 2 && !task.result?.preview ? null : <WorkbenchPreviewButton name={name} path={task.result?.savedPath} url={fileUrl + "&preview=1"}
-            tutorialTarget="wps-result-open" />)
+        ? <WorkbenchPreviewButton name={name} path={task.result?.savedPath} url={fileUrl + "&preview=1"}
+            tutorialTarget="wps-result-open" />
         : <Button variant={cadResult ? "secondary" : "ghost"} size="sm" icon="eye" aria-label={"预览 " + name}
             aria-controls="workbench-preview" onClick={() => openTaskDrawing(task, threadId, name)}>预览</Button>}
       {!wps && <Button icon="task" size="sm" aria-haspopup="dialog" data-tutorial-target="acceptance-open"
@@ -702,27 +701,14 @@ function Plan({ task, threadId, refresh, currentVersion, closeReview, showSucces
         </tr>)}</tbody>
       </table></div>
       : <>
-      {plan.planVersion === 2 && <section aria-label="WPS 编制与检查">
-        <h4>{plan.mode === "revise" ? "修改底稿" : "编制文档"} · {plan.template?.name}</h4>
-        <p>{plan.selectionReason} · {plan.replacements.length} 处编辑</p>
-        {task.result?.quality && <p>{task.result.draft ? "草稿已生成，需复核" : "文件校验通过"} · {task.result.quality.tables} 张表 · {task.result.quality.images} 幅图
-          {task.result.quality.pages ? " · 预览 " + task.result.quality.pages + " 页" : " · 无可用预览"}</p>}
-        {(task.result?.reviewWarnings ?? plan.reviewWarnings)?.length > 0 && <details open>
-          <summary>待核对事项</summary>
-          <ul>{(task.result?.reviewWarnings ?? plan.reviewWarnings).map((warning, i) => <li key={i}>{warning}</li>)}</ul>
-        </details>}
-      </section>}
       {plan.projectSources?.length > 0 && <details><summary>项目资料 · {plan.projectSources.length}</summary>
-        <ul>{plan.projectSources.map(source => <li key={source.id}>{source.id} · {source.path} · {source.section}</li>)}</ul>
+        <ul>{plan.projectSources.map(source => <li key={source.id}>{source.path} · {source.section}</li>)}</ul>
       </details>}
       <section aria-label="设计文档章节"><h4>设计文档章节</h4>
         {plan.replacements.map((row, index) => <details className="wps-section" key={index}>
-          <summary>{row.target && row.target + " · "}{row.section || row.old_text || ({text:"段落", rows:"表格", acceptance:"验收表", image:"插图"})[row.op]}{row.source_ids?.length > 0 && <small>{row.source_ids.join(" · ")}</small>}</summary>
-          <small>{row.target ? row.style : row.old_text ? `模板位置 · ${row.old_text}` : "追加到模板末尾"}</small>
-          {row.rows?.length ? <div className="confirmation-scroll"><table>
-            <caption>从第 {row.row} 行起替换 {row.count} 行</caption>
-            <tbody>{row.rows.map((cells, i) => <tr key={i}>{cells.map((value, j) => <td key={j}>{value}</td>)}</tr>)}</tbody>
-          </table></div> : <p>{row.image_id ? plan.images[row.image_id]?.name : row.new_text || "（清空）"}</p>}
+          <summary>{row.section || row.old_text}{row.source_ids?.length > 0 && <small>{row.source_ids.join(" · ")}</small>}</summary>
+          <small>{row.old_text ? `模板位置 · ${row.old_text}` : "追加到模板末尾"}</small>
+          <p>{row.new_text || "（清空）"}</p>
         </details>)}
       </section>
     </>)}

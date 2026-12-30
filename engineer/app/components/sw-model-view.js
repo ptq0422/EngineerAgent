@@ -9,7 +9,7 @@ import { isAssembly, readSolidWorks } from "../lib/solidworks";
 
 const ModelPreview = dynamic(() => import("./model-preview"), { ssr: false });
 
-// 三维预览 + 点选参数：单击网格 → 零部件名 → 后端按名取 IComponent2 → 表格。
+// 单零件直接读取源文档，装配体按网格对应的实例名读取零部件。
 export default function SwModelView({ url, format, source, name, referencePath, onReference, onStatusChange }) {
   const [components, setComponents] = useState(null);
   const [selected, setSelected] = useState("");
@@ -18,7 +18,8 @@ export default function SwModelView({ url, format, source, name, referencePath, 
   const [busy, setBusy] = useState(false);
   const [retry, setRetry] = useState(0);
   const assembly = isAssembly(source);
-  const picking = format === "glb" && Boolean(source);
+  const partName = /\.sldprt$/i.test(source || "") ? name : "";
+  const picking = Boolean(partName || (assembly && format === "glb"));
 
   useEffect(() => {
     if (!picking || !assembly) return;
@@ -43,7 +44,7 @@ export default function SwModelView({ url, format, source, name, referencePath, 
 
   return <section className="sw-model-view" aria-label="三维模型与零部件参数">
     <div className="sw-model-canvas">
-      <ModelPreview url={url} format={format} components={components}
+      <ModelPreview url={url} format={format} components={components} partName={partName}
         selected={selected} onSelect={picking ? setSelected : undefined} onStatusChange={onStatusChange} />
     </div>
     {picking && <div className="sw-model-params">
@@ -61,7 +62,7 @@ export default function SwModelView({ url, format, source, name, referencePath, 
         onRetry={() => setRetry(value => value + 1)}
         empty={assembly ? "单击模型中的零件，读取它的质量、属性和尺寸。" : "单击模型读取该零件的质量、属性和尺寸。"} />
     </div>}
-    {!picking && source && <p className="sw-note">当前预览为 {format.toUpperCase()} 网格，不含零部件名。改用 SolidWorks 2023+ 导出的 GLB 才能点选映射。</p>}
+    {!picking && assembly && <p className="sw-note">当前显示 STL 网格。点选装配体中的零部件需要包含实例名的 GLB 预览。</p>}
     {!source && <p className="sw-note">此预览来自上传的文件，没有可回读的源文档，暂不支持点选取参数。请从工作区打开 {name}。</p>}
   </section>;
 }

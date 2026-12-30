@@ -4,7 +4,8 @@ import asyncio
 import json
 from pathlib import Path
 import re
-from uuid import uuid4
+from typing import get_args
+from uuid import NAMESPACE_URL, uuid5
 
 from starlette.exceptions import HTTPException
 
@@ -12,11 +13,7 @@ from agent_activity import activity
 from agent_models import DEFAULT_MODEL, REQUEST_MODEL, REQUEST_REASONING_EFFORT, reasoning_efforts
 from agent_react import TEXT_STREAM
 from engineering_tasks import digest
-from workflow_intent import conversation_only
-from workflow_routing import WorkflowStep
-from wps_engineering_context import evidence_sources, select_tasks
-from wps_template_resolver import resolve, wants_template
-from wps_document_assets import prepare_assets
+from workflow_routing import SubmissionAction, WorkflowStep
 from solidworks_project import project_source, recovery_plan
 from solidworks_requirement_plan import conversation_references, request_text
 from workflow_routing import JOINT_FAMILY, ROUTING_PROMPT, WorkflowRouting, validate_steps
@@ -208,20 +205,14 @@ async def route_chat(body, origin, audit, *, submitted_steps=None):
             origin = source
             text = request_text(origin.content)
             refs = list(dict.fromkeys([*refs, *_references(origin, {".sldasm", ".sldprt", ".docx", ".dwg", ".xlsx"})]))
-    context = body.wps_context
-    selected = (context and (context.templateId or context.threadTemplateId or context.taskIds or context.baseId)
-                or any(ref.lower().endswith(".docx") for ref in refs))
-    if len(steps) <= 1:
-        action = steps[0].action if steps else "chat"
-        if action in {"wps_template", "wps_document", "wps_report"} and conversation_only(text):
-            steps = []
-        elif (action in {"chat", "wps_document", "wps_report", "workspace_write", "wps_template"}
-              and not (steps and steps[0].use_active_dwg) and wants_template(text, selected, action)):
-            steps = [WorkflowStep(action="wps_template", request=text)]
-        elif action == "wps_template" and re.search("不用模板|无需模板|不使用模板", text):
-            steps = [WorkflowStep(action="wps_document", request=text)]
     if not steps:
         return await app._plan_chat(body, origin, audit, workflow_action="chat")
+    submissions = [step for step in steps if step.action in get_args(SubmissionAction)]
+    if submissions and body.stream and (sink := TEXT_STREAM.get()):
+        labels = {"cad": "AutoCAD 图纸", "solidworks": "SolidWorks 建模",
+                  "motion": "运动仿真", "wps": "WPS 文档"}
+        targets = dict.fromkeys(labels[step.action.split("_")[0]] for step in submissions)
+        await sink({"planning": "、".join(targets) + f"，共 {len(submissions)} 个规划步骤。"})
     families = [JOINT_FAMILY.get(step.action) for step in steps]
     if len(steps) > 1 and all(families) and len(set(families)) == len(steps):
         return await app._plan_chat(body, origin, audit, joint_steps=steps)
@@ -303,28 +294,11 @@ async def route_chat(body, origin, audit, *, submitted_steps=None):
             replies.append(await _read_cad_workflow(app, body, action, refs))
             return
         if action == "wps_template":
-            previous = app.STORE.for_request(body.user_id, body.thread_id, audit.key)
-            if len(steps) == 1 and len(previous) == 1 and previous[0]["kind"] == "wps":
-                entry = (key, "wps", previous[0]["plan"], None)
-                batch.append(entry)
-                outputs[index] = entry
+            template = await asyncio.to_thread(_source_file, body, request, [p for p in refs if p.lower().endswith(".docx")], tasks, {".docx"})
+            if not template:
+                replies.append(_question("请引用要填充的 DOCX 模板，或在模板库选中模板后编制。"))
                 return
-            try:
-                docx = [p for p in refs if p.lower().endswith(".docx")]
-                image_refs = _references(origin, {".png", ".jpg", ".jpeg"})
-                match = await asyncio.to_thread(_source_file, body, request, docx, tasks, {".docx"})
-                if docx and not match:
-                    raise HTTPException(404, "引用的 DOCX 不可用，请在当前工作区重新选择。")
-                template = await asyncio.to_thread(resolve, app.WPS_ROOT, body, tasks, request, match)
-                template[2]["imageRefs"] = image_refs
-                sources = select_tasks(body, tasks, request)
-                evidence = await asyncio.to_thread(evidence_sources, sources)
-                payload = await _template_plan(app, body, template, request, evidence, sources)
-            except (HTTPException, ValueError) as exc:
-                if isinstance(exc, HTTPException) and exc.status_code not in (404, 409, 422):
-                    raise
-                replies.append(_question(str(exc.detail) if isinstance(exc, HTTPException) else str(exc)))
-                return
+            payload = await _template_plan(app, body, template, request, key)
             entry = (key, "wps", payload, prior[0] if prior else None)
             batch.append(entry)
             outputs[index] = entry
@@ -468,32 +442,17 @@ async def _read_cad_workflow(app, body, action, refs):
         return _question(f"已分析 {report['sourceName']}。可从图纸画布的「分析图纸」查看或下载 Excel 报告。")
 
 
-async def _template_plan(app, body, template, request, evidence, sources):
+async def _template_plan(app, body, template, request, key):
     import shutil
     from wps_document_workflow import plan_template_document
 
-    path, title, info = template
-    root = body.project_path or body.workspace_path
-    # A concurrent replay must never overwrite the published task's working file.
-    task_id = uuid4()
+    path, root, _ = template
+    task_id = uuid5(NAMESPACE_URL, f"{body.user_id}/{body.thread_id}/{key}")
     copy = app.WPS_ROOT / "tasks" / str(task_id) / "document.docx"
-    copy.parent.mkdir(parents=True, exist_ok=False)
-    pinned = await asyncio.to_thread(app.STORE.pin, path)
-    if pinned["digest"] != info["digest"]:
-        raise HTTPException(409, "模板或底稿已更新，请重新规划。")
+    copy.parent.mkdir(parents=True, exist_ok=True)
+    pinned = app.STORE.pin(path)
     await asyncio.to_thread(shutil.copyfile, pinned["snapshot"], copy)
-    info["request"] = request
-    images, references, warnings = await asyncio.to_thread(prepare_assets, body, sources, evidence, info, copy.parent)
-    info.pop("reference", None)
-    info.pop("imageRefs", None)
-    info.update(images=images, references=references, warnings=warnings)
     word = app.WordRequest(task_id=task_id, user_id=body.user_id, thread_id=body.thread_id, instruction=request,
-                           template_title=title[:100], project_path=str(root) if root else None,
-                           workspace_path=body.workspace_path or (str(root) if root else None),
+                           template_title=path.name, project_path=str(root), workspace_path=str(root),
                            project_description=body.project_description)
-    payload = await plan_template_document(word, root=app.WPS_ROOT, store=app.STORE, run_react=app.run_react,
-                                           draft_only=True, evidence=evidence, structured=info)
-    payload["template"]["name"] = title
-    if info.get("id"):
-        payload["template"]["id"] = info["id"]
-    return payload
+    return await plan_template_document(word, root=app.WPS_ROOT, store=app.STORE, run_react=app.run_react, draft_only=True)

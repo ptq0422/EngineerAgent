@@ -17,6 +17,10 @@ def parse_file(source, target):
                     entry[key] = [
                         v["content"] for v in block.get(key, []) if v.get("content")
                     ]
+                if block.get("type") in ("image", "figure"):
+                    entry.update(
+                        image_source=block.get("image_source"), bbox=block.get("bbox")
+                    )
                 entry.update(page=page["page_idx"] + 1, position=position)
                 print(json.dumps(entry, ensure_ascii=False), file=out)
 

@@ -696,7 +696,7 @@ function Conversation({ threadId, currentThread, restored, selection, setSelecti
   const adapter = useMemo(() => createChatAdapter({
     threadId, selection, settings, reasoningEffort, references, attachments, folder, picked, resolveFile,
     onDraftSend, recordedReferences, saveHistory,
-    bindingId: binding?.id, projectBindingId: project?.binding?.id, projectDescription: project?.description, cadTemplate: currentThread.cadTemplate, wpsTemplate: currentThread.wpsTemplate,
+    bindingId: binding?.id, projectBindingId: project?.binding?.id, projectDescription: project?.description, cadTemplate: currentThread.cadTemplate,
     activeDwg, activeModel: partSnapshot ? undefined : /\.(sldasm|sldprt)$/i.test(local?.path || "") ? local.path : undefined,
     webSearch, setContextUsage,
     clearAll, setRun, setActive, setLocal,
@@ -704,7 +704,7 @@ function Conversation({ threadId, currentThread, restored, selection, setSelecti
       if (id) setPreviewChoice({ kind: "file" });
       setGeneratedCad(id);
     }, setGeneratedName, rememberDwg, loadFolder,
-  }), [selection, reasoningEffort, folder, picked, resolveFile, attachments, binding?.id, project?.binding?.id, project?.description, local, partSnapshot, generatedCad, activeDwg, currentThread.cadTemplate, currentThread.wpsTemplate, settings, references, webSearch, threadId, onDraftSend, saveHistory, clearAll]);
+  }), [selection, reasoningEffort, folder, picked, resolveFile, attachments, binding?.id, project?.binding?.id, project?.description, local, partSnapshot, generatedCad, activeDwg, currentThread.cadTemplate, settings, references, webSearch, threadId, onDraftSend, saveHistory, clearAll]);
   const runtime = useLocalRuntime(adapter, { initialMessages: history });
 
   function openPreview(sample, localPath, drawingId = null, drawingName = null, moveFocus = true) {
@@ -889,7 +889,7 @@ function Conversation({ threadId, currentThread, restored, selection, setSelecti
           cadDisplay={cadDisplay} setCadDisplay={setCadDisplay} tasks={threadTasks.tasks}
           componentBinding={project?.binding?.id ?? binding?.id} />
         {layout.agent && <WorkbenchPanel id={active ? "workbench-conversation" : undefined} panel="agent" width={layout.agentWidth} resize={layout.resize} resizable={!layout.mobile}>
-          <AgentPanel wpsTemplate={currentThread.wpsTemplate} addReference={addReference} referenceIntent={referenceIntent} threadId={threadId} threadTasks={threadTasks} selection={selection} setSelection={setSelection} settings={settings}
+          <AgentPanel referenceIntent={referenceIntent} threadId={threadId} threadTasks={threadTasks} selection={selection} setSelection={setSelection} settings={settings}
             reasoningEffort={reasoningEffort} setReasoningEffort={setReasoningEffort}
             mobileView={layout.mobile ? mobileView : null} setMobileView={setMobileView}
             references={references} attachments={attachments}

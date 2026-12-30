@@ -1,9 +1,9 @@
 import {useEffect, useMemo, useRef, useState} from "react";
 import type {Item} from "./standard-network";
 
-const step=222, gap=83, w=142, h=60;
-const pageSize=(item:Item)=>item.links.length>6?5:6;
-const colors:Record<string,string>={规范:"#344b76",章节:"#435d89",条款:"#435d89",规则:"#137566",对象:"#7c5398",
+const step=254, gap=100, w=172, h=68;
+const pageSize=(item:Item)=>item.type==="零件"?10:item.links.length>6?5:6;
+const colors:Record<string,string>={工程表:"#176c80",规范:"#344b76",章节:"#435d89",条款:"#435d89",规则:"#137566",零件:"#7c5398",要求分组:"#24638a",型式尺寸:"#0d736d",示意图:"#995c1c",材料:"#975227",工艺:"#147460",特征:"#35557a",检验方法:"#786119",
   参数:"#2a6f9f",条件:"#a26419",限值:"#a26419",强度:"#9a526d",引用:"#506a7b"};
 type Point={item:Item;x:number;y:number};
 function layout(nodes:Map<string,Item>,center:Item,hops:number,page:number){
@@ -33,13 +33,13 @@ function layout(nodes:Map<string,Item>,center:Item,hops:number,page:number){
     for(const {link,item,children,rows} of branches){
       const point={item,x:parent.x+side*step,y:(row+(rows-1)/2)*gap};
       placed.push(point);
-      paths.push({left:parent,right:point,label:link.relation,forward:link.out});
+      paths.push({left:parent,right:point,label:link.relation.length>5?"要求":link.relation,forward:link.out});
       place(point,children,side,row);
       row+=rows;
     }
   }
   for(const side of [-1,1]){
-    const branches=slice.filter(l=>l.out===(side===1)).map(link=>branch(link,1));
+    const branches=slice.filter((l,i)=>center.type==="零件"?i%2===(side===1?0:1):l.out===(side===1)).map(link=>branch(link,1));
     place(placed[0],branches,side,(1-branches.reduce((n,b)=>n+b.rows,0))/2);
   }
   const xs=placed.map(p=>p.x),ys=placed.map(p=>p.y);
@@ -58,7 +58,7 @@ export function Canvas({nodes,center,choose}:{nodes:Map<string,Item>;center:Item
     observer.observe(box.current!);
     return ()=>observer.disconnect();
   },[]);
-  const fit=Math.min(1.16,size.w/graph.width,(size.h-36)/graph.height);
+  const fit=Math.min(1.16,size.w/graph.width,Math.max(80,size.h-120)/graph.height);
   const scale=fit*zoom;
   function reset(){setZoom(1);setPan({x:0,y:0});}
   return <div className="kg-map" ref={box}
@@ -66,7 +66,7 @@ export function Canvas({nodes,center,choose}:{nodes:Map<string,Item>;center:Item
       e.currentTarget.setPointerCapture(e.pointerId);drag.current={x:e.clientX-pan.x,y:e.clientY-pan.y};}}
     onPointerMove={e=>{if(drag.current)setPan({x:e.clientX-drag.current.x,y:e.clientY-drag.current.y});}}
     onLostPointerCapture={()=>{drag.current=null;}} onPointerUp={()=>{drag.current=null;}}>
-    <div className="kg-plane" style={{transform:"translate("+pan.x+"px,"+(pan.y-16)+"px) scale("+scale+") translate("+(-graph.cx)+"px,"+(-graph.cy)+"px)"}}>
+    <div className="kg-plane" style={{transform:"translate("+pan.x+"px,"+pan.y+"px) scale("+scale+") translate("+(-graph.cx)+"px,"+(-graph.cy)+"px)"}}>
       <svg width="1" height="1" style={{overflow:"visible",position:"absolute"}} aria-hidden="true">
         <defs><marker id="kg-tip" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0,0 L7,3.5 L0,7Z" fill="#789596"/></marker></defs>
         {graph.paths.map(({left:a,right:b,label,forward},i)=>{
@@ -82,8 +82,8 @@ export function Canvas({nodes,center,choose}:{nodes:Map<string,Item>;center:Item
       {graph.placed.map(({item,x,y})=><button className="kg-node" data-depth={Math.abs(x/step)} key={item.id} title={item.label} aria-pressed={item===center}
         style={{left:x-w/2,top:y-h/2,width:w,height:h,borderColor:colors[item.type],background:item===center?colors[item.type]:undefined}}
         onClick={()=>choose(item.id)}>
-        <span style={{color:item===center?"white":colors[item.type]}}>{item.type} · {item.links.length}</span>
-        <b>{item.label}</b></button>)}
+        <span style={{color:item===center?"white":colors[item.type]}}>{item.rule?.condition||item.type+" · "+item.links.length}</span>
+        {item.figure?.image?<img className="kg-preview" src={item.figure.image} alt={item.figure.caption}/>:<b>{item.rule?.target?item.rule.relation+" · "+item.rule.target:item.label}</b>}</button>)}
     </div>
     <div className="kg-controls">
       {[2,3,4].map(n=><button key={n} aria-pressed={hops===n} onClick={()=>{setHops(n);reset();}}>{n} 跳</button>)}

@@ -133,17 +133,19 @@ def raw_blocks(path):
                         )
 
 
-def records(path, state):
+def records(path, state, figures=None):
     if state is not None and path.suffix.lower() in {".pdf", ".docx", ".xlsx"}:
         from .mineru_adapter import parse
 
         if path.suffix.lower() in OFFICE_SUFFIXES:
             validate_office_archive(path)
         try:
-            rows = list(parse(path))
+            rows = list(parse(path, figures))
             if not rows:
                 raise ValueError("未检测到内容")
         except Exception as exc:
+            if figures is not None:
+                figures.clear()
             state["engine"] = "原生解析"
             state["fallback"] = (
                 f"MinerU 未完成（{type(exc).__name__}），已回退到原生解析。"
@@ -171,9 +173,9 @@ def records(path, state):
     yield from raw_blocks(path)
 
 
-def blocks(path, state=None):
+def blocks(path, state=None, figures=None):
     parents = []
-    for index, (source, kind, text, depth, cells) in enumerate(records(path, state), 1):
+    for index, (source, kind, text, depth, cells) in enumerate(records(path, state, figures), 1):
         if depth:
             while parents and parents[-1][0] >= depth:
                 parents.pop()

@@ -19,6 +19,7 @@ export const toolNames = {
   create_document_report: "规划 Word 核对表",
   create_drawing: "规划图纸生成",
   search_online: "联网搜索",
+  read_web_document: "读取网页正文",
   archive_web_document: "读取并保存网页正文",
   inspect_web_images: "识读联网来源图片",
   modify_drawing: "规划图纸修改",
@@ -114,7 +115,11 @@ export async function fetchChatActivity(id, signal) {
   if (response.ok) return (await response.json()).events;
 }
 
-export default function ToolCallList({ run, model, setRun, label, progress = false }) {
+export function isPlanning(run) {
+  return Boolean(run?.requirementsPreview || run?.planning);
+}
+
+export default function ToolCallList({ run, model, setRun, label, progress = false, children }) {
   const id = run?.id;
   const activityId = run?.activityId ?? id;
   const running = run?.status === "running";
@@ -147,7 +152,8 @@ export default function ToolCallList({ run, model, setRun, label, progress = fal
   }, [id, activityId, running, run?.poll, setRun]);
 
   const events = run?.events ?? [];
-  if (run?.status === "done" && events.length === 0) return null;
+  const planning = isPlanning(run);
+  if (!planning && run?.status === "done" && events.length === 0) return null;
   const actualModel = events.find(event => event.kind === "model")?.name;
   const active = events.findLast(event => event.kind !== "model" && event.status === "running");
   const modelRunning = events.some(event => event.kind === "model" && event.status === "running");
@@ -156,14 +162,14 @@ export default function ToolCallList({ run, model, setRun, label, progress = fal
     : statusLabels[run?.status] || "";
   const elapsed = progress && run?.startedAt ? Math.max(0, Math.floor((now - run.startedAt) / 1000)) : null;
   const modelName = actualModel || model;
-  const title = [label, modelName].filter((value, index, all) => value && all.indexOf(value) === index).join(" · ");
+  const title = [planning ? "任务规划" : label, modelName].filter((value, index, all) => value && all.indexOf(value) === index).join(" · ");
 
   return <details className={progress ? "tool-calls tool-calls-progress" : "tool-calls"}
     data-state={run?.status} open={open} onToggle={event => setOpen(event.currentTarget.open)}>
     <summary>
       {running ? <span className="progress-spinner" aria-hidden="true" /> : <Icon name="history" />}
       <span className="tool-calls-title" title={title || summary} aria-live={running ? "polite" : undefined}>
-        {running ? summary : title || "运行记录"}
+        {running ? planning ? "正在思考" : summary : title || "运行记录"}
       </span>
       {!running && run && <small>{summary}</small>}
       {elapsed !== null ? <span className="tool-calls-count" aria-label="已用时间">{elapsed} 秒</span>
@@ -174,8 +180,11 @@ export default function ToolCallList({ run, model, setRun, label, progress = fal
       </span>}
     </summary>
     {running && modelName && <p className="tool-call-model">{modelName}</p>}
-    {!events.length
+    {run?.planning && <p className="tool-call-model">任务范围 · {run.planning}</p>}
+    {running && planning && <p className="tool-call-model" role="status">{active ? summary : "正在生成任务单…"}</p>}
+    {!events.length && !planning
       ? <p className="tool-calls-empty">{running ? summary + "，有新进度时会自动更新。" : "本轮未收到工具记录。"}</p>
       : <ul className="tool-call-list" aria-label="执行记录">{events.map(event => <ToolCallCard key={event.id} event={event} />)}</ul>}
+    {children}
   </details>;
 }

@@ -251,6 +251,12 @@ def annotate(doc, reviews):
             review = reviews.get(r["key"])
             r.update(status="待审核", revision=0)
             if review:
+                if any(
+                    review.get(field) != r[field]
+                    for field in ("subject", "parameter", "condition", "expression")
+                ):
+                    r.pop("tableId", None)
+                    r.pop("group", None)
                 r.update(review)
             r["bound"] = bound(r["expression"])
             r["when"] = condition_bound(r["condition"])

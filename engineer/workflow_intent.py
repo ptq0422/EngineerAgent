@@ -101,19 +101,6 @@ def workspace_management(text):
         r"整理|复制|移动(?!副)|改名|重命名|删除|恢复|(?:新建|创建)(?:文件夹|目录|文本)|写入", text))
 
 
-def template_delivery(text):
-    if conversation_only(text) or re.search(r"(?:不要|不用|无需|不套用|跳过).{0,8}(?:模板|报告|文档|说明书)", text):
-        return False
-    if requests_document(text):
-        return True
-    if re.search(r"建模|绘制|画图|出图|CAD模板|图框|创建.{0,10}(?:模型|零件|图纸)", text, re.I):
-        return False
-    return bool(re.search(
-        r"(?:生成|编制|编写|撰写|填写|填充|做一份|出一份|出个|写一份|出).{0,28}(?:报告|说明书|文档|验收表)"
-        r"|(?:模板|验收结果).{0,15}(?:填充|填写|编制|做一份|出一份|来一份)"
-        r"|(?:填写|填充).{0,8}模板", text))
-
-
 def action_hint(text, *, assembly=False, active_dwg=False, project=False):
     t = text.strip()
     if not t or conversation_only(t):

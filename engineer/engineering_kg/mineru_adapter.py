@@ -100,7 +100,7 @@ def translate(entry, pdf):
         yield source, "text", note, 0, None
 
 
-def parse(path):
+def parse(path, figures=None):
     if not PYTHON.is_file():
         raise RuntimeError("MinerU 未安装，请运行 engineer/setup-mineru.ps1")
     env = {
@@ -125,4 +125,9 @@ def parse(path):
             )
         with result.open(encoding="utf8") as stream:
             for raw in stream:
-                yield from translate(json.loads(raw), path.suffix.lower() == ".pdf")
+                entry = json.loads(raw)
+                if figures is not None and entry.get("image_source"):
+                    from .figures import capture
+
+                    capture(entry, figures)
+                yield from translate(entry, path.suffix.lower() == ".pdf")

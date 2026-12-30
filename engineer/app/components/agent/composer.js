@@ -6,7 +6,6 @@ import Icon from "../ui-icon";
 import IconButton from "../ui/icon-button";
 import { ReferenceChip, referenceKey } from "../reference-chip";
 import { useAttachmentBusy } from "../../lib/chat-context";
-import WpsReferencePicker from "./wps-reference-picker";
 import ContextMeter from "./context-meter";
 import ModelPicker from "./model-picker";
 
@@ -20,7 +19,7 @@ export function StopRunButton({ stopping, onStop }) {
 }
 
 // 输入区：多行输入 + 附件 + 模型 + 联网搜索 + 发送/停止，固定在对话底部。
-export default function Composer({ wpsTemplate, addReference, tasks, threadId, selection, setSelection, settings, reasoningEffort, setReasoningEffort, visible, folderBusy, running, references, removeReference,
+export default function Composer({ selection, setSelection, settings, reasoningEffort, setReasoningEffort, visible, folderBusy, running, references, removeReference,
   attachmentError, onAttach, webSearch, setWebSearch, contextUsage, canStop, stopping, onStop }) {
   const fileInput = useRef(null);
   const attachmentStatusId = useId();
@@ -48,7 +47,6 @@ export default function Composer({ wpsTemplate, addReference, tasks, threadId, s
         event.currentTarget.value = "";
       }} />
 
-    <WpsReferencePicker key={threadId} {...{ wpsTemplate, addReference, tasks, threadId, references, removeReference }} disabled={attachDisabled} />
     <ComposerPrimitive.Input className="composer-input" data-tutorial-target="input" aria-label="消息" minRows={1} maxRows={8}
       disabled={inputDisabled} submitMode={attachmentBusy || stopping ? "none" : undefined}
       aria-describedby={attachmentBusy ? attachmentStatusId : undefined}

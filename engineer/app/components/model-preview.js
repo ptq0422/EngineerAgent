@@ -32,7 +32,7 @@ function componentName(object, components) {
   return chain[0];
 }
 
-export default function ModelPreview({ url, format = "sample", components, selected, onSelect, rememberView = false, onStatusChange, live = false }) {
+export default function ModelPreview({ url, format = "sample", components, partName, selected, onSelect, rememberView = false, onStatusChange, live = false }) {
   const assetUrl = live ? null : url;
   const updateMesh = useRef(null);
   const host = useRef(null);
@@ -173,7 +173,7 @@ export default function ModelPreview({ url, format = "sample", components, selec
       scene.add(frame);
       if (!view) controls.target.y = size.y * scale / 2;
       controls.update();
-      if (format !== "stl" && select.current) enablePicking(model, frame);
+      if (select.current && (format === "glb" || partName)) enablePicking(model, frame);
       draw();
       setStatus("");
     }).catch(error => {
@@ -215,7 +215,7 @@ export default function ModelPreview({ url, format = "sample", components, selec
       const picks = [];
       model.traverse(object => {
         if (!object.isMesh) return;
-        picks.push({ mesh: object, name: componentName(object, components), material: object.material });
+        picks.push({ mesh: object, name: partName || componentName(object, components), material: object.material });
       });
       if (!picks.length) return;
       const raycaster = new THREE.Raycaster();
@@ -270,7 +270,7 @@ export default function ModelPreview({ url, format = "sample", components, selec
       renderer.dispose();
       renderer.domElement.remove();
     };
-  }, [assetUrl, format, components, rememberView, live]);
+  }, [assetUrl, format, components, partName, rememberView, live]);
 
   useEffect(() => {
     if (!live) return;
@@ -283,8 +283,6 @@ export default function ModelPreview({ url, format = "sample", components, selec
     <div ref={host} className="model-surface" />
     {!live && status && <p role="status">{status}</p>}
     {!status && pickable && <p className="model-pick-hint">单击零件读取参数</p>}
-    {!live && !status && !pickable && onSelect && format === "stl" &&
-      <p className="model-pick-hint">STL 网格不含零部件名，无法点选映射</p>}
   </div>;
 }
 

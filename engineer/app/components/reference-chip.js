@@ -11,7 +11,7 @@ export const fileReference = path => ({
 // 三维预览里点选的零部件：path 用工作区相对路径，component 是 SolidWorks 实例名。
 export const componentReference = (path, component) => ({ kind: "block", path, component, label: component });
 
-export const referenceKey = ref => ref.wpsRole ? [ref.wpsRole, ref.wpsId].join(":") : JSON.stringify([ref.kind, ref.path, ref.cadId, ref.handle, ref.component]);
+export const referenceKey = ref => JSON.stringify([ref.kind, ref.path, ref.cadId, ref.handle, ref.component]);
 
 export function ReferenceChip({ reference: ref, href, external, onOpen, onRemove }) {
   const description = [ref.path || ref.cadId || ref.label, ref.component, ref.layer, ref.handle && "#" + ref.handle].filter(Boolean).join(" · ");

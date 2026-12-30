@@ -6,7 +6,7 @@ import EngineeringPanel from "../engineering-panel";
 import Button from "../ui/button";
 import { AttachmentBusy, ThreadTasks, useLiveActivity } from "../../lib/chat-context";
 import { activeTaskStatuses } from "../../hooks/use-thread-tasks";
-import ToolCallList from "../tool-call-card";
+import ToolCallList, { isPlanning } from "../tool-call-card";
 import ThreadHeader from "./thread-header";
 import MessageList from "./message-list";
 import Composer, { StopRunButton } from "./composer";
@@ -24,7 +24,7 @@ const desktopModes = [{ id: "chat", label: "对话", icon: "chat" }];
 const mobileModes = [{ id: "preview", label: "图纸", icon: "drawing" }, ...desktopModes];
 
 // 右侧智能体面板：头部、消息列表、工程任务、输入区，任务数据在此拉取一次向下共享。
-export default function AgentPanel({ wpsTemplate, addReference, referenceIntent, threadId, selection, setSelection, settings, reasoningEffort, setReasoningEffort, folderBusy,
+export default function AgentPanel({ referenceIntent, threadId, selection, setSelection, settings, reasoningEffort, setReasoningEffort, folderBusy,
   openSettings, references, attachments, attachmentBusy, attachmentError, onAttach, removeReference,
   onDelivered, threadTasks, webSearch, setWebSearch, contextUsage,
   onStartTutorial, onTutorial, mobileView, setMobileView }) {
@@ -119,12 +119,13 @@ export default function AgentPanel({ wpsTemplate, addReference, referenceIntent,
         <div className="agent-activity">
           <DesignPulse tasks={threadTasks.tasks.filter(task => !task.thread || task.thread === threadId)}
             threadId={threadId} stale={threadTasks.error} />
-          {run?.status === "running" && <ToolCallList key={run.id} run={run} model={run.model} setRun={setRun} label="处理中" progress />}
+          {run?.status === "running" && !run.streaming && !isPlanning(run) &&
+            <ToolCallList key={run.id} run={run} model={run.model} setRun={setRun} label="处理中" progress />}
           {continuationRuns.map(run => <ToolCallList key={run.id}
             run={{ ...run, startedAt: run.events[0]?.startedAt }} label={run.model} progress />)}
         </div>
         {stopFeedback}
-        <Composer wpsTemplate={wpsTemplate} addReference={addReference} tasks={threadTasks.tasks} threadId={threadId} selection={selection} setSelection={setSelection} settings={settings} folderBusy={folderBusy}
+        <Composer selection={selection} setSelection={setSelection} settings={settings} folderBusy={folderBusy}
           reasoningEffort={reasoningEffort} setReasoningEffort={setReasoningEffort} visible={mode === "chat"}
           running={running} references={references} removeReference={removeReference}
           canStop={canStop} stopping={stopping} onStop={stopConversation}

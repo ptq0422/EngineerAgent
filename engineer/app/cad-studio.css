@@ -412,12 +412,15 @@
 .agent-panel .message-markdown blockquote { border-left:3px solid var(--brand-border); padding:0 0 0 14px; }
 .agent-panel .message-markdown :is(.markdown-code-block,.message-table) { border-radius:13px; font-size:14px; }
 .agent-panel .message-markdown a { font-size:inherit; }
-.cad-workspace .agent-panel .message.user { max-width:88%; }
+.cad-workspace .agent-panel .message.user { width:88%; max-width:100%; }
 .cad-workspace .user-text {
   background:color-mix(in srgb,var(--text-primary) 5%,var(--surface-panel)); padding:11px 16px;
   border-radius:21px; line-height:1.62;
 }
-.cad-workspace .user-text .message-markdown { line-height:1.65; text-wrap:balance; }
+.cad-workspace .agent-panel .user-text .message-markdown {
+  line-height:1.65; text-wrap:wrap; overflow-wrap:anywhere; white-space:pre-wrap;
+}
+.cad-workspace .user-text .engineering-measure { white-space:normal; }
 .cad-workspace .message.user > .message-time { margin:5px 10px -7px 0; }
 .cad-workspace .message-time { font-size:11px; color:var(--text-tertiary); }
 .cad-workspace .agent-message-head { gap:8px; margin-bottom:13px; }

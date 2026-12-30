@@ -50,7 +50,7 @@ async function requestOnce(connection, mode, messages, signal, timeout, workspac
       body: JSON.stringify(model ? { model: name, messages, ...(context.onDelta && { stream: true }) } : {
         messages, thread_id: context.threadId || "initial", request_id: context.requestId || "", cad_template: context.cadTemplate || null, model_config_override: context.modelConfig, ...(workspace && { workspace }), ...(context.projectDescription && { project_description: context.projectDescription }),
         ...(localUserId && { user_id: localUserId, model_profile: context.modelProfile, stream: Boolean(context.onActivity || context.onHeartbeat), activity_id: context.activityId, workspace_path: context.workspacePath, project_path: context.projectPath, active_dwg: context.activeDwg, active_model: context.activeModel,
-          wps_context: context.wpsContext, web_search: context.webSearch, reasoning_effort: context.reasoningEffort,
+          web_search: context.webSearch, reasoning_effort: context.reasoningEffort,
           analysis_model: context.analysisModel,
           attachment_ids: context.attachmentIds, visual_paths: context.visualPaths }),
       }),
@@ -78,6 +78,7 @@ async function requestOnce(connection, mode, messages, signal, timeout, workspac
       for await (const line of streamLines(response.body)) {
         const frame = JSON.parse(line);
         if (Array.isArray(frame.activity)) await context.onActivity?.(frame.activity);
+        if (localUserId && typeof frame.planning === "string") await context.onPlanning?.(frame.planning);
         if (localUserId && frame.requirementsPreview) await context.onRequirementsPreview?.(frame.requirementsPreview);
         if (frame.delta) await context.onDelta?.(frame.delta);
         if (frame.heartbeat) await context.onHeartbeat?.();

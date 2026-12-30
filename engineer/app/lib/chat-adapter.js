@@ -1,4 +1,3 @@
-import { wpsContext, withWpsDefault } from "./wps-references.mjs";
 import { cadAttachmentIds } from "./cad-attachments.mjs";
 import { chatMessages, referencesByMessage } from "./chat-history.mjs";
 // 聊天运行时适配器：把一次对话请求（含工作区上下文、附件、流式增量）收敛成一个生成器。
@@ -12,7 +11,7 @@ import { modelChoices } from "./model-choices";
 export function createChatAdapter({
   threadId, selection, settings, reasoningEffort, references, attachments, folder, picked, resolveFile,
   onDraftSend, recordedReferences, saveHistory,
-  bindingId, projectBindingId, projectDescription, cadTemplate, wpsTemplate, activeDwg, activeModel,
+  bindingId, projectBindingId, projectDescription, cadTemplate, activeDwg, activeModel,
   webSearch, setContextUsage,
   clearAll, setRun, setActive, setLocal,
   setGeneratedCad, setGeneratedName, rememberDwg, loadFolder,
@@ -26,7 +25,7 @@ export function createChatAdapter({
       const userMessageId = userMessage?.id;
       const inputs = referencesByMessage(messages, recordedReferences.current);
       if (userMessage && (references.length || !inputs.has(userMessageId))) {
-        inputs.set(userMessageId, withWpsDefault(references, wpsTemplate).map(({ content, ...reference }) => reference));
+        inputs.set(userMessageId, references.map(({ content, ...reference }) => reference));
       }
       recordedReferences.current = inputs;
       const inputReferences = inputs.get(userMessageId) ?? [];
@@ -34,6 +33,7 @@ export function createChatAdapter({
       saveHistory(messages);
       const attachmentIds = cadAttachmentIds(messages, attachments);
       let events = [];
+      let planning;
       const initial = { id, model, userMessageId, inputReferences, status: "running",
         startedAt: Date.now(), phase: "准备本轮请求", events: [] };
       setRun(initial);
@@ -43,7 +43,7 @@ export function createChatAdapter({
 
       function finish(status) {
         updateRun({ status, events });
-        return { ...initial, status, events };
+        return { ...initial, status, events, planning };
       }
 
       try {
@@ -79,7 +79,7 @@ export function createChatAdapter({
           visualAttachmentIds: attachments.filter(file => !/\.xlsx$/i.test(file.path)).map(file => file.attachmentId).filter(Boolean),
           activeDwg: activeDwg?.kind === "workspace" ? activeDwg.path : activeDwg?.id,
           activeModel,
-          threadId, requestId: userMessageId, wpsContext: wpsContext(inputReferences), cadTemplate: cadTemplate || null, workspaceId: bindingId, projectWorkspaceId: projectBindingId,
+          threadId, requestId: userMessageId, cadTemplate: cadTemplate || null, workspaceId: bindingId, projectWorkspaceId: projectBindingId,
           projectDescription,
           webSearch },
         };
@@ -97,7 +97,13 @@ export function createChatAdapter({
             for await (const line of streamLines(response.body)) {
               if (abortSignal.aborted) return;
               const frame = JSON.parse(line);
-              if (frame.delta && !profileId) {
+              if (typeof frame.planning === "string" && frame.planning) {
+                planning = frame.planning;
+                updateRun({ planning });
+                if (partial) yield { content: [] };
+              }
+              if (!planning && typeof frame.delta === "string" && frame.delta) {
+                if (!partial) updateRun({ streaming: true });
                 partial += frame.delta;
                 yield { content: [{ type: "text", text: partial }] };
               }

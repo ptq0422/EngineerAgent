@@ -134,10 +134,10 @@ class ChatAttachmentTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(b"data:image/jpeg;base64,", request.content)
             content = '{"observations":[{"image":1,"detail":"孔径字样模糊","evidence":"左下角标注","status":"uncertain"}]}'
             return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
-        session = httpx.AsyncClient(transport=httpx.MockTransport(recognize))
+        session = httpx.MockTransport(recognize)
         config = SimpleNamespace(api_base="http://vision.local/v1", api_key="test")
         with patch("document_sources.model_configs", return_value=(config, SimpleNamespace(model_name="vision"))), \
-             patch("document_sources.httpx.AsyncClient", return_value=session):
+             patch.object(httpx.HTTPTransport, "handle_request", side_effect=session.handle_request):
             observations = await read_visual_sources(images, "读取孔径")
         self.assertEqual("uncertain", observations[0]["status"])
         self.assertEqual([{"id": 1, "path": "上传/扫描件.pdf", "location": "第 1 页"}], source_catalog([], observations))
@@ -148,6 +148,31 @@ class ChatAttachmentTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(HTTPException) as error:
             await extract_chat_attachment(body)
         self.assertEqual(422, error.exception.status_code)
+
+    async def test_visual_review_keeps_images_in_source_order(self):
+        images = [
+            {"path": "DWG", "location": "全图", "image": "YQ=="},
+            {"path": "资料", "location": "第4页 图1", "image": "Yg=="},
+        ]
+
+        def recognize(request):
+            payload = json.loads(request.content)
+            system, user = payload["messages"]
+            self.assertEqual("对照两张图", system["content"])
+            question, drawing, reference = user["content"]
+            self.assertIn("规格表", question["text"])
+            self.assertIn("图像 2 · 资料 · 第4页 图1", question["text"])
+            self.assertTrue(drawing["image_url"]["url"].endswith("YQ=="))
+            self.assertTrue(reference["image_url"]["url"].endswith("Yg=="))
+            answer = '{"observations":[{"image":2,"detail":"截面","evidence":"图1","status":"observed"}]}'
+            return httpx.Response(200, json={"choices": [{"message": {"content": answer}}]})
+
+        config = SimpleNamespace(api_base="http://vision.local/v1", api_key="test")
+        with patch("document_sources.model_configs", return_value=(config, SimpleNamespace(model_name="vision"))), \
+             patch.object(httpx.HTTPTransport, "handle_request", side_effect=recognize) as calls:
+            rows = await read_visual_sources(images, "核对", review_prompt="对照两张图", reference_text="规格表")
+        self.assertEqual(1, calls.call_count)
+        self.assertEqual(("资料", "第4页 图1"), (rows[0]["path"], rows[0]["location"]))
 
     async def test_responses_mode_uses_image_inputs_and_reads_output_text(self):
         def recognize(request):
@@ -163,10 +188,10 @@ class ChatAttachmentTests(unittest.IsolatedAsyncioTestCase):
                 "type": "message", "content": [{"type": "output_text", "text": text}],
             }]})
 
-        session = httpx.AsyncClient(transport=httpx.MockTransport(recognize))
+        session = httpx.MockTransport(recognize)
         config = SimpleNamespace(api_base="http://vision.local/v1", api_key="test", api_mode="responses")
         with patch("document_sources.model_configs", return_value=(config, SimpleNamespace(model_name="vision"))), \
-             patch("document_sources.httpx.AsyncClient", return_value=session):
+             patch.object(httpx.HTTPTransport, "handle_request", side_effect=session.handle_request):
             observations = await read_visual_sources(
                 [{"path": "图纸.pdf", "location": "第 1 页", "image": "test"}], "按图复绘", cad_drawing=True,
             )
@@ -178,10 +203,10 @@ class ChatAttachmentTests(unittest.IsolatedAsyncioTestCase):
         def recognize(request):
             return httpx.Response(429, json={"error": {"type": "rate_limit_error"}})
 
-        session = httpx.AsyncClient(transport=httpx.MockTransport(recognize))
+        session = httpx.MockTransport(recognize)
         config = SimpleNamespace(api_base="http://vision.local/v1", api_key="test", api_mode="responses")
         with patch("document_sources.model_configs", return_value=(config, SimpleNamespace(model_name="vision"))), \
-             patch("document_sources.httpx.AsyncClient", return_value=session):
+             patch.object(httpx.HTTPTransport, "handle_request", side_effect=session.handle_request):
             with self.assertRaises(HTTPException) as error:
                 await read_visual_sources([{"path": "图纸.pdf", "location": "第 1 页", "image": "test"}], "读尺寸")
         self.assertEqual(429, error.exception.status_code)
@@ -189,11 +214,11 @@ class ChatAttachmentTests(unittest.IsolatedAsyncioTestCase):
 
     @patch("model_retry.DELAYS", (0, 0, 0, 0))
     async def test_visual_gateway_failure_is_visible_in_activity(self):
-        session = httpx.AsyncClient(transport=httpx.MockTransport(
-            lambda request: httpx.Response(503, json={"error": {"type": "api_error"}})))
+        session = httpx.MockTransport(
+            lambda request: httpx.Response(503, json={"error": {"type": "api_error"}}))
         config = SimpleNamespace(api_base="http://vision.local/v1", api_key="test", api_mode="responses")
         with patch("document_sources.model_configs", return_value=(config, SimpleNamespace(model_name="vision"))), \
-             patch("document_sources.httpx.AsyncClient", return_value=session), track(self.owner, uuid4()) as events:
+             patch.object(httpx.HTTPTransport, "handle_request", side_effect=session.handle_request), track(self.owner, uuid4()) as events:
             with self.assertRaises(HTTPException) as error:
                 await read_visual_sources([{"path": "图纸.pdf", "location": "第 1 页", "image": "test"}], "读尺寸")
         self.assertIn("HTTP 503", error.exception.detail)

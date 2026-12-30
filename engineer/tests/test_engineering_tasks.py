@@ -496,6 +496,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(2, context["next_stage"])
             self.assertEqual("母曲面", context["next_stage_title"])
             self.assertEqual(str(source), context["models"][0]["path"])
+            self.assertTrue({"search_standard_part", "get_standard_part"} <= {fn.__name__ for fn in tools})
             locate = next(fn for fn in tools if fn.__name__ == "search_standards")
             self.assertEqual([source_hit], (await locate("母曲面连接", "design"))["hits"])
             submit = next(fn for fn in tools if fn.__name__ == "plan_solidworks_operations")
@@ -1954,11 +1955,11 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_web_fetch_failure_logs_reason_and_reading_writes_nothing(self):
         self.mock_route('chat')
-        from deepseek_search import fetch_document
+        from web_tools import fetch_document
 
         url = "https://example.com/reference"
-        with patch("deepseek_search.deepseek_tool", AsyncMock(side_effect=HTTPException(502, "DeepSeek fetch HTTP 403"))):
-            with self.assertLogs("deepseek_search", level="WARNING") as recorded:
+        with patch("web_tools.WebFetchWebpageTool.invoke", AsyncMock(return_value="[ERROR]: HTTP 403")):
+            with self.assertLogs("web_tools", level="WARNING") as recorded:
                 self.assertIn("403", (await fetch_document(url))["error"])
         self.assertIn("正文读取失败", recorded.output[0])
         self.assertIn("403", recorded.output[0])
@@ -3911,6 +3912,22 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("支架设计文档", result["engineeringTask"]["plan"]["outputTitle"])
         self.assertEqual(b"test drawing", drawing.read_bytes())
 
+    async def test_chat_route_streams_visible_text_before_final(self):
+        self.mock_route("chat")
+
+        async def model(*args, **kwargs):
+            sink = self.app.TEXT_STREAM.get()
+            await sink({"delta": "你好"})
+            await sink({"delta": "！"})
+            return "你好！"
+
+        body = self.app.ChatRequest(user_id=self.owner, thread_id="chat", stream=True, activity_id=uuid4(),
+                                    messages=[{"role": "user", "content": "你好"}])
+        with patch.object(self.app, "run_react", model):
+            frames = [json.loads(chunk) async for chunk in self.app.stream_reply(body, self.app.chat)]
+        self.assertEqual(["你好", "！"], [frame["delta"] for frame in frames[:-1] if "delta" in frame])
+        self.assertEqual("你好！", frames[-1]["final"]["text"])
+
     async def test_document_request_streams_status_instead_of_document_body(self):
         self.mock_route('wps_document')
         from agent_react import TEXT_STREAM
@@ -3930,14 +3947,15 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual("planned", result["status"])
             return "正文放在文件内。"
 
-        body = self.app.ChatRequest(user_id=self.owner, thread_id="A", workspace_path=str(self.root), stream=True,
+        body = self.app.ChatRequest(user_id=self.owner, thread_id="A", workspace_path=str(self.root), stream=True, activity_id=uuid4(),
             messages=[{"role": "user", "content": "请生成一份点检说明书并导出 WPS 文档。"}])
         with patch.object(self.app, "WPS_ROOT", self.root), patch.object(self.app, "run_react", model), \
              patch.object(self.app, "ability", lambda fn, *_: fn):
             frames = [json.loads(chunk) async for chunk in self.app.stream_reply(body, self.app.chat)]
 
-        self.assertEqual(1, len(frames))
-        final = frames[0]["final"]
+        self.assertFalse(any("delta" in frame for frame in frames))
+        self.assertTrue(any("WPS" in frame.get("planning", "") for frame in frames[:-1]))
+        final = frames[-1]["final"]
         self.assertNotIn("正文放在文件内", final["text"])
         task = final["engineeringTask"]
         self.assertEqual("wps", task["kind"])

@@ -113,7 +113,7 @@ def test_pdf_page_source(folder):
     assert store.schedule(path)[1].result()["status"] == "failed"
 
 
-def test_chapter_paths_and_object_evidence(folder):
+def test_search_spans_without_tree(folder):
     path = folder / "spec.md"
     path.write_text(
         "# 结构\n## 轴承\n内孔应为25mm。\n|材料|规格|\n# 装配\n轴承不得倾斜。\n专用垫块应定位。",
@@ -121,23 +121,20 @@ def test_chapter_paths_and_object_evidence(folder):
     )
     info = store.schedule(path)[1].result()
     assert info["chapters"] == 3
-    tree = store.request_data(
-        store.Request(kind="design", name=path.name, tree=True, term="专用垫块")
+    import sqlite3
+    from engineering_kg.chapters import chapter_text
+
+    with sqlite3.connect(store.cache_file(path)) as db:
+        assert (
+            db.execute("SELECT path FROM chapters WHERE start=2").fetchone()[0]
+            == "# 结构 / ## 轴承"
+        )
+        assert "内孔应为25mm" in chapter_text(db, 2)
+    summary = store.request_data(
+        store.Request(kind="design", name=path.name, summary=True)
     )
-    structure, bearing, assembly = tree["sections"]
-    assert (
-        bearing["parent"] == structure["start"]
-        and bearing["path"] == "# 结构 / ## 轴承"
-    )
-    assert [s["start"] for s in tree["sections"] if "轴承" in s["subjects"]] == [2, 5]
-    assert "专用垫块" in assembly["subjects"]
-    assert bearing["requirements"][0]["block"] == 3
-    assert assembly["requirements"][0]["explicit"] == ["轴承"]
-    chapter = store.request_data(
-        store.Request(kind="design", name=path.name, chapter=2)
-    )
-    assert chapter["items"][-1]["cells"] == ["材料", "规格"]
-    assert [b["id"] for b in chapter["items"]] == [2, 3, 4]
+    assert summary["status"] == "ready" and "items" not in summary
+    assert "tree" not in store.Request.model_fields
 
 
 def test_mineru_merged_headers_and_math():

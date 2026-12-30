@@ -29,9 +29,7 @@ class Request(BaseModel):
     kind: Literal["standards", "design"]
     name: str = ""
     retry: bool = False
-    tree: bool = False
-    term: str = Field(default="", max_length=100)
-    chapter: int = Field(default=0, ge=0)
+    summary: bool = False
     offset: int = Field(default=0, ge=0)
     view: Literal["all", "heading", "formula", "table", "bom", "warning", "caption"] = (
         "all"
@@ -54,7 +52,7 @@ def stamp(path):
         stat.st_size,
         stat.st_mtime_ns,
         stat.st_ctime_ns,
-        2 if path.parent.name in ("standards", "cad") else 0,
+        3 if path.parent.name in ("standards", "cad") else 0,
     ]
 
 
@@ -82,7 +80,8 @@ def build(path, target, version):
 
             state["engine"] = "原生解析"
             fingerprint = hashlib.sha256()
-            for item in blocks(path, state):
+            figures = [] if path.parent.name in ("standards", "cad") else None
+            for item in blocks(path, state, figures):
                 fingerprint.update(json.dumps(item, ensure_ascii=False).encode())
                 db.execute("INSERT INTO blocks VALUES (?,?,?,?,?,?,?)", item)
                 n, _, _, kind, *_ = item
@@ -107,6 +106,9 @@ def build(path, target, version):
             if path.parent.name in ("standards", "cad"):
                 from .standards import extract
 
+                from .figures import save_figures
+
+                save_figures(db, figures)
                 graph = extract(db, path.name)
                 state["rules"] = sum(len(c["rules"]) for c in graph["clauses"])
                 db.execute(
@@ -194,50 +196,10 @@ def schedule(path, retry=False):
 def details(path, body):
     with LOCK:
         state, _ = schedule(path, body.retry)
-        if state["status"] != "ready":
+        if body.summary or state["status"] != "ready":
             return state
         with closing(sqlite3.connect(cache_file(path))) as db:
             db.row_factory = sqlite3.Row
-            if body.tree:
-                from .chapters import outline
-
-                sections = outline(db, body.term.strip())
-                if path.parent.name in ("standards", "cad"):
-                    latest = {}
-                    for key, decision in db.execute(
-                        "SELECT rule,data FROM reviews WHERE digest=? ORDER BY id",
-                        (state["reviewDigest"],),
-                    ):
-                        latest[key] = json.loads(decision)
-                    for section in sections:
-                        for key, decision in latest.items():
-                            idx = int(key.split(".")[0])
-                            subject = decision["subject"]
-                            if (
-                                section["start"] <= idx < section["stop"]
-                                and subject
-                                and decision["status"] != "已驳回"
-                                and subject not in section["subjects"]
-                            ):
-                                section["subjects"].append(subject)
-                return {**state, "sections": sections}
-            if body.chapter:
-                span = db.execute(
-                    "SELECT stop FROM chapters WHERE start=?", (body.chapter,)
-                ).fetchone()
-                if not span:
-                    raise HTTPException(404, "章节不存在，请刷新资料")
-                items = [
-                    dict(r)
-                    for r in db.execute(
-                        "SELECT * FROM blocks WHERE id>=? AND id<? ORDER BY id",
-                        (body.chapter, span[0]),
-                    )
-                ]
-                for r in items:
-                    if r["cells"]:
-                        r["cells"] = json.loads(r["cells"])
-                return {**state, "items": items}
             where = "" if body.view == "all" else " WHERE kind=?"
             params = [] if not where else [body.view]
             state["total"] = (

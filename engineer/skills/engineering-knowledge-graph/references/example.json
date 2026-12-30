@@ -1,0 +1,61 @@
+{
+  "nodes": [
+    {
+      "id": "p",
+      "type": "零件",
+      "name": "套筒"
+    },
+    {
+      "id": "s1",
+      "type": "规格",
+      "name": "A型 12",
+      "selectors": {
+        "型式": "A",
+        "d": 12
+      },
+      "dimensions": {
+        "D": "18 mm"
+      }
+    },
+    {
+      "id": "s2",
+      "type": "规格",
+      "name": "B型 12",
+      "selectors": {
+        "型式": "B",
+        "d": 12
+      },
+      "dimensions": {
+        "D": "20 mm"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "from": "p",
+      "relation": "具有规格",
+      "to": "s1",
+      "condition": "d 的单位为 mm，无附加条件",
+      "status": "待审核",
+      "source": {
+        "document": "演示标准-01（虚构）",
+        "version": "演示版",
+        "locator": "第 1 页 表 1 第 1 行",
+        "quote": "A 型，d=12 mm，D=18 mm"
+      }
+    },
+    {
+      "from": "p",
+      "relation": "具有规格",
+      "to": "s2",
+      "condition": "d 的单位为 mm，无附加条件",
+      "status": "待审核",
+      "source": {
+        "document": "演示标准-01（虚构）",
+        "version": "演示版",
+        "locator": "第 1 页 表 1 第 2 行",
+        "quote": "B 型，d=12 mm，D=20 mm"
+      }
+    }
+  ]
+}

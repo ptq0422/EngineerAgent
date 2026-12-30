@@ -37,7 +37,7 @@ export async function POST(request) {
     try {
       const result = await chat(request, user, signal, delta => emit({ delta }), activity => emit({ activity }),
         (phase, pollActivity) => emit({ phase, pollActivity }), () => emit({ heartbeat: true }),
-        requirementsPreview => emit({ requirementsPreview }));
+        requirementsPreview => emit({ requirementsPreview }), planning => emit({ planning }));
       await emit({ final: await result.json() });
       await writer.close();
     } catch (error) {
@@ -50,7 +50,7 @@ export async function POST(request) {
   return new Response(readable, { headers });
 }
 
-async function chat(request, user, signal = request.signal, onDelta, onActivity, onPhase, onHeartbeat, onRequirementsPreview) {
+async function chat(request, user, signal = request.signal, onDelta, onActivity, onPhase, onHeartbeat, onRequirementsPreview, onPlanning) {
   const body = await request.json().catch(() => null);
   if (!Array.isArray(body?.messages) || !["demo", "model", "agent"].includes(body.mode)) {
     return Response.json({ error: "无效的对话请求。" }, { status: 400 });
@@ -139,11 +139,11 @@ async function chat(request, user, signal = request.signal, onDelta, onActivity,
   const result = await requestUpstream(local ? { url: process.env.ENGINEER_AGENT_URL, key: process.env.AGENT_API_KEY } : connection,
     local ? "agent" : body.mode, modelMessages, signal,
     local ? LOCAL_MODEL_RESPONSE_TIMEOUT_MS : model ? 600_000 : 45_000, workspace, local ? user?.id : undefined,
-    { onDelta, onActivity, onHeartbeat, onPhase, onRequirementsPreview, attachmentIds, visualPaths, activityId: local && isId(body.activityId) ? body.activityId : undefined,
+    { onDelta, onActivity, onHeartbeat, onPhase, onRequirementsPreview, onPlanning, attachmentIds, visualPaths, activityId: local && isId(body.activityId) ? body.activityId : undefined,
       webSearch: local && body.webSearch !== false,
       reasoningEffort: local && preset ? body.reasoningEffort : undefined,
       analysisModel: local ? analysisModel(connections) : undefined,
-      modelProfile: preset, threadId: body.threadId, requestId: body.requestId, cadTemplate: body.cadTemplate, wpsContext: body.wpsContext, modelConfig: local && model ? connection || undefined : undefined, projectDescription, projectPath, workspacePath: workspacePath || workspaceRoot, activeDwg: typeof body.activeDwg === "string" && body.activeDwg.length <= 1500
+      modelProfile: preset, threadId: body.threadId, requestId: body.requestId, cadTemplate: body.cadTemplate, modelConfig: local && model ? connection || undefined : undefined, projectDescription, projectPath, workspacePath: workspacePath || workspaceRoot, activeDwg: typeof body.activeDwg === "string" && body.activeDwg.length <= 1500
       ? body.activeDwg : undefined, activeModel: typeof body.activeModel === "string" && body.activeModel.length <= 1500
       && /\.(sldasm|sldprt)$/i.test(body.activeModel) ? body.activeModel : undefined });
   if (result.error) return respond({ error: result.error, retryable: false, retryReason: result.retryReason }, result.status === 413 ? 413 : 502);
