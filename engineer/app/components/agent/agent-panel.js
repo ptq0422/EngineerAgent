@@ -12,12 +12,13 @@ import MessageList from "./message-list";
 import Composer, { StopRunButton } from "./composer";
 import DesignPulse from "./design-pulse";
 
+const parameterSample = "XS-842.xlsx";
 const prompts = [
   { icon: "books", label: "查资料", text: "帮我查一下资料库里有哪些设计规范，列出来源和适用范围" },
-  { icon: "block", label: "SolidWorks 建模", text: "请用 SolidWorks 按参数文档建模，先核对零件清单和缺少的参数" },
-  { icon: "drawing", label: "绘制二维图纸", text: "帮我生成一张二维图纸，先和我核对所需参数" },
+  { icon: "block", label: "SolidWorks 建模", text: "帮我基于该参数文档单零件建模", sample: parameterSample },
+  { icon: "drawing", label: "绘制二维图纸", text: "帮我基于该参数文档绘制三视图", sample: parameterSample },
   { icon: "create", label: "修改已有 DWG", text: "修改已有 DWG，请先核对来源和修改目标" },
-  { icon: "file", label: "编写 WPS 文档", text: "根据已有资料编写一份 WPS 技术说明书，先和我确认范围" },
+  { icon: "file", label: "编写 WPS 文档", text: "依据该参数文档帮我设计文档", sample: parameterSample },
 ];
 
 const desktopModes = [{ id: "chat", label: "对话", icon: "chat" }];
@@ -113,7 +114,8 @@ export default function AgentPanel({ referenceIntent, threadId, selection, setSe
       </ThreadHeader>
       <div className="agent-mode-body" id={`${panelId}-chat`} role="tabpanel"
         aria-labelledby={`${panelId}-tab-chat`} hidden={mode !== "chat"}>
-        <MessageList prompts={prompts} selection={selection} folderBusy={folderBusy} onStartTutorial={onStartTutorial} />
+        <MessageList prompts={prompts} selection={selection} folderBusy={folderBusy} onStartTutorial={onStartTutorial}
+          attachments={attachments} onAttach={onAttach} />
         <EngineeringPanel threadId={threadId} onDelivered={onDelivered} tasks={threadTasks}
           stopButton={stopButton} stopFeedback={stopFeedback} />
         <div className="agent-activity">

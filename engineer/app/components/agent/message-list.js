@@ -1,7 +1,7 @@
 "use client";
 
 import { MessagePrimitive, ThreadPrimitive, useAui, useAuiState } from "@assistant-ui/react";
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ReferenceChip, referenceKey } from "../reference-chip";
 import Icon from "../ui-icon";
 import Button from "../ui/button";
@@ -67,11 +67,31 @@ function FailureConversationNotes() {
 }
 
 // 消息列表：独立滚动，空态给出可直接发送的起点。
-export default function MessageList({ prompts, selection, folderBusy, onStartTutorial }) {
+export default function MessageList({ prompts, selection, folderBusy, onStartTutorial, attachments, onAttach }) {
   const aui = useAui();
   const attachmentBusy = useAttachmentBusy();
   const { tasks } = useThreadTasks();
   const messages = useAuiState(state => state.thread.messages);
+  const [pendingPrompt, setPendingPrompt] = useState(null);
+
+  async function sendPrompt({ text, sample }) {
+    const message = { role: "user", content: [{ type: "text", text }] };
+    if (!sample) return aui.thread().append(message);
+    const [attachment] = await onAttach([], sample);
+    if (attachment) setPendingPrompt({ message, attachment });
+  }
+
+  // 等待聊天适配器收到本轮附件后再发送。
+  useEffect(() => {
+    if (!pendingPrompt || attachmentBusy || folderBusy) return;
+    const frame = requestAnimationFrame(() => {
+      setPendingPrompt(null);
+      if (selection && !messages.length && attachments.includes(pendingPrompt.attachment)) {
+        aui.thread().append(pendingPrompt.message);
+      }
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [pendingPrompt, attachmentBusy, folderBusy, selection, messages.length, attachments, aui]);
   const { run, setRun } = useLiveActivity();
   const planning = run?.status === "running" && isPlanning(run) && messages.some(message => message.id === run.userMessageId);
   const preview = run?.requirementsPreview;
@@ -88,10 +108,10 @@ export default function MessageList({ prompts, selection, folderBusy, onStartTut
         </svg>
         <h3>今天想解决什么问题？</h3>
         <p className="welcome-hint">可以直接提问，也可以引用资料，让我规划建模、绘图或文档任务。</p>
-        <div className="suggestions">{prompts.map(({ label, text, icon }) =>
-          <button key={label} title={text} disabled={folderBusy || !selection || attachmentBusy} onClick={() => {
-            aui.thread().append({ role: "user", content: [{ type: "text", text }] });
-          }}><Icon name={icon} />{label}<Icon name="arrowCorner" /></button>)}</div>
+        <div className="suggestions">{prompts.map(prompt =>
+          <button key={prompt.label} title={prompt.sample ? `${prompt.text}（${prompt.sample}）` : prompt.text}
+            disabled={folderBusy || !selection || attachmentBusy || !!pendingPrompt} onClick={() => sendPrompt(prompt)}>
+            <Icon name={prompt.icon} />{prompt.label}<Icon name="arrowCorner" /></button>)}</div>
         {onStartTutorial && <Button className="welcome-tutorial" variant="ghost" size="sm"
           onClick={onStartTutorial}>使用教程 <Icon name="chevron" /></Button>}
       </div>

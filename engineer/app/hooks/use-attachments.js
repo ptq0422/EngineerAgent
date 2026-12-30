@@ -40,12 +40,18 @@ export default function useAttachments({ picked, setPicked, importDwg, archiveAt
     setAttachments([]);
   }, []);
 
-  async function attachFiles(nextFiles) {
+  async function attachFiles(nextFiles, sample) {
     setPendingBatches(count => count + 1);
     setError("");
     const next = [];
     let copied = false;
     try {
+      if (sample) {
+        const response = await fetch("/api/parameter-sample");
+        if (!response.ok) throw new Error(`无法加载示例文件「${sample}」，请重试。`);
+        const blob = await response.blob();
+        nextFiles = [new File([blob], sample, { type: blob.type })];
+      }
       if (nextFiles.length > 6) throw new Error("一次最多添加 6 个附件。");
       for (const file of nextFiles) {
         if (!file.size) throw new Error(`「${file.name}」为空文件，无法添加。`);
@@ -92,6 +98,7 @@ export default function useAttachments({ picked, setPicked, importDwg, archiveAt
       if (copied) void refreshFolder();
       setPendingBatches(count => count - 1);
     }
+    return next;
   }
 
   return {
