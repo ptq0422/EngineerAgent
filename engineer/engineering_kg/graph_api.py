@@ -211,18 +211,12 @@ def query_graph(body):
         else:
             pending.append(name)
     conflicts(docs)
-    catalog = [dict(name=d["name"], code=d["code"], digest=d["digest"]) for d in docs]
-    for doc in docs:
-        code = doc["code"]
-        doc["superseded"] = [d["name"] for d in docs if code and code in d["replaces"]]
-        doc["versions"] = [
-            d["name"]
-            for d in docs
-            if code and d is not doc and d["code"].split("-")[0] == code.split("-")[0]
-        ]
+    from .core_graph import catalog
+
+    items = catalog([(files[d["name"]], d) for d in docs])
     return dict(
         documents=[d for d in docs if body.library or d["name"] == body.name],
-        catalog=catalog,
+        catalog=items,
         pending=pending,
     )
 

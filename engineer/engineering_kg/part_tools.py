@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 from starlette.exceptions import HTTPException
 
 from . import graph_api, store, spec_tables
+from .core_graph import active_tables
 
 
 class PartSearch(BaseModel):
@@ -39,58 +40,21 @@ class PartLookup(BaseModel):
     )
 
 
-def norm(value):
-    return re.sub(r"[\s/—–-]", "", value).casefold()
-
-
 def candidates(query, exact=False):
     from agent_knowledge import library_files
 
-    matches = []
+    from . import core_graph
+
+    sources = []
     pending = []
     for _, path in library_files("standards"):
         doc = graph_api.snapshot(path, None, with_images=False)
         if not doc:
             pending.append(path.name)
-            continue
-        scope = doc.get("scope", {})
-        by_part = {}
-        for c in doc["clauses"]:
-            for r in c["rules"]:
-                if r["subject"] and r["status"] != "已驳回":
-                    by_part.setdefault(r["subject"], []).append((r, c))
-        for subject, rows in by_part.items():
-            profile = scope if scope.get("subject") == subject else {}
-            words = " ".join(
-                [
-                    subject,
-                    json.dumps(profile.get("attributes", {}), ensure_ascii=False),
-                    " ".join(
-                        a
-                        for t in active_tables(doc, rows)
-                        for r in t["records"]
-                        for a in r["aliases"]
-                    ),
-                    doc["code"],
-                    path.name,
-                ]
-            )
-            if exact:
-                if query.standard_code != path.name and (
-                    not doc["code"] or norm(query.standard_code) != norm(doc["code"])
-                ):
-                    continue
-                if query.part and query.part not in (subject, profile.get("family")):
-                    continue
-            elif not all(norm(word) in norm(words) for word in query.keyword.split()):
-                continue
-            matches.append((path, doc, subject, rows, profile))
-    return matches, pending
-
-
-def active_tables(doc, rows):
-    ids = {r["tableId"] for r, _ in rows if r.get("tableId")}
-    return [t for t in doc.get("tables", []) if t["uid"] in ids]
+        else:
+            sources.append((path, doc))
+    text = query.standard_code if exact else query.keyword
+    return core_graph.search(sources, text, exact, query.part if exact else ""), pending
 
 
 def selector_names(t):
