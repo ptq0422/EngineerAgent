@@ -6,7 +6,7 @@
 
 EngineerAgent 将工程资料检索、设计任务规划、工业软件操作和成果验收集成到同一个本地工作台。工程师通过自然语言、参数表、参考图或选中的几何对象指定设计要求，工作台调用 AutoCAD、SolidWorks 和 WPS 生成原生工程文件，并将保存后的读数与原始要求逐项核对。
 
-> **部署状态**　当前仓库锁定了包含项目修改的 `agent-core` 子模块。配置的 AtomGit 上游无法提供该提交。已有完整工作副本可以按下文安装，新环境需先取得包含该提交的团队副本。仅浏览文档或独立启动前端无需此子模块。
+> **源码已包含 openJiuwen**　直接克隆本仓库即可获取 [agent-core](agent-core/) 和项目定制代码，随后按第 3 节安装依赖。
 
 ## 一、核心功能
 
@@ -71,33 +71,16 @@ flowchart TB
 | 工程软件 | 按功能安装并授权 AutoCAD、SolidWorks、WPS 文字。先确认相应软件能新建、保存并重开文件 |
 | 模型服务 | 自建智能体需要可访问的模型和对应凭据。向量化、图谱抽取、视觉识读及联网检索按需配置 |
 
-### 3.2 获取源码与核对子模块
+### 3.2 获取源码
 
-新工作副本先克隆主仓库。已有完整工作副本直接进入仓库根目录，跳过克隆。
+在 PowerShell 中进入源码存放目录，执行以下命令。
 
 ```powershell
 git clone https://github.com/ptq0422/EngineerAgent.git
 Set-Location EngineerAgent
 ```
 
-```powershell
-git ls-tree HEAD agent-core
-git submodule status -- agent-core
-```
-
-当前锁定提交为 `33480bbdb479acd30d609a5598c6469969211212`。`git submodule status` 中前缀 `-` 表示未初始化，`+` 表示检出版本与主仓库记录不符。
-
-- **已有匹配版本**　保留该子模块，继续安装依赖。
-- **团队提供了包含锁定提交的 Git 仓库或本机完整副本**　可在当前克隆中覆盖子模块来源，再按主仓库锁定版本检出。下面的路径由实际来源决定。
-
-```powershell
-$coreSource = Read-Host '输入包含锁定提交的 agent-core 仓库地址或本机仓库绝对路径'
-git config --local submodule.agent-core.url "$coreSource"
-git submodule update --init -- agent-core
-git -C agent-core rev-parse HEAD
-```
-
-若出现 `not our ref`，检查来源是否包含上述提交。直接切换到上游最新版本可能改变 Harness 工具和智能体运行行为。
+`agent-core/` 随主仓库统一管理，基于 [openJiuwen Agent Core](https://atomgit.com/openJiuwen/agent-core) 开发，导入版本为 `33480bbdb479acd30d609a5598c6469969211212`，包含项目对 ReAct 迭代控制、视觉及网络工具的调整。保留原始 [Apache 2.0 许可证](agent-core/LICENSE) 和[第三方软件声明](agent-core/Open_Source_Software_Notice.txt)。
 
 ### 3.3 安装项目依赖
 
@@ -232,7 +215,7 @@ try {
 
 | 现象 | 优先检查 |
 |---|---|
-| 无法初始化子模块 | 核对仓库是否包含锁定提交，参见第 3.2 节 |
+| 缺少 `agent-core/pyproject.toml` | 确认已克隆新版主仓库，并从含 `start-local.ps1` 的根目录执行命令 |
 | 启动失败 | Git 工作副本、解释器路径、计划任务 `EngineerAgent.Workbench`、端口及启动日志 |
 | 页面可开但聊天失败 | 健康接口、实际模型通道、密钥与网络，修改配置后重启 |
 | 正文检索无结果 | 所选资料库、原文解析状态、向量凭据和首次索引进度 |
