@@ -1,6 +1,6 @@
 # EngineerAgent · 面向机械装备制造企业的 AI 设计工程师
 
-**Give Love 团队 · 湖南大学机械学院 · 基于 openJiuwen 的 Windows 工程工作台**
+**Give Love 团队 · 基于 openJiuwen 的 Windows 工程工作台**
 
 [系统架构](engineer/docs/Agent架构与技术方案.md) · [工程工作流](engineer/ENGINEERING_WORKFLOWS.md) · [快速部署](#setup) · [实时建模](engineer/docs/live-modeling.md) · [开发与验证](#dev)
 
